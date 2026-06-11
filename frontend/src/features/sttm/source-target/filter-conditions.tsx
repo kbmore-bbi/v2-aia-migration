@@ -12,6 +12,7 @@ import type {
 } from "@/features/sttm/types/sttm.types";
 import { AiaButton } from "@/components/ui/aia-button";
 import { AiaSelect } from "@/components/ui/aia-select";
+import { AiaAutocomplete } from "@/components/ui/aia-auto-complete";
 import { AiaInput } from "@/components/ui/aia-input";
 import { SqlEditor, SQL_EDITOR_PREVIEW_HEIGHT } from "@/components/sql";
 
@@ -136,6 +137,16 @@ export function FilterConditions({
       lineHeight: 1.35,
     },
   };
+
+  const fieldAutocompleteSx: SxProps<Theme> = {
+    ...selectDensitySx,
+    "& .MuiInputBase-input, & .MuiAutocomplete-input": {
+      py: "6px !important",
+      fontSize: 12,
+      lineHeight: 1.35,
+    },
+  };
+
   const allFields = useMemo(() => {
     return tables.flatMap((t) => {
       const schema = t.schema ?? "";
@@ -170,6 +181,12 @@ export function FilterConditions({
       return "";
     },
     [allFields]
+  );
+
+  const toFieldValue = React.useCallback(
+    (val: string | string[]) =>
+      normalizeFieldValue(Array.isArray(val) ? val[0] ?? "" : String(val)),
+    [normalizeFieldValue]
   );
 
   const normalizeRuleNode = React.useCallback(
@@ -678,13 +695,15 @@ export function FilterConditions({
             minWidth: 0,
           }}
         >
-          <AiaSelect
+          <AiaAutocomplete
+            hideLabel
+            freeSolo
             options={allFields}
             value={node.field}
-            placeholder="Select field…"
-            onChange={(val) => handleUpdateCondition(node.id, { field: String(val) })}
+            placeholder="Search field…"
+            onChange={(val) => handleUpdateCondition(node.id, { field: toFieldValue(val) })}
             fullWidth
-            sx={{ maxWidth: "100%", ...selectDensitySx }}
+            sx={{ maxWidth: "100%", ...fieldAutocompleteSx }}
           />
         </Box>
 
@@ -743,13 +762,17 @@ export function FilterConditions({
               }}
             >
               {node.valueMode === "field" ? (
-                <AiaSelect
+                <AiaAutocomplete
+                  hideLabel
+                  freeSolo
                   options={allFields}
                   value={node.valueField ?? ""}
-                  placeholder="Select column…"
-                  onChange={(val) => handleUpdateCondition(node.id, { valueField: String(val) })}
+                  placeholder="Search column…"
+                  onChange={(val) =>
+                    handleUpdateCondition(node.id, { valueField: toFieldValue(val) })
+                  }
                   fullWidth
-                  sx={{ maxWidth: "100%", ...selectDensitySx }}
+                  sx={{ maxWidth: "100%", ...fieldAutocompleteSx }}
                 />
               ) : (
                 <AiaInput
@@ -793,15 +816,19 @@ export function FilterConditions({
                   }}
                 >
                   {node.secondaryValueMode === "field" ? (
-                    <AiaSelect
+                    <AiaAutocomplete
+                      hideLabel
+                      freeSolo
                       options={allFields}
                       value={node.secondaryValueField ?? ""}
-                      placeholder="Select column…"
+                      placeholder="Search column…"
                       onChange={(val) =>
-                        handleUpdateCondition(node.id, { secondaryValueField: String(val) })
+                        handleUpdateCondition(node.id, {
+                          secondaryValueField: toFieldValue(val),
+                        })
                       }
                       fullWidth
-                      sx={{ maxWidth: "100%", ...selectDensitySx }}
+                      sx={{ maxWidth: "100%", ...fieldAutocompleteSx }}
                     />
                   ) : (
                     <AiaInput
@@ -1035,13 +1062,15 @@ export function FilterConditions({
                   <Box sx={{ textAlign: "center", color: "#64748b", fontSize: 12, fontWeight: 500 }}>
                     {idx + 1}
                   </Box>
-                  <AiaSelect
+                  <AiaAutocomplete
+                    hideLabel
+                    freeSolo
                     options={allFields}
                     value={item.field}
-                    placeholder="Select field…"
-                    onChange={(val) => handleUpdateGroupBy(item.id, String(val))}
+                    placeholder="Search field…"
+                    onChange={(val) => handleUpdateGroupBy(item.id, toFieldValue(val))}
                     fullWidth
-                    sx={{ maxWidth: 320, ...selectDensitySx }}
+                    sx={{ maxWidth: 320, ...fieldAutocompleteSx }}
                   />
                   <AiaButton
                     variant="text"
@@ -1090,13 +1119,17 @@ export function FilterConditions({
                   <Box sx={{ textAlign: "center", color: "#64748b", fontSize: 12, fontWeight: 500 }}>
                     {idx + 1}
                   </Box>
-                  <AiaSelect
+                  <AiaAutocomplete
+                    hideLabel
+                    freeSolo
                     options={allFields}
                     value={item.field}
-                    placeholder="Select field…"
-                    onChange={(val) => handleUpdateOrderBy(item.id, { field: String(val) })}
+                    placeholder="Search field…"
+                    onChange={(val) =>
+                      handleUpdateOrderBy(item.id, { field: toFieldValue(val) })
+                    }
                     fullWidth
-                    sx={{ maxWidth: 320, ...selectDensitySx }}
+                    sx={{ maxWidth: 320, ...fieldAutocompleteSx }}
                   />
                   <AiaSelect
                     options={[

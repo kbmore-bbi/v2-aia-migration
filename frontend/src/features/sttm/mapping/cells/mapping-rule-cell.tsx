@@ -2,7 +2,7 @@ import { Box, TableCell } from '@mui/material';
 import type { SxProps, Theme } from '@mui/material/styles';
 import { AutoFixHighRoundedIcon } from '@/utils/icons';
 
-import { AiaSelect } from '@/components/ui/aia-select';
+import { AiaAutocomplete } from '@/components/ui/aia-auto-complete';
 import { AiaButton } from '@/components/ui/aia-button';
 import { aiaTableCellSx } from '@/components/ui/aia-table';
 
@@ -22,13 +22,13 @@ type MappingRuleCellProps = {
 
 const BASE_SELECT_SX: SxProps<Theme> = {
   '& .MuiOutlinedInput-root': {
-    height: 36,
     minHeight: 36,
     fontSize: '0.8rem',
     borderRadius: '6px',
     bgcolor: '#fff',
+    py: '0 !important',
   },
-  '& .MuiSelect-select': {
+  '& .MuiInputBase-input, & .MuiAutocomplete-input': {
     paddingTop: '8px !important',
     paddingBottom: '8px !important',
     fontSize: '0.8rem',
@@ -42,7 +42,7 @@ const HIGHLIGHTED_SELECT_SX: SxProps<Theme> = {
   '& .MuiOutlinedInput-root': {
     bgcolor: '#fef3c7',
   },
-  '& .MuiSelect-select': {
+  '& .MuiInputBase-input, & .MuiAutocomplete-input': {
     color: '#92400e',
     fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
     fontWeight: 600,
@@ -85,10 +85,11 @@ export const MappingRuleCell = ({
         }}
       >
         <Box sx={{ flex: 1, minWidth: 0 }}>
-          <AiaSelect
+          <AiaAutocomplete
+            hideLabel
             value={value}
             options={selectOptions}
-            onChange={(next) => onRuleChange(Array.isArray(next) ? next[0] : next)}
+            onChange={(next) => onRuleChange(Array.isArray(next) ? next[0] ?? '' : next)}
             placeholder={placeholder}
             size="small"
             fullWidth
