@@ -72,6 +72,7 @@ import PushPinOutlinedIcon from '@mui/icons-material/PushPinOutlined';
 import RadioButtonUncheckedRoundedIcon from '@mui/icons-material/RadioButtonUncheckedRounded';
 import RemoveCircleOutlineRoundedIcon from '@mui/icons-material/RemoveCircleOutlineRounded';
 import SchemaRoundedIcon from '@mui/icons-material/SchemaRounded';
+import ScienceOutlinedIcon from '@mui/icons-material/ScienceOutlined';
 import SearchRoundedIcon from '@mui/icons-material/SearchRounded';
 import SendIcon from '@mui/icons-material/Send';
 import SettingsOutlinedIcon from '@mui/icons-material/SettingsOutlined';
@@ -166,6 +167,7 @@ export {
   RadioButtonUncheckedRoundedIcon,
   RemoveCircleOutlineRoundedIcon,
   SchemaRoundedIcon,
+  ScienceOutlinedIcon,
   SearchRoundedIcon,
   SendIcon,
   SettingsOutlinedIcon,

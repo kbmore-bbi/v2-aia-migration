@@ -5,6 +5,7 @@ import {
   AccountTreeOutlinedIcon,
   AutoAwesomeRoundedIcon,
   KeyboardDoubleArrowRightRoundedIcon,
+  ScienceOutlinedIcon,
   TableChartOutlinedIcon,
   TerminalRoundedIcon,
 } from "@/utils/icons";
@@ -37,8 +38,9 @@ import {
   buildTableLineageMermaid,
 } from "./summary-utils";
 import { SttmSheetTab } from "./sttm-sheet-tab";
+import { TestCasesTab } from "./test-cases-tab";
 
-type SummaryTab = "sttm-sheet" | "sql-preview" | "data-lineage" | "dbt-conversion";
+type SummaryTab = "sttm-sheet" | "sql-preview" | "data-lineage" | "dbt-conversion" | "test-cases";
 
 const MIN_AI_SUMMARY_WIDTH = 280;
 const MAX_AI_SUMMARY_WIDTH = 420;
@@ -529,6 +531,7 @@ export function SummaryWorkspace() {
             icon: <AutoAwesomeRoundedIcon sx={{ fontSize: 17 }} />,
           },
           { key: "data-lineage", label: "Data Lineage", icon: <AccountTreeOutlinedIcon sx={{ fontSize: 17 }} /> },
+          { key: "test-cases", label: "Test Cases", icon: <ScienceOutlinedIcon sx={{ fontSize: 17 }} /> },
         ]}
         activeTab={tab}
         onTabChange={setTab}
@@ -593,7 +596,7 @@ export function SummaryWorkspace() {
       ) : null}
 
       <Box sx={{ display: "flex", flex: 1, minHeight: 0, minWidth: 0, overflow: "hidden" }}>
-        {tab !== "data-lineage" ? (
+        {tab !== "data-lineage" && tab !== "test-cases" ? (
         <Box
           sx={{
             display: "flex",
@@ -672,7 +675,7 @@ export function SummaryWorkspace() {
         ) : null}
 
         <Box sx={{ flex: 1, minWidth: 0, minHeight: 0, overflow: "hidden", display: "flex", flexDirection: "column" }}>
-          {tab !== "data-lineage" ? (
+          {tab !== "data-lineage" && tab !== "test-cases" ? (
             <SummaryStatsRow metrics={metrics} targetQualifiedName={selectedTargetQualifiedName} />
           ) : null}
 
@@ -690,6 +693,7 @@ export function SummaryWorkspace() {
             />
           ) : null}
           {tab === "data-lineage" ? <SttmLineageWorkspacePanel /> : null}
+          {tab === "test-cases" ? <TestCasesTab /> : null}
           <DbtConversionTab
             active={tab === "dbt-conversion"}
             validatedSql={finalPreviewSql}
