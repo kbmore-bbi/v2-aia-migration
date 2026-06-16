@@ -319,6 +319,7 @@ export type SttmBuilderContextValue = {
   // Actions — selection
   toggleSource: (tableId: string) => void;
   selectTarget: (tableId: string) => void;
+  selectAllSources: () => void;
   clearSources: () => void;
   clearTargets: () => void;
 

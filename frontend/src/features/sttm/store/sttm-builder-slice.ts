@@ -2486,6 +2486,27 @@ export const sttmBuilderSlice = createSlice({
       state.pendingAiMappingReviews = [];
     },
 
+    selectAllSources: (state) => {
+      let firstSelectedId: string | null = null;
+
+      for (const db of state.sourceDatabases) {
+        for (const sch of db.schemas) {
+          for (const t of sch.tables) {
+            t.isSelected = true;
+            if (!firstSelectedId) {
+              firstSelectedId = t.tableId;
+            }
+          }
+        }
+      }
+
+      state.sources = state.sources.map((t) => ({ ...t, isSelected: true }));
+
+      if (!state.drivingTableId && firstSelectedId) {
+        state.drivingTableId = firstSelectedId;
+      }
+    },
+
     clearSources: (state) => {
       state.sources = state.sources.map((t) => ({ ...t, isSelected: false }));
       for (const db of state.sourceDatabases) {
@@ -3259,6 +3280,7 @@ export const {
   applySemanticRefresh,
   toggleSource,
   selectTarget,
+  selectAllSources,
   clearSources,
   clearTargets,
   setDrivingTable,

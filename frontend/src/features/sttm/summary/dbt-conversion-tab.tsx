@@ -1,5 +1,7 @@
 "use client";
+import { AiaAlert, AiaBox, AiaButton, AiaCircularProgress, AiaIconButton, AiaLinearProgress, AiaChip, AiaStack } from '@/components/ui';
 
+import { AiaText } from '@/components/ui/aia-text';
 import { useEffect, useMemo, useRef, useState } from "react";
 import AutoAwesomeRoundedIcon from "@mui/icons-material/AutoAwesomeRounded";
 import CheckCircleRoundedIcon from "@mui/icons-material/CheckCircleRounded";
@@ -11,17 +13,7 @@ import FolderOpenRoundedIcon from "@mui/icons-material/FolderOpenRounded";
 import FolderRoundedIcon from "@mui/icons-material/FolderRounded";
 import RefreshRoundedIcon from "@mui/icons-material/RefreshRounded";
 import SourceRoundedIcon from "@mui/icons-material/SourceRounded";
-import {
-  Alert,
-  Box,
-  Button,
-  Chip,
-  CircularProgress,
-  IconButton,
-  LinearProgress,
-  Stack,
-  Typography,
-} from "@mui/material";
+
 import { SqlEditorSurface } from "@/components/sql/sql-editor-surface";
 import { useSttmBuilderContext } from "@/features/sttm/context/sttm-builder-context";
 import type {
@@ -454,13 +446,13 @@ function FileTree({
   depth?: number;
 }) {
   return (
-    <Stack spacing={0.35}>
+    <AiaStack spacing={0.35}>
       {nodes.map((node) => {
         if (node.kind === "folder") {
           const isExpanded = expanded.has(node.path);
           return (
-            <Box key={node.path}>
-              <Button
+            <AiaBox key={node.path}>
+              <AiaButton
                 fullWidth
                 variant="text"
                 onClick={() => onToggle(node.path)}
@@ -481,12 +473,12 @@ function FileTree({
                 ) : (
                   <FolderRoundedIcon sx={{ fontSize: 17, color: "#64748b", mr: 0.8 }} />
                 )}
-                <Typography sx={{ fontSize: "0.78rem", fontWeight: 600, color: "inherit" }}>
+                <AiaText sx={{ fontSize: "0.78rem", fontWeight: 600, color: "inherit" }}>
                   {node.name}
-                </Typography>
-              </Button>
+                </AiaText>
+              </AiaButton>
               {isExpanded && node.children?.length ? (
-                <Box sx={{ mt: 0.3 }}>
+                <AiaBox sx={{ mt: 0.3 }}>
                   <FileTree
                     nodes={node.children}
                     expanded={expanded}
@@ -495,15 +487,15 @@ function FileTree({
                     onSelectFile={onSelectFile}
                     depth={depth + 1}
                   />
-                </Box>
+                </AiaBox>
               ) : null}
-            </Box>
+            </AiaBox>
           );
         }
 
         const selected = selectedFileId === node.file?.id;
         return (
-          <Button
+          <AiaButton
             key={node.path}
             fullWidth
             variant="text"
@@ -529,7 +521,7 @@ function FileTree({
             ) : (
               <DescriptionOutlinedIcon sx={{ fontSize: 16, mr: 0.8, color: "#64748b" }} />
             )}
-            <Typography
+            <AiaText
               sx={{
                 fontSize: "0.77rem",
                 fontWeight: selected ? 700 : 500,
@@ -539,11 +531,11 @@ function FileTree({
               }}
             >
               {node.name}
-            </Typography>
-          </Button>
+            </AiaText>
+          </AiaButton>
         );
       })}
-    </Stack>
+    </AiaStack>
   );
 }
 
@@ -938,7 +930,7 @@ export function DbtConversionTab({
   }, [onCompleted, requestSignature, retryNonce, validatedSql]);
 
   return (
-    <Box
+    <AiaBox
       sx={{
         display: active ? "flex" : "none",
         flex: 1,
@@ -949,50 +941,50 @@ export function DbtConversionTab({
         bgcolor: "#ffffff",
       }}
     >
-      <Box sx={{ px: 2, py: 1.5, borderBottom: "1px solid #e5e7eb", backgroundColor: "#ffffff" }}>
-        <Stack direction="row" spacing={1} sx={{ alignItems: "center", flexWrap: "wrap" }}>
+      <AiaBox sx={{ px: 2, py: 1.5, borderBottom: "1px solid #e5e7eb", backgroundColor: "#ffffff" }}>
+        <AiaStack direction="row" spacing={1} sx={{ alignItems: "center", flexWrap: "wrap" }}>
           <AutoAwesomeRoundedIcon sx={{ fontSize: 18, color: "#2563eb" }} />
-          <Typography sx={{ fontSize: "0.88rem", fontWeight: 700, color: "#111827" }}>
+          <AiaText sx={{ fontSize: "0.88rem", fontWeight: 700, color: "#111827" }}>
             DBT Conversion
-          </Typography>
+          </AiaText>
           {result?.action ? (
-            <Chip
+            <AiaChip
               label={result.action.replaceAll("_", " ")}
               size="small"
-              sx={{ height: 22, fontSize: "0.68rem", fontWeight: 700, bgcolor: "#eff6ff", color: "#1d4ed8" }}
+              color="primary"
             />
           ) : null}
           {result?.materialization ? (
-            <Chip
+            <AiaChip
               label={`Materialization: ${result.materialization}`}
               size="small"
-              sx={{ height: 22, fontSize: "0.68rem", fontWeight: 700, bgcolor: "#f8fafc", color: "#334155" }}
+              color="default"
             />
           ) : null}
           {result?.source_update ? (
-            <Chip
+            <AiaChip
               label={`Sources YAML: ${result.source_update.action}`}
               size="small"
-              sx={{ height: 22, fontSize: "0.68rem", fontWeight: 700, bgcolor: "#f0fdf4", color: "#166534" }}
+              color="success"
             />
           ) : null}
-        </Stack>
-      </Box>
+        </AiaStack>
+      </AiaBox>
 
-      <Box sx={{ px: 2, pt: 1.5, pb: 1 }}>
+      <AiaBox sx={{ px: 2, pt: 1.5, pb: 1 }}>
         {showEmptyState ? (
-          <Alert severity="info" sx={{ borderRadius: 2 }}>
+          <AiaAlert severity="info" sx={{ borderRadius: 2 }}>
             Map at least one target column to start DBT conversion from the summary SQL.
-          </Alert>
+          </AiaAlert>
         ) : showStatusBanner ? (
-          <Alert
+          <AiaAlert
             severity={status === "error" ? "error" : status === "completed" ? "success" : "info"}
             sx={{ borderRadius: 2, alignItems: "center", py: 0.25 }}
           >
-            <Stack spacing={0.6} sx={{ width: "100%" }}>
-              <Stack direction="row" spacing={1} sx={{ alignItems: "center", flexWrap: "wrap" }}>
+            <AiaStack spacing={0.6} sx={{ width: "100%" }}>
+              <AiaStack direction="row" spacing={1} sx={{ alignItems: "center", flexWrap: "wrap" }}>
                 {status === "running" ? (
-                  <CircularProgress size={16} sx={{ color: "#2563eb" }} />
+                  <AiaCircularProgress size={16} sx={{ color: "#2563eb" }} />
                 ) : status === "completed" ? (
                   <CheckCircleRoundedIcon sx={{ fontSize: 18, color: "#16a34a" }} />
                 ) : status === "error" ? (
@@ -1000,7 +992,7 @@ export function DbtConversionTab({
                 ) : (
                   <CodeRoundedIcon sx={{ fontSize: 18, color: "#2563eb" }} />
                 )}
-                <Typography
+                <AiaText
                   sx={{
                     fontSize: "0.82rem",
                     fontWeight: 700,
@@ -1012,9 +1004,9 @@ export function DbtConversionTab({
                   }}
                 >
                   {compactSummary}
-                </Typography>
+                </AiaText>
                 {status === "error" ? (
-                  <Button
+                  <AiaButton
                     size="small"
                     variant="outlined"
                     startIcon={<RefreshRoundedIcon sx={{ fontSize: 16 }} />}
@@ -1027,20 +1019,20 @@ export function DbtConversionTab({
                     sx={{ ml: "auto", textTransform: "none" }}
                   >
                     Retry
-                  </Button>
+                  </AiaButton>
                 ) : null}
                 {status === "completed" ? (
-                  <IconButton
+                  <AiaIconButton
                     size="small"
                     onClick={() => setSummaryDismissed(true)}
                     sx={{ ml: "auto", color: "#64748b" }}
                   >
                     <CloseRoundedIcon sx={{ fontSize: 16 }} />
-                  </IconButton>
+                  </AiaIconButton>
                 ) : null}
-              </Stack>
+              </AiaStack>
               {status === "running" ? (
-                <LinearProgress
+                <AiaLinearProgress
                   sx={{
                     height: 6,
                     borderRadius: 999,
@@ -1049,17 +1041,17 @@ export function DbtConversionTab({
                 />
               ) : null}
               {status !== "running" && result?.materialization_reason ? (
-                <Typography sx={{ fontSize: "0.75rem", color: "#64748b", lineHeight: 1.45 }}>
+                <AiaText sx={{ fontSize: "0.75rem", color: "#64748b", lineHeight: 1.45 }}>
                   {result.materialization_reason}
-                </Typography>
+                </AiaText>
               ) : null}
-            </Stack>
-          </Alert>
+            </AiaStack>
+          </AiaAlert>
         ) : null}
-      </Box>
+      </AiaBox>
 
-      <Box sx={{ display: "flex", flex: 1, minHeight: 0, minWidth: 0, overflow: "hidden", px: 2, pb: 2, gap: 2 }}>
-        <Box
+      <AiaBox sx={{ display: "flex", flex: 1, minHeight: 0, minWidth: 0, overflow: "hidden", px: 2, pb: 2, gap: 2 }}>
+        <AiaBox
           sx={{
             width: 280,
             minWidth: 240,
@@ -1073,19 +1065,19 @@ export function DbtConversionTab({
             overflow: "hidden",
           }}
         >
-          <Box sx={{ px: 1.5, py: 1.25, borderBottom: "1px solid #e5e7eb", backgroundColor: "#ffffff" }}>
-            <Typography sx={{ fontSize: "0.76rem", fontWeight: 700, color: "#0f172a" }}>
+          <AiaBox sx={{ px: 1.5, py: 1.25, borderBottom: "1px solid #e5e7eb", backgroundColor: "#ffffff" }}>
+            <AiaText sx={{ fontSize: "0.76rem", fontWeight: 700, color: "#0f172a" }}>
               Generated Files
-            </Typography>
-            <Typography sx={{ fontSize: "0.72rem", color: "#64748b", mt: 0.35 }}>
+            </AiaText>
+            <AiaText sx={{ fontSize: "0.72rem", color: "#64748b", mt: 0.35 }}>
               {fileEntries.length
                 ? `${fileEntries.length} file${fileEntries.length === 1 ? "" : "s"} available`
                 : status === "running"
                   ? "Waiting for agent output..."
                   : "No files generated yet."}
-            </Typography>
-          </Box>
-          <Box sx={{ flex: 1, minHeight: 0, overflowY: "auto", p: 1 }}>
+            </AiaText>
+          </AiaBox>
+          <AiaBox sx={{ flex: 1, minHeight: 0, overflowY: "auto", p: 1 }}>
             {fileTree.length ? (
               <FileTree
                 nodes={fileTree}
@@ -1105,24 +1097,24 @@ export function DbtConversionTab({
                 onSelectFile={setSelectedFileId}
               />
             ) : (
-              <Stack spacing={1}>
-                <Typography sx={{ fontSize: "0.75rem", color: "#64748b", lineHeight: 1.6 }}>
+              <AiaStack spacing={1}>
+                <AiaText sx={{ fontSize: "0.75rem", color: "#64748b", lineHeight: 1.6 }}>
                   {status === "running"
                     ? "Waiting for the first generated dbt file..."
                     : "No files generated yet."}
-                </Typography>
+                </AiaText>
                 {errorMessage ? (
-                  <Alert severity="error" sx={{ borderRadius: 2 }}>
+                  <AiaAlert severity="error" sx={{ borderRadius: 2 }}>
                     {errorMessage}
-                  </Alert>
+                  </AiaAlert>
                 ) : null}
-              </Stack>
+              </AiaStack>
             )}
-          </Box>
-        </Box>
+          </AiaBox>
+        </AiaBox>
 
-        <Box sx={{ flex: 1, minWidth: 0, minHeight: 0, display: "flex", flexDirection: "column", gap: 1.5 }}>
-          <Box
+        <AiaBox sx={{ flex: 1, minWidth: 0, minHeight: 0, display: "flex", flexDirection: "column", gap: 1.5 }}>
+          <AiaBox
             sx={{
               flex: 1,
               minHeight: 0,
@@ -1135,7 +1127,7 @@ export function DbtConversionTab({
               flexDirection: "column",
             }}
           >
-            <Box
+            <AiaBox
               sx={{
                 px: 2,
                 py: 1.2,
@@ -1148,7 +1140,7 @@ export function DbtConversionTab({
               }}
             >
               <DescriptionOutlinedIcon sx={{ fontSize: 16, color: "#94a3b8" }} />
-              <Typography
+              <AiaText
                 sx={{
                   fontSize: "0.78rem",
                   fontWeight: 700,
@@ -1159,15 +1151,18 @@ export function DbtConversionTab({
                 }}
               >
                 {selectedFile?.path ?? "No file selected"}
-              </Typography>
+              </AiaText>
               {selectedFile ? (
-                <Chip
+                <AiaChip
                   label={selectedFile.fileType}
                   size="small"
-                  sx={{ ml: "auto", height: 20, fontSize: "0.65rem", bgcolor: "#1e293b", color: "#cbd5e1" }}
+                  customBackgroundColor="#1e293b"
+                  customColor="#cbd5e1"
+                  customBorderColor="#334155"
+                  sx={{ ml: "auto", height: 22, fontSize: "0.65rem" }}
                 />
               ) : null}
-            </Box>
+            </AiaBox>
 
             {selectedFile ? (
               selectedFile.language === "sql" ? (
@@ -1178,8 +1173,8 @@ export function DbtConversionTab({
                   emptyText="-- No SQL content to display."
                 />
               ) : (
-                <Box sx={{ flex: 1, minHeight: 0, overflow: "auto", px: 2, py: 1.5 }}>
-                  <Typography
+                <AiaBox sx={{ flex: 1, minHeight: 0, overflow: "auto", px: 2, py: 1.5 }}>
+                  <AiaText
                     component="pre"
                     sx={{
                       m: 0,
@@ -1192,32 +1187,32 @@ export function DbtConversionTab({
                     }}
                   >
                     {selectedFile.content}
-                  </Typography>
-                </Box>
+                  </AiaText>
+                </AiaBox>
               )
             ) : (
-              <Box sx={{ flex: 1, display: "flex", alignItems: "center", justifyContent: "center", px: 3 }}>
-                <Stack spacing={1.25} sx={{ alignItems: "center", textAlign: "center", maxWidth: 420 }}>
+              <AiaBox sx={{ flex: 1, display: "flex", alignItems: "center", justifyContent: "center", px: 3 }}>
+                <AiaStack spacing={1.25} sx={{ alignItems: "center", textAlign: "center", maxWidth: 420 }}>
                   {status === "running" ? (
-                    <CircularProgress size={26} sx={{ color: "#60a5fa" }} />
+                    <AiaCircularProgress size={26} sx={{ color: "#60a5fa" }} />
                   ) : (
                     <CodeRoundedIcon sx={{ fontSize: 28, color: "#94a3b8" }} />
                   )}
-                  <Typography sx={{ fontSize: "0.9rem", fontWeight: 700, color: "#e2e8f0" }}>
+                  <AiaText sx={{ fontSize: "0.9rem", fontWeight: 700, color: "#e2e8f0" }}>
                     {status === "running" ? "Generating dbt files..." : "No dbt file selected yet"}
-                  </Typography>
-                  <Typography sx={{ fontSize: "0.78rem", color: "#94a3b8", lineHeight: 1.6 }}>
+                  </AiaText>
+                  <AiaText sx={{ fontSize: "0.78rem", color: "#94a3b8", lineHeight: 1.6 }}>
                     {status === "running"
                       ? "The agent is loading repo context, checking matching models, and composing the final file set."
                       : "When the conversion finishes, choose a file from the left sidebar to inspect the generated SQL or YAML."}
-                  </Typography>
-                </Stack>
-              </Box>
+                  </AiaText>
+                </AiaStack>
+              </AiaBox>
             )}
-          </Box>
+          </AiaBox>
 
           {result?.macros_used?.length ? (
-            <Box
+            <AiaBox
               sx={{
                 borderRadius: 2,
                 border: "1px solid #e5e7eb",
@@ -1225,23 +1220,18 @@ export function DbtConversionTab({
                 p: 1.5,
               }}
             >
-              <Typography sx={{ fontSize: "0.76rem", fontWeight: 700, color: "#111827", mb: 0.9 }}>
+              <AiaText sx={{ fontSize: "0.76rem", fontWeight: 700, color: "#111827", mb: 0.9 }}>
                 Macros Used
-              </Typography>
-              <Stack direction="row" spacing={0.75} useFlexGap sx={{ flexWrap: "wrap" }}>
+              </AiaText>
+              <AiaStack direction="row" spacing={0.75} useFlexGap sx={{ flexWrap: "wrap" }}>
                 {result.macros_used.map((macro) => (
-                  <Chip
-                    key={macro}
-                    label={macro}
-                    size="small"
-                    sx={{ height: 22, fontSize: "0.68rem", fontWeight: 700, bgcolor: "#eff6ff", color: "#1d4ed8" }}
-                  />
+                  <AiaChip key={macro} label={macro} size="small" color="primary" />
                 ))}
-              </Stack>
-            </Box>
+              </AiaStack>
+            </AiaBox>
           ) : null}
-        </Box>
-      </Box>
-    </Box>
+        </AiaBox>
+      </AiaBox>
+    </AiaBox>
   );
 }

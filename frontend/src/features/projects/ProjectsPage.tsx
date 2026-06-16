@@ -1,7 +1,8 @@
 "use client";
+import { AiaBox } from '@/components/ui';
 
 import { useMemo, useState } from "react";
-import { Box } from "@mui/material";
+
 import { useRouter } from "next/navigation";
 import NewProjectModal from "./new-project-modal";
 import ProjectCard from "./project-card";
@@ -25,7 +26,7 @@ export default function ProjectsPage() {
 
   return (
     <>
-      <Box
+      <AiaBox
         sx={{
           display: "flex",
           flex: 1,
@@ -35,7 +36,7 @@ export default function ProjectsPage() {
           bgcolor: "#F7F8FA",
         }}
       >
-        <Box
+        <AiaBox
           sx={{
             flex: 1,
             minHeight: 0,
@@ -50,7 +51,7 @@ export default function ProjectsPage() {
             onNewProject={() => setIsNewProjectOpen(true)}
           />
 
-          <Box
+          <AiaBox
             sx={{
               mt: 2.5,
               display: "flex",
@@ -61,7 +62,7 @@ export default function ProjectsPage() {
             }}
           >
             {projects.map((project) => (
-              <Box
+              <AiaBox
                 key={project.id}
                 sx={{
                   flex: "0 0 auto",
@@ -73,10 +74,10 @@ export default function ProjectsPage() {
                   project={project}
                   onClick={() => router.push(buildMappingsUrl(project.id))}
                 />
-              </Box>
+              </AiaBox>
             ))}
-          </Box>
-        </Box>
+          </AiaBox>
+        </AiaBox>
 
         <ProjectsSummaryFooter
           projectCount={summary.projectCount}
@@ -84,7 +85,7 @@ export default function ProjectsPage() {
           complete={summary.complete}
           inProgress={summary.inProgress}
         />
-      </Box>
+      </AiaBox>
 
       <NewProjectModal
         open={isNewProjectOpen}

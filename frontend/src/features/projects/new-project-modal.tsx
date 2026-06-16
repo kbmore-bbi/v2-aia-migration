@@ -1,4 +1,6 @@
 "use client";
+import { AiaBox, AiaButton, AiaIconButton, AiaStack, AiaInput } from '@/components/ui';
+import { AiaText } from '@/components/ui/aia-text';
 
 import { useEffect, useMemo, useState } from "react";
 import {
@@ -6,14 +8,7 @@ import {
   CloseOutlinedIcon,
   FolderOutlinedIcon,
 } from "@/utils/icons";
-import {
-  Box,
-  Button,
-  IconButton,
-  Stack,
-  TextField,
-  Typography,
-} from "@mui/material";
+
 import {
   DEFAULT_PROJECT_COLOR_ID,
   PROJECT_COLOR_OPTIONS,
@@ -106,7 +101,7 @@ export default function NewProjectModal({ open, onClose, onCreate }: NewProjectM
   }
 
   return (
-    <Box
+    <AiaBox
       role="dialog"
       aria-modal="true"
       aria-label="New Project"
@@ -124,7 +119,7 @@ export default function NewProjectModal({ open, onClose, onCreate }: NewProjectM
         backdropFilter: "blur(4px)",
       }}
     >
-      <Box
+      <AiaBox
         onClick={(event) => event.stopPropagation()}
         sx={{
           width: "100%",
@@ -136,7 +131,7 @@ export default function NewProjectModal({ open, onClose, onCreate }: NewProjectM
           backgroundColor: "#FFFFFF",
         }}
       >
-        <Box
+        <AiaBox
           sx={{
             display: "flex",
             alignItems: "flex-start",
@@ -147,8 +142,8 @@ export default function NewProjectModal({ open, onClose, onCreate }: NewProjectM
             borderBottom: "1px solid #EEF2F7",
           }}
         >
-          <Stack direction="row" spacing={1.25} sx={{ alignItems: "center" }}>
-            <Box
+          <AiaStack direction="row" spacing={1.25} sx={{ alignItems: "center" }}>
+            <AiaBox
               sx={{
                 width: 36,
                 height: 36,
@@ -162,18 +157,18 @@ export default function NewProjectModal({ open, onClose, onCreate }: NewProjectM
               }}
             >
               <FolderOutlinedIcon sx={{ fontSize: 18 }} />
-            </Box>
-            <Box>
-              <Typography sx={{ fontSize: 16, fontWeight: 700, color: "#111827", lineHeight: 1.2 }}>
+            </AiaBox>
+            <AiaBox>
+              <AiaText sx={{ fontSize: 16, fontWeight: 700, color: "#111827", lineHeight: 1.2 }}>
                 New Project
-              </Typography>
-              <Typography sx={{ fontSize: 12, color: "#64748B", mt: 0.35, lineHeight: 1.35 }}>
+              </AiaText>
+              <AiaText sx={{ fontSize: 12, color: "#64748B", mt: 0.35, lineHeight: 1.35 }}>
                 Create a new project folder to organise your mappings
-              </Typography>
-            </Box>
-          </Stack>
+              </AiaText>
+            </AiaBox>
+          </AiaStack>
 
-          <IconButton
+          <AiaIconButton
             onClick={handleClose}
             aria-label="Close"
             sx={{
@@ -186,47 +181,47 @@ export default function NewProjectModal({ open, onClose, onCreate }: NewProjectM
             }}
           >
             <CloseOutlinedIcon sx={{ fontSize: 18 }} />
-          </IconButton>
-        </Box>
+          </AiaIconButton>
+        </AiaBox>
 
-        <Box sx={{ px: 2.5, py: 2.25 }}>
-          <Box sx={{ mb: 2 }}>
-            <Typography sx={fieldLabelSx}>
+        <AiaBox sx={{ px: 2.5, py: 2.25 }}>
+          <AiaBox sx={{ mb: 2 }}>
+            <AiaText sx={fieldLabelSx}>
               PROJECT NAME{" "}
-              <Box component="span" sx={{ color: "#EF4444" }}>
+              <AiaBox component="span" sx={{ color: "#EF4444" }}>
                 *
-              </Box>
-            </Typography>
-            <TextField
+              </AiaBox>
+            </AiaText>
+            <AiaInput
               fullWidth
               value={projectName}
-              onChange={(event) => setProjectName(event.target.value)}
+              onChange={setProjectName}
               placeholder="e.g. Marketing Analytics"
               sx={inputSx}
             />
-          </Box>
+          </AiaBox>
 
-          <Box sx={{ mb: 2 }}>
-            <Typography sx={fieldLabelSx}>DESCRIPTION (optional)</Typography>
-            <TextField
+          <AiaBox sx={{ mb: 2 }}>
+            <AiaText sx={fieldLabelSx}>DESCRIPTION (optional)</AiaText>
+            <AiaInput
               fullWidth
               multiline
               minRows={3}
               value={description}
-              onChange={(event) => setDescription(event.target.value)}
+              onChange={setDescription}
               placeholder="Brief description of what this project covers..."
               sx={inputSx}
             />
-          </Box>
+          </AiaBox>
 
-          <Box sx={{ mb: 2 }}>
-            <Typography sx={fieldLabelSx}>PROJECT COLOUR</Typography>
-            <Box sx={{ display: "flex", flexWrap: "wrap", gap: 1.1 }}>
+          <AiaBox sx={{ mb: 2 }}>
+            <AiaText sx={fieldLabelSx}>PROJECT COLOUR</AiaText>
+            <AiaBox sx={{ display: "flex", flexWrap: "wrap", gap: 1.1 }}>
               {PROJECT_COLOR_OPTIONS.map((color) => {
                 const selected = selectedColorId === color.id;
 
                 return (
-                  <IconButton
+                  <AiaIconButton
                     key={color.id}
                     aria-label={color.label}
                     aria-pressed={selected}
@@ -247,13 +242,13 @@ export default function NewProjectModal({ open, onClose, onCreate }: NewProjectM
                     }}
                   >
                     {selected ? <CheckRoundedIcon sx={{ fontSize: 14, color: "#FFFFFF" }} /> : null}
-                  </IconButton>
+                  </AiaIconButton>
                 );
               })}
-            </Box>
-          </Box>
+            </AiaBox>
+          </AiaBox>
 
-          <Box
+          <AiaBox
             sx={{
               borderRadius: "12px",
               border: "1px solid #E5E7EB",
@@ -262,8 +257,8 @@ export default function NewProjectModal({ open, onClose, onCreate }: NewProjectM
               bgcolor: "#FFFFFF",
             }}
           >
-            <Box sx={{ display: "flex", alignItems: "flex-start", gap: 1.25, p: 1.5 }}>
-              <Box
+            <AiaBox sx={{ display: "flex", alignItems: "flex-start", gap: 1.25, p: 1.5 }}>
+              <AiaBox
                 sx={{
                   width: 36,
                   height: 36,
@@ -277,9 +272,9 @@ export default function NewProjectModal({ open, onClose, onCreate }: NewProjectM
                 }}
               >
                 <FolderOutlinedIcon sx={{ fontSize: 18 }} />
-              </Box>
-              <Box sx={{ minWidth: 0 }}>
-                <Typography
+              </AiaBox>
+              <AiaBox sx={{ minWidth: 0 }}>
+                <AiaText
                   sx={{
                     fontSize: 14,
                     fontWeight: 700,
@@ -288,16 +283,16 @@ export default function NewProjectModal({ open, onClose, onCreate }: NewProjectM
                   }}
                 >
                   {previewName}
-                </Typography>
-                <Typography sx={{ mt: 0.35, fontSize: 12, color: "#94A3B8", lineHeight: 1.4 }}>
+                </AiaText>
+                <AiaText sx={{ mt: 0.35, fontSize: 12, color: "#94A3B8", lineHeight: 1.4 }}>
                   {previewDescription}
-                </Typography>
-              </Box>
-            </Box>
-          </Box>
-        </Box>
+                </AiaText>
+              </AiaBox>
+            </AiaBox>
+          </AiaBox>
+        </AiaBox>
 
-        <Box
+        <AiaBox
           sx={{
             px: 2.5,
             py: 1.75,
@@ -308,7 +303,7 @@ export default function NewProjectModal({ open, onClose, onCreate }: NewProjectM
             backgroundColor: "#FFFFFF",
           }}
         >
-          <Button
+          <AiaButton
             variant="outlined"
             onClick={handleClose}
             sx={{
@@ -327,8 +322,8 @@ export default function NewProjectModal({ open, onClose, onCreate }: NewProjectM
             }}
           >
             Cancel
-          </Button>
-          <Button
+          </AiaButton>
+          <AiaButton
             variant="contained"
             disabled={!canCreate}
             onClick={handleCreate}
@@ -355,9 +350,9 @@ export default function NewProjectModal({ open, onClose, onCreate }: NewProjectM
             }}
           >
             Create Project
-          </Button>
-        </Box>
-      </Box>
-    </Box>
+          </AiaButton>
+        </AiaBox>
+      </AiaBox>
+    </AiaBox>
   );
 }

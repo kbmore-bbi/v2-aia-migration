@@ -1,10 +1,12 @@
-import { Box, TableCell } from '@mui/material';
+import { AiaBox, AiaTableCellPrimitive } from '@/components/ui';
+
 import type { SxProps, Theme } from '@mui/material/styles';
 import { AutoFixHighRoundedIcon } from '@/utils/icons';
 
 import { AiaSelect } from '@/components/ui/aia-select';
 import { AiaButton } from '@/components/ui/aia-button';
 import { aiaTableCellSx } from '@/components/ui/aia-table';
+import { MAPPING_TABLE_SECONDARY_INPUT_SX, MAPPING_TABLE_SECONDARY_INPUT_TYPOGRAPHY } from '../mapping-table-styles';
 
 type MappingRuleCellProps = {
   value: string;
@@ -21,17 +23,18 @@ type MappingRuleCellProps = {
 };
 
 const BASE_SELECT_SX: SxProps<Theme> = {
+  ...MAPPING_TABLE_SECONDARY_INPUT_SX,
   '& .MuiOutlinedInput-root': {
+    ...MAPPING_TABLE_SECONDARY_INPUT_TYPOGRAPHY,
     height: 36,
     minHeight: 36,
-    fontSize: '0.8rem',
     borderRadius: '6px',
     bgcolor: '#fff',
   },
   '& .MuiSelect-select': {
+    ...MAPPING_TABLE_SECONDARY_INPUT_TYPOGRAPHY,
     paddingTop: '8px !important',
     paddingBottom: '8px !important',
-    fontSize: '0.8rem',
   },
   '& .MuiOutlinedInput-notchedOutline': {
     borderColor: '#e5e7eb',
@@ -74,8 +77,8 @@ export const MappingRuleCell = ({
     : BASE_SELECT_SX;
 
   return (
-    <TableCell sx={aiaTableCellSx({ width, minWidth, sx }, { overflow: 'hidden' })}>
-      <Box
+    <AiaTableCellPrimitive sx={aiaTableCellSx({ width, minWidth, sx }, { overflow: 'hidden' })}>
+      <AiaBox
         sx={{
           display: 'flex',
           alignItems: 'flex-start',
@@ -84,7 +87,7 @@ export const MappingRuleCell = ({
           flexWrap: 'wrap',
         }}
       >
-        <Box sx={{ flex: 1, minWidth: 0 }}>
+        <AiaBox sx={{ flex: 1, minWidth: 0 }}>
           <AiaSelect
             value={value}
             options={selectOptions}
@@ -94,40 +97,20 @@ export const MappingRuleCell = ({
             fullWidth
             sx={selectSx}
           />
-        </Box>
+        </AiaBox>
         <AiaButton
-          variant="contained"
+          variant="outlined"
           size="small"
-          rounded="md"
           disabled={preProcessDisabled}
-          startIcon={<AutoFixHighRoundedIcon sx={{ fontSize: 16 }} />}
+          startIcon={<AutoFixHighRoundedIcon sx={{ fontSize: 18 }} />}
           onClick={onPreProcess}
-          customColor="#ffffff"
-          customBackgroundColor="#0f172a"
-          customHoverBackgroundColor="#1e293b"
-          customBorderColor="#0f172a"
-          sx={{
-            height: 36,
-            fontSize: '0.75rem',
-            fontWeight: 600,
-            whiteSpace: 'nowrap',
-            px: 1.25,
-            flexShrink: 0,
-            boxShadow: 'none',
-            '&:hover': {
-              boxShadow: 'none',
-            },
-            '&.Mui-disabled': {
-              opacity: 1,
-              backgroundColor: '#f1f5f9',
-              border: '1px solid #f1f5f9',
-              color: '#94a3b8',
-            },
-          }}
+          sx={{ minWidth: 0, boxShadow: 'none', flexShrink: 0 }}
+          customBorderColor="var(--aia-primary-bg-color)"
+          customColor="var(--aia-primary-bg-color)"
         >
           Pre-process
         </AiaButton>
-      </Box>
-    </TableCell>
+      </AiaBox>
+    </AiaTableCellPrimitive>
   );
 };

@@ -14,6 +14,8 @@ import { Provider as ReduxProvider } from "react-redux";
 import { store } from "@/store/store";
 import { GlobalErrorProvider } from "@/components/error/global-error-provider";
 import { AppSidebarProvider } from "@/features/layout/app-sidebar-context";
+import ChatWidget from "@/features/ai-agent/chat-widget";
+import { SttmBuilderProvider } from "@/features/sttm/context/sttm-builder-context";
 
 type ThemeModeContextValue = {
   mode: AppThemeMode;
@@ -65,12 +67,15 @@ export default function Providers({ children }: { children: ReactNode }) {
   return (
     <ThemeModeContext.Provider value={value}>
       <ReduxProvider store={store}>
-        <ThemeProvider theme={theme}>
-          <CssBaseline />
-          <GlobalErrorProvider>
-            <AppSidebarProvider>{children}</AppSidebarProvider>
-          </GlobalErrorProvider>
-        </ThemeProvider>
+        <SttmBuilderProvider>
+          <ThemeProvider theme={theme}>
+            <CssBaseline />
+            <GlobalErrorProvider>
+              <AppSidebarProvider>{children}</AppSidebarProvider>
+              <ChatWidget />
+            </GlobalErrorProvider>
+          </ThemeProvider>
+        </SttmBuilderProvider>
       </ReduxProvider>
     </ThemeModeContext.Provider>
   );

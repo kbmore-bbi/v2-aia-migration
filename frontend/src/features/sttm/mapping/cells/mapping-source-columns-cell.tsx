@@ -1,10 +1,17 @@
-import { Box, TableCell, Tooltip, Typography } from '@mui/material';
+import { AiaBox, AiaTableCellPrimitive, AiaTooltip } from '@/components/ui';
+import { AiaText } from '@/components/ui/aia-text';
+
 import type { SxProps, Theme } from '@mui/material/styles';
 import { InfoOutlinedIcon } from '@/utils/icons';
 
 import { aiaTableCellSx } from '@/components/ui/aia-table';
 import { AiaAutocomplete } from '@/components/ui/aia-auto-complete';
 import type { AiaAutocompleteOption } from '@/components/ui/aia-auto-complete';
+import {
+  MAPPING_TABLE_BODY_TEXT_SX,
+  MAPPING_TABLE_SECONDARY_INPUT_SX,
+  MAPPING_TABLE_SECONDARY_INPUT_TYPOGRAPHY,
+} from '../mapping-table-styles';
 
 type MappingSourceColumnsCellProps = {
   value: string | null;
@@ -32,7 +39,7 @@ function ConfidenceMeta({
 }) {
   if (confidenceScore !== null && confidenceScore !== undefined) {
     return (
-      <Box
+      <AiaBox
         sx={{
           display: 'flex',
           alignItems: 'center',
@@ -43,7 +50,7 @@ function ConfidenceMeta({
           flexShrink: 0,
         }}
       >
-        <Typography
+        <AiaText
           sx={{
             fontSize: '0.68rem',
             fontWeight: 800,
@@ -56,10 +63,10 @@ function ConfidenceMeta({
           }}
         >
           {Math.round(confidenceScore * 100)}%
-        </Typography>
+        </AiaText>
 
         {helperText ? (
-          <Tooltip
+          <AiaTooltip
             title={helperText}
             placement="top"
             arrow
@@ -75,9 +82,9 @@ function ConfidenceMeta({
             }}
           >
             <InfoOutlinedIcon sx={{ fontSize: 15, color: '#64748b', cursor: 'help' }} />
-          </Tooltip>
+          </AiaTooltip>
         ) : null}
-      </Box>
+      </AiaBox>
     );
   }
 
@@ -86,8 +93,8 @@ function ConfidenceMeta({
   }
 
   return (
-    <Box sx={{ display: 'flex', justifyContent: 'flex-end', minWidth: 24, pt: 0.15, flexShrink: 0 }}>
-      <Tooltip
+    <AiaBox sx={{ display: 'flex', justifyContent: 'flex-end', minWidth: 24, pt: 0.15, flexShrink: 0 }}>
+      <AiaTooltip
         title={helperText}
         placement="top"
         arrow
@@ -103,8 +110,8 @@ function ConfidenceMeta({
         }}
       >
         <InfoOutlinedIcon sx={{ fontSize: 15, color: '#64748b', cursor: 'help' }} />
-      </Tooltip>
-    </Box>
+      </AiaTooltip>
+    </AiaBox>
   );
 }
 
@@ -133,21 +140,21 @@ export const MappingSourceColumnsCell = ({
     const displayValue = value?.trim() ?? '';
 
     return (
-      <TableCell sx={aiaTableCellSx({ width, minWidth, sx })}>
-        <Box
+      <AiaTableCellPrimitive sx={aiaTableCellSx({ width, minWidth, sx })}>
+        <AiaBox
           sx={{
             display: 'flex',
             alignItems: 'flex-start',
             gap: 0.9,
           }}
         >
-          <Typography
+          <AiaText
             component="div"
             sx={{
               flex: 1,
               minWidth: 0,
-              fontSize: '0.8rem',
-              color: displayValue ? '#111827' : '#94a3b8',
+              ...MAPPING_TABLE_BODY_TEXT_SX,
+              color: displayValue ? undefined : '#94a3b8',
               whiteSpace: 'normal',
               wordBreak: 'break-word',
               overflowWrap: 'anywhere',
@@ -155,25 +162,25 @@ export const MappingSourceColumnsCell = ({
             }}
           >
             {displayValue || 'Use Pre-process to add source columns...'}
-          </Typography>
+          </AiaText>
 
           <ConfidenceMeta confidenceScore={confidenceScore} helperText={helperText} />
-        </Box>
-      </TableCell>
+        </AiaBox>
+      </AiaTableCellPrimitive>
     );
   }
 
   return (
-    <TableCell sx={aiaTableCellSx({ width, minWidth, sx }, { overflow: 'hidden' })}>
-      <Box sx={{ display: 'grid', gap: 0.55 }}>
-        <Box
+    <AiaTableCellPrimitive sx={aiaTableCellSx({ width, minWidth, sx }, { overflow: 'hidden' })}>
+      <AiaBox sx={{ display: 'grid', gap: 0.55 }}>
+        <AiaBox
           sx={{
             display: 'flex',
             alignItems: 'flex-start',
             gap: 0.9,
           }}
         >
-          <Box sx={{ minWidth: 0, flex: 1 }}>
+          <AiaBox sx={{ minWidth: 0, flex: 1 }}>
             <AiaAutocomplete
               hideLabel
               freeSolo
@@ -190,9 +197,10 @@ export const MappingSourceColumnsCell = ({
               groupBy={(option) => option.group ?? ''}
               onChange={(next) => onChange(Array.isArray(next) ? next[0] ?? '' : next)}
               sx={{
+                ...MAPPING_TABLE_SECONDARY_INPUT_SX,
                 '& .MuiOutlinedInput-root': {
+                  ...MAPPING_TABLE_SECONDARY_INPUT_TYPOGRAPHY,
                   minHeight: 38,
-                  fontSize: '0.8rem',
                   borderRadius: '6px',
                   bgcolor: disabled ? DISABLED_SOURCE_FIELD_BG : '#fff',
                   ...(disabled
@@ -215,16 +223,16 @@ export const MappingSourceColumnsCell = ({
                       }),
                 },
                 '& .MuiInputBase-input, & .MuiAutocomplete-input': {
+                  ...MAPPING_TABLE_SECONDARY_INPUT_TYPOGRAPHY,
                   paddingY: '7px !important',
-                  fontSize: '0.8rem',
                 },
               }}
             />
-          </Box>
+          </AiaBox>
 
           <ConfidenceMeta confidenceScore={confidenceScore} helperText={helperText} />
-        </Box>
-      </Box>
-    </TableCell>
+        </AiaBox>
+      </AiaBox>
+    </AiaTableCellPrimitive>
   );
 };

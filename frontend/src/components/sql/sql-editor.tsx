@@ -1,7 +1,8 @@
 'use client';
+import { AiaBox } from '@/components/ui';
 
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Box } from '@mui/material';
+
 import {
   SQL_FUNCTION_CATEGORIES,
   SQL_FUNCTIONS_BY_CATEGORY,
@@ -147,7 +148,7 @@ export function SqlEditor({
 
   if (showFunctionLibrary) {
     return (
-      <Box
+      <AiaBox
         className={className}
         sx={{
           display: 'flex',
@@ -159,7 +160,7 @@ export function SqlEditor({
           ...sx,
         }}
       >
-        <Box
+        <AiaBox
           sx={{
             ...SQL_EDITOR_FRAME_SX,
             flex: 1,
@@ -173,9 +174,9 @@ export function SqlEditor({
           }}
         >
           {editorPanel}
-        </Box>
+        </AiaBox>
 
-        <Box
+        <AiaBox
           sx={{
             ...SQL_EDITOR_FRAME_SX,
             width: 280,
@@ -197,13 +198,13 @@ export function SqlEditor({
             functionsByCategory={functionsByCategory}
             defaultCategory={defaultFunctionCategory}
           />
-        </Box>
-      </Box>
+        </AiaBox>
+      </AiaBox>
     );
   }
 
   return (
-    <Box
+    <AiaBox
       className={className}
       sx={{
         ...SQL_EDITOR_FRAME_SX,
@@ -218,6 +219,6 @@ export function SqlEditor({
       }}
     >
       {editorPanel}
-    </Box>
+    </AiaBox>
   );
 }

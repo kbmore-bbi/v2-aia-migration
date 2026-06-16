@@ -1,4 +1,4 @@
-import type { DatabaseNode, TableNode } from '@/features/sttm/types/sttm.types';
+import type { DatabaseNode, DerivedSource, TableNode } from '@/features/sttm/types/sttm.types';
 
 function flattenSelectedSourceTables(branch: DatabaseNode[]): TableNode[] {
   const selected: TableNode[] = [];
@@ -33,4 +33,33 @@ export function getSelectedTargetTable(branch: DatabaseNode[]): TableNode | unde
     }
   }
   return undefined;
+}
+
+export function resolveBuilderSelectionState(state: {
+  sourceDatabases: DatabaseNode[];
+  targetDatabases: DatabaseNode[];
+  sources: TableNode[];
+  targets: TableNode[];
+  derivedSources: DerivedSource[];
+}) {
+  const selectedSourceTables = getSelectedSourceTables(state.sourceDatabases);
+  const resolvedSourceTables =
+    selectedSourceTables.length > 0
+      ? selectedSourceTables
+      : state.sources.filter((table) => table.isSelected);
+
+  const selectedTargetTable =
+    getSelectedTargetTable(state.targetDatabases) ??
+    state.targets.find((table) => table.isSelected);
+
+  const canProceedToMapping =
+    (resolvedSourceTables.length > 0 ||
+      state.derivedSources.some((source) => source.isSelected)) &&
+    Boolean(selectedTargetTable);
+
+  return {
+    resolvedSourceTables,
+    selectedTargetTable,
+    canProceedToMapping,
+  };
 }

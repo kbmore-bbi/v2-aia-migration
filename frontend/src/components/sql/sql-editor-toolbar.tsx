@@ -1,6 +1,7 @@
 'use client';
+import { AiaBox } from '@/components/ui';
+import { AiaText } from '@/components/ui/aia-text';
 
-import { Box, Typography } from '@mui/material';
 import { FiberManualRecordIcon } from '@/utils/icons';
 import { SqlEditorActions } from './sql-editor-actions';
 import type { SqlEditorActionsProps } from './sql-editor-actions';
@@ -37,7 +38,7 @@ export function SqlEditorToolbar({
   onCopyFeedback,
 }: SqlEditorToolbarProps) {
   return (
-    <Box
+    <AiaBox
       sx={{
         px: 3,
         py: 2,
@@ -49,15 +50,15 @@ export function SqlEditorToolbar({
         flexShrink: 0,
       }}
     >
-      <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, minWidth: 0 }}>
+      <AiaBox sx={{ display: 'flex', alignItems: 'center', gap: 1, minWidth: 0 }}>
         <FiberManualRecordIcon sx={{ fontSize: 10, color: '#22c55e' }} />
-        <Typography sx={{ fontSize: '0.82rem', fontWeight: 700, color: '#fff' }}>
+        <AiaText sx={{ fontSize: '0.82rem', fontWeight: 700, color: '#fff' }}>
           {title}
-        </Typography>
+        </AiaText>
         {subtitle ? (
-          <Typography sx={{ fontSize: '0.72rem', color: '#9ca3af' }}>{subtitle}</Typography>
+          <AiaText sx={{ fontSize: '0.72rem', color: '#9ca3af' }}>{subtitle}</AiaText>
         ) : null}
-      </Box>
+      </AiaBox>
 
       <SqlEditorActions
         value={value}
@@ -72,6 +73,6 @@ export function SqlEditorToolbar({
         onCopyError={onCopyError}
         onCopyFeedback={onCopyFeedback}
       />
-    </Box>
+    </AiaBox>
   );
 }

@@ -220,22 +220,18 @@ export function buildMappingDataPreview(mapping: MappingState): MappingDataPrevi
   };
 }
 
-export function typeChipSx(dataType?: string) {
+export function typeChipColor(dataType?: string): 'default' | 'primary' | 'secondary' | 'info' {
   const formatted = formatSqlType(dataType);
   const isNumeric =
     formatted === 'BIGINT' ||
     formatted === 'INT' ||
     formatted === 'DECIMAL' ||
     formatted === 'NUMBER';
-  return {
-    height: 20,
-    fontSize: '0.65rem',
-    borderRadius: '4px',
-    fontWeight: 700,
-    bgcolor: isNumeric ? '#1f2937' : '#f3f4f6',
-    color: isNumeric ? '#fff' : '#4b5563',
-    border: isNumeric ? 'none' : '1px solid #e5e7eb',
-  } as const;
+  const isDate = formatted === 'DATE' || formatted === 'TIMESTAMP';
+
+  if (isNumeric) return 'secondary';
+  if (isDate) return 'info';
+  return 'default';
 }
 
 export function getDerivedDisplayColumns(source: DerivedSource): Array<{ name: string; type: string }> {

@@ -1,12 +1,14 @@
 "use client";
+import { AiaBox } from '@/components/ui';
+import { AiaText } from '@/components/ui/aia-text';
 import React, { useEffect, useState } from "react";
-import { Box, IconButton, Typography } from "@mui/material";
-import { AddCircleOutlineRoundedIcon, CloseRoundedIcon, RemoveCircleOutlineRoundedIcon } from '@/utils/icons';
 
-
+import { AllInclusiveIcon } from '@/utils/icons';
+import { textStyleCssVars } from '@/config/typography-tokens';
 
 import type { JoinConfig, TableMeta } from "@/features/sttm/types/sttm.types";
 import { AiaButton } from "@/components/ui/aia-button";
+import { AiaChip } from "@/components/ui/aia-chip";
 import { AiaSelect } from "@/components/ui/aia-select";
 import { SqlEditor, SQL_EDITOR_FRAME_SX, SQL_EDITOR_PREVIEW_HEIGHT } from "@/components/sql";
 import { useSttmBuilderContext } from "@/features/sttm/context/sttm-builder-context";
@@ -200,210 +202,317 @@ export function JoinModal({
     { label: "≤", value: "<=" },
   ];
 
-  const DerivedChip = () => (
-    <Box
-      sx={{
-        display: "inline-flex",
-        alignItems: "center",
-        px: 1,
-        py: 0.3,
-        borderRadius: "999px",
-        backgroundColor: "#dcfce7",
-        color: "#166534",
-        fontSize: 10,
-        fontWeight: 800,
-        letterSpacing: "0.02em",
-      }}
-    >
-      Derived
-    </Box>
-  );
+  const DerivedChip = () => <AiaChip label="Derived" size="small" color="success" />;
+
+  const sectionLabelSx = {
+    ...textStyleCssVars("caption"),
+    fontWeight: 400,
+    letterSpacing: "0.08em",
+    textTransform: "uppercase" as const,
+  };
+
+  const joinFieldGap = 2.5;
+  const joinFieldsWidth = "90%";
+  const joinConditionColumnWidth = 108;
+  const joinTableGridSx = {
+    display: "grid",
+    gridTemplateColumns: "1fr 1fr",
+    gap: joinFieldGap,
+    width: "100%",
+  } as const;
+  const joinColumnGridColumns = `minmax(0, 1fr) ${joinConditionColumnWidth}px minmax(0, 1fr) max-content`;
+  const joinConditionSelectSx = {
+    width: joinConditionColumnWidth,
+    minWidth: joinConditionColumnWidth,
+    maxWidth: joinConditionColumnWidth,
+    "& .MuiSelect-select": {
+      textAlign: "left",
+      overflow: "hidden",
+      textOverflow: "ellipsis",
+      whiteSpace: "nowrap",
+      paddingLeft: 1,
+      paddingRight: "24px !important",
+    },
+  } as const;
+  const joinColumnRowSubgridSx = {
+    gridColumn: "1 / -1",
+    display: "grid",
+    gridTemplateColumns: "subgrid",
+    alignItems: "center",
+  } as const;
+  const joinRowActionButtonSx = {
+    minWidth: 28,
+    width: 28,
+    height: 28,
+    p: 0,
+    fontSize: 14,
+    lineHeight: 1,
+    boxShadow: "none",
+  } as const;
+  const joinRowActionButtonSxBase = {
+    ...joinRowActionButtonSx,
+    color: "var(--aia-button-color)",
+    borderColor: "var(--aia-button-color)",
+    "--aia-btn-stroke": "var(--aia-button-color)",
+    "&:hover": {
+      color: "var(--aia-button-color)",
+      borderColor: "var(--aia-button-color)",
+      backgroundColor: "color-mix(in srgb, var(--aia-button-color) 6%, transparent)",
+    },
+  } as const;
+  const joinCloseButtonSx = {
+    ...joinRowActionButtonSx,
+    color: "#94a3b8",
+    border: "none",
+    backgroundColor: "transparent",
+    "&:hover": {
+      color: "#94a3b8",
+      border: "none",
+      backgroundColor: "color-mix(in srgb, var(--aia-button-color) 6%, transparent)",
+    },
+  } as const;
 
   return (
     <div className="join-modal-overlay">
       <div className="join-modal">
-        <Box sx={{ p: 3, borderBottom: "1px solid #f1f5f9" }}>
-          <Box sx={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 2 }}>
-            <Box sx={{ display: "flex", gap: 2, alignItems: "flex-start" }}>
-              <Box
+        <AiaBox sx={{ p: 3, borderBottom: "1px solid #f1f5f9" }}>
+          <AiaBox sx={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 2 }}>
+            <AiaBox sx={{ display: "flex", alignItems: "center", gap: 1.5, minWidth: 0 }}>
+              <AllInclusiveIcon
                 sx={{
-                  width: 44,
-                  height: 44,
-                  borderRadius: "12px",
-                  backgroundColor: "#2563eb",
-                  color: "#ffffff",
-                  display: "flex",
-                  alignItems: "center",
-                  justifyContent: "center",
-                  fontWeight: 800,
-                  fontSize: 18,
+                  fontSize: "calc(var(--aia-card-title-font-size) + 2px)",
+                  color: "var(--aia-card-title-color)",
                   flexShrink: 0,
                 }}
-              >
-                ∞
-              </Box>
-              <Box>
-                <Typography sx={{ fontSize: 20, fontWeight: 800, color: "#0f172a", lineHeight: 1.2 }}>
+                aria-hidden
+              />
+              <AiaBox sx={{ minWidth: 0 }}>
+                <AiaText
+                  sx={{
+                    ...textStyleCssVars("cardTitle"),
+                    textTransform: "capitalize",
+                    letterSpacing: "-0.01em",
+                  }}
+                >
                   Establish Join
-                </Typography>
-                <Typography sx={{ fontSize: 14, fontWeight: 500, color: "#64748b", mt: 0.5 }}>
+                </AiaText>
+                <AiaText
+                  sx={{
+                    ...textStyleCssVars("secondaryText"),
+                    mt: 0.25,
+                    display: "block",
+                  }}
+                >
                   Define a relationship between two tables
-                </Typography>
-              </Box>
-            </Box>
-            <IconButton onClick={onClose} sx={{ color: "#94a3b8" }}>
-              <CloseRoundedIcon />
-            </IconButton>
-          </Box>
-        </Box>
+                </AiaText>
+              </AiaBox>
+            </AiaBox>
+            <AiaButton
+              variant="text"
+              size="small"
+              onClick={onClose}
+              sx={joinCloseButtonSx}
+              aria-label="Close"
+            >
+              ✕
+            </AiaButton>
+          </AiaBox>
+        </AiaBox>
 
-        <Box sx={{ p: 3 }}>
-          <Typography sx={{ fontSize: 11, fontWeight: 800, color: "#94a3b8", letterSpacing: "0.08em", mb: 1.25 }}>
+        <AiaBox sx={{ p: 3 }}>
+          <AiaText sx={{ ...sectionLabelSx, mb: 1.25 }}>
             JOIN TYPE
-          </Typography>
-          <Box sx={{ display: "flex", gap: 1, flexWrap: "wrap", mb: 3 }}>
+          </AiaText>
+          <AiaBox sx={{ display: "flex", gap: 1, flexWrap: "wrap", mb: 3 }}>
             {(["INNER", "LEFT", "RIGHT", "FULL"] as const).map((t) => {
               const active = joinType === t;
               return (
                 <AiaButton
                   key={t}
                   size="small"
-                  variant="outlined"
-                  rounded="full"
+                  variant={active ? "contained" : "outlined"}
+                  color="primary"
                   onClick={() => setJoinType(t)}
-                  customBorderColor={active ? "#0f172a" : "#e2e8f0"}
-                  customBackgroundColor={active ? "#0f172a" : "#ffffff"}
-                  customColor={active ? "#ffffff" : "#475569"}
-                  customHoverBackgroundColor={active ? "#0b1220" : "#f8fafc"}
+                  {...(active
+                    ? {
+                        customBackgroundColor: "var(--aia-primary-bg-color)",
+                        customColor: "var(--aia-primary-bg-text-color)",
+                        customBorderColor: "var(--aia-primary-bg-color)",
+                        customHoverBackgroundColor: "var(--aia-primary-bg-hover-color)",
+                      }
+                    : {
+                        customBorderColor: "var(--aia-primary-bg-color)",
+                        customColor: "var(--aia-primary-bg-color)",
+                      })}
                 >
                   {t} JOIN
                 </AiaButton>
               );
             })}
-          </Box>
+          </AiaBox>
 
-          <Box sx={{ display: "flex", gap: 2.5, alignItems: "flex-start", width: "100%" }}>
-            <Box sx={{ flex: 1, minWidth: 0 }}>
-              <Typography sx={{ fontSize: 11, fontWeight: 800, color: "#94a3b8", letterSpacing: "0.08em", mb: 1 }}>
-                LEFT TABLE
-              </Typography>
-              <AiaSelect
-                options={tableOptions}
-                value={leftTableId}
-                placeholder="Select table"
-                onChange={(val) => {
-                  setLeftTableId(String(val));
-                  setRows((prev) => prev.map((r) => ({ ...r, leftColumn: "" })));
-                }}
-                disabled={true}
-              />
-              {leftIsDerived ? (
-                <Box sx={{ mt: 0.9 }}>
-                  <DerivedChip />
-                </Box>
-              ) : null}
-            </Box>
+          <AiaBox sx={{ width: joinFieldsWidth, pb: 2.5 }}>
+            <AiaBox sx={joinTableGridSx}>
+              <AiaBox sx={{ minWidth: 0 }}>
+                <AiaText sx={{ ...sectionLabelSx, mb: 1 }}>
+                  LEFT TABLE
+                </AiaText>
+                <AiaSelect
+                  options={tableOptions}
+                  value={leftTableId}
+                  placeholder="Select table"
+                  onChange={(val) => {
+                    setLeftTableId(String(val));
+                    setRows((prev) => prev.map((r) => ({ ...r, leftColumn: "" })));
+                  }}
+                  disabled={true}
+                />
+                {leftIsDerived ? (
+                  <AiaBox sx={{ mt: 0.9 }}>
+                    <DerivedChip />
+                  </AiaBox>
+                ) : null}
+              </AiaBox>
 
-            <Box sx={{ flex: 1, minWidth: 0 }}>
-              <Typography sx={{ fontSize: 11, fontWeight: 800, color: "#94a3b8", letterSpacing: "0.08em", mb: 1 }}>
-                RIGHT TABLE
-              </Typography>
-              <AiaSelect
-                options={tableOptions}
-                value={rightTableId}
-                placeholder="Select table"
-                onChange={(val) => {
-                  setRightTableId(String(val));
-                  setRows((prev) => prev.map((r) => ({ ...r, rightColumn: "" })));
-                }}
-              />
-              {rightIsDerived ? (
-                <Box sx={{ mt: 0.9 }}>
-                  <DerivedChip />
-                </Box>
-              ) : null}
-            </Box>
-          </Box>
+              <AiaBox sx={{ minWidth: 0 }}>
+                <AiaText sx={{ ...sectionLabelSx, mb: 1 }}>
+                  RIGHT TABLE
+                </AiaText>
+                <AiaSelect
+                  options={tableOptions}
+                  value={rightTableId}
+                  placeholder="Select table"
+                  onChange={(val) => {
+                    setRightTableId(String(val));
+                    setRows((prev) => prev.map((r) => ({ ...r, rightColumn: "" })));
+                  }}
+                />
+                {rightIsDerived ? (
+                  <AiaBox sx={{ mt: 0.9 }}>
+                    <DerivedChip />
+                  </AiaBox>
+                ) : null}
+              </AiaBox>
+            </AiaBox>
+          </AiaBox>
 
-          {/* Column pairs grid (next row, full width) */}
-          <Box
+          <AiaBox
             sx={{
-              mt: 2,
+              width: "100%",
+              borderBottom: "1px solid #e5e7eb",
+              mb: 2.5,
+            }}
+          />
+
+          <AiaBox
+            sx={{
               maxHeight: 300,
               overflowY: "auto",
-              pr: 0.5,
               overflowX: "hidden",
             }}
           >
-            <Box sx={{ display: "flex", flexDirection: "column", gap: 1.25 }}>
+            <AiaBox
+              sx={{
+                display: "grid",
+                gridTemplateColumns: joinColumnGridColumns,
+                columnGap: joinFieldGap,
+                width: "100%",
+              }}
+            >
+              <AiaBox sx={{ ...joinColumnRowSubgridSx, mb: 1 }}>
+                <AiaText sx={sectionLabelSx}>LEFT COLUMNS</AiaText>
+                <AiaText sx={{ ...sectionLabelSx, justifySelf: "start", whiteSpace: "nowrap" }}>
+                  CONDITIONS
+                </AiaText>
+                <AiaText sx={sectionLabelSx}>RIGHT COLUMNS</AiaText>
+                <AiaBox />
+              </AiaBox>
+
               {rows.map((row, idx) => (
-                <Box
+                <AiaBox
                   key={row.id}
                   sx={{
-                    display: "grid",
-                    gridTemplateColumns:
-                      "1fr 0.6fr 1fr 72px",
-                    alignItems: "center",
-                    gap: 1.25,
-                    width: "100%",
+                    ...joinColumnRowSubgridSx,
+                    ...(idx > 0 ? { mt: joinFieldGap } : {}),
                   }}
                 >
-                  <AiaSelect
-                    options={[{ label: "— column —", value: "" }, ...leftColumnOptions]}
-                    value={row.leftColumn}
-                    placeholder="Column…"
-                    onChange={(val) => updateRow(idx, { leftColumn: String(val) })}
-                    disabled={!leftTableId}
-                  />
+                  <AiaBox sx={{ minWidth: 0 }}>
+                    <AiaSelect
+                      options={[{ label: "— column —", value: "" }, ...leftColumnOptions]}
+                      value={row.leftColumn}
+                      placeholder="Column"
+                      onChange={(val) => updateRow(idx, { leftColumn: String(val) })}
+                      disabled={!leftTableId}
+                      fullWidth
+                    />
+                  </AiaBox>
 
-                  <AiaSelect
-                    options={operatorOptions}
-                    value={row.operator}
-                    placeholder="Conditions…"
-                    onChange={(val) => updateRow(idx, { operator: String(val) })}
-                  />
+                  <AiaBox sx={{ width: joinConditionColumnWidth, minWidth: joinConditionColumnWidth, maxWidth: joinConditionColumnWidth }}>
+                    <AiaSelect
+                      options={operatorOptions}
+                      value={row.operator}
+                      placeholder="Condition"
+                      onChange={(val) => updateRow(idx, { operator: String(val) })}
+                      fullWidth
+                      sx={joinConditionSelectSx}
+                    />
+                  </AiaBox>
 
-                  <AiaSelect
-                    options={[{ label: "— column —", value: "" }, ...rightColumnOptions]}
-                    value={row.rightColumn}
-                    placeholder="Column…"
-                    onChange={(val) => updateRow(idx, { rightColumn: String(val) })}
-                    disabled={!rightTableId}
-                  />
+                  <AiaBox sx={{ minWidth: 0 }}>
+                    <AiaSelect
+                      options={[{ label: "— column —", value: "" }, ...rightColumnOptions]}
+                      value={row.rightColumn}
+                      placeholder="Column"
+                      onChange={(val) => updateRow(idx, { rightColumn: String(val) })}
+                      disabled={!rightTableId}
+                      fullWidth
+                    />
+                  </AiaBox>
 
-                  <Box sx={{ display: "flex", justifyContent: "flex-end", gap: 0.1 }}>
-                    <IconButton
+                  <AiaBox
+                    sx={{
+                      display: "flex",
+                      justifyContent: "center",
+                      alignItems: "center",
+                      gap: 0.75,
+                    }}
+                  >
+                    <AiaButton
+                      variant="outlined"
+                      size="small"
+                      color="primary"
                       onClick={() => removeRow(idx)}
                       disabled={rows.length <= 1}
-                      sx={{
-                        width: 36,
-                        height: 36,
-                        color: rows.length <= 1 ? "#cbd5e1" : "#ef4444",
-                        "&:hover": {
-                          backgroundColor: rows.length <= 1 ? "transparent" : "#fef2f2",
-                        },
-                      }}
+                      sx={joinRowActionButtonSxBase}
+                      customBorderColor="var(--aia-button-color)"
+                      customColor="var(--aia-button-color)"
+                      aria-label="Remove condition"
                     >
-                      <RemoveCircleOutlineRoundedIcon fontSize="small" />
-                    </IconButton>
-                    <IconButton
+                      ✕
+                    </AiaButton>
+                    <AiaButton
+                      variant="outlined"
+                      size="small"
+                      color="primary"
                       onClick={addRow}
                       sx={{
-                        width: 36,
-                        height: 36,
-                        color: "#22c55e",
-                        "&:hover": { backgroundColor: "#ecfdf5" },
+                        ...joinRowActionButtonSxBase,
+                        fontSize: 20,
+                        fontWeight: 600,
                       }}
+                      customBorderColor="var(--aia-button-color)"
+                      customColor="var(--aia-button-color)"
+                      aria-label="Add condition"
                     >
-                      <AddCircleOutlineRoundedIcon fontSize="small" />
-                    </IconButton>
-                  </Box>
-                </Box>
+                      +
+                    </AiaButton>
+                  </AiaBox>
+                </AiaBox>
               ))}
-            </Box>
-          </Box>
+            </AiaBox>
+          </AiaBox>
 
-          <Box
+          <AiaBox
             sx={{
               mt: 3,
               height: SQL_EDITOR_PREVIEW_HEIGHT,
@@ -421,23 +530,33 @@ export function JoinModal({
               maxHeight={SQL_EDITOR_PREVIEW_HEIGHT}
               showLineNumbers={false}
             />
-          </Box>
-        </Box>
+          </AiaBox>
+        </AiaBox>
 
-        <Box sx={{ px: 3, py: 2.25, borderTop: "1px solid #f1f5f9", display: "flex", justifyContent: "flex-end", gap: 1.5 }}>
-          <AiaButton variant="text" size="small" rounded="full" onClick={onClose} customColor="#64748b">
+        <AiaBox sx={{ px: 3, py: 2.25, borderTop: "1px solid #f1f5f9", display: "flex", justifyContent: "flex-end", gap: 1.5 }}>
+          <AiaButton
+            variant="outlined"
+            size="large"
+            onClick={onClose}
+            customBorderColor="var(--aia-primary-bg-color)"
+            customColor="var(--aia-primary-bg-color)"
+          >
             Cancel
           </AiaButton>
           <AiaButton
             variant="contained"
-            size="small"
-            rounded="full"
+            size="large"
+            color="primary"
             onClick={handleConfirm}
             disabled={!isFormValid}
+            customBackgroundColor="var(--aia-primary-bg-color)"
+            customColor="var(--aia-primary-bg-text-color)"
+            customBorderColor="var(--aia-primary-bg-color)"
+            customHoverBackgroundColor="var(--aia-primary-bg-hover-color)"
           >
             {editingJoin ? "Update Join" : "Add Join"}
           </AiaButton>
-        </Box>
+        </AiaBox>
       </div>
     </div>
   );

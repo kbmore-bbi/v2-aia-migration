@@ -1,4 +1,6 @@
 "use client";
+import { AiaAvatar, AiaBox, AiaIconButton, AiaMenu, AiaMenuItem, AiaSwitch, AiaTooltip } from '@/components/ui';
+import { AiaText } from '@/components/ui/aia-text';
 import { useEffect, useMemo, useState } from "react";
 import Image from "next/image";
 import {
@@ -7,7 +9,7 @@ import {
   LightModeRoundedIcon,
   SettingsOutlinedIcon,
 } from '@/utils/icons';
-import { Avatar, Box, IconButton, Menu, MenuItem, Switch, Tooltip, Typography } from "@mui/material";
+
 import { useThemeMode } from "@/app/Providers";
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
@@ -15,10 +17,7 @@ import { authService } from "@/services/authService";
 import type { UserSession } from "@/types/user";
 import { CLIENT_CONFIG as config } from "@/config/client.config";
 import { useAppDispatch, useAppSelector } from "@/store/hooks";
-import {
-  getSelectedSourceTables,
-  getSelectedTargetTable,
-} from "@/features/sttm/shared/sttm-selection-utils";
+import { resolveBuilderSelectionState } from "@/features/sttm/shared/sttm-selection-utils";
 import BuilderContentHeader from "@/features/sttm/layout/builder-content-header";
 import PublishMappingModal from "@/features/sttm/summary/publish-mapping-modal";
 import { buildSummaryMetrics } from "@/features/sttm/summary/summary-utils";
@@ -54,13 +53,14 @@ export default function AppHeader({
     targetDatabases,
     assistantPreferences,
   } = useAppSelector((state) => state.sttmBuilder);
-  const selectedSourceTables = getSelectedSourceTables(sourceDatabases);
-  const selectedTargetTable =
-    getSelectedTargetTable(targetDatabases) ?? targets.find((table) => table.isSelected);
-  const resolvedSourceTables =
-    selectedSourceTables.length > 0
-      ? selectedSourceTables
-      : sources.filter((table) => table.isSelected);
+  const { resolvedSourceTables, selectedTargetTable, canProceedToMapping } =
+    resolveBuilderSelectionState({
+      sourceDatabases,
+      targetDatabases,
+      sources,
+      targets,
+      derivedSources,
+    });
 
   useEffect(() => {
     let cancelled = false;
@@ -126,10 +126,6 @@ export default function AppHeader({
   );
   const defaultMappingName =
     selectedTargetTable?.tableName?.toUpperCase() ?? "FACT_SALES_UNIFIED";
-  const canProceedToMapping =
-    (resolvedSourceTables.length > 0 || derivedSources.some((source) => source.isSelected)) &&
-    Boolean(selectedTargetTable);
-
   const requestProceedToMapping = () => {
     if (!canProceedToMapping || isMappingPage || isSummaryPage) {
       return;
@@ -141,16 +137,18 @@ export default function AppHeader({
   const settingsOpen = Boolean(settingsAnchorEl);
 
   return (
-    <Box
-      className="flex h-[60px] w-full shrink-0 items-center justify-between px-5"
+    <AiaBox
+      className="flex w-full shrink-0 items-center justify-between px-5"
       sx={{
+        height: "var(--aia-header-height)",
+        minHeight: "var(--aia-header-height)",
         backgroundColor: "var(--aia-header-bgColor)",
         borderBottom: "1px solid var(--aia-border-color)",
         color: "var(--color-header-text)",
       }}
     >
-      <Box className="flex shrink-0 items-center gap-3">
-        <Box className="flex h-15 w-15 items-center justify-center overflow-hidden rounded-sm ">
+      <AiaBox className="flex shrink-0 items-center gap-3">
+        <AiaBox className="flex h-15 w-15 items-center justify-center overflow-hidden rounded-sm ">
           <Link href="/home">
             <Image
               src={config.branding.logo.light}
@@ -160,18 +158,18 @@ export default function AppHeader({
               className="object-contain"
             />
           </Link>
-        </Box>
+        </AiaBox>
 
-        <Typography
+        <AiaText
           className="text-[16px] font-semibold pt-2"
           sx={{ fontFamily: "var(--font-body)" }}
         >
           AIA Migration Workbench
-        </Typography>
-      </Box>
+        </AiaText>
+      </AiaBox>
 
       {isSttmBuilderHeader ? (
-        <Box sx={{ mx: 4, flex: 1, minWidth: 0 }}>
+        <AiaBox sx={{ mx: 4, flex: 1, minWidth: 0 }}>
           <BuilderContentHeader
             embedded
             currentStep={currentStep}
@@ -212,21 +210,22 @@ export default function AppHeader({
             }}
             nextDisabled={currentStep === 1 ? !canProceedToMapping : false}
           />
-        </Box>
+        </AiaBox>
       ) : null}
 
-      <Box className="flex shrink-0 items-center gap-3">
-        <Tooltip title={mode === "light" ? "Switch to dark mode" : "Switch to light mode"}>
-          <IconButton
+      <AiaBox className="flex shrink-0 items-center gap-3">
+        <AiaTooltip title={mode === "light" ? "Switch to dark mode" : "Switch to light mode"}>
+          <AiaIconButton
             onClick={toggleMode}
             aria-label="Toggle light and dark theme"
             sx={{
               width: 32,
               height: 32,
               borderRadius: "4px",
+              color: "inherit",
               border: "1px solid rgba(255,255,255,0.28)",
               "&:hover": {
-                backgroundColor: "rgba(115, 109, 109, 0.08)",
+                backgroundColor: "rgba(255,255,255,0.08)",
               },
             }}
           >
@@ -235,33 +234,34 @@ export default function AppHeader({
             ) : (
               <LightModeRoundedIcon sx={{ fontSize: 18 }} />
             )}
-          </IconButton>
-        </Tooltip>
+          </AiaIconButton>
+        </AiaTooltip>
 
-        <Tooltip title="Assistant settings">
-          <IconButton
+        <AiaTooltip title="Assistant settings">
+          <AiaIconButton
             onClick={(event) => setSettingsAnchorEl(event.currentTarget)}
             aria-label="Open assistant settings"
             sx={{
               width: 32,
               height: 32,
               borderRadius: "4px",
+              color: "inherit",
               border: "1px solid rgba(255,255,255,0.28)",
               "&:hover": {
-                backgroundColor: "rgba(115, 109, 109, 0.08)",
+                backgroundColor: "rgba(255,255,255,0.08)",
               },
             }}
           >
             <SettingsOutlinedIcon sx={{ fontSize: 18 }} />
-          </IconButton>
-        </Tooltip>
+          </AiaIconButton>
+        </AiaTooltip>
 
-        <Box
+        <AiaBox
           role="button"
           onClick={(event) => setMenuAnchorEl(event.currentTarget)}
           sx={{ display: "flex", alignItems: "center", gap: 1.25, cursor: "pointer" }}
         >
-          <Avatar
+          <AiaAvatar
             sx={{
               width: 28,
               height: 28,
@@ -272,51 +272,51 @@ export default function AppHeader({
             }}
           >
             {initials}
-          </Avatar>
+          </AiaAvatar>
 
-          <Box className="leading-tight">
-            <Typography
+          <AiaBox className="leading-tight">
+            <AiaText
               className="text-[12px] font-semibold"
               sx={{ fontFamily: "var(--font-body)" }}
             >
               {resolvedUserName}
-            </Typography>
-            <Typography
+            </AiaText>
+            <AiaText
               className="text-[11px]/70"
               sx={{ fontFamily: "var(--font-body)" }}
             >
               {resolvedRole}
-            </Typography>
-          </Box>
+            </AiaText>
+          </AiaBox>
 
-          <KeyboardArrowDownRoundedIcon sx={{ fontSize: 18, color: "#ffffff" }} />
-        </Box>
+          <KeyboardArrowDownRoundedIcon sx={{ fontSize: 18, color: "currentColor" }} />
+        </AiaBox>
 
-        <Menu
+        <AiaMenu
           anchorEl={settingsAnchorEl}
           open={settingsOpen}
           onClose={() => setSettingsAnchorEl(null)}
           anchorOrigin={{ vertical: "bottom", horizontal: "right" }}
           transformOrigin={{ vertical: "top", horizontal: "right" }}
         >
-          <Box sx={{ px: 2, pt: 1.5, pb: 1, minWidth: 320 }}>
-            <Typography sx={{ fontSize: 13, fontWeight: 800, color: "#0f172a" }}>
+          <AiaBox sx={{ px: 2, pt: 1.5, pb: 1, minWidth: 320 }}>
+            <AiaText sx={{ fontSize: 13, fontWeight: 800, color: "#0f172a" }}>
               AI assistant settings
-            </Typography>
-            <Typography sx={{ fontSize: 12, color: "#64748b", mt: 0.35 }}>
+            </AiaText>
+            <AiaText sx={{ fontSize: 12, color: "#64748b", mt: 0.35 }}>
               Control whether live business feedback and recommendations appear while you work.
-            </Typography>
-          </Box>
-          <MenuItem disableRipple sx={{ minWidth: 320, alignItems: "stretch", py: 1.25 }}>
-            <Box sx={{ display: "flex", width: "100%", alignItems: "center", gap: 2 }}>
-              <Box sx={{ flex: 1, minWidth: 0 }}>
-                <Typography sx={{ fontSize: 13, fontWeight: 700 }}>Live feedback</Typography>
-                <Typography sx={{ fontSize: 12, color: "#64748b", lineHeight: 1.45 }}>
+            </AiaText>
+          </AiaBox>
+          <AiaMenuItem disableRipple sx={{ minWidth: 320, alignItems: "stretch", py: 1.25 }}>
+            <AiaBox sx={{ display: "flex", width: "100%", alignItems: "center", gap: 2 }}>
+              <AiaBox sx={{ flex: 1, minWidth: 0 }}>
+                <AiaText sx={{ fontSize: 13, fontWeight: 700 }}>Live feedback</AiaText>
+                <AiaText sx={{ fontSize: 12, color: "#64748b", lineHeight: 1.45 }}>
                   Ask business questions from table, join, and derived-source activity.
-                </Typography>
-              </Box>
-              <Box sx={{ display: "flex", alignItems: "center", minHeight: 40 }}>
-                <Switch
+                </AiaText>
+              </AiaBox>
+              <AiaBox sx={{ display: "flex", alignItems: "center", minHeight: 40 }}>
+                <AiaSwitch
                   checked={assistantPreferences.feedback_enabled}
                   onChange={(event) =>
                     dispatch(
@@ -335,19 +335,19 @@ export default function AppHeader({
                     })
                   }
                 />
-              </Box>
-            </Box>
-          </MenuItem>
-          <MenuItem disableRipple sx={{ minWidth: 320, alignItems: "stretch", py: 1.25 }}>
-            <Box sx={{ display: "flex", width: "100%", alignItems: "center", gap: 2 }}>
-              <Box sx={{ flex: 1, minWidth: 0 }}>
-                <Typography sx={{ fontSize: 13, fontWeight: 700 }}>Live recommendations</Typography>
-                <Typography sx={{ fontSize: 12, color: "#64748b", lineHeight: 1.45 }}>
+              </AiaBox>
+            </AiaBox>
+          </AiaMenuItem>
+          <AiaMenuItem disableRipple sx={{ minWidth: 320, alignItems: "stretch", py: 1.25 }}>
+            <AiaBox sx={{ display: "flex", width: "100%", alignItems: "center", gap: 2 }}>
+              <AiaBox sx={{ flex: 1, minWidth: 0 }}>
+                <AiaText sx={{ fontSize: 13, fontWeight: 700 }}>Live recommendations</AiaText>
+                <AiaText sx={{ fontSize: 12, color: "#64748b", lineHeight: 1.45 }}>
                   Show proactive join, semantic, and mapping suggestions above the assistant.
-                </Typography>
-              </Box>
-              <Box sx={{ display: "flex", alignItems: "center", minHeight: 40 }}>
-                <Switch
+                </AiaText>
+              </AiaBox>
+              <AiaBox sx={{ display: "flex", alignItems: "center", minHeight: 40 }}>
+                <AiaSwitch
                   checked={assistantPreferences.recommendations_enabled}
                   onChange={(event) =>
                     dispatch(
@@ -366,26 +366,26 @@ export default function AppHeader({
                     })
                   }
                 />
-              </Box>
-            </Box>
-          </MenuItem>
-        </Menu>
+              </AiaBox>
+            </AiaBox>
+          </AiaMenuItem>
+        </AiaMenu>
 
-        <Menu
+        <AiaMenu
           anchorEl={menuAnchorEl}
           open={menuOpen}
           onClose={() => setMenuAnchorEl(null)}
           anchorOrigin={{ vertical: "bottom", horizontal: "right" }}
           transformOrigin={{ vertical: "top", horizontal: "right" }}
         >
-          <MenuItem disableRipple>
-            <Box>
-              <Typography sx={{ fontSize: 13, fontWeight: 700 }}>{resolvedUserName}</Typography>
-              <Typography sx={{ fontSize: 12, color: "#64748b" }}>{resolvedRole}</Typography>
-            </Box>
-          </MenuItem>
-        </Menu>
-      </Box>
+          <AiaMenuItem disableRipple>
+            <AiaBox>
+              <AiaText sx={{ fontSize: 13, fontWeight: 700 }}>{resolvedUserName}</AiaText>
+              <AiaText sx={{ fontSize: 12, color: "#64748b" }}>{resolvedRole}</AiaText>
+            </AiaBox>
+          </AiaMenuItem>
+        </AiaMenu>
+      </AiaBox>
 
       <PublishMappingModal
         open={isPublishModalOpen && isSummaryPage}
@@ -397,6 +397,6 @@ export default function AppHeader({
           setIsPublishModalOpen(false);
         }}
       />
-    </Box>
+    </AiaBox>
   );
 }

@@ -45,6 +45,7 @@ import FilterAltRoundedIcon from '@mui/icons-material/FilterAltRounded';
 import FilterListRoundedIcon from '@mui/icons-material/FilterListRounded';
 import FolderOutlinedIcon from '@mui/icons-material/FolderOutlined';
 import FolderRoundedIcon from '@mui/icons-material/FolderRounded';
+import ForwardIcon from '@mui/icons-material/Forward';
 import ForwardOutlinedIcon from '@mui/icons-material/ForwardOutlined';
 import GridOnRoundedIcon from '@mui/icons-material/GridOnRounded';
 import GridViewRoundedIcon from '@mui/icons-material/GridViewRounded';
@@ -138,6 +139,7 @@ export {
   FilterListRoundedIcon,
   FolderOutlinedIcon,
   FolderRoundedIcon,
+  ForwardIcon,
   ForwardOutlinedIcon,
   GridOnRoundedIcon,
   GridViewRoundedIcon,

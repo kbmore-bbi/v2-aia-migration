@@ -1,4 +1,6 @@
 "use client";
+import { AiaBox, AiaButton, AiaIconButton, AiaStack } from '@/components/ui';
+import { AiaText } from '@/components/ui/aia-text';
 
 import { useEffect, useMemo, useState } from "react";
 import {
@@ -10,13 +12,7 @@ import {
   PublishOutlinedIcon,
   PushPinOutlinedIcon,
 } from '@/utils/icons';
-import {
-  Box,
-  Button,
-  IconButton,
-  Stack,
-  Typography,
-} from "@mui/material";
+
 import { AiaInput } from "@/components/ui/aia-input";
 import type { SummaryMetrics } from "./summary-utils";
 import { summaryStatusLabel } from "./summary-utils";
@@ -116,7 +112,7 @@ export default function PublishMappingModal({
   }
 
   return (
-    <Box
+    <AiaBox
       role="dialog"
       aria-modal="true"
       aria-label="Publish Mapping"
@@ -134,7 +130,7 @@ export default function PublishMappingModal({
         backdropFilter: "blur(4px)",
       }}
     >
-      <Box
+      <AiaBox
         onClick={(event) => event.stopPropagation()}
         sx={{
           width: "100%",
@@ -146,7 +142,7 @@ export default function PublishMappingModal({
           backgroundColor: "#fff",
         }}
       >
-        <Box
+        <AiaBox
           sx={{
             display: "flex",
             alignItems: "flex-start",
@@ -157,8 +153,8 @@ export default function PublishMappingModal({
             borderBottom: "1px solid #edf2f7",
           }}
         >
-          <Stack direction="row" spacing={1.25} sx={{ alignItems: "center" }}>
-            <Box
+          <AiaStack direction="row" spacing={1.25} sx={{ alignItems: "center" }}>
+            <AiaBox
               sx={{
                 width: 36,
                 height: 36,
@@ -172,18 +168,18 @@ export default function PublishMappingModal({
               }}
             >
               <PublishOutlinedIcon sx={{ fontSize: 18 }} />
-            </Box>
-            <Box>
-              <Typography sx={{ fontSize: 16, fontWeight: 700, color: "#0f172a", lineHeight: 1.2 }}>
+            </AiaBox>
+            <AiaBox>
+              <AiaText sx={{ fontSize: 16, fontWeight: 700, color: "#0f172a", lineHeight: 1.2 }}>
                 Publish Mapping
-              </Typography>
-              <Typography sx={{ fontSize: 12, color: "#64748b", mt: 0.25, lineHeight: 1.3 }}>
+              </AiaText>
+              <AiaText sx={{ fontSize: 12, color: "#64748b", mt: 0.25, lineHeight: 1.3 }}>
                 Save as complete to a project
-              </Typography>
-            </Box>
-          </Stack>
+              </AiaText>
+            </AiaBox>
+          </AiaStack>
 
-          <IconButton
+          <AiaIconButton
             onClick={onClose}
             sx={{
               border: "1px solid #e2e8f0",
@@ -195,11 +191,11 @@ export default function PublishMappingModal({
             }}
           >
             <CloseOutlinedIcon sx={{ fontSize: 18 }} />
-          </IconButton>
-        </Box>
+          </AiaIconButton>
+        </AiaBox>
 
-        <Box sx={{ px: 2.5, py: 2 }}>
-          <Typography
+        <AiaBox sx={{ px: 2.5, py: 2 }}>
+          <AiaText
             sx={{
               fontSize: 11,
               fontWeight: 700,
@@ -209,7 +205,7 @@ export default function PublishMappingModal({
             }}
           >
             MAPPING NAME
-          </Typography>
+          </AiaText>
           <AiaInput
             value={mappingName}
             onChange={setMappingName}
@@ -223,7 +219,7 @@ export default function PublishMappingModal({
             }}
           />
 
-          <Box
+          <AiaBox
             sx={{
               mt: 1.5,
               p: 1.5,
@@ -232,13 +228,13 @@ export default function PublishMappingModal({
               backgroundColor: "#fafafa",
             }}
           >
-            <Box sx={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 1.5 }}>
-              <Typography sx={{ fontSize: 13, color: "#64748b" }}>Column coverage</Typography>
-              <Box sx={{ display: "flex", alignItems: "center", gap: 1 }}>
-                <Typography sx={{ fontSize: 13, fontWeight: 700, color: "#0f172a" }}>
+            <AiaBox sx={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 1.5 }}>
+              <AiaText sx={{ fontSize: 13, color: "#64748b" }}>Column coverage</AiaText>
+              <AiaBox sx={{ display: "flex", alignItems: "center", gap: 1 }}>
+                <AiaText sx={{ fontSize: 13, fontWeight: 700, color: "#0f172a" }}>
                   {metrics.mappedCount}/{metrics.totalCount} · {metrics.progressPercent}%
-                </Typography>
-                <Box
+                </AiaText>
+                <AiaBox
                   sx={{
                     px: 0.875,
                     py: 0.125,
@@ -251,10 +247,10 @@ export default function PublishMappingModal({
                   }}
                 >
                   {status}
-                </Box>
-              </Box>
-            </Box>
-            <Box
+                </AiaBox>
+              </AiaBox>
+            </AiaBox>
+            <AiaBox
               sx={{
                 mt: 0.875,
                 height: 5,
@@ -263,7 +259,7 @@ export default function PublishMappingModal({
                 overflow: "hidden",
               }}
             >
-              <Box
+              <AiaBox
                 sx={{
                   width: `${metrics.progressPercent}%`,
                   height: "100%",
@@ -271,10 +267,10 @@ export default function PublishMappingModal({
                   bgcolor: progressColor,
                 }}
               />
-            </Box>
-          </Box>
+            </AiaBox>
+          </AiaBox>
 
-          <Typography
+          <AiaText
             sx={{
               mt: 1.5,
               mb: 0.75,
@@ -285,9 +281,9 @@ export default function PublishMappingModal({
             }}
           >
             SAVE TO
-          </Typography>
+          </AiaText>
 
-          <Box sx={{ display: "flex", alignItems: "center", gap: 1.5, borderBottom: "1px solid #e5e7eb" }}>
+          <AiaBox sx={{ display: "flex", alignItems: "center", gap: 1.5, borderBottom: "1px solid #e5e7eb" }}>
             {(
               [
                 { id: "existing" as const, label: "Existing Project", icon: <FolderOutlinedIcon sx={{ fontSize: 16 }} /> },
@@ -297,7 +293,7 @@ export default function PublishMappingModal({
             ).map((tab) => {
               const active = saveTab === tab.id;
               return (
-                <Button
+                <AiaButton
                   key={tab.id}
                   variant="text"
                   onClick={() => setSaveTab(tab.id)}
@@ -316,14 +312,14 @@ export default function PublishMappingModal({
                   }}
                 >
                   {tab.label}
-                </Button>
+                </AiaButton>
               );
             })}
-          </Box>
+          </AiaBox>
 
-          <Box sx={{ mt: 1.25, minHeight: 148 }}>
+          <AiaBox sx={{ mt: 1.25, minHeight: 148 }}>
             {saveTab === "existing" ? (
-              <Box
+              <AiaBox
                 sx={{
                   maxHeight: 148,
                   overflowY: "auto",
@@ -336,7 +332,7 @@ export default function PublishMappingModal({
                 {PUBLISH_PROJECT_OPTIONS.map((project) => {
                   const selected = selectedProjectId === project.id;
                   return (
-                    <Button
+                    <AiaButton
                       key={project.id}
                       variant="text"
                       onClick={() => setSelectedProjectId(project.id)}
@@ -352,8 +348,8 @@ export default function PublishMappingModal({
                         "&:hover": { bgcolor: "#f8fafc" },
                       }}
                     >
-                      <Box sx={{ display: "flex", alignItems: "center", minWidth: 0 }}>
-                        <Box
+                      <AiaBox sx={{ display: "flex", alignItems: "center", minWidth: 0 }}>
+                        <AiaBox
                           sx={{
                             width: 30,
                             height: 30,
@@ -368,23 +364,23 @@ export default function PublishMappingModal({
                           }}
                         >
                           <FolderOutlinedIcon sx={{ fontSize: 17 }} />
-                        </Box>
-                        <Box sx={{ textAlign: "left" }}>
-                          <Typography sx={{ fontSize: 14, fontWeight: 700, color: "#0f172a", lineHeight: 1.25 }}>
+                        </AiaBox>
+                        <AiaBox sx={{ textAlign: "left" }}>
+                          <AiaText sx={{ fontSize: 14, fontWeight: 700, color: "#0f172a", lineHeight: 1.25 }}>
                             {project.name}
-                          </Typography>
-                          <Typography sx={{ fontSize: 12, color: "#94a3b8", lineHeight: 1.25 }}>
+                          </AiaText>
+                          <AiaText sx={{ fontSize: 12, color: "#94a3b8", lineHeight: 1.25 }}>
                             {project.mappingCount} mappings
-                          </Typography>
-                        </Box>
-                      </Box>
+                          </AiaText>
+                        </AiaBox>
+                      </AiaBox>
                       {selected ? (
                         <CheckCircleOutlinedIcon sx={{ fontSize: 20, color: "#0f172a", flexShrink: 0 }} />
                       ) : null}
-                    </Button>
+                    </AiaButton>
                   );
                 })}
-              </Box>
+              </AiaBox>
             ) : null}
 
             {saveTab === "new" ? (
@@ -402,7 +398,7 @@ export default function PublishMappingModal({
             ) : null}
 
             {saveTab === "none" ? (
-              <Box
+              <AiaBox
                 sx={{
                   p: 1.5,
                   borderRadius: "10px",
@@ -414,19 +410,19 @@ export default function PublishMappingModal({
                 }}
               >
                 <PushPinOutlinedIcon sx={{ fontSize: 18, color: "#64748b", mt: "1px", flexShrink: 0 }} />
-                <Typography sx={{ fontSize: 13, color: "#64748b", lineHeight: 1.5 }}>
+                <AiaText sx={{ fontSize: 13, color: "#64748b", lineHeight: 1.5 }}>
                   This mapping will be saved{" "}
-                  <Box component="span" sx={{ fontWeight: 700, color: "#334155" }}>
+                  <AiaBox component="span" sx={{ fontWeight: 700, color: "#334155" }}>
                     without a project
-                  </Box>
+                  </AiaBox>
                   . You can assign it to a project later from the Mappings screen.
-                </Typography>
-              </Box>
+                </AiaText>
+              </AiaBox>
             ) : null}
-          </Box>
-        </Box>
+          </AiaBox>
+        </AiaBox>
 
-        <Box
+        <AiaBox
           sx={{
             px: 2.5,
             py: 1.5,
@@ -437,7 +433,7 @@ export default function PublishMappingModal({
             gap: 1.5,
           }}
         >
-          <Button
+          <AiaButton
             variant="outlined"
             onClick={onClose}
             sx={{
@@ -452,8 +448,8 @@ export default function PublishMappingModal({
             }}
           >
             Cancel
-          </Button>
-          <Button
+          </AiaButton>
+          <AiaButton
             variant="contained"
             disabled={!canPublish}
             onClick={handlePublish}
@@ -478,9 +474,9 @@ export default function PublishMappingModal({
             }}
           >
             Publish to Project
-          </Button>
-        </Box>
-      </Box>
-    </Box>
+          </AiaButton>
+        </AiaBox>
+      </AiaBox>
+    </AiaBox>
   );
 }

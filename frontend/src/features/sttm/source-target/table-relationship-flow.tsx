@@ -1,6 +1,12 @@
 "use client";
-import React, { useCallback, useEffect, useMemo, useState } from "react";
-import { AllInclusiveIcon, KeyIcon, LinkIcon } from '@/utils/icons';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { AddIcon, AllInclusiveIcon, KeyIcon, LinkIcon } from '@/utils/icons';
+import { AiaResizeHandle } from '@/components/ui';
+import { AIA_RESIZE_HANDLE_THICKNESS } from '@/components/ui/aia-resize-handle';
+import { AiaButton } from '@/components/ui/aia-button';
+import { AiaChip } from '@/components/ui/aia-chip';
+import { AiaText } from '@/components/ui/aia-text';
+import { textStyleCssVars } from '@/config/typography-tokens';
 import {
   MarkerType,
   type Connection,
@@ -21,11 +27,17 @@ import { TableNode, type TableNodeData } from "./table-node";
 import { AddDerivedModal } from "./add-derived-modal";
 import { RelationshipFlowView } from "./relationship-flow-view";
 import {
+  isTableHeaderHandle,
+  resolveTableHeaderHandleId,
+} from "./relationship-handles";
+import {
   buildRelationshipLayout,
   mergeRelationshipNodePositions,
   RELATIONSHIP_LAYOUT_FULL,
 } from "./relationship-layout";
 const EMPTY_SELECTED_COLUMNS: Record<string, string[]> = {};
+const CANVAS_AREA_MIN_HEIGHT = 420;
+const CANVAS_FLOW_HOST_DEFAULT_HEIGHT = 320;
 
 function renderSqlTableReference(table: TableMeta) {
   return `${table.database ?? ""}.${table.schema ?? ""}.${table.name ?? ""}`.replace(/\.+/g, ".");
@@ -33,26 +45,6 @@ function renderSqlTableReference(table: TableMeta) {
 
 function renderSqlColumnReference(table: TableMeta, columnName: string) {
   return `${renderSqlTableReference(table)}.${columnName}`.replace(/\.+/g, ".");
-}
-
-function buildHandleId(
-  table: { database?: string; schema?: string; name?: string },
-  columnName: string,
-  _index: number,
-  kind: "source" | "target"
-) {
-  return `${table.database}.${table.schema}.${table.name}.${columnName}-${kind}`;
-}
-
-function resolveHandleId(
-  table: TableMeta | undefined,
-  columnName: string | undefined,
-  kind: "source" | "target"
-) {
-  if (!table || !columnName) return undefined;
-  const index = (table.columns ?? []).findIndex((column) => column.name === columnName);
-  if (index === -1) return undefined;
-  return buildHandleId(table, columnName, index, kind);
 }
 
 function parseHandleId(
@@ -138,6 +130,45 @@ export default function SttmTableRelationshipFlow({
   const [editingDerivedSource, setEditingDerivedSource] = useState<DerivedSource | null>(null);
   const [isDerivedModalOpen, setIsDerivedModalOpen] = useState(false);
   const [isJoinModalOpen, setIsJoinModalOpen] = useState(false);
+  const [flowHostHeight, setFlowHostHeight] = useState(CANVAS_FLOW_HOST_DEFAULT_HEIGHT);
+  const headerRef = useRef<HTMLDivElement>(null);
+  const legendRef = useRef<HTMLDivElement>(null);
+
+  const resolveMinFlowHostHeight = useCallback(() => {
+    const headerHeight = headerRef.current?.offsetHeight ?? 48;
+    const legendHeight = legendRef.current?.offsetHeight ?? 58;
+    return Math.max(
+      160,
+      CANVAS_AREA_MIN_HEIGHT - headerHeight - legendHeight - AIA_RESIZE_HANDLE_THICKNESS,
+    );
+  }, []);
+
+  const handleCanvasResizeMouseDown = useCallback(
+    (event: React.MouseEvent<HTMLDivElement>) => {
+      event.preventDefault();
+      const startY = event.clientY;
+      const startHeight = flowHostHeight;
+      const minHeight = resolveMinFlowHostHeight();
+
+      const handleMouseMove = (moveEvent: MouseEvent) => {
+        const nextHeight = startHeight + (moveEvent.clientY - startY);
+        setFlowHostHeight(Math.max(minHeight, nextHeight));
+      };
+
+      const handleMouseUp = () => {
+        document.removeEventListener("mousemove", handleMouseMove);
+        document.removeEventListener("mouseup", handleMouseUp);
+        document.body.style.removeProperty("cursor");
+        document.body.style.removeProperty("user-select");
+      };
+
+      document.body.style.cursor = "row-resize";
+      document.body.style.userSelect = "none";
+      document.addEventListener("mousemove", handleMouseMove);
+      document.addEventListener("mouseup", handleMouseUp);
+    },
+    [flowHostHeight, resolveMinFlowHostHeight],
+  );
   const [editingJoin, setEditingJoin] = useState<JoinConfig | null>(null);
   const effectiveDrivingTableId = controlledDrivingTableId ?? drivingTableId;
 
@@ -271,7 +302,7 @@ export default function SttmTableRelationshipFlow({
   const initialNodes = useMemo(() => {
     return activeTables.map((table) => {
       const isDriving = table.id === effectiveDrivingTableId;
-      const chip = tagChipPalette(isDriving ? "Driving" : table.tag);
+      const chip = tagChipPalette(table.tag ?? "Source");
 
       return {
       id: table.id as string,
@@ -282,8 +313,8 @@ export default function SttmTableRelationshipFlow({
         schema: table.schema ?? "—",
         database: table.database ?? "—",
         tag: isDriving ? "Driving" : table.tag ?? "Source",
-        tagBg: isDriving ? chip.tagBg : table.tagBg ?? chip.tagBg,
-        tagFg: isDriving ? chip.tagFg : table.tagFg ?? chip.tagFg,
+        tagBg: table.tagBg ?? chip.tagBg,
+        tagFg: table.tagFg ?? chip.tagFg,
         rowCount: table.rowCount ?? "—",
         colCount: table.colCount ?? table.columns?.length ?? 0,
         columns: table.columns ?? [],
@@ -344,8 +375,8 @@ export default function SttmTableRelationshipFlow({
 
         const leftTable = activeTables.find((table) => table.id === join.leftTableId);
         const rightTable = activeTables.find((table) => table.id === join.rightTableId);
-        const sourceHandle = resolveHandleId(leftTable, first.leftColumn, "source");
-        const targetHandle = resolveHandleId(rightTable, first.rightColumn, "target");
+        const sourceHandle = resolveTableHeaderHandleId(leftTable, "source");
+        const targetHandle = resolveTableHeaderHandleId(rightTable, "target");
         if (!sourceHandle || !targetHandle) return null;
 
         return {
@@ -412,8 +443,11 @@ export default function SttmTableRelationshipFlow({
       const rightTableId = params.target;
       const leftColumn = parseHandleId(params.sourceHandle, "source");
       const rightColumn = parseHandleId(params.targetHandle, "target");
+      const fromHeader =
+        isTableHeaderHandle(params.sourceHandle) || isTableHeaderHandle(params.targetHandle);
 
-      if (!leftTableId || !rightTableId || !leftColumn || !rightColumn) return;
+      if (!leftTableId || !rightTableId) return;
+      if (!fromHeader && (!leftColumn || !rightColumn)) return;
 
       const existing = currentJoins.find(
         (join) => join.leftTableId === leftTableId && join.rightTableId === rightTableId
@@ -426,7 +460,10 @@ export default function SttmTableRelationshipFlow({
           joinType: "INNER",
           source: "USER_DEFINED",
           locked: false,
-          conditions: [{ leftColumn, operator: "=", rightColumn }],
+          conditions:
+            leftColumn && rightColumn
+              ? [{ leftColumn, operator: "=", rightColumn }]
+              : [{ leftColumn: "", operator: "=", rightColumn: "" }],
         }
       );
       setIsJoinModalOpen(true);
@@ -525,30 +562,46 @@ export default function SttmTableRelationshipFlow({
   return (
     <div className="flex w-full flex-col gap-3">
       <div className="canvas-area">
-        <div className="canvas-area__header">
+        <div ref={headerRef} className="canvas-area__header">
           <div className="canvas-area__title">
-            <AllInclusiveIcon sx={{ color: "#2563eb", fontSize: 22, flexShrink: 0 }} />
-            <span className="canvas-area__title-main">Table Relationships</span>
-            <span className="canvas-area__badge">{joinBadgeLabel}</span>
+            <AllInclusiveIcon
+              sx={{
+                fontSize: "calc(var(--aia-card-title-font-size) + 2px)",
+                color: "var(--aia-card-title-color)",
+                flexShrink: 0,
+              }}
+              aria-hidden
+            />
+            <AiaText
+              sx={{
+                ...textStyleCssVars("cardTitle"),
+                textTransform: "capitalize",
+                letterSpacing: "-0.01em",
+              }}
+            >
+              Table relationships
+            </AiaText>
+            <AiaChip size="small" color="primary" label={joinBadgeLabel} />
           </div>
-          <button
-            type="button"
-            className="canvas-area__add-btn"
+          <AiaButton
+            size="small"
+            variant="outlined"
+            startIcon={<AddIcon sx={{ fontSize: 18 }} />}
             onClick={() => {
               setEditingJoin(null);
               setIsJoinModalOpen(true);
             }}
             disabled={activeTables.length === 0}
-            style={{
-              opacity: activeTables.length === 0 ? 0.5 : 1,
-              cursor: activeTables.length === 0 ? "not-allowed" : "pointer",
-            }}
+            sx={{ minWidth: 0, boxShadow: "none" }}
+            customBorderColor="var(--aia-state-success-color)"
+            customColor="var(--aia-state-success-color)"
+            customHoverBackgroundColor="var(--aia-state-success-hover-bg)"
           >
-            + Add Join
-          </button>
+            Add Join
+          </AiaButton>
         </div>
 
-        <div className="canvas-area__flow-host">
+        <div className="canvas-area__flow-host" style={{ height: flowHostHeight }}>
           {nodes.length === 0 ? (
             <div className="canvas-area__empty" aria-hidden>
               <div className="canvas-area__empty-inner">{emptyStateText}</div>
@@ -563,17 +616,24 @@ export default function SttmTableRelationshipFlow({
           />
         </div>
 
-        <div className="canvas-legend">
+        <AiaResizeHandle
+          className="canvas-area__resize-handle"
+          direction="vertical"
+          onMouseDown={handleCanvasResizeMouseDown}
+        />
+
+        <div ref={legendRef} className="canvas-legend">
           <div className="canvas-legend__row">
             <span className="canvas-legend__label">LEGEND:</span>
             {joinLegend.map((item) => (
-              <span
+              <AiaChip
                 key={item.label}
-                className="canvas-legend__chip"
-                style={{ backgroundColor: item.bg }}
-              >
-                {item.label}
-              </span>
+                label={item.label}
+                size="small"
+                customColor={item.bg}
+                customBackgroundColor={`color-mix(in srgb, ${item.bg} 12%, #ffffff)`}
+                customBorderColor={`color-mix(in srgb, ${item.bg} 30%, #ffffff)`}
+              />
             ))}
             <span className="canvas-legend__hint">
               <span className="canvas-legend__dash" />
@@ -608,8 +668,6 @@ export default function SttmTableRelationshipFlow({
               groups: payload.groups,
               sql: payload.whereSql,
               baseSql: queryPreviewSql,
-              groupBySql: payload.groupBySql,
-              orderBySql: payload.orderBySql,
             })
           }
         />

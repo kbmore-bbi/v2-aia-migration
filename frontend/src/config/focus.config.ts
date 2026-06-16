@@ -12,7 +12,7 @@ export const FOCUS_CONFIG: ClientConfig = {
 
   branding: {
     logo: {
-      light: "/images/focus/focus_home_logo2_bg.png",
+      light: "/images/focus/focus_home_logo2.png",
       dark: "/images/focus/focus_home_logo.svg",
       favicon: "/images/focus/favicon.ico",
       appIcon: "", // for PWA or header
@@ -52,18 +52,20 @@ export const FOCUS_CONFIG: ClientConfig = {
       },
 
       button: {
-        primary: "#007bb2",
-        secondary: "#000000",
-        secondaryHover: "#333",
+        primary: "#2d2d2d",
+        primaryText: "#ffffff",
+        primaryHover: "#404040",
+        secondary: "#9fd1ef",
+        secondaryText: "#ffffff",
+        secondaryHover: "#9fd1ef",
         inverse: "#0073a0",
+        inverseText: "#ffffff",
         inverseHover: "#035c7f",
-
-
-
       },
 
       border: "#F1F1F1",
-      header: '#F1F1F1',
+      header: "#2d2d2d",
+      headerText: "#ffffff",
 
       states: {
         success: "#10B981",
@@ -88,10 +90,97 @@ export const FOCUS_CONFIG: ClientConfig = {
       lg: 24,
       xl: 32,
     },
+    typography: {
+      pageTitle: {
+        fontSize: 32,
+        fontWeight: 700,
+        lineHeight: 40,
+        color: "#111827",
+      },
+      sectionTitle: {
+        fontSize: 24,
+        fontWeight: 600,
+        lineHeight: 32,
+        color: "#111827",
+      },
+      subtitle: {
+        fontSize: 20,
+        fontWeight: 600,
+        lineHeight: 28,
+        color: "#111827",
+      },
+      cardTitle: {
+        fontSize: 18,
+        fontWeight: 600,
+        lineHeight: 26,
+        color: "#111827",
+      },
+      body: {
+        fontSize: 16,
+        fontWeight: 400,
+        lineHeight: 24,
+        color: "#111827",
+      },
+      secondaryText: {
+        fontSize: 14,
+        fontWeight: 400,
+        lineHeight: 20,
+        color: "#6B7280",
+      },
+      caption: {
+        fontSize: 12,
+        fontWeight: 400,
+        lineHeight: 16,
+        color: "#6B7280",
+      },
+    },
+    button: {
+      large: {
+        fontSize: 16,
+        fontWeight: 600,
+        paddingTop: 10,
+        paddingBottom: 10,
+        paddingX: 16,
+        minHeight: 45,
+        letterSpacing: 0.5,
+      },
+      medium: {
+        fontSize: 14,
+        fontWeight: 600,
+        paddingTop: 8,
+        paddingBottom: 8,
+        paddingX: 14,
+        minHeight: 38,
+        letterSpacing: 0.4,
+      },
+      small: {
+        fontSize: 12,
+        fontWeight: 600,
+        paddingTop: 6,
+        paddingBottom: 6,
+        paddingX: 12,
+        minHeight: 32,
+        letterSpacing: 0.3,
+      },
+    },
     layout: {
-      headerHeight: 64,
+      headerHeight: 72,
       sidebarWidth: 260,
       rightPanelWidth: 320,
+      sidebarNav: {
+        itemHeight: 48,
+        fontSize: 16,
+        fontWeight: 400,
+        lineHeight: 24,
+        iconSize: 20,
+        iconSlotSize: 30,
+        iconGap: 12,
+        paddingX: 12,
+        textColor: "#111827",
+        iconColor: "#6B7280",
+        activeTextColor: "#111827",
+        activeIconColor: "#111827",
+      },
     },
   },
 

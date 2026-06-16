@@ -1,4 +1,6 @@
 "use client";
+import { AiaAvatar, AiaBox, AiaButton, AiaCircularProgress, AiaIconButton, AiaInput, AiaPaper, AiaStack } from '@/components/ui';
+import { AiaText } from '@/components/ui/aia-text';
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   CloseFullscreenIcon,
@@ -14,18 +16,7 @@ import {
   TipsAndUpdatesOutlinedIcon,
   VolumeUpIcon,
 } from '@/utils/icons';
-import {
-  Avatar,
-  Box,
-  Button,
-  CircularProgress,
-  IconButton,
-  InputBase,
-  Paper,
-  Stack,
-  TextField,
-  Typography,
-} from "@mui/material";
+
 
 
 
@@ -46,9 +37,9 @@ function renderInline(text: string) {
   return parts.map((part, index) => {
     if (part.startsWith("**") && part.endsWith("**")) {
       return (
-        <Box key={index} component="strong" sx={{ fontWeight: 800 }}>
+        <AiaBox key={index} component="strong" sx={{ fontWeight: 800 }}>
           {part.slice(2, -2)}
-        </Box>
+        </AiaBox>
       );
     }
     return <React.Fragment key={index}>{part}</React.Fragment>;
@@ -109,7 +100,7 @@ function MessageContent({ content }: { content: string }) {
       }
       index += 1;
       blocks.push(
-        <Box
+        <AiaBox
           key={`code-${blocks.length}`}
           component="pre"
           sx={{
@@ -125,7 +116,7 @@ function MessageContent({ content }: { content: string }) {
           }}
         >
           <code>{codeLines.join("\n")}</code>
-        </Box>
+        </AiaBox>
       );
       continue;
     }
@@ -139,12 +130,12 @@ function MessageContent({ content }: { content: string }) {
         index += 1;
       }
       blocks.push(
-        <Box key={`table-${blocks.length}`} sx={{ overflowX: "auto" }}>
-          <Box component="table" sx={{ width: "100%", borderCollapse: "collapse", fontSize: 13 }}>
-            <Box component="thead">
-              <Box component="tr">
+        <AiaBox key={`table-${blocks.length}`} sx={{ overflowX: "auto" }}>
+          <AiaBox component="table" sx={{ width: "100%", borderCollapse: "collapse", fontSize: 13 }}>
+            <AiaBox component="thead">
+              <AiaBox component="tr">
                 {headerCells.map((cell, cellIndex) => (
-                  <Box
+                  <AiaBox
                     key={cellIndex}
                     component="th"
                     sx={{
@@ -157,15 +148,15 @@ function MessageContent({ content }: { content: string }) {
                     }}
                   >
                     {cell}
-                  </Box>
+                  </AiaBox>
                 ))}
-              </Box>
-            </Box>
-            <Box component="tbody">
+              </AiaBox>
+            </AiaBox>
+            <AiaBox component="tbody">
               {rows.map((row, rowIndex) => (
-                <Box component="tr" key={rowIndex}>
+                <AiaBox component="tr" key={rowIndex}>
                   {row.map((cell, cellIndex) => (
-                    <Box
+                    <AiaBox
                       key={cellIndex}
                       component="td"
                       sx={{
@@ -177,13 +168,13 @@ function MessageContent({ content }: { content: string }) {
                       }}
                     >
                       {renderInline(cell)}
-                    </Box>
+                    </AiaBox>
                   ))}
-                </Box>
+                </AiaBox>
               ))}
-            </Box>
-          </Box>
-        </Box>
+            </AiaBox>
+          </AiaBox>
+        </AiaBox>
       );
       continue;
     }
@@ -191,7 +182,7 @@ function MessageContent({ content }: { content: string }) {
     if (/^#{1,3}\s/.test(trimmed)) {
       const level = trimmed.match(/^#+/)?.[0].length ?? 1;
       blocks.push(
-        <Typography
+        <AiaText
           key={`heading-${blocks.length}`}
           sx={{
             fontSize: level === 1 ? 18 : level === 2 ? 16 : 14,
@@ -201,7 +192,7 @@ function MessageContent({ content }: { content: string }) {
           }}
         >
           {trimmed.replace(/^#{1,3}\s/, "")}
-        </Typography>
+        </AiaText>
       );
       index += 1;
       continue;
@@ -225,7 +216,7 @@ function MessageContent({ content }: { content: string }) {
         break;
       }
       blocks.push(
-        <Box
+        <AiaBox
           key={`list-${blocks.length}`}
           component={ordered ? "ol" : "ul"}
           sx={{
@@ -237,11 +228,11 @@ function MessageContent({ content }: { content: string }) {
           }}
         >
           {items.map((item, itemIndex) => (
-            <Box key={itemIndex} component="li" sx={{ lineHeight: 1.6 }}>
+            <AiaBox key={itemIndex} component="li" sx={{ lineHeight: 1.6 }}>
               {renderInline(item)}
-            </Box>
+            </AiaBox>
           ))}
-        </Box>
+        </AiaBox>
       );
       continue;
     }
@@ -267,17 +258,17 @@ function MessageContent({ content }: { content: string }) {
       index += 1;
     }
     blocks.push(
-      <Typography
+      <AiaText
         key={`p-${blocks.length}`}
-        variant="body2"
+        variant="body1"
         sx={{ lineHeight: 1.7, color: "#0f172a", whiteSpace: "pre-wrap" }}
       >
         {renderInline(paragraphLines.join(" "))}
-      </Typography>
+      </AiaText>
     );
   }
 
-  return <Box sx={{ display: "grid", gap: 1.25 }}>{blocks}</Box>;
+  return <AiaBox sx={{ display: "grid", gap: 1.25 }}>{blocks}</AiaBox>;
 }
 
 function buildSignalUnderstandingText(signal: {
@@ -313,7 +304,7 @@ function TracePanel({
   onToggle: (messageId: string) => void;
 }) {
   return (
-    <Box
+    <AiaBox
       sx={{
         mt: 1.25,
         borderRadius: 1.5,
@@ -322,7 +313,7 @@ function TracePanel({
         overflow: "hidden",
       }}
     >
-      <Button
+      <AiaButton
         onClick={() => onToggle(messageId)}
         variant="text"
         sx={{
@@ -336,30 +327,30 @@ function TracePanel({
           "&:hover": { backgroundColor: "#f1f5f9" },
         }}
       >
-        <Stack direction="row" spacing={0.75} sx={{ alignItems: "center" }}>
+        <AiaStack direction="row" spacing={0.75} sx={{ alignItems: "center" }}>
           {expanded ? (
             <KeyboardArrowDownIcon sx={{ fontSize: 16, color: "#64748b" }} />
           ) : (
             <KeyboardArrowRightIcon sx={{ fontSize: 16, color: "#64748b" }} />
           )}
-          <Typography sx={{ fontSize: 12, fontWeight: 700, color: "#334155" }}>
+          <AiaText sx={{ fontSize: 12, fontWeight: 700, color: "#334155" }}>
             Execution
-          </Typography>
-          <Typography sx={{ fontSize: 12, color: "#64748b" }}>
+          </AiaText>
+          <AiaText sx={{ fontSize: 12, color: "#64748b" }}>
             {steps.length} step{steps.length === 1 ? "" : "s"}
-          </Typography>
-        </Stack>
-      </Button>
+          </AiaText>
+        </AiaStack>
+      </AiaButton>
       {expanded ? (
-        <Stack spacing={0.8} sx={{ px: 1.5, pb: 1.25, pt: 0.25 }}>
+        <AiaStack spacing={0.8} sx={{ px: 1.5, pb: 1.25, pt: 0.25 }}>
           {steps.map((step, stepIndex) => (
-            <Stack
+            <AiaStack
               key={`${messageId}-trace-${stepIndex}`}
               direction="row"
               spacing={1}
               sx={{ alignItems: "flex-start" }}
             >
-              <Box
+              <AiaBox
                 sx={{
                   mt: 0.6,
                   width: 5,
@@ -369,14 +360,14 @@ function TracePanel({
                   flexShrink: 0,
                 }}
               />
-              <Typography sx={{ fontSize: 12, lineHeight: 1.6, color: "#475569" }}>
+              <AiaText sx={{ fontSize: 12, lineHeight: 1.6, color: "#475569" }}>
                 {step}
-              </Typography>
-            </Stack>
+              </AiaText>
+            </AiaStack>
           ))}
-        </Stack>
+        </AiaStack>
       ) : null}
-    </Box>
+    </AiaBox>
   );
 }
 
@@ -697,7 +688,7 @@ export default function AIAgentPanel({
   };
 
   return (
-    <Paper
+    <AiaPaper
       elevation={0}
       sx={{
         width: "100%",
@@ -711,14 +702,14 @@ export default function AIAgentPanel({
         backgroundColor: "#ffffff",
       }}
     >
-      <Box
+      <AiaBox
         sx={{
           p: 2.25,
           backgroundColor: "var(--aia-assitant-header-color)",
           color: "var(--aia-assitant-header-textColor)",
         }}
       >
-        <Stack
+        <AiaStack
           sx={{
             flexDirection: "row",
             justifyContent: "space-between",
@@ -726,18 +717,18 @@ export default function AIAgentPanel({
             gap: 1.5,
           }}
         >
-          <Stack sx={{ flexDirection: "row", gap: 1.5, alignItems: "center" }}>
-            <Avatar sx={{ bgcolor: 'var(--aia-assitant-avatar-bgColor)', width: 36, height: 36 }}>
+          <AiaStack sx={{ flexDirection: "row", gap: 1.5, alignItems: "center" }}>
+            <AiaAvatar sx={{ bgcolor: 'var(--aia-assitant-avatar-bgColor)', width: 36, height: 36 }}>
               <SmartToyIcon sx={{ fontSize: 20 }} />
-            </Avatar>
-            <Box>
-              <Typography
-                variant="subtitle2"
+            </AiaAvatar>
+            <AiaBox>
+              <AiaText
+                variant="subtitle1"
                 sx={{ fontWeight: 700, lineHeight: 1.2, color: 'var(--aia-assitant-textColor)' }}
               >
                 STTM AI Agent
-              </Typography>
-              <Typography
+              </AiaText>
+              <AiaText
                 variant="caption"
                 sx={{
                   color: "#94a3b8",
@@ -746,7 +737,7 @@ export default function AIAgentPanel({
                   gap: 0.75,
                 }}
               >
-                <Box
+                <AiaBox
                   component="span"
                   sx={{
                     width: 6,
@@ -756,24 +747,24 @@ export default function AIAgentPanel({
                   }}
                 />
                 {chatLoading ? "Working" : "Active"} · Cortex 4.0
-              </Typography>
-            </Box>
-          </Stack>
-          <Stack direction="row" spacing={0.5}>
-            <IconButton
+              </AiaText>
+            </AiaBox>
+          </AiaStack>
+          <AiaStack direction="row" spacing={0.5}>
+            <AiaIconButton
               size="small"
               onClick={onToggleExpanded}
               sx={{ color: 'var(--aia-assitant-textColor)' }}
             >
               {expanded ? <CloseFullscreenIcon fontSize="small" /> : <OpenInFullIcon fontSize="small" />}
-            </IconButton>
-            <IconButton size="small" sx={{ color: 'var(--aia-assitant-textColor)' }}>
+            </AiaIconButton>
+            <AiaIconButton size="small" sx={{ color: 'var(--aia-assitant-textColor)' }}>
               <VolumeUpIcon fontSize="small" />
-            </IconButton>
-          </Stack>
-        </Stack>
+            </AiaIconButton>
+          </AiaStack>
+        </AiaStack>
 
-        <Box
+        <AiaBox
           sx={{
             mt: 2,
             p: 1.25,
@@ -785,20 +776,20 @@ export default function AIAgentPanel({
           }}
         >
           <TableChartIcon sx={{ fontSize: 16, color: 'var(--aia-assitant-table-textColor)'  }} />
-          <Typography variant="caption" sx={{ color: 'var(--aia-assitant-table-textColor)' }}>
+          <AiaText variant="caption" sx={{ color: 'var(--aia-assitant-table-textColor)' }}>
             {statsLabel}
-          </Typography>
-        </Box>
+          </AiaText>
+        </AiaBox>
 
         {semanticStatus || semanticLevel || semanticViewName || datahubStatus || semanticBundleLabel ? (
-          <Stack
+          <AiaStack
             direction="row"
             spacing={0.75}
             useFlexGap
             sx={{ mt: 1.25, flexWrap: "wrap" }}
           >
             {semanticBundleLabel ? (
-              <Box
+              <AiaBox
                 sx={{
                   px: 1,
                   py: 0.4,
@@ -811,10 +802,10 @@ export default function AIAgentPanel({
                 }}
               >
                 {semanticBundleLabel}
-              </Box>
+              </AiaBox>
             ) : null}
             {semanticLevel ? (
-              <Box
+              <AiaBox
                 sx={{
                   px: 1,
                   py: 0.4,
@@ -826,10 +817,10 @@ export default function AIAgentPanel({
                 }}
               >
                 {semanticLevel}
-              </Box>
+              </AiaBox>
             ) : null}
             {semanticStatus ? (
-              <Box
+              <AiaBox
                 sx={{
                   px: 1,
                   py: 0.4,
@@ -842,10 +833,10 @@ export default function AIAgentPanel({
                 }}
               >
                 {semanticStatus}
-              </Box>
+              </AiaBox>
             ) : null}
             {semanticViewName ? (
-              <Box
+              <AiaBox
                 sx={{
                   px: 1,
                   py: 0.4,
@@ -857,10 +848,10 @@ export default function AIAgentPanel({
                 }}
               >
                 Semantic view
-              </Box>
+              </AiaBox>
             ) : null}
             {datahubStatus ? (
-              <Box
+              <AiaBox
                 sx={{
                   px: 1,
                   py: 0.4,
@@ -873,13 +864,13 @@ export default function AIAgentPanel({
                 }}
               >
                 DataHub {datahubStatus}
-              </Box>
+              </AiaBox>
             ) : null}
-          </Stack>
+          </AiaStack>
         ) : null}
-      </Box>
+      </AiaBox>
 
-      <Box
+      <AiaBox
         ref={messagesRef}
         sx={{
           p: 2,
@@ -893,7 +884,7 @@ export default function AIAgentPanel({
         }}
       >
         {activeSignal ? (
-          <Stack spacing={1.5}>
+          <AiaStack spacing={1.5}>
             {[activeSignal].map((signal) => {
               const draftResponse = pendingSignalResponses[signal.signal_id];
               const thumbsUpSelected = draftResponse?.rating === 5;
@@ -907,7 +898,7 @@ export default function AIAgentPanel({
                     ? "Explain now"
                     : null;
               return (
-                <Paper
+                <AiaPaper
                   key={signal.signal_id}
                   elevation={0}
                   sx={{
@@ -917,18 +908,18 @@ export default function AIAgentPanel({
                     backgroundColor: signal.signal_type === "recommendation" ? "#eff6ff" : "#fff7f7",
                   }}
                 >
-                  <Stack spacing={1}>
-                    <Stack direction="row" spacing={1} sx={{ alignItems: "center" }}>
+                  <AiaStack spacing={1}>
+                    <AiaStack direction="row" spacing={1} sx={{ alignItems: "center" }}>
                       {signal.signal_type === "recommendation" ? (
                         <TipsAndUpdatesOutlinedIcon sx={{ fontSize: 18, color: "#2563eb" }} />
                       ) : (
                         <HelpOutlineOutlinedIcon sx={{ fontSize: 18, color: "#dc2626" }} />
                       )}
-                      <Typography sx={{ fontSize: 13, fontWeight: 800, color: "#0f172a" }}>
+                      <AiaText sx={{ fontSize: 13, fontWeight: 800, color: "#0f172a" }}>
                         {signal.title}
-                      </Typography>
-                    </Stack>
-                    <Typography
+                      </AiaText>
+                    </AiaStack>
+                    <AiaText
                       sx={{
                         fontSize: 13,
                         color: "#334155",
@@ -938,9 +929,9 @@ export default function AIAgentPanel({
                       }}
                     >
                       {signal.message}
-                    </Typography>
+                    </AiaText>
                     {currentUnderstanding ? (
-                      <Box
+                      <AiaBox
                         sx={{
                           borderRadius: 1.5,
                           border: "1px solid #dbeafe",
@@ -949,10 +940,10 @@ export default function AIAgentPanel({
                           py: 1,
                         }}
                       >
-                        <Typography sx={{ fontSize: 12, fontWeight: 800, color: "#1d4ed8", mb: 0.5 }}>
+                        <AiaText sx={{ fontSize: 12, fontWeight: 800, color: "#1d4ed8", mb: 0.5 }}>
                           Current understanding
-                        </Typography>
-                        <Typography
+                        </AiaText>
+                        <AiaText
                           sx={{
                             fontSize: 12.5,
                             color: "#334155",
@@ -963,15 +954,15 @@ export default function AIAgentPanel({
                           }}
                         >
                           {currentUnderstanding}
-                        </Typography>
-                      </Box>
+                        </AiaText>
+                      </AiaBox>
                     ) : null}
                     {signal.options?.length ? (
-                      <Stack direction="row" spacing={1} useFlexGap sx={{ flexWrap: "wrap" }}>
+                      <AiaStack direction="row" spacing={1} useFlexGap sx={{ flexWrap: "wrap" }}>
                         {signal.options.map((option) => {
                           const selected = draftResponse?.optionSelected === option;
                           return (
-                            <Button
+                            <AiaButton
                               key={option}
                               size="small"
                               variant={selected ? "contained" : "outlined"}
@@ -981,45 +972,45 @@ export default function AIAgentPanel({
                               sx={{ borderRadius: 999, textTransform: "none" }}
                             >
                               {option}
-                            </Button>
+                            </AiaButton>
                           );
                         })}
-                      </Stack>
+                      </AiaStack>
                     ) : null}
                     {signal.signal_type === "recommendation" ? (
-                      <Stack direction="row" spacing={1} sx={{ alignItems: "center" }}>
-                        <IconButton
+                      <AiaStack direction="row" spacing={1} sx={{ alignItems: "center" }}>
+                        <AiaIconButton
                           size="small"
                           onClick={() => startSignalRating(signal.signal_id, 5)}
                           sx={{ color: thumbsUpSelected ? "#16a34a" : "#64748b" }}
                         >
                           <ThumbUpAltOutlinedIcon fontSize="small" />
-                        </IconButton>
-                        <IconButton
+                        </AiaIconButton>
+                        <AiaIconButton
                           size="small"
                           onClick={() => startSignalRating(signal.signal_id, 1)}
                           sx={{ color: thumbsDownSelected ? "#dc2626" : "#64748b" }}
                         >
                           <ThumbDownAltOutlinedIcon fontSize="small" />
-                        </IconButton>
-                        <Typography sx={{ fontSize: 12, color: "#64748b" }}>
+                        </AiaIconButton>
+                        <AiaText sx={{ fontSize: 12, color: "#64748b" }}>
                           Was this recommendation useful?
-                        </Typography>
-                      </Stack>
+                        </AiaText>
+                      </AiaStack>
                     ) : null}
                     {(!isRefreshSignal && (signal.allow_free_text || draftResponse?.rating || draftResponse?.optionSelected)) ? (
-                      <TextField
+                      <AiaInput
                         size="small"
                         placeholder="Add a business comment or type your own answer"
                         value={draftResponse?.comment ?? ""}
-                        onChange={(event) => changeSignalComment(signal.signal_id, event.target.value)}
+                        onChange={(value) => changeSignalComment(signal.signal_id, value)}
                         multiline
                         minRows={2}
                       />
                     ) : null}
-                    <Stack direction="row" spacing={1}>
+                    <AiaStack direction="row" spacing={1}>
                       {actionLabel ? (
-                        <Button
+                        <AiaButton
                           size="small"
                           variant="outlined"
                           onClick={() => {
@@ -1029,32 +1020,32 @@ export default function AIAgentPanel({
                           sx={{ textTransform: "none" }}
                         >
                           {signalActionBusyId === signal.signal_id ? "Working..." : actionLabel}
-                        </Button>
+                        </AiaButton>
                       ) : null}
                       {!isRefreshSignal ? (
-                        <Button
+                        <AiaButton
                           size="small"
                           variant="contained"
                           onClick={() => submitSignalResponse(signal.signal_id)}
                           sx={{ textTransform: "none" }}
                         >
                           Send response
-                        </Button>
+                        </AiaButton>
                       ) : null}
-                      <Button
+                      <AiaButton
                         size="small"
                         variant="text"
                         onClick={() => dismissSignal(signal.signal_id)}
                         sx={{ textTransform: "none" }}
                       >
                         Dismiss
-                      </Button>
-                    </Stack>
-                  </Stack>
-                </Paper>
+                      </AiaButton>
+                    </AiaStack>
+                  </AiaStack>
+                </AiaPaper>
               );
             })}
-          </Stack>
+          </AiaStack>
         ) : null}
         {chatMessages.map((message, index) => {
           const isAssistant = message.role === "assistant";
@@ -1062,19 +1053,19 @@ export default function AIAgentPanel({
           const traceSteps = message.traceSteps ?? [];
           const isTraceExpanded = message.isStreaming || !!expandedTraces[messageId];
           return (
-            <Stack
+            <AiaStack
               key={messageId}
               direction="row"
               spacing={1.5}
               sx={{ justifyContent: isAssistant ? "flex-start" : "flex-end" }}
             >
               {isAssistant ? (
-                <Avatar sx={{ bgcolor: 'var(--aia-assitant-header-color)', width: 28, height: 28 }}>
+                <AiaAvatar sx={{ bgcolor: 'var(--aia-assitant-header-color)', width: 28, height: 28 }}>
                   <SmartToyIcon sx={{ fontSize: 16 }} />
-                </Avatar>
+                </AiaAvatar>
               ) : null}
 
-              <Paper
+              <AiaPaper
                 elevation={0}
                 sx={{
                   p: 1.5,
@@ -1084,9 +1075,9 @@ export default function AIAgentPanel({
           backgroundColor: isAssistant ? "#ffffff" : "#f8fafc",
                 }}
               >
-                <Box sx={{ fontSize: 14, overflowX: "auto" }}>
+                <AiaBox sx={{ fontSize: 14, overflowX: "auto" }}>
                   <MessageContent content={message.content} />
-                </Box>
+                </AiaBox>
                 {traceSteps.length ? (
                   <TracePanel
                     messageId={messageId}
@@ -1096,26 +1087,26 @@ export default function AIAgentPanel({
                   />
                 ) : null}
                 {message.isStreaming ? (
-                  <Stack
+                  <AiaStack
                     direction="row"
                     spacing={1}
                     sx={{ mt: 1.25, alignItems: "center", color: "#475569" }}
                   >
-                    <CircularProgress size={12} thickness={5} sx={{ color: "#2563eb" }} />
-                    <Typography variant="caption" sx={{ color: "#475569" }}>
+                    <AiaCircularProgress size={12} thickness={5} sx={{ color: "#2563eb" }} />
+                    <AiaText variant="caption" sx={{ color: "#475569" }}>
                       Working through this request…
-                    </Typography>
-                  </Stack>
+                    </AiaText>
+                  </AiaStack>
                 ) : null}
                 {message.options?.length ? (
-                  <Stack
+                  <AiaStack
                     direction="row"
                     spacing={0.75}
                     useFlexGap
                     sx={{ mt: 1.25, flexWrap: "wrap" }}
                   >
                     {message.options.map((option) => (
-                      <Button
+                      <AiaButton
                         key={option}
                         size="small"
                         variant="outlined"
@@ -1134,21 +1125,21 @@ export default function AIAgentPanel({
                         }}
                       >
                         {option}
-                      </Button>
+                      </AiaButton>
                     ))}
-                  </Stack>
+                  </AiaStack>
                 ) : null}
-              </Paper>
-            </Stack>
+              </AiaPaper>
+            </AiaStack>
           );
         })}
 
         {chatLoading && !hasStreamingMessage ? (
-          <Stack direction="row" spacing={1.5} sx={{ alignItems: "center" }}>
-            <Avatar sx={{ bgcolor: "#000000", width: 28, height: 28 }}>
+          <AiaStack direction="row" spacing={1.5} sx={{ alignItems: "center" }}>
+            <AiaAvatar sx={{ bgcolor: "#000000", width: 28, height: 28 }}>
               <SmartToyIcon sx={{ fontSize: 16 }} />
-            </Avatar>
-            <Paper
+            </AiaAvatar>
+            <AiaPaper
               elevation={0}
               sx={{
                 px: 1.5,
@@ -1161,16 +1152,16 @@ export default function AIAgentPanel({
                 gap: 1,
               }}
             >
-              <CircularProgress size={14} thickness={5} sx={{ color: "#2563eb" }} />
-              <Typography variant="body2" sx={{ color: "#475569" }}>
+              <AiaCircularProgress size={14} thickness={5} sx={{ color: "#2563eb" }} />
+              <AiaText variant="body1" sx={{ color: "#475569" }}>
                 Thinking…
-              </Typography>
-            </Paper>
-          </Stack>
+              </AiaText>
+            </AiaPaper>
+          </AiaStack>
         ) : null}
 
         {activeReview ? (
-          <Paper
+          <AiaPaper
             elevation={0}
             sx={{
               p: 1.5,
@@ -1181,22 +1172,22 @@ export default function AIAgentPanel({
               gap: 1,
             }}
           >
-            <Box>
-              <Typography sx={{ fontSize: 13, fontWeight: 800, color: "#92400e" }}>
+            <AiaBox>
+              <AiaText sx={{ fontSize: 13, fontWeight: 800, color: "#92400e" }}>
                 {isTransformationReview
                   ? "Review AI transformation suggestion"
                   : "Review AI mapping suggestion"}
-              </Typography>
-              <Typography sx={{ fontSize: 12, color: "#475569", mt: 0.35 }}>
+              </AiaText>
+              <AiaText sx={{ fontSize: 12, color: "#475569", mt: 0.35 }}>
                 {activeReview.targetColumn} · {Math.round(activeReview.confidenceScore * 100)}% confidence
-              </Typography>
-            </Box>
-            <Box sx={{ display: "grid", gap: 0.75 }}>
-              <Typography sx={{ fontSize: 12.5, color: "#0f172a" }}>
+              </AiaText>
+            </AiaBox>
+            <AiaBox sx={{ display: "grid", gap: 0.75 }}>
+              <AiaText sx={{ fontSize: 12.5, color: "#0f172a" }}>
                 <strong>Suggested source:</strong> {activeReview.sourceAttributes.join(", ") || "No confident source found"}
-              </Typography>
+              </AiaText>
               {activeReview.preprocessingRule ? (
-                <Box
+                <AiaBox
                   component="pre"
                   sx={{
                     m: 0,
@@ -1214,31 +1205,31 @@ export default function AIAgentPanel({
                   <strong>Suggested SQL rule:</strong>
                   {"\n"}
                   {activeReview.preprocessingRule}
-                </Box>
+                </AiaBox>
               ) : null}
               {activeReview.preprocessingNlRule ? (
-                <Typography sx={{ fontSize: 12.5, color: "#0f172a" }}>
+                <AiaText sx={{ fontSize: 12.5, color: "#0f172a" }}>
                   <strong>Why:</strong> {activeReview.preprocessingNlRule}
-                </Typography>
+                </AiaText>
               ) : null}
               {activeReview.confidenceReason ? (
-                <Typography sx={{ fontSize: 12.5, color: "#475569", lineHeight: 1.6 }}>
+                <AiaText sx={{ fontSize: 12.5, color: "#475569", lineHeight: 1.6 }}>
                   {activeReview.confidenceReason}
-                </Typography>
+                </AiaText>
               ) : null}
               {!activeReview.confidenceReason && activeReview.unmatchedReason ? (
-                <Typography sx={{ fontSize: 12.5, color: "#b45309", lineHeight: 1.6 }}>
+                <AiaText sx={{ fontSize: 12.5, color: "#b45309", lineHeight: 1.6 }}>
                   {activeReview.unmatchedReason}
-                </Typography>
+                </AiaText>
               ) : null}
               {activeReview.candidateSourceAttributes.length > 0 ? (
-                <Typography sx={{ fontSize: 12, color: "#64748b", lineHeight: 1.6 }}>
+                <AiaText sx={{ fontSize: 12, color: "#64748b", lineHeight: 1.6 }}>
                   Alternatives: {activeReview.candidateSourceAttributes.join(", ")}
-                </Typography>
+                </AiaText>
               ) : null}
-            </Box>
-            <Stack direction="row" spacing={1} useFlexGap sx={{ flexWrap: "wrap" }}>
-              <Button
+            </AiaBox>
+            <AiaStack direction="row" spacing={1} useFlexGap sx={{ flexWrap: "wrap" }}>
+              <AiaButton
                 size="small"
                 variant="contained"
                 onClick={applyPendingAiMappingReview}
@@ -1251,8 +1242,8 @@ export default function AIAgentPanel({
                 }}
               >
                 Apply Changes
-              </Button>
-              <Button
+              </AiaButton>
+              <AiaButton
                 size="small"
                 variant="outlined"
                 onClick={() =>
@@ -1268,21 +1259,21 @@ export default function AIAgentPanel({
                 }}
               >
                 Make Further Changes
-              </Button>
-              <Button
+              </AiaButton>
+              <AiaButton
                 size="small"
                 variant="text"
                 onClick={skipPendingAiMappingReview}
                 sx={{ textTransform: "none", color: "#64748b" }}
               >
                 Dismiss
-              </Button>
-            </Stack>
-          </Paper>
+              </AiaButton>
+            </AiaStack>
+          </AiaPaper>
         ) : null}
 
         {pendingDerivedSourceDraft ? (
-          <Paper
+          <AiaPaper
             elevation={0}
             sx={{
               p: 1.5,
@@ -1293,16 +1284,16 @@ export default function AIAgentPanel({
               gap: 1,
             }}
           >
-            <Box>
-              <Typography sx={{ fontSize: 13, fontWeight: 800, color: "#1d4ed8" }}>
+            <AiaBox>
+              <AiaText sx={{ fontSize: 13, fontWeight: 800, color: "#1d4ed8" }}>
                 Analyst-generated derived SQL is ready
-              </Typography>
-              <Typography sx={{ fontSize: 12, color: "#334155", mt: 0.25 }}>
+              </AiaText>
+              <AiaText sx={{ fontSize: 12, color: "#334155", mt: 0.25 }}>
                 Open it in the derived-source builder to validate, preview, and save it through the existing flow.
-              </Typography>
-            </Box>
-            <Stack direction="row" spacing={1}>
-              <Button
+              </AiaText>
+            </AiaBox>
+            <AiaStack direction="row" spacing={1}>
+              <AiaButton
                 size="small"
                 variant="contained"
                 onClick={openPendingDerivedSourceDraft}
@@ -1315,22 +1306,22 @@ export default function AIAgentPanel({
                 }}
               >
                 Open In Derived Builder
-              </Button>
-              <Button
+              </AiaButton>
+              <AiaButton
                 size="small"
                 variant="text"
                 onClick={dismissPendingDerivedSourceDraft}
                 sx={{ textTransform: "none", color: "#475569" }}
               >
                 Dismiss
-              </Button>
-            </Stack>
-          </Paper>
+              </AiaButton>
+            </AiaStack>
+          </AiaPaper>
         ) : null}
-      </Box>
+      </AiaBox>
 
-      <Box sx={{ p: 1, backgroundColor: "#ffffff", borderTop: "1px solid #e2e8f0" }}>
-        <Paper
+      <AiaBox sx={{ p: 1, backgroundColor: "#ffffff", borderTop: "1px solid #e2e8f0" }}>
+        <AiaPaper
           elevation={0}
           sx={{
             px: 1.5,
@@ -1343,9 +1334,10 @@ export default function AIAgentPanel({
             minHeight: 48,
           }}
         >
-          <InputBase
+          <AiaInput
+            appearance="bare"
             value={draft}
-            onChange={(event) => setDraft(event.target.value)}
+            onChange={setDraft}
             onKeyDown={(event) => {
               if (event.key === "Enter" && !event.shiftKey) {
                 event.preventDefault();
@@ -1362,7 +1354,7 @@ export default function AIAgentPanel({
             placeholder="Ask STTM AI..."
             disabled={chatLoading}
           />
-          <IconButton
+          <AiaIconButton
             size="small"
             onClick={handleSend}
             disabled={chatLoading || !draft.trim()}
@@ -1373,9 +1365,9 @@ export default function AIAgentPanel({
             }}
           >
             <SendIcon sx={{ fontSize: 18 }} />
-          </IconButton>
-        </Paper>
-      </Box>
-    </Paper>
+          </AiaIconButton>
+        </AiaPaper>
+      </AiaBox>
+    </AiaPaper>
   );
 }

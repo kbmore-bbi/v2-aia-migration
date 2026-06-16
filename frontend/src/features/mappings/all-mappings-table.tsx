@@ -1,22 +1,13 @@
 "use client";
+import { AiaAvatar, AiaBox, AiaButton, AiaTableBody, AiaTableCellPrimitive, AiaTableContainer, AiaTableHead, AiaTablePrimitive, AiaTableRowPrimitive } from '@/components/ui';
+import { AiaText } from '@/components/ui/aia-text';
 
 import {
   AutoAwesomeRoundedIcon,
   EastRoundedIcon,
   GridViewRoundedIcon,
 } from '@/utils/icons';
-import {
-  Avatar,
-  Box,
-  Button,
-  Table,
-  TableBody,
-  TableCell,
-  TableContainer,
-  TableHead,
-  TableRow,
-  Typography,
-} from "@mui/material";
+
 import type { AllMappingListItem } from "./all-mappings-data";
 import MappingStatusBadge from "./mapping-status-badge";
 import {
@@ -60,7 +51,7 @@ type AllMappingsTableProps = {
 
 export default function AllMappingsTable({ rows, onOpen }: AllMappingsTableProps) {
   return (
-    <TableContainer
+    <AiaTableContainer
       sx={{
         maxHeight: "calc(100vh - 320px)",
         overflow: "auto",
@@ -87,26 +78,26 @@ export default function AllMappingsTable({ rows, onOpen }: AllMappingsTableProps
         },
       }}
     >
-      <Table size="small" stickyHeader>
-        <TableHead>
-          <TableRow>
+      <AiaTablePrimitive size="small" stickyHeader>
+        <AiaTableHead>
+          <AiaTableRowPrimitive>
             {TABLE_COLUMNS.map((column) => (
-              <TableCell key={column.key} align={column.align}>
+              <AiaTableCellPrimitive key={column.key} align={column.align}>
                 {column.label}
-              </TableCell>
+              </AiaTableCellPrimitive>
             ))}
-          </TableRow>
-        </TableHead>
-        <TableBody>
+          </AiaTableRowPrimitive>
+        </AiaTableHead>
+        <AiaTableBody>
         {rows.map((item) => (
-          <TableRow key={item.id} hover>
-            <TableCell sx={{ width: 40, color: "#94A3B8" }}>
+          <AiaTableRowPrimitive key={item.id} hover>
+            <AiaTableCellPrimitive sx={{ width: 40, color: "#94A3B8" }}>
               {item.index}
-            </TableCell>
+            </AiaTableCellPrimitive>
 
-            <TableCell sx={{ minWidth: 260 }}>
-              <Box className="flex items-start gap-2">
-                <Box
+            <AiaTableCellPrimitive sx={{ minWidth: 260 }}>
+              <AiaBox className="flex items-start gap-2">
+                <AiaBox
                   className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center"
                   sx={{
                     backgroundColor: "#F3F4F6",
@@ -115,37 +106,37 @@ export default function AllMappingsTable({ rows, onOpen }: AllMappingsTableProps
                   }}
                 >
                   <GridViewRoundedIcon sx={{ fontSize: 14 }} />
-                </Box>
+                </AiaBox>
 
-                <Box className="min-w-0">
-                  <Typography sx={{ ...cellTitleSx, textTransform: "uppercase" }}>
+                <AiaBox className="min-w-0">
+                  <AiaText sx={{ ...cellTitleSx, textTransform: "uppercase" }}>
                     {item.name}
-                  </Typography>
-                  <Typography className="mt-0.5" sx={cellTextSx}>
+                  </AiaText>
+                  <AiaText className="mt-0.5" sx={cellTextSx}>
                     {item.qualifiedName}
-                  </Typography>
-                  <Box className="mt-1.5 flex flex-wrap items-center gap-2">
+                  </AiaText>
+                  <AiaBox className="mt-1.5 flex flex-wrap items-center gap-2">
                     <MappingStatusBadge status={item.status} />
-                    <Typography sx={{ ...cellTextSx, color: "#94A3B8" }}>
+                    <AiaText sx={{ ...cellTextSx, color: "#94A3B8" }}>
                       {item.projectName}
-                    </Typography>
-                  </Box>
-                </Box>
-              </Box>
-            </TableCell>
+                    </AiaText>
+                  </AiaBox>
+                </AiaBox>
+              </AiaBox>
+            </AiaTableCellPrimitive>
 
-            <TableCell sx={{ minWidth: 300, maxWidth: 400 }}>
-              <Box className="flex items-start gap-1.5">
+            <AiaTableCellPrimitive sx={{ minWidth: 300, maxWidth: 400 }}>
+              <AiaBox className="flex items-start gap-1.5">
                 <AutoAwesomeRoundedIcon
                   sx={{ fontSize: 12, color: "#6366F1", mt: "1px", flexShrink: 0 }}
                 />
-                <Typography sx={cellTextSx}>{item.aiSummary}</Typography>
-              </Box>
-            </TableCell>
+                <AiaText sx={cellTextSx}>{item.aiSummary}</AiaText>
+              </AiaBox>
+            </AiaTableCellPrimitive>
 
-            <TableCell sx={{ minWidth: 160 }}>
-              <Box className="flex items-center gap-2">
-                <Avatar
+            <AiaTableCellPrimitive sx={{ minWidth: 160 }}>
+              <AiaBox className="flex items-center gap-2">
+                <AiaAvatar
                   sx={{
                     width: 28,
                     height: 28,
@@ -156,20 +147,20 @@ export default function AllMappingsTable({ rows, onOpen }: AllMappingsTableProps
                   }}
                 >
                   {item.createdBy.initials}
-                </Avatar>
-                <Typography sx={createdByNameSx}>{item.createdBy.name}</Typography>
-              </Box>
-            </TableCell>
+                </AiaAvatar>
+                <AiaText sx={createdByNameSx}>{item.createdBy.name}</AiaText>
+              </AiaBox>
+            </AiaTableCellPrimitive>
 
-            <TableCell sx={{ minWidth: 130, whiteSpace: "nowrap" }}>
-              <Typography sx={cellTitleSx}>{item.createdAt}</Typography>
-              <Typography className="mt-0.5" sx={{ ...cellTextSx, color: "#94A3B8" }}>
+            <AiaTableCellPrimitive sx={{ minWidth: 130, whiteSpace: "nowrap" }}>
+              <AiaText sx={cellTitleSx}>{item.createdAt}</AiaText>
+              <AiaText className="mt-0.5" sx={{ ...cellTextSx, color: "#94A3B8" }}>
                 {item.relativeTime}
-              </Typography>
-            </TableCell>
+              </AiaText>
+            </AiaTableCellPrimitive>
 
-            <TableCell align="right" sx={{ width: 96 }}>
-              <Button
+            <AiaTableCellPrimitive align="right" sx={{ width: 96 }}>
+              <AiaButton
                 variant="contained"
                 endIcon={<EastRoundedIcon sx={{ fontSize: 12, color: "#FFFFFF" }} />}
                 onClick={() => onOpen(item)}
@@ -193,12 +184,12 @@ export default function AllMappingsTable({ rows, onOpen }: AllMappingsTableProps
                 }}
               >
                 Open
-              </Button>
-            </TableCell>
-          </TableRow>
+              </AiaButton>
+            </AiaTableCellPrimitive>
+          </AiaTableRowPrimitive>
         ))}
-        </TableBody>
-      </Table>
-    </TableContainer>
+        </AiaTableBody>
+      </AiaTablePrimitive>
+    </AiaTableContainer>
   );
 }

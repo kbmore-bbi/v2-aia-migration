@@ -1,17 +1,125 @@
+import { BODY_SX, SECONDARY_TEXT_SX, TYPOGRAPHY_TOKENS, tokenLineHeight } from '@/config/typography-tokens';
+
+export const MAPPING_TABLE_HEADER_ROW_HEIGHT = 44;
+export const MAPPING_TABLE_FILTER_CONTROL_HEIGHT = 40;
+export const MAPPING_TABLE_SEARCH_ROW_HEIGHT = 52;
+
+const bodyInputTypography = {
+  fontSize: `${TYPOGRAPHY_TOKENS.secondaryText.fontSize}px`,
+  fontWeight: TYPOGRAPHY_TOKENS.secondaryText.fontWeight,
+  lineHeight: tokenLineHeight(TYPOGRAPHY_TOKENS.secondaryText),
+  color: TYPOGRAPHY_TOKENS.body.color,
+};
+
+export const MAPPING_TABLE_BODY_TEXT_SX = {
+  ...SECONDARY_TEXT_SX,
+  color: TYPOGRAPHY_TOKENS.body.color,
+};
+
+export const MAPPING_TABLE_SECONDARY_INPUT_SX = {
+  '& .MuiOutlinedInput-root': bodyInputTypography,
+  '& .MuiInputBase-input, & .MuiInputBase-inputMultiline, & .MuiAutocomplete-input': bodyInputTypography,
+  '& .MuiSelect-select': bodyInputTypography,
+} as const;
+
+export const MAPPING_TABLE_SECONDARY_INPUT_TYPOGRAPHY = bodyInputTypography;
+
 export const MAPPING_TABLE_HEADER_CELL_SX = {
-  color: '#4b5563',
-  fontWeight: 700,
-  fontSize: '0.68rem',
-  letterSpacing: '0.06em',
-  textTransform: 'uppercase' as const,
+  ...BODY_SX,
+  color: TYPOGRAPHY_TOKENS.secondaryText.color,
   textAlign: 'left' as const,
   borderBottom: '1px solid #e5e7eb',
   bgcolor: '#fafafa',
-  py: 0.65,
+  minHeight: MAPPING_TABLE_HEADER_ROW_HEIGHT,
+  py: 1.25,
+  px: 1.5,
   whiteSpace: 'nowrap' as const,
+  verticalAlign: 'middle' as const,
 };
 
+export const MAPPING_TABLE_SEARCH_ROW_CELL_SX = {
+  borderBottom: '1px solid #e5e7eb',
+  bgcolor: '#fafafa',
+  minHeight: MAPPING_TABLE_SEARCH_ROW_HEIGHT,
+  py: 0.75,
+  px: 1,
+  verticalAlign: 'middle' as const,
+};
+
+const mappingFilterFieldTypography = {
+  fontSize: `${TYPOGRAPHY_TOKENS.body.fontSize}px`,
+  fontWeight: TYPOGRAPHY_TOKENS.body.fontWeight,
+  lineHeight: tokenLineHeight(TYPOGRAPHY_TOKENS.body),
+  color: TYPOGRAPHY_TOKENS.secondaryText.color,
+};
+
+const mappingFilterOutlinedRootSx = {
+  height: `${MAPPING_TABLE_FILTER_CONTROL_HEIGHT}px`,
+  minHeight: `${MAPPING_TABLE_FILTER_CONTROL_HEIGHT}px`,
+  borderRadius: '8px',
+  backgroundColor: '#ffffff',
+  boxSizing: 'border-box' as const,
+  display: 'flex',
+  alignItems: 'center',
+  transition: 'border-color 120ms ease, box-shadow 120ms ease',
+  '& fieldset': {
+    borderColor: '#e5e7eb',
+  },
+  '&:hover fieldset': {
+    borderColor: '#e5e7eb',
+  },
+  '&.Mui-focused': {
+    backgroundColor: '#ffffff',
+    boxShadow: '0 0 0 2px rgba(0, 115, 160, 0.12)',
+    '& fieldset': {
+      borderColor: 'var(--color-primary-save, #0073a0)',
+    },
+  },
+};
+
+export const MAPPING_TABLE_FILTER_INPUT_SX = {
+  '& .MuiOutlinedInput-root': mappingFilterOutlinedRootSx,
+  '& .MuiInputBase-input': {
+    ...mappingFilterFieldTypography,
+    py: '0 !important',
+    px: '12px !important',
+    height: `${MAPPING_TABLE_FILTER_CONTROL_HEIGHT}px`,
+    boxSizing: 'border-box',
+    '&::placeholder': {
+      color: 'var(--color-muted, #9ca3af)',
+      opacity: 1,
+    },
+  },
+} as const;
+
+export const MAPPING_TABLE_FILTER_SELECT_SX = {
+  ...mappingFilterOutlinedRootSx,
+  width: '100%',
+  '& .MuiSelect-select': {
+    ...mappingFilterFieldTypography,
+    py: '0 !important',
+    pl: '12px !important',
+    pr: '32px !important',
+    height: `${MAPPING_TABLE_FILTER_CONTROL_HEIGHT}px !important`,
+    minHeight: `${MAPPING_TABLE_FILTER_CONTROL_HEIGHT}px !important`,
+    display: 'flex',
+    alignItems: 'center',
+    boxSizing: 'border-box',
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+  },
+  '& .MuiSelect-icon': {
+    right: 8,
+    top: 'calc(50% - 12px)',
+    fontSize: '1.5rem',
+    color: 'var(--color-muted, #9ca3af)',
+  },
+} as const;
+
 export const MAPPING_TABLE_BODY_CELL_SX = {
+  ...SECONDARY_TEXT_SX,
+  color: TYPOGRAPHY_TOKENS.body.color,
   borderBottom: '1px solid #edf2f7',
   verticalAlign: 'top' as const,
   textAlign: 'left' as const,
@@ -67,8 +175,8 @@ export const MAPPING_TABLE_PAGINATION_SX = {
     px: 1.5,
   },
   '.MuiTablePagination-selectLabel, .MuiTablePagination-displayedRows': {
-    fontSize: '0.78rem',
-    color: '#64748b',
+    ...SECONDARY_TEXT_SX,
+    color: TYPOGRAPHY_TOKENS.body.color,
   },
 } as const;
 

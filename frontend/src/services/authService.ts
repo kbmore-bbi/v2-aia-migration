@@ -6,7 +6,7 @@ import {
   mockSnowflakeContext,
   mockUserRoles,
   mockUserSession,
-} from './mock/authMockData';
+} from '@/data/mock/auth';
 import { mockDelay, throwMockError, useMockDb } from './mock/mockConfig';
 
 export type SnowflakeContext = {

@@ -1,11 +1,13 @@
 'use client';
+import { AiaBox, AiaCollapse } from '@/components/ui';
+import { AiaText } from '@/components/ui/aia-text';
 
-import { useMemo, useState } from 'react';
+import { useMemo, useState, type ReactNode } from 'react';
 import {
   KeyboardArrowDownRoundedIcon,
   KeyboardArrowRightRoundedIcon,
 } from '@/utils/icons';
-import { Box, Collapse, List, Typography } from '@mui/material';
+
 import type { Column, ColumnGroup, DatabaseNode } from '@/features/sttm/types/sttm.types';
 import { HierarchyIcon } from '@/features/sttm/shared/hierarchy-icons';
 import {
@@ -16,76 +18,66 @@ import {
   formatSqlType,
   getColumnSampleDisplayValue,
 } from '@/features/sttm/mapping/mapping-utils';
+import {
+  sttmSidebarBodyTextMutedSx,
+  sttmSidebarBodyTextSx,
+  sttmSidebarChevronSx,
+  sttmSidebarColumnMetaSx,
+  sttmSidebarColumnNameSx,
+  sttmSidebarColumnTypeSx,
+  sttmSidebarHierarchyIconSx,
+  sttmSidebarSecondaryTextSx,
+} from '@/features/sttm/layout/sttm-sidebar-text-styles';
 
-function ExpandArrow({ expanded }: { expanded: boolean }) {
-  return expanded ? (
-    <KeyboardArrowDownRoundedIcon sx={{ fontSize: 16, color: 'var(--color-muted)', flexShrink: 0 }} />
-  ) : (
-    <KeyboardArrowRightRoundedIcon sx={{ fontSize: 16, color: 'var(--color-muted)', flexShrink: 0 }} />
-  );
-}
-
-function AttributeColumnRow({ column }: { column: Column }) {
+function AttributeColumnRow({
+  column,
+  highlighted = false,
+  meta,
+  showMeta = true,
+}: {
+  column: Column;
+  highlighted?: boolean;
+  meta?: ReactNode;
+  showMeta?: boolean;
+}) {
   const typeLabel = (column.type ? formatSqlType(column.type) : '—').toLowerCase();
-  const sampleValue = getColumnSampleDisplayValue(column.name, column.type);
+  const sampleValue = showMeta ? (meta ?? getColumnSampleDisplayValue(column.name, column.type)) : null;
 
   return (
-    <Box
+    <AiaBox
       sx={{
         display: 'flex',
         alignItems: 'flex-start',
         justifyContent: 'space-between',
         gap: 1,
-        py: 0.55,
         pl: 6.5,
-        pr: 1.5,
+        pr: 1,
+        py: 0.45,
+        borderRadius: '6px',
+        color: 'var(--color-text)',
       }}
     >
-      <Box sx={{ display: 'flex', alignItems: 'flex-start', minWidth: 0, flex: 1 }}>
-        <Box sx={{ minWidth: 0 }}>
-          <Typography
+      <AiaBox sx={{ display: 'flex', alignItems: 'flex-start', gap: 1, minWidth: 0, flex: 1 }}>
+        <HierarchyIcon level="column" sx={sttmSidebarHierarchyIconSx} />
+        <AiaBox sx={{ minWidth: 0 }}>
+          <AiaText
             sx={{
-              fontSize: 12,
-              fontWeight: 500,
-              color: 'var(--color-text)',
-              lineHeight: 1.3,
-              overflow: 'hidden',
-              textOverflow: 'ellipsis',
-              whiteSpace: 'nowrap',
+              ...sttmSidebarColumnNameSx,
+              ...(highlighted ? { fontWeight: 600 } : {}),
             }}
           >
             {column.name}
-          </Typography>
-          <Typography
-            sx={{
-              mt: 0.15,
-              fontSize: 10,
-              color: 'var(--color-muted)',
-              lineHeight: 1.2,
-              textTransform: 'lowercase',
-              letterSpacing: '0.05em',
-            }}
-          >
-            {typeLabel}
-          </Typography>
-        </Box>
-      </Box>
-      <Typography
-        sx={{
-          fontSize: 10,
-          color: '#94a3b8',
-          lineHeight: 1.3,
-          flexShrink: 0,
-          maxWidth: '42%',
-          overflow: 'hidden',
-          textOverflow: 'ellipsis',
-          whiteSpace: 'nowrap',
-          textAlign: 'right',
-        }}
-      >
-        {sampleValue}
-      </Typography>
-    </Box>
+          </AiaText>
+          <AiaText sx={sttmSidebarColumnTypeSx}>{typeLabel}</AiaText>
+        </AiaBox>
+      </AiaBox>
+      {sampleValue != null &&
+        (typeof sampleValue === 'string' ? (
+          <AiaText sx={sttmSidebarColumnMetaSx}>{sampleValue}</AiaText>
+        ) : (
+          sampleValue
+        ))}
+    </AiaBox>
   );
 }
 
@@ -93,12 +85,18 @@ type SelectedSourceHierarchyTreeProps = {
   databases?: DatabaseNode[];
   attributeGroups?: ColumnGroup[];
   searchText?: string;
+  isColumnHighlighted?: (column: Column) => boolean;
+  renderColumnMeta?: (column: Column) => ReactNode;
+  showColumnMeta?: boolean;
 };
 
 export function SelectedSourceHierarchyTree({
   databases = [],
   attributeGroups = [],
   searchText = '',
+  isColumnHighlighted,
+  renderColumnMeta,
+  showColumnMeta = true,
 }: SelectedSourceHierarchyTreeProps) {
   const hierarchy = useMemo(
     () => buildSelectedSourceHierarchy(databases, attributeGroups),
@@ -131,9 +129,9 @@ export function SelectedSourceHierarchyTree({
 
   if (!filteredHierarchy.length && searchText.trim()) {
     return (
-      <Typography sx={{ px: 1.5, py: 1, fontSize: 11, color: 'var(--color-muted)' }}>
+      <AiaText sx={{ ...sttmSidebarBodyTextMutedSx, px: 1, py: 0.5 }}>
         No columns match your search.
-      </Typography>
+      </AiaText>
     );
   }
 
@@ -142,101 +140,103 @@ export function SelectedSourceHierarchyTree({
   }
 
   return (
-    <List dense disablePadding sx={{ py: 0.25 }}>
+    <AiaBox sx={{ py: 0.5 }}>
       {filteredHierarchy.map((db) => {
         const dbKey = db.dbId;
         const dbExpanded = expandedDbs[dbKey] ?? true;
 
         return (
-          <Box key={dbKey} sx={{ mb: 0.25 }}>
-            <Box
+          <AiaBox key={dbKey} sx={{ mb: 0.4 }}>
+            <AiaBox
               onClick={() => toggleRecord(setExpandedDbs, dbKey)}
               sx={{
                 display: 'flex',
                 alignItems: 'center',
-                gap: 0.75,
+                gap: 0.5,
                 px: 1,
-                py: 0.55,
+                py: 0.6,
                 borderRadius: '6px',
                 cursor: 'pointer',
                 '&:hover': { backgroundColor: 'var(--color-surface-muted)' },
               }}
             >
               {dbExpanded ? (
-                <KeyboardArrowDownRoundedIcon sx={{ fontSize: 16, color: 'var(--color-muted)' }} />
+                <KeyboardArrowDownRoundedIcon sx={sttmSidebarChevronSx} />
               ) : (
-                <KeyboardArrowRightRoundedIcon sx={{ fontSize: 16, color: 'var(--color-muted)' }} />
+                <KeyboardArrowRightRoundedIcon sx={sttmSidebarChevronSx} />
               )}
-              <HierarchyIcon level="database" />
-              <Typography
+              <HierarchyIcon level="database" sx={sttmSidebarHierarchyIconSx} />
+              <AiaText
                 sx={{
+                  ...sttmSidebarBodyTextSx,
                   flex: 1,
-                  fontSize: 12,
-                  fontWeight: 700,
-                  color: 'var(--color-text)',
+                  fontWeight: 400,
+                  whiteSpace: 'nowrap',
                   overflow: 'hidden',
                   textOverflow: 'ellipsis',
-                  whiteSpace: 'nowrap',
                 }}
               >
                 {db.dbName}
-              </Typography>
-            </Box>
+              </AiaText>
+            </AiaBox>
 
-            <Collapse in={dbExpanded} timeout="auto" unmountOnExit>
-              <Box sx={{ mt: 0.15 }}>
+            <AiaCollapse in={dbExpanded} timeout="auto" unmountOnExit>
+              <AiaBox sx={{ mt: 0.2 }}>
                 {db.schemas.map((schema) => {
                   const schemaKey = `${dbKey}:${schema.schemaId}`;
                   const schemaExpanded = expandedSchemas[schemaKey] ?? true;
 
                   return (
-                    <Box key={schemaKey}>
-                      <Box
+                    <AiaBox key={schemaKey}>
+                      <AiaBox
                         onClick={() => toggleRecord(setExpandedSchemas, schemaKey)}
                         sx={{
                           display: 'flex',
                           alignItems: 'center',
-                          gap: 0.75,
-                          pl: 2.5,
+                          gap: 1,
+                          pl: 3,
                           pr: 1,
-                          py: 0.45,
+                          py: 0.5,
                           borderRadius: '6px',
                           cursor: 'pointer',
                           '&:hover': { backgroundColor: 'var(--color-surface-muted)' },
                         }}
                       >
-                        <HierarchyIcon level="schema" />
-                        <Typography
+                        <HierarchyIcon level="schema" sx={sttmSidebarHierarchyIconSx} />
+                        <AiaText
                           sx={{
+                            ...sttmSidebarBodyTextSx,
                             flex: 1,
-                            fontSize: 11.5,
-                            fontWeight: 600,
-                            color: 'var(--color-text)',
+                            fontWeight: 400,
+                            whiteSpace: 'nowrap',
                             overflow: 'hidden',
                             textOverflow: 'ellipsis',
-                            whiteSpace: 'nowrap',
                           }}
                         >
                           {schema.schemaName}
-                        </Typography>
-                        <ExpandArrow expanded={schemaExpanded} />
-                      </Box>
+                        </AiaText>
+                        {schemaExpanded ? (
+                          <KeyboardArrowDownRoundedIcon sx={sttmSidebarChevronSx} />
+                        ) : (
+                          <KeyboardArrowRightRoundedIcon sx={sttmSidebarChevronSx} />
+                        )}
+                      </AiaBox>
 
-                      <Collapse in={schemaExpanded} timeout="auto" unmountOnExit>
-                        <Box sx={{ mt: 0.1 }}>
+                      <AiaCollapse in={schemaExpanded} timeout="auto" unmountOnExit>
+                        <AiaBox sx={{ mt: 0.2 }}>
                           {schema.tables.map((table) => {
                             const tableKey = table.qualifiedName;
                             const tableExpanded = expandedTables[tableKey] ?? true;
 
                             return (
-                              <Box key={tableKey}>
-                                <Box
+                              <AiaBox key={tableKey}>
+                                <AiaBox
                                   onClick={() => toggleRecord(setExpandedTables, tableKey)}
                                   sx={{
                                     display: 'flex',
                                     alignItems: 'center',
-                                    gap: 0.75,
-                                    pl: 4.5,
+                                    gap: 1,
+                                    pl: 5,
                                     pr: 1,
                                     py: 0.45,
                                     borderRadius: '6px',
@@ -244,63 +244,65 @@ export function SelectedSourceHierarchyTree({
                                     '&:hover': { backgroundColor: 'var(--color-surface-muted)' },
                                   }}
                                 >
-                                  <HierarchyIcon level="table" />
-                                  <Typography
+                                  <HierarchyIcon level="table" sx={sttmSidebarHierarchyIconSx} />
+                                  <AiaText
                                     sx={{
+                                      ...sttmSidebarBodyTextSx,
                                       flex: 1,
-                                      fontSize: 11.5,
-                                      fontWeight: 600,
-                                      color: 'var(--color-text)',
+                                      whiteSpace: 'nowrap',
                                       overflow: 'hidden',
                                       textOverflow: 'ellipsis',
-                                      whiteSpace: 'nowrap',
                                     }}
                                   >
                                     {table.tableName}
-                                  </Typography>
-                                  <Typography
-                                    sx={{ fontSize: 10, color: '#94a3b8', flexShrink: 0 }}
-                                  >
+                                  </AiaText>
+                                  <AiaText sx={{ ...sttmSidebarSecondaryTextSx, flexShrink: 0 }}>
                                     {table.columns.length} cols
-                                  </Typography>
-                                  <ExpandArrow expanded={tableExpanded} />
-                                </Box>
+                                  </AiaText>
+                                  {tableExpanded ? (
+                                    <KeyboardArrowDownRoundedIcon sx={sttmSidebarChevronSx} />
+                                  ) : (
+                                    <KeyboardArrowRightRoundedIcon sx={sttmSidebarChevronSx} />
+                                  )}
+                                </AiaBox>
 
-                                <Collapse in={tableExpanded} timeout="auto" unmountOnExit>
+                                <AiaCollapse in={tableExpanded} timeout="auto" unmountOnExit>
                                   {table.columns.length ? (
                                     table.columns.map((column) => (
                                       <AttributeColumnRow
                                         key={`${tableKey}:${column.name}`}
                                         column={column}
+                                        highlighted={isColumnHighlighted?.(column) ?? false}
+                                        meta={renderColumnMeta?.(column)}
+                                        showMeta={showColumnMeta}
                                       />
                                     ))
                                   ) : (
-                                    <Typography
+                                    <AiaText
                                       sx={{
-                                        pl: 6.5,
-                                        pr: 1.5,
+                                        ...sttmSidebarBodyTextMutedSx,
+                                        pl: 5,
+                                        pr: 1,
                                         py: 0.5,
-                                        fontSize: 11,
-                                        color: 'var(--color-muted)',
                                       }}
                                     >
                                       No columns loaded
-                                    </Typography>
+                                    </AiaText>
                                   )}
-                                </Collapse>
-                              </Box>
+                                </AiaCollapse>
+                              </AiaBox>
                             );
                           })}
-                        </Box>
-                      </Collapse>
-                    </Box>
+                        </AiaBox>
+                      </AiaCollapse>
+                    </AiaBox>
                   );
                 })}
-              </Box>
-            </Collapse>
-          </Box>
+              </AiaBox>
+            </AiaCollapse>
+          </AiaBox>
         );
       })}
-    </List>
+    </AiaBox>
   );
 }

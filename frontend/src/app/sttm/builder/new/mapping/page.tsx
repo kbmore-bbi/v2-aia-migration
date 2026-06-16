@@ -1,4 +1,6 @@
 "use client";
+import { AiaAlert, AiaBox, AiaButton, AiaCircularProgress, AiaDialog, AiaDialogActions, AiaDialogContent, AiaDialogTitle, AiaIconButton, AiaCheckbox, AiaPaper, AiaStack, AiaTableBody, AiaTableCellPrimitive, AiaTableHead, AiaTablePrimitive, AiaTableRowPrimitive, AiaTooltip } from '@/components/ui';
+import { AiaText } from '@/components/ui/aia-text';
 
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { useRouter } from 'next/navigation';
@@ -10,27 +12,7 @@ import {
   TableRowsRoundedIcon,
   TerminalRoundedIcon,
 } from '@/utils/icons';
-import {
-  Alert,
-  Box,
-  Button,
-  Checkbox,
-  CircularProgress,
-  Dialog,
-  DialogActions,
-  DialogContent,
-  DialogTitle,
-  IconButton,
-  Paper,
-  Stack,
-  Table,
-  TableBody,
-  TableCell,
-  TableHead,
-  TableRow,
-  Tooltip,
-  Typography,
-} from '@mui/material';
+
 import { AiaResizeHandle } from '@/components/ui/aia-resize-handle';
 import { useSidebarSlot } from '@/features/sttm/layout/sidebar-slot-context';
 import { SttmSidebarCollapseFooter } from '@/features/sttm/layout/sttm-sidebar-collapse-footer';
@@ -54,6 +36,7 @@ import { dbService } from '@/services/dbService';
 import { MappingSqlPreview } from '@/components/sql';
 import { MappingProgressIndicator } from '@/features/sttm/shared/mapping-progress-indicator';
 import { BuilderWorkspaceTabBar } from '@/features/sttm/shared/builder-workspace-tab-bar';
+import { CARD_TITLE_SX, BODY_SX } from '@/config/typography-tokens';
 import type {
   MappingSqlPreviewResponse,
   MappingSqlReviewResponse,
@@ -64,7 +47,7 @@ type MappingTab = 'mapping' | 'sql-preview' | 'data-preview' | 'data-lineage';
 
 const MIN_SIDEBAR_WIDTH = 248;
 const MAX_SIDEBAR_WIDTH = 420;
-const COLLAPSED_SIDEBAR_WIDTH = 54;
+const COLLAPSED_SIDEBAR_WIDTH = 70;
 
 type PreviewDisplayRow = {
   mappingId: string;
@@ -248,8 +231,8 @@ export default function MappingPage() {
   }, []);
 
   if (!isClient) {
-    return (
-      <Box
+  return (
+      <AiaBox
         sx={{
           flex: 1,
           display: 'flex',
@@ -259,8 +242,8 @@ export default function MappingPage() {
           minHeight: 320,
         }}
       >
-        <CircularProgress size={28} />
-      </Box>
+        <AiaCircularProgress size={28} />
+      </AiaBox>
     );
   }
 
@@ -741,7 +724,7 @@ function MappingPageContent() {
     setReviewSelectionVariant(null);
     setApprovedPreviewSql(null);
     setSelectedPreviewRowIndex(0);
-    setPreviewError(null);
+        setPreviewError(null);
     setReviewBannerDismissed(false);
     setMappingSql(generatedInsertSql);
     setMappingPreviewSql(previewSql);
@@ -868,7 +851,7 @@ function MappingPageContent() {
     }
     setReviewLoading(true);
     setReviewError(null);
-    setPreviewError(null);
+        setPreviewError(null);
     setValidatedPreviewData(null);
     setReviewResult(null);
     setReviewBannerDismissed(false);
@@ -1119,25 +1102,25 @@ function MappingPageContent() {
         : null;
 
     return (
-      <Stack spacing={1.25}>
+      <AiaStack spacing={1.25}>
         {primaryMessage ? (
-          <Alert
+          <AiaAlert
             severity={tone}
             sx={{ borderRadius: 2, py: 0.25 }}
             action={
               reviewLoading || previewLoading ? (
-                <CircularProgress size={18} color="inherit" />
+                <AiaCircularProgress size={18} color="inherit" />
               ) : reviewResult?.requires_approval ? (
-                <Box sx={{ display: 'flex', gap: 0.5, alignItems: 'center' }}>
-                  <Button
+                <AiaBox sx={{ display: 'flex', gap: 0.5, alignItems: 'center' }}>
+                  <AiaButton
                     color="inherit"
                     size="small"
                     sx={{ textTransform: 'none', fontWeight: 700 }}
                     onClick={() => setReviewDialogOpen(true)}
                   >
                     View diff
-                  </Button>
-                  <Button
+                  </AiaButton>
+                  <AiaButton
                     color="inherit"
                     size="small"
                     disabled={reviewSelectionVariant === 'optimized'}
@@ -1147,41 +1130,41 @@ function MappingPageContent() {
                     }}
                   >
                     {reviewSelectionVariant === 'optimized' ? 'Applied' : 'Apply'}
-                  </Button>
-                  <IconButton size="small" color="inherit" onClick={() => setReviewBannerDismissed(true)}>
+                  </AiaButton>
+                  <AiaIconButton size="small" color="inherit" onClick={() => setReviewBannerDismissed(true)}>
                     <CloseRoundedIcon fontSize="small" />
-                  </IconButton>
-                </Box>
+                  </AiaIconButton>
+                </AiaBox>
               ) : (
-                <Box sx={{ display: 'flex', gap: 1, alignItems: 'center' }}>
+                <AiaBox sx={{ display: 'flex', gap: 1, alignItems: 'center' }}>
                   {reviewResult && !reviewError && !previewError && !reviewLoading && !previewLoading ? (
-                    <Typography sx={{ fontSize: '0.76rem', fontWeight: 700, opacity: 0.9 }}>
+                    <AiaText sx={{ fontSize: '0.76rem', fontWeight: 700, opacity: 0.9 }}>
                       {reviewResult.requires_approval ? 'Review required' : 'No changes required'}
-                    </Typography>
+                    </AiaText>
                   ) : null}
-                  <IconButton size="small" color="inherit" onClick={() => setReviewBannerDismissed(true)}>
+                  <AiaIconButton size="small" color="inherit" onClick={() => setReviewBannerDismissed(true)}>
                     <CloseRoundedIcon fontSize="small" />
-                  </IconButton>
-                </Box>
+                  </AiaIconButton>
+                </AiaBox>
               )
             }
           >
             {reviewResult && !reviewError && !previewError ? (
-              <Typography sx={{ fontSize: '0.82rem', fontWeight: 700, mb: 0.4 }}>
+              <AiaText sx={{ fontSize: '0.82rem', fontWeight: 700, mb: 0.4 }}>
                 Reviewed by {getReviewAgentLabel(reviewResult.review_agent)}
-              </Typography>
+              </AiaText>
             ) : null}
-            <Typography sx={{ fontSize: '0.8rem', lineHeight: 1.5 }}>
+            <AiaText sx={{ fontSize: '0.8rem', lineHeight: 1.5 }}>
               {primaryMessage}
-            </Typography>
+            </AiaText>
             {secondaryMessage ? (
-              <Typography sx={{ fontSize: '0.76rem', lineHeight: 1.45, mt: 0.5 }}>
+              <AiaText sx={{ fontSize: '0.76rem', lineHeight: 1.45, mt: 0.5 }}>
                 {secondaryMessage}
-              </Typography>
+              </AiaText>
             ) : null}
-          </Alert>
+          </AiaAlert>
         ) : null}
-      </Stack>
+      </AiaStack>
     );
   }, [
     compactReviewSummary,
@@ -1205,7 +1188,7 @@ function MappingPageContent() {
         trailing={progressTrailing}
       />
 
-      <Box
+      <AiaBox
         sx={{
           display: 'flex',
           flex: 1,
@@ -1215,8 +1198,8 @@ function MappingPageContent() {
         }}
       >
         {activeTab === 'mapping' ? (
-        <Box
-          sx={{
+        <AiaBox
+              sx={{
             display: 'flex',
             width: collapsed ? COLLAPSED_SIDEBAR_WIDTH : width,
             minWidth: collapsed ? COLLAPSED_SIDEBAR_WIDTH : MIN_SIDEBAR_WIDTH,
@@ -1230,8 +1213,8 @@ function MappingPageContent() {
           }}
         >
           {collapsed ? (
-            <Box
-              sx={{
+            <AiaBox
+            sx={{
                 width: '100%',
                 height: '100%',
                 minHeight: 0,
@@ -1239,19 +1222,19 @@ function MappingPageContent() {
                 flexDirection: 'column',
               }}
             >
-              <Box sx={{ flex: 1, minHeight: 0, overflow: 'hidden' }}>
+              <AiaBox sx={{ flex: 1, minHeight: 0, overflow: 'hidden' }}>
                 <SourceTargetAttributeList embedded />
-              </Box>
+              </AiaBox>
               <SttmSidebarCollapseFooter
                 collapsed
                 centered
                 expandLabel="Expand source sidebar"
                 onToggle={() => setCollapsed(false)}
               />
-            </Box>
+            </AiaBox>
           ) : (
-            <Box sx={{ display: 'flex', width: '100%', minWidth: 0, minHeight: 0, flex: 1 }}>
-              <Box
+            <AiaBox sx={{ display: 'flex', width: '100%', minWidth: 0, minHeight: 0, flex: 1 }}>
+              <AiaBox
                 sx={{
                   minWidth: 0,
                   flex: 1,
@@ -1262,44 +1245,44 @@ function MappingPageContent() {
                 }}
               >
                 <SourceTargetAttributeList embedded />
-              </Box>
+              </AiaBox>
               <AiaResizeHandle
                 direction="horizontal"
                 onMouseDown={beginResize}
                 sx={{ alignSelf: 'stretch', height: '100%' }}
               />
-            </Box>
+            </AiaBox>
           )}
-        </Box>
+        </AiaBox>
         ) : null}
 
-        <Box
-          sx={{
-            flex: 1,
-            minWidth: 0,
-            minHeight: 0,
-            overflow: 'hidden',
-            display: 'flex',
-            flexDirection: 'column',
-          }}
-        >
-        {activeTab === 'mapping' ? (
-          <Box
+        <AiaBox
             sx={{
-              minWidth: 0,
               flex: 1,
+              minWidth: 0,
               minHeight: 0,
               overflow: 'hidden',
               display: 'flex',
               flexDirection: 'column',
             }}
           >
+        {activeTab === 'mapping' ? (
+          <AiaBox
+              sx={{
+              minWidth: 0,
+              flex: 1,
+              minHeight: 0,
+                overflow: 'hidden',
+                display: 'flex',
+                flexDirection: 'column',
+              }}
+            >
             <SourceTargetAttributeMapping />
-          </Box>
+          </AiaBox>
         ) : null}
 
         {activeTab === 'sql-preview' ? (
-          <Box sx={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column' }}>
+          <AiaBox sx={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column' }}>
             <MappingSqlPreview
               targetLabel={selectedTargetQualifiedName?.split('.').pop() ?? null}
               mappedCount={mappedCount}
@@ -1327,176 +1310,177 @@ function MappingPageContent() {
               runLabel={previewLoading ? 'Running...' : 'Run Preview'}
               statusPanel={sqlReviewStatusPanel}
             />
-          </Box>
-        ) : null}
+          </AiaBox>
+                  ) : null}
 
         {activeTab === 'data-preview' ? (
-          <Box sx={{ flex: 1, width: '100%', minWidth: 0, minHeight: 0, overflow: 'auto', p: 2, backgroundColor: '#fff' }}>
-            <Paper
+          <AiaBox sx={{ flex: 1, width: '100%', minWidth: 0, minHeight: 0, overflow: 'auto', p: 2, backgroundColor: '#fff' }}>
+            <AiaPaper
               elevation={0}
               sx={{ border: '1px solid #e5e7eb', borderRadius: 3, overflow: 'hidden', width: '100%' }}
             >
-              <Box sx={{ px: 2, py: 1.5, borderBottom: '1px solid #e5e7eb', display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                <Typography sx={{ fontSize: '0.85rem', fontWeight: 800, color: '#111827' }}>
+              <AiaBox sx={{ px: 2, py: 1.5, borderBottom: '1px solid #e5e7eb', display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                <AiaText sx={CARD_TITLE_SX}>
                   Result preview
-                </Typography>
-                <Typography sx={{ fontSize: '0.76rem', color: '#64748b' }}>
+                </AiaText>
+                <AiaText sx={{ fontSize: '0.76rem', color: '#64748b' }}>
                   {validatedPreviewData?.preview_rows?.length ?? 0} sample rows
-                </Typography>
-              </Box>
+                </AiaText>
+              </AiaBox>
               {validatedPreviewData ? (
-                <Box sx={{ px: 2, py: 1.25, borderBottom: '1px solid #e5e7eb', bgcolor: '#f8fafc' }}>
-                  <Typography sx={{ fontSize: '0.76rem', color: '#475569', lineHeight: 1.5 }}>
+                <AiaBox sx={{ px: 2, py: 1.25, borderBottom: '1px solid #e5e7eb', bgcolor: '#f8fafc' }}>
+                  <AiaText sx={{ fontSize: '0.76rem', color: '#475569', lineHeight: 1.5 }}>
                     Sample values below come from executing the approved SQL in Snowflake. They are not AI-generated values.
                     {reviewResult
                       ? ` The approved SQL variant came from ${getReviewAgentLabel(reviewResult.review_agent)}.`
                       : ''}
-                  </Typography>
-                </Box>
+                  </AiaText>
+                </AiaBox>
               ) : null}
               {previewLoading ? (
-                <Box sx={{ display: 'flex', justifyContent: 'center', py: 8 }}>
-                  <CircularProgress size={28} />
-                </Box>
+                <AiaBox sx={{ display: 'flex', justifyContent: 'center', py: 8 }}>
+                  <AiaCircularProgress size={28} />
+                </AiaBox>
               ) : previewError ? (
-                <Box sx={{ p: 2.5 }}>
-                  <Typography sx={{ fontSize: '0.82rem', color: '#b91c1c' }}>
+                <AiaBox sx={{ p: 2.5 }}>
+                  <AiaText sx={{ fontSize: '0.82rem', color: '#b91c1c' }}>
                     {previewError}
-                  </Typography>
-                </Box>
+                  </AiaText>
+                </AiaBox>
               ) : !validatedPreviewData ? (
-                <Box sx={{ p: 2.5 }}>
-                  <Typography sx={{ fontSize: '0.82rem', color: '#64748b' }}>
+                <AiaBox sx={{ p: 2.5 }}>
+                  <AiaText sx={BODY_SX}>
                     Validate the generated SQL first to preview actual sample output values.
-                  </Typography>
-                  <Button
+                  </AiaText>
+                  <AiaButton
                     variant="outlined"
-                    size="small"
-                    sx={{ mt: 1.5, textTransform: 'none', fontWeight: 700 }}
+                    size="medium"
+                    color="primary"
+                    sx={{ mt: 1.5 }}
                     onClick={() => {
                       setActiveTab('sql-preview');
                     }}
                   >
                     Go to SQL preview
-                  </Button>
-                </Box>
+                  </AiaButton>
+                </AiaBox>
               ) : previewResultRows.length === 0 ? (
-                <Box sx={{ p: 2.5 }}>
-                  <Typography sx={{ fontSize: '0.82rem', color: '#64748b' }}>
+                <AiaBox sx={{ p: 2.5 }}>
+                  <AiaText sx={{ fontSize: '0.82rem', color: '#64748b' }}>
                     The approved SQL executed successfully, but it returned 0 preview rows for this sample run.
-                  </Typography>
-                  <Typography sx={{ fontSize: '0.76rem', color: '#94a3b8', mt: 0.75, lineHeight: 1.5 }}>
+                  </AiaText>
+                  <AiaText sx={{ fontSize: '0.76rem', color: '#94a3b8', mt: 0.75, lineHeight: 1.5 }}>
                     This usually means the current joins, filters, or transformed expressions did not produce matching sample output rows yet.
-                  </Typography>
-                </Box>
+                  </AiaText>
+                </AiaBox>
               ) : (
-                <Stack spacing={2} sx={{ p: 2 }}>
+                <AiaStack spacing={2} sx={{ p: 2 }}>
                   {validatedPreviewData.warnings?.length ? (
-                    <Alert severity="warning" sx={{ borderRadius: 2 }}>
+                    <AiaAlert severity="warning" sx={{ borderRadius: 2 }}>
                       {validatedPreviewData.warnings.join(' ')}
-                    </Alert>
+                    </AiaAlert>
                   ) : null}
-                  <Paper variant="outlined" sx={{ borderRadius: 2, overflow: 'hidden' }}>
-                    <Box sx={{ px: 2, py: 1.25, borderBottom: '1px solid #e5e7eb', bgcolor: '#f8fafc' }}>
-                      <Typography sx={{ fontSize: '0.82rem', fontWeight: 800 }}>Sample output rows</Typography>
-                      <Typography sx={{ mt: 0.4, fontSize: '0.72rem', color: '#64748b' }}>
+                  <AiaPaper variant="outlined" sx={{ borderRadius: 2, overflow: 'hidden' }}>
+                    <AiaBox sx={{ px: 2, py: 1.25, borderBottom: '1px solid #e5e7eb', bgcolor: '#f8fafc' }}>
+                      <AiaText sx={{ fontSize: '0.82rem', fontWeight: 800 }}>Sample output rows</AiaText>
+                      <AiaText sx={{ mt: 0.4, fontSize: '0.72rem', color: '#64748b' }}>
                         Select one row to drive the column trace below.
-                      </Typography>
-                    </Box>
-                    <Box sx={{ overflow: 'auto' }}>
-                      <Table size="small" stickyHeader>
-                        <TableHead>
-                          <TableRow>
-                            <TableCell sx={{ width: 56, fontWeight: 800 }}>Use</TableCell>
-                            <TableCell sx={{ width: 52, fontWeight: 800 }}>#</TableCell>
+                      </AiaText>
+                    </AiaBox>
+                    <AiaBox sx={{ overflow: 'auto' }}>
+                      <AiaTablePrimitive size="small" stickyHeader>
+                        <AiaTableHead>
+                          <AiaTableRowPrimitive>
+                            <AiaTableCellPrimitive sx={{ width: 56, fontWeight: 800 }}>Use</AiaTableCellPrimitive>
+                            <AiaTableCellPrimitive sx={{ width: 52, fontWeight: 800 }}>#</AiaTableCellPrimitive>
                             {validatedPreviewData.preview_columns.map((column) => (
-                              <TableCell key={column.name} sx={{ minWidth: 180, fontWeight: 800 }}>
+                              <AiaTableCellPrimitive key={column.name} sx={{ minWidth: 180, fontWeight: 800 }}>
                                 {column.name}
-                              </TableCell>
+                              </AiaTableCellPrimitive>
                             ))}
-                          </TableRow>
-                        </TableHead>
-                        <TableBody>
+                          </AiaTableRowPrimitive>
+                        </AiaTableHead>
+                        <AiaTableBody>
                           {previewResultRows.map((row) => (
-                            <TableRow
+                            <AiaTableRowPrimitive
                               key={`result-${row.index}`}
                               hover
                               selected={selectedPreviewRowIndex === row.index - 1}
-                              sx={{
+                  sx={{
                                 cursor: 'pointer',
                                 '&.Mui-selected': { backgroundColor: '#eff6ff' },
                                 '&.Mui-selected:hover': { backgroundColor: '#dbeafe' },
                               }}
                               onClick={() => setSelectedPreviewRowIndex(row.index - 1)}
                             >
-                              <TableCell padding="checkbox">
-                                <Checkbox
+                              <AiaTableCellPrimitive padding="checkbox">
+                                <AiaCheckbox
                                   checked={selectedPreviewRowIndex === row.index - 1}
-                                  onChange={() => setSelectedPreviewRowIndex(row.index - 1)}
+                                  checkHandler={() => setSelectedPreviewRowIndex(row.index - 1)}
                                   size="small"
                                 />
-                              </TableCell>
-                              <TableCell sx={{ fontSize: '0.8rem', color: '#64748b' }}>{row.index}</TableCell>
+                              </AiaTableCellPrimitive>
+                              <AiaTableCellPrimitive sx={{ fontSize: '0.8rem', color: '#64748b' }}>{row.index}</AiaTableCellPrimitive>
                               {validatedPreviewData.preview_columns.map((column) => (
-                                <TableCell key={`${row.index}-${column.name}`} sx={{ fontSize: '0.82rem', color: '#111827', whiteSpace: 'nowrap' }}>
+                                <AiaTableCellPrimitive key={`${row.index}-${column.name}`} sx={{ fontSize: '0.82rem', color: '#111827', whiteSpace: 'nowrap' }}>
                                   {stringifyPreviewValue(row[column.name])}
-                                </TableCell>
+                                </AiaTableCellPrimitive>
                               ))}
-                            </TableRow>
+                            </AiaTableRowPrimitive>
                           ))}
-                        </TableBody>
-                      </Table>
-                    </Box>
-                  </Paper>
-                  <Paper variant="outlined" sx={{ borderRadius: 2, overflow: 'hidden' }}>
-                    <Box sx={{ px: 2, py: 1.25, borderBottom: '1px solid #e5e7eb', bgcolor: '#f8fafc' }}>
-                      <Typography sx={{ fontSize: '0.82rem', fontWeight: 800 }}>
+                        </AiaTableBody>
+                      </AiaTablePrimitive>
+                    </AiaBox>
+                  </AiaPaper>
+                  <AiaPaper variant="outlined" sx={{ borderRadius: 2, overflow: 'hidden' }}>
+                    <AiaBox sx={{ px: 2, py: 1.25, borderBottom: '1px solid #e5e7eb', bgcolor: '#f8fafc' }}>
+                      <AiaText sx={{ fontSize: '0.82rem', fontWeight: 800 }}>
                         Column trace for sample row {selectedPreviewRowIndex + 1}
-                      </Typography>
-                    </Box>
-                    <Box sx={{ overflow: 'auto' }}>
-                      <Table size="small" stickyHeader>
-                        <TableHead>
-                          <TableRow>
-                            <TableCell sx={{ width: 52, fontWeight: 800 }}>#</TableCell>
-                            <TableCell sx={{ minWidth: 240, fontWeight: 800 }}>Target Attr</TableCell>
-                            <TableCell sx={{ minWidth: 210, fontWeight: 800 }}>Source Column</TableCell>
-                            <TableCell sx={{ minWidth: 170, fontWeight: 800 }}>Source Value</TableCell>
-                            <TableCell sx={{ minWidth: 200, fontWeight: 800 }}>Transformed Value</TableCell>
-                            <TableCell sx={{ minWidth: 280, fontWeight: 800 }}>Description</TableCell>
-                          </TableRow>
-                        </TableHead>
-                        <TableBody>
+                      </AiaText>
+                    </AiaBox>
+                    <AiaBox sx={{ overflow: 'auto' }}>
+                      <AiaTablePrimitive size="small" stickyHeader>
+                        <AiaTableHead>
+                          <AiaTableRowPrimitive>
+                            <AiaTableCellPrimitive sx={{ width: 52, fontWeight: 800 }}>#</AiaTableCellPrimitive>
+                            <AiaTableCellPrimitive sx={{ minWidth: 240, fontWeight: 800 }}>Target Attr</AiaTableCellPrimitive>
+                            <AiaTableCellPrimitive sx={{ minWidth: 210, fontWeight: 800 }}>Source Column</AiaTableCellPrimitive>
+                            <AiaTableCellPrimitive sx={{ minWidth: 170, fontWeight: 800 }}>Source Value</AiaTableCellPrimitive>
+                            <AiaTableCellPrimitive sx={{ minWidth: 200, fontWeight: 800 }}>Transformed Value</AiaTableCellPrimitive>
+                            <AiaTableCellPrimitive sx={{ minWidth: 280, fontWeight: 800 }}>Description</AiaTableCellPrimitive>
+                          </AiaTableRowPrimitive>
+                        </AiaTableHead>
+                        <AiaTableBody>
                           {previewDisplayRows.map((row) => (
-                            <TableRow key={`${row.mappingId}-${row.rowIndex}`} hover>
+                            <AiaTableRowPrimitive key={`${row.mappingId}-${row.rowIndex}`} hover>
                               {row.rowIndex === 0 ? (
-                                <TableCell rowSpan={row.rowCount} sx={{ fontSize: '0.82rem', color: '#64748b', verticalAlign: 'top' }}>
+                                <AiaTableCellPrimitive rowSpan={row.rowCount} sx={{ fontSize: '0.82rem', color: '#64748b', verticalAlign: 'top' }}>
                                   {row.displayIndex}
-                                </TableCell>
+                                </AiaTableCellPrimitive>
                               ) : null}
                               {row.rowIndex === 0 ? (
-                                <TableCell rowSpan={row.rowCount} sx={{ verticalAlign: 'top' }}>
-                                  <Box sx={{ minWidth: 0 }}>
-                                    <Typography sx={{ fontSize: '0.92rem', fontWeight: 800, color: '#111827' }}>
+                                <AiaTableCellPrimitive rowSpan={row.rowCount} sx={{ verticalAlign: 'top' }}>
+                                  <AiaBox sx={{ minWidth: 0 }}>
+                                    <AiaText sx={{ fontSize: '0.92rem', fontWeight: 800, color: '#111827' }}>
                                       {row.targetColumn}
-                                    </Typography>
-                                    <Typography sx={{ fontSize: '0.72rem', color: '#94a3b8', mt: 0.25 }}>
+                                    </AiaText>
+                                    <AiaText sx={{ fontSize: '0.72rem', color: '#94a3b8', mt: 0.25 }}>
                                       {row.targetType || '—'}
-                                    </Typography>
-                                  </Box>
-                                </TableCell>
+                                    </AiaText>
+                                  </AiaBox>
+                                </AiaTableCellPrimitive>
                               ) : null}
-                              <TableCell sx={{ verticalAlign: 'top' }}>
-                                <Box sx={{ display: 'grid', gap: 0.45 }}>
-                                  <Box sx={{ display: 'flex', alignItems: 'flex-start', gap: 0.55 }}>
-                                    <Typography sx={{ fontSize: '0.84rem', fontWeight: 700, color: '#111827', lineHeight: 1.4, overflowWrap: 'anywhere' }}>
+                              <AiaTableCellPrimitive sx={{ verticalAlign: 'top' }}>
+                                <AiaBox sx={{ display: 'grid', gap: 0.45 }}>
+                                  <AiaBox sx={{ display: 'flex', alignItems: 'flex-start', gap: 0.55 }}>
+                                    <AiaText sx={{ fontSize: '0.84rem', fontWeight: 700, color: '#111827', lineHeight: 1.4, overflowWrap: 'anywhere' }}>
                                       {row.sourceColumnDisplay}
-                                    </Typography>
+                                    </AiaText>
                                     {row.confidenceScore !== null ? (
-                                      <Box
-                                        sx={{
+                                      <AiaBox
+                    sx={{
                                           display: 'inline-flex',
-                                          alignItems: 'center',
+                      alignItems: 'center',
                                           gap: 0.35,
                                           px: 0.65,
                                           py: 0.15,
@@ -1505,11 +1489,11 @@ function MappingPageContent() {
                                           ...confidenceTone(row.confidenceScore),
                                         }}
                                         >
-                                          <Typography sx={{ fontSize: '0.68rem', fontWeight: 800, color: 'inherit' }}>
+                                          <AiaText sx={{ fontSize: '0.68rem', fontWeight: 800, color: 'inherit' }}>
                                             {Math.round(row.confidenceScore * 100)}%
-                                          </Typography>
+                                          </AiaText>
                                           {row.confidenceReason || row.candidateSourceColumns.length ? (
-                                            <Tooltip
+                                            <AiaTooltip
                                               title={
                                                 row.confidenceReason ||
                                                 (row.candidateSourceColumns.length
@@ -1520,21 +1504,21 @@ function MappingPageContent() {
                                               arrow
                                             >
                                               <InfoOutlinedIcon sx={{ fontSize: 13, color: 'inherit', cursor: 'help' }} />
-                                            </Tooltip>
+                                            </AiaTooltip>
                                           ) : null}
-                                        </Box>
+                                        </AiaBox>
                                     ) : null}
-                                  </Box>
+                                  </AiaBox>
                                   {row.sourceColumnDisplay !== row.sourceColumnFullName ? (
-                                    <Typography sx={{ fontSize: '0.7rem', color: '#94a3b8', lineHeight: 1.35, overflowWrap: 'anywhere' }}>
+                                    <AiaText sx={{ fontSize: '0.7rem', color: '#94a3b8', lineHeight: 1.35, overflowWrap: 'anywhere' }}>
                                       {row.sourceColumnFullName}
-                                    </Typography>
+                                    </AiaText>
                                   ) : null}
-                                </Box>
-                              </TableCell>
-                              <TableCell sx={{ verticalAlign: 'top' }}>
-                                <Box
-                                  sx={{
+                                </AiaBox>
+                              </AiaTableCellPrimitive>
+                              <AiaTableCellPrimitive sx={{ verticalAlign: 'top' }}>
+                                <AiaBox
+                    sx={{
                                     display: 'inline-flex',
                                     alignItems: 'center',
                                     px: 1.25,
@@ -1547,13 +1531,13 @@ function MappingPageContent() {
                                   }}
                                 >
                                   {row.sourceValue}
-                                </Box>
-                              </TableCell>
+                                </AiaBox>
+                              </AiaTableCellPrimitive>
                               {row.rowIndex === 0 ? (
-                                <TableCell rowSpan={row.rowCount} sx={{ verticalAlign: 'top' }}>
-                                  <Box sx={{ display: 'grid', gap: 0.7, minWidth: 180 }}>
-                                    <Box
-                                      sx={{
+                                <AiaTableCellPrimitive rowSpan={row.rowCount} sx={{ verticalAlign: 'top' }}>
+                                  <AiaBox sx={{ display: 'grid', gap: 0.7, minWidth: 180 }}>
+                                    <AiaBox
+                  sx={{
                                         display: 'inline-flex',
                                         alignItems: 'center',
                                         px: 1.25,
@@ -1566,10 +1550,10 @@ function MappingPageContent() {
                                       }}
                                     >
                                       {row.transformedValue}
-                                    </Box>
+                                    </AiaBox>
                                     {row.expressionLabel ? (
-                                      <Box
-                                        sx={{
+                                      <AiaBox
+                  sx={{
                                           display: 'inline-flex',
                                           px: 1.1,
                                           py: 0.55,
@@ -1578,38 +1562,38 @@ function MappingPageContent() {
                                           color: '#6d28d9',
                                         }}
                                       >
-                                        <Typography sx={{ fontSize: '0.7rem', fontWeight: 700, lineHeight: 1.45 }}>
+                                        <AiaText sx={{ fontSize: '0.7rem', fontWeight: 700, lineHeight: 1.45 }}>
                                           {row.expressionLabel}
-                                        </Typography>
-                                      </Box>
+                                        </AiaText>
+                                      </AiaBox>
                                     ) : null}
-                                  </Box>
-                                </TableCell>
+                                  </AiaBox>
+                                </AiaTableCellPrimitive>
                               ) : null}
                               {row.rowIndex === 0 ? (
-                                <TableCell rowSpan={row.rowCount} sx={{ verticalAlign: 'top' }}>
-                                  <Typography sx={{ fontSize: '0.82rem', color: '#475569', lineHeight: 1.5 }}>
+                                <AiaTableCellPrimitive rowSpan={row.rowCount} sx={{ verticalAlign: 'top' }}>
+                                  <AiaText sx={{ fontSize: '0.82rem', color: '#475569', lineHeight: 1.5 }}>
                                     {row.description}
-                                  </Typography>
-                                </TableCell>
+                                  </AiaText>
+                                </AiaTableCellPrimitive>
                               ) : null}
-                            </TableRow>
+                            </AiaTableRowPrimitive>
                           ))}
-                        </TableBody>
-                      </Table>
-                    </Box>
-                  </Paper>
-                </Stack>
+                        </AiaTableBody>
+                      </AiaTablePrimitive>
+                    </AiaBox>
+                  </AiaPaper>
+                </AiaStack>
               )}
-            </Paper>
-          </Box>
+            </AiaPaper>
+          </AiaBox>
         ) : null}
         {activeTab === 'data-lineage' ? (
           <SttmLineageWorkspacePanel />
         ) : null}
-        </Box>
-      </Box>
-      <Dialog
+        </AiaBox>
+      </AiaBox>
+      <AiaDialog
         open={reviewDialogOpen}
         onClose={() => setReviewDialogOpen(false)}
         fullWidth
@@ -1623,52 +1607,52 @@ function MappingPageContent() {
           },
         }}
       >
-        <DialogTitle sx={{ fontWeight: 800 }}>
+        <AiaDialogTitle sx={{ fontWeight: 800 }}>
           Review optimized SQL
-        </DialogTitle>
-        <DialogContent dividers sx={{ overflowY: 'auto', minHeight: 240, p: 0 }}>
+        </AiaDialogTitle>
+        <AiaDialogContent dividers sx={{ overflowY: 'auto', minHeight: 240, p: 0 }}>
           {reviewResult ? (
-            <Box sx={{ display: 'grid', gap: 2, p: 3 }}>
-              <Alert severity="info" sx={{ borderRadius: 2 }}>
-                <Typography sx={{ fontSize: '0.82rem', whiteSpace: 'pre-line' }}>
+            <AiaBox sx={{ display: 'grid', gap: 2, p: 3 }}>
+              <AiaAlert severity="info" sx={{ borderRadius: 2 }}>
+                <AiaText sx={{ fontSize: '0.82rem', whiteSpace: 'pre-line' }}>
                   {reviewResult.review_summary}
-                </Typography>
-              </Alert>
+                </AiaText>
+              </AiaAlert>
               {reviewResult.warnings?.length ? (
-                <Alert severity="warning" sx={{ borderRadius: 2 }}>
-                  <Typography sx={{ fontSize: '0.8rem', whiteSpace: 'pre-line' }}>
+                <AiaAlert severity="warning" sx={{ borderRadius: 2 }}>
+                  <AiaText sx={{ fontSize: '0.8rem', whiteSpace: 'pre-line' }}>
                     {reviewResult.warnings.join(' ')}
-                  </Typography>
-                </Alert>
+                  </AiaText>
+                </AiaAlert>
               ) : null}
               {reviewDiffDocument?.lines.length ? (
-                <Paper
+                <AiaPaper
                   variant="outlined"
-                  sx={{
+                sx={{
                     borderRadius: 2,
                     overflow: 'hidden',
-                    display: 'flex',
+                  display: 'flex',
                     flexDirection: 'column',
                   }}
                 >
-                  <Box sx={{ px: 2, py: 1.25, borderBottom: '1px solid #e5e7eb', bgcolor: '#f8fafc' }}>
-                    <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 2, flexWrap: 'wrap' }}>
-                      <Typography sx={{ fontSize: '0.82rem', fontWeight: 800 }}>{reviewDiffDocument.title}</Typography>
-                      <Box sx={{ display: 'flex', gap: 1.5, flexWrap: 'wrap' }}>
-                        <Typography sx={{ fontSize: '0.74rem', fontWeight: 700, color: '#b91c1c' }}>
+                  <AiaBox sx={{ px: 2, py: 1.25, borderBottom: '1px solid #e5e7eb', bgcolor: '#f8fafc' }}>
+                    <AiaBox sx={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 2, flexWrap: 'wrap' }}>
+                      <AiaText sx={{ fontSize: '0.82rem', fontWeight: 800 }}>{reviewDiffDocument.title}</AiaText>
+                      <AiaBox sx={{ display: 'flex', gap: 1.5, flexWrap: 'wrap' }}>
+                        <AiaText sx={{ fontSize: '0.74rem', fontWeight: 700, color: '#b91c1c' }}>
                           - {reviewDiffSummary.removals} removal{reviewDiffSummary.removals === 1 ? '' : 's'}
-                        </Typography>
-                        <Typography sx={{ fontSize: '0.74rem', fontWeight: 700, color: '#15803d' }}>
+                        </AiaText>
+                        <AiaText sx={{ fontSize: '0.74rem', fontWeight: 700, color: '#15803d' }}>
                           + {reviewDiffSummary.additions} addition{reviewDiffSummary.additions === 1 ? '' : 's'}
-                        </Typography>
-                      </Box>
-                    </Box>
-                    <Typography sx={{ mt: 0.75, fontSize: '0.74rem', color: '#64748b' }}>
+                        </AiaText>
+                      </AiaBox>
+                    </AiaBox>
+                    <AiaText sx={{ mt: 0.75, fontSize: '0.74rem', color: '#64748b' }}>
                       Green lines are from the optimized analyst version. Red lines are from the current version that would be replaced.
-                    </Typography>
-                  </Box>
-                  <Box
-                    sx={{
+                    </AiaText>
+                  </AiaBox>
+                  <AiaBox
+                  sx={{
                       fontFamily: 'ui-monospace, SFMono-Regular, monospace',
                       fontSize: '0.74rem',
                       overflowY: 'auto',
@@ -1678,7 +1662,7 @@ function MappingPageContent() {
                     }}
                   >
                     {reviewDiffDocument.lines.map((row, index) => (
-                      <Box
+                      <AiaBox
                         key={`diff-${index}`}
                         sx={{
                           display: 'grid',
@@ -1711,7 +1695,7 @@ function MappingPageContent() {
                           whiteSpace: 'pre',
                         }}
                       >
-                        <Typography component="span" sx={{ fontFamily: 'inherit', fontSize: 'inherit', fontWeight: 800, color: 'inherit', textAlign: 'center' }}>
+                        <AiaText component="span" sx={{ fontFamily: 'inherit', fontSize: 'inherit', fontWeight: 800, color: 'inherit', textAlign: 'center' }}>
                           {row.kind === 'added'
                             ? '+'
                             : row.kind === 'removed'
@@ -1719,62 +1703,62 @@ function MappingPageContent() {
                               : row.kind === 'separator'
                                 ? '⋯'
                                 : ' '}
-                        </Typography>
-                        <Typography component="span" sx={{ fontFamily: 'inherit', fontSize: 'inherit', color: 'inherit', fontStyle: row.kind === 'separator' ? 'italic' : 'normal' }}>
+                        </AiaText>
+                        <AiaText component="span" sx={{ fontFamily: 'inherit', fontSize: 'inherit', color: 'inherit', fontStyle: row.kind === 'separator' ? 'italic' : 'normal' }}>
                           {row.text || ' '}
-                        </Typography>
-                      </Box>
+                        </AiaText>
+                      </AiaBox>
                     ))}
-                  </Box>
-                </Paper>
+                  </AiaBox>
+                </AiaPaper>
               ) : null}
-              <Box sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr', md: '1fr 1fr' }, gap: 2 }}>
-                <Paper variant="outlined" sx={{ borderRadius: 2, overflow: 'hidden' }}>
-                  <Box sx={{ px: 2, py: 1.1, borderBottom: '1px solid #e5e7eb', bgcolor: '#f8fafc' }}>
-                    <Typography sx={{ fontSize: '0.8rem', fontWeight: 800 }}>
+              <AiaBox sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr', md: '1fr 1fr' }, gap: 2 }}>
+                <AiaPaper variant="outlined" sx={{ borderRadius: 2, overflow: 'hidden' }}>
+                  <AiaBox sx={{ px: 2, py: 1.1, borderBottom: '1px solid #e5e7eb', bgcolor: '#f8fafc' }}>
+                    <AiaText sx={{ fontSize: '0.8rem', fontWeight: 800 }}>
                       Original SQL
-                    </Typography>
-                  </Box>
-                  <Box sx={{ fontFamily: 'ui-monospace, SFMono-Regular, monospace', fontSize: '0.72rem', maxHeight: '32vh', overflow: 'auto', bgcolor: '#fff' }}>
+                    </AiaText>
+                  </AiaBox>
+                  <AiaBox sx={{ fontFamily: 'ui-monospace, SFMono-Regular, monospace', fontSize: '0.72rem', maxHeight: '32vh', overflow: 'auto', bgcolor: '#fff' }}>
                     {(reviewResult.original_preview_sql || '').split('\n').map((line, index) => (
-                      <Box key={`original-sql-${index}`} sx={{ px: 1.5, py: 0.42, borderBottom: '1px solid #f3f4f6', whiteSpace: 'pre', color: '#111827' }}>
+                      <AiaBox key={`original-sql-${index}`} sx={{ px: 1.5, py: 0.42, borderBottom: '1px solid #f3f4f6', whiteSpace: 'pre', color: '#111827' }}>
                         {line || ' '}
-                      </Box>
+                      </AiaBox>
                     ))}
-                  </Box>
-                </Paper>
-                <Paper variant="outlined" sx={{ borderRadius: 2, overflow: 'hidden' }}>
-                  <Box sx={{ px: 2, py: 1.1, borderBottom: '1px solid #e5e7eb', bgcolor: '#f8fafc' }}>
-                    <Typography sx={{ fontSize: '0.8rem', fontWeight: 800 }}>
+                  </AiaBox>
+                </AiaPaper>
+                <AiaPaper variant="outlined" sx={{ borderRadius: 2, overflow: 'hidden' }}>
+                  <AiaBox sx={{ px: 2, py: 1.1, borderBottom: '1px solid #e5e7eb', bgcolor: '#f8fafc' }}>
+                    <AiaText sx={{ fontSize: '0.8rem', fontWeight: 800 }}>
                       Optimized SQL
-                    </Typography>
-                  </Box>
-                  <Box sx={{ fontFamily: 'ui-monospace, SFMono-Regular, monospace', fontSize: '0.72rem', maxHeight: '32vh', overflow: 'auto', bgcolor: '#fff' }}>
+                    </AiaText>
+                  </AiaBox>
+                  <AiaBox sx={{ fontFamily: 'ui-monospace, SFMono-Regular, monospace', fontSize: '0.72rem', maxHeight: '32vh', overflow: 'auto', bgcolor: '#fff' }}>
                     {(reviewResult.optimized_preview_sql || '').split('\n').map((line, index) => (
-                      <Box key={`optimized-sql-${index}`} sx={{ px: 1.5, py: 0.42, borderBottom: '1px solid #f3f4f6', whiteSpace: 'pre', color: '#111827' }}>
+                      <AiaBox key={`optimized-sql-${index}`} sx={{ px: 1.5, py: 0.42, borderBottom: '1px solid #f3f4f6', whiteSpace: 'pre', color: '#111827' }}>
                         {line || ' '}
-                      </Box>
+                      </AiaBox>
                     ))}
-                  </Box>
-                </Paper>
-              </Box>
-            </Box>
-          ) : null}
+                  </AiaBox>
+                </AiaPaper>
+              </AiaBox>
+            </AiaBox>
+        ) : null}
           {!reviewResult ? (
-            <Box sx={{ p: 3 }}>
-              <Alert severity="warning" sx={{ borderRadius: 2 }}>
-                <Typography sx={{ fontSize: '0.8rem', lineHeight: 1.5 }}>
+            <AiaBox sx={{ p: 3 }}>
+              <AiaAlert severity="warning" sx={{ borderRadius: 2 }}>
+                <AiaText sx={{ fontSize: '0.8rem', lineHeight: 1.5 }}>
                   The SQL review changed before the dialog finished rendering. Please validate SQL again to review the latest version.
-                </Typography>
-              </Alert>
-            </Box>
-          ) : null}
-        </DialogContent>
-        <DialogActions sx={{ px: 3, py: 2 }}>
-          <Button onClick={() => setReviewDialogOpen(false)} sx={{ textTransform: 'none', fontWeight: 700 }}>
+                </AiaText>
+              </AiaAlert>
+            </AiaBox>
+        ) : null}
+        </AiaDialogContent>
+        <AiaDialogActions sx={{ px: 3, py: 2 }}>
+          <AiaButton onClick={() => setReviewDialogOpen(false)} sx={{ textTransform: 'none', fontWeight: 700 }}>
             Cancel
-          </Button>
-          <Button
+          </AiaButton>
+          <AiaButton
             variant="outlined"
             onClick={() => {
               void handleApproveReviewedSql('original');
@@ -1783,8 +1767,8 @@ function MappingPageContent() {
             sx={{ textTransform: 'none', fontWeight: 700 }}
           >
             {reviewSelectionVariant === 'original' ? 'Original selected' : 'Keep original and run preview'}
-          </Button>
-          <Button
+          </AiaButton>
+          <AiaButton
             variant="contained"
             onClick={() => {
               void handleApproveReviewedSql('optimized');
@@ -1793,9 +1777,9 @@ function MappingPageContent() {
             sx={{ textTransform: 'none', fontWeight: 700 }}
           >
             {reviewSelectionVariant === 'optimized' ? 'Optimized SQL applied' : 'Use optimized and run preview'}
-          </Button>
-        </DialogActions>
-      </Dialog>
+          </AiaButton>
+        </AiaDialogActions>
+      </AiaDialog>
       <PreProcessModal />
     </div>
   );

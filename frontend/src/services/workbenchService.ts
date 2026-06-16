@@ -19,7 +19,7 @@ import {
   buildMockWorkbenchInvokeResponse,
   mockInvokeStream,
   mockWorkbenchInfo,
-} from './mock/workbenchMockData';
+} from '@/data/mock/workbench';
 import { mockDelay, throwMockError, useMockDb } from './mock/mockConfig';
 import { extractSseChunk } from './streaming/sse';
 

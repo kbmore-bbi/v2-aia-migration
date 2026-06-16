@@ -1,18 +1,15 @@
 "use client";
+import { AiaBox, AiaButton, AiaIconButton, AiaStack } from '@/components/ui';
+import { AiaText } from '@/components/ui/aia-text';
 import { useMemo, useRef, useState } from "react";
-import { AddRoundedIcon, ArrowForwardRoundedIcon, CloseRoundedIcon, GridOnRoundedIcon, TerminalRoundedIcon, ViewKanbanRoundedIcon } from '@/utils/icons';
 import {
-  Box,
-  Button,
-  IconButton,
-  Stack,
-  Typography,
-} from "@mui/material";
-
-
-
-
-
+  AddRoundedIcon,
+  ArrowForwardRoundedIcon,
+  CloseRoundedIcon,
+  GridOnRoundedIcon,
+  TerminalRoundedIcon,
+  ViewKanbanRoundedIcon,
+} from "@/utils/icons";
 
 
 type MappingCreationMode = "sql" | "excel" | "manual" | null;
@@ -132,7 +129,7 @@ export default function NewMappingDialog({
 
   return (
     <>
-      <Box
+      <AiaBox
         role="dialog"
         aria-modal="true"
         aria-label="New Mapping"
@@ -150,7 +147,7 @@ export default function NewMappingDialog({
           backdropFilter: "blur(4px)",
         }}
       >
-        <Box
+        <AiaBox
           onClick={(event) => event.stopPropagation()}
           sx={{
             width: "100%",
@@ -162,7 +159,7 @@ export default function NewMappingDialog({
             backgroundColor: "#fff",
           }}
         >
-          <Box
+          <AiaBox
             sx={{
               display: "flex",
               alignItems: "flex-start",
@@ -173,33 +170,32 @@ export default function NewMappingDialog({
               borderBottom: "1px solid #edf2f7",
             }}
           >
-            <Stack direction="row" spacing={2} sx={{ alignItems: "center" }}>
-              <Box
+            <AiaStack direction="row" spacing={2} sx={{ alignItems: "center" }}>
+              <AiaBox
                 sx={{
                   width: 48,
                   height: 48,
                   borderRadius: "14px",
-                  bgcolor: "#0f172a",
-                  color: "#fff",
+                  bgcolor: "var(--aia-button-color)",
+                  color: "var(--aia-button-text-color)",
                   display: "flex",
                   alignItems: "center",
                   justifyContent: "center",
-                  boxShadow: "0 12px 24px rgba(15, 23, 42, 0.18)",
                 }}
               >
                 <AddRoundedIcon sx={{ fontSize: 28 }} />
-              </Box>
-              <Box>
-                <Typography sx={{ fontSize: 18, fontWeight: 800, color: "#0f172a" }}>
+              </AiaBox>
+              <AiaBox>
+                <AiaText sx={{ fontSize: 18, fontWeight: 800, color: "#0f172a" }}>
                   New Mapping
-                </Typography>
-                <Typography sx={{ fontSize: 14, color: "#64748b", mt: 0.5 }}>
+                </AiaText>
+                <AiaText sx={{ fontSize: 14, color: "#64748b", mt: 0.5 }}>
                   Choose how you&apos;d like to create this mapping
-                </Typography>
-              </Box>
-            </Stack>
+                </AiaText>
+              </AiaBox>
+            </AiaStack>
 
-            <IconButton
+            <AiaIconButton
               onClick={handleClose}
               sx={{
                 border: "1px solid #e2e8f0",
@@ -211,16 +207,16 @@ export default function NewMappingDialog({
               }}
             >
               <CloseRoundedIcon sx={{ fontSize: 18 }} />
-            </IconButton>
-          </Box>
+            </AiaIconButton>
+          </AiaBox>
 
-          <Box sx={{ px: 4, py: 3.5 }}>
-            <Stack spacing={2}>
+          <AiaBox sx={{ px: 4, py: 3.5 }}>
+            <AiaStack spacing={2}>
               {OPTIONS.map((option) => {
                 const selected = selectedMode === option.id;
 
                 return (
-                  <Button
+                  <AiaButton
                     key={option.id}
                     variant="text"
                     onClick={() => setSelectedMode(option.id)}
@@ -231,28 +227,29 @@ export default function NewMappingDialog({
                       px: 0,
                       py: 0,
                       borderRadius: "18px",
-                      border: selected ? "1px solid #003D59" : "1px solid #dbe2ea",
-                      boxShadow: selected
-                        ? "0 10px 24px rgba(0, 61, 89, 0.12)"
-                        : "0 2px 8px rgba(15, 23, 42, 0.06)",
+                      border: selected
+                        ? "1px solid var(--aia-button-color)"
+                        : "1px solid #dbe2ea",
+                      boxShadow: selected ? "none" : "0 2px 8px rgba(15, 23, 42, 0.06)",
                       backgroundColor: "#fff",
                       "&:hover": {
                         backgroundColor: "#fff",
-                        borderColor: selected ? "#003D59" : "#cbd5e1",
+                        borderColor: selected ? "var(--aia-button-color)" : "#cbd5e1",
                       },
                     }}
                   >
-                    <Box
+                    <AiaBox
                       sx={{
                         display: "flex",
-                        alignItems: "center",
+                        alignItems: "flex-start",
                         gap: 2,
                         px: 2.25,
                         py: 2.1,
                         textAlign: "left",
+                        width: "100%",
                       }}
                     >
-                      <Box
+                      <AiaBox
                         sx={{
                           width: 54,
                           height: 54,
@@ -266,20 +263,20 @@ export default function NewMappingDialog({
                         }}
                       >
                         {option.icon}
-                      </Box>
+                      </AiaBox>
 
-                      <Box sx={{ minWidth: 0, flex: 1 }}>
-                        <Stack
+                      <AiaBox sx={{ minWidth: 0, flex: 1, overflow: "hidden" }}>
+                        <AiaStack
                           direction="row"
                           spacing={1}
                           useFlexGap
                           sx={{ alignItems: "center", flexWrap: "wrap" }}
                         >
-                          <Typography sx={{ fontSize: 15, fontWeight: 800, color: "#0f172a" }}>
+                          <AiaText sx={{ fontSize: 15, fontWeight: 800, color: "#0f172a" }}>
                             {option.label}
-                          </Typography>
+                          </AiaText>
                           {option.badge ? (
-                            <Box
+                            <AiaBox
                               component="span"
                               sx={{
                                 px: 1,
@@ -293,42 +290,48 @@ export default function NewMappingDialog({
                               }}
                             >
                               {option.badge}
-                            </Box>
+                            </AiaBox>
                           ) : null}
-                        </Stack>
-                        <Typography
+                        </AiaStack>
+                        <AiaText
                           sx={{
                             mt: 0.85,
                             fontSize: 13.5,
                             lineHeight: 1.55,
                             color: "#64748b",
-                            maxWidth: 460,
+                            display: "block",
+                            overflowWrap: "anywhere",
+                            wordBreak: "break-word",
                           }}
                         >
                           {option.description}
-                        </Typography>
-                      </Box>
+                        </AiaText>
+                      </AiaBox>
 
-                      <Box
+                      <AiaBox
                         aria-hidden
                         sx={{
                           width: 26,
                           height: 26,
                           borderRadius: "50%",
-                          border: selected ? "7px solid #003D59" : "2px solid #cbd5e1",
+                          border: selected
+                            ? "7px solid var(--aia-button-color)"
+                            : "2px solid #cbd5e1",
                           backgroundColor: selected ? "#fff" : "transparent",
-                          boxShadow: selected ? "0 0 0 4px rgba(0, 61, 89, 0.12)" : "none",
+                          boxShadow: selected ? "0 0 0 4px var(--aia-button-color)" : "none",
                           flexShrink: 0,
+                          alignSelf: "center",
+                          ml: 0.5,
                         }}
                       />
-                    </Box>
-                  </Button>
+                    </AiaBox>
+                  </AiaButton>
                 );
               })}
-            </Stack>
-          </Box>
+            </AiaStack>
+          </AiaBox>
 
-          <Box
+          <AiaBox
             sx={{
               px: 4,
               py: 2.25,
@@ -340,31 +343,46 @@ export default function NewMappingDialog({
               backgroundColor: "#fff",
             }}
           >
-            <Typography sx={{ fontSize: 13.5, color: "#94a3b8", fontWeight: 500 }}>
+            <AiaText
+              sx={{
+                fontSize: 13.5,
+                color: "#94a3b8",
+                fontWeight: 500,
+                flex: 1,
+                minWidth: 0,
+                pr: 2,
+                overflowWrap: "anywhere",
+                wordBreak: "break-word",
+              }}
+            >
               {selectedOption
                 ? selectedOption.description
                 : "Select an option above to continue"}
-            </Typography>
+            </AiaText>
 
-            <Stack direction="row" spacing={1.25}>
-              <Button
+            <AiaStack direction="row" spacing={1.25} sx={{ flexShrink: 0 }}>
+              <AiaButton
                 variant="outlined"
+                rounded="lg"
+                size="medium"
                 onClick={handleClose}
                 sx={{
                   minWidth: 108,
                   height: 44,
                   borderRadius: "14px",
-                  borderColor: "#dbe2ea",
                   color: "#334155",
+                  borderColor: "#dbe2ea",
                   fontSize: 14,
                   fontWeight: 700,
-                  textTransform: "none",
                 }}
               >
                 Cancel
-              </Button>
-              <Button
+              </AiaButton>
+              <AiaButton
                 variant="contained"
+                color="primary"
+                rounded="lg"
+                size="medium"
                 endIcon={<ArrowForwardRoundedIcon sx={{ fontSize: 16 }} />}
                 disabled={!selectedMode}
                 onClick={handleProceed}
@@ -372,28 +390,16 @@ export default function NewMappingDialog({
                   minWidth: 156,
                   height: 44,
                   borderRadius: "14px",
-                  backgroundColor: "#003D59",
-                  color: "#fff",
                   fontSize: 14,
                   fontWeight: 800,
-                  textTransform: "none",
-                  boxShadow: "none",
-                  "&:hover": {
-                    backgroundColor: "#012c3f",
-                    boxShadow: "none",
-                  },
-                  "&.Mui-disabled": {
-                    backgroundColor: "#e5e7eb",
-                    color: "#94a3b8",
-                  },
                 }}
               >
                 {selectedMode === "manual" ? "Proceed" : "Choose File"}
-              </Button>
-            </Stack>
-          </Box>
-        </Box>
-      </Box>
+              </AiaButton>
+            </AiaStack>
+          </AiaBox>
+        </AiaBox>
+      </AiaBox>
 
       <input
         ref={sqlInputRef}

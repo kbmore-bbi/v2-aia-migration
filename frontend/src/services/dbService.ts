@@ -16,16 +16,21 @@ import type {
   WorkbookExportRequest,
 } from "@/types/api-contract";
 import {
+  buildMockDbtConversion,
+  buildMockMappingSqlPreview,
+  buildMockMappingSqlReview,
   buildMockSemanticContextRefresh,
   buildMockValidateDerivedSource,
+  buildMockWorkbookBlob,
   getMockAttributes,
   getMockRelationships,
   listMockDerivedSources,
   mockDatabases,
   mockSchemasByDatabase,
+  mockStreamDbtConversion,
   mockTablesBySchema,
   saveMockDerivedSource,
-} from "./mock/dbMockData";
+} from "@/data/mock";
 import { mockDelay, throwMockError, useMockDb } from "./mock/mockConfig";
 import { extractSseChunk } from "./streaming/sse";
 
@@ -319,6 +324,11 @@ export const dbService = {
   reviewMappingSql: async (
     payload: MappingSqlReviewRequest,
   ): Promise<MappingSqlReviewResponse> => {
+    if (useMockDb) {
+      throwMockError();
+      return mockDelay(buildMockMappingSqlReview(payload));
+    }
+
     return postEnvelopeData<MappingSqlReviewResponse>(
       "/v1/workbench/mapping-sql/review",
       buildApiEnvelope("mapping_sql.review", payload, {
@@ -336,6 +346,11 @@ export const dbService = {
   previewMappingSql: async (
     payload: MappingSqlPreviewRequest,
   ): Promise<MappingSqlPreviewResponse> => {
+    if (useMockDb) {
+      throwMockError();
+      return mockDelay(buildMockMappingSqlPreview(payload));
+    }
+
     return postEnvelopeData<MappingSqlPreviewResponse>(
       "/v1/workbench/mapping-sql/preview",
       buildApiEnvelope("mapping_sql.preview", payload, {
@@ -353,6 +368,11 @@ export const dbService = {
   generateDbtConversion: async (
     payload: DbtConversionRequest,
   ): Promise<DbtConversionResponse> => {
+    if (useMockDb) {
+      throwMockError();
+      return mockDelay(buildMockDbtConversion(payload));
+    }
+
     return postEnvelopeData<DbtConversionResponse>(
       "/v1/workbench/dbt-conversion",
       buildApiEnvelope("dbt_conversion.generate", payload, {
@@ -377,6 +397,15 @@ export const dbService = {
     | { event: "final"; data: Record<string, unknown> }
     | { event: "error"; data: { message?: string; code?: string } }
   > {
+    if (useMockDb) {
+      throwMockError();
+      if (signal?.aborted) {
+        return;
+      }
+      yield* mockStreamDbtConversion(payload);
+      return;
+    }
+
     const url = `${resolveApiBaseUrl()}/v1/workbench/dbt-conversion/stream`;
     telemetry?.onEvent?.({
       type: "fetch_begin",
@@ -488,6 +517,11 @@ export const dbService = {
   exportSttmWorkbook: async (
     payload: WorkbookExportRequest,
   ): Promise<Blob> => {
+    if (useMockDb) {
+      throwMockError();
+      return mockDelay(buildMockWorkbookBlob(payload));
+    }
+
     try {
       const response = await api.post(
         "/v1/workbench/exports/sttm-excel",

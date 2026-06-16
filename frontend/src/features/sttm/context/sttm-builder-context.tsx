@@ -18,6 +18,7 @@ import {
   respondToAssistantSignal as respondToAssistantSignalThunk,
   toggleSource as toggleSourceAction,
   selectTarget as selectTargetAction,
+  selectAllSources as selectAllSourcesAction,
   clearSources as clearSourcesAction,
   clearTargets as clearTargetsAction,
   setDrivingTable as setDrivingTableAction,
@@ -332,6 +333,7 @@ export function SttmBuilderProvider({
         }
       },
 
+      selectAllSources: () => dispatch(selectAllSourcesAction()),
       clearSources: () => dispatch(clearSourcesAction()),
       clearTargets: () => dispatch(clearTargetsAction()),
 

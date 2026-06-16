@@ -1,4 +1,6 @@
 "use client";
+import { AiaAlert, AiaBox, AiaIconButton, AiaLinearProgress } from '@/components/ui';
+import { AiaText } from '@/components/ui/aia-text';
 
 import { useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent } from "react";
 import {
@@ -8,7 +10,7 @@ import {
   TableChartOutlinedIcon,
   TerminalRoundedIcon,
 } from "@/utils/icons";
-import { Alert, Box, IconButton, LinearProgress, Typography } from "@mui/material";
+
 import { AiaResizeHandle } from "@/components/ui/aia-resize-handle";
 import { MappingSqlPreview } from "@/components/sql";
 import { SttmLineageWorkspacePanel } from "@/features/sttm/lineage/sttm-lineage-workspace-panel";
@@ -512,7 +514,7 @@ export function SummaryWorkspace() {
   };
 
   return (
-    <Box sx={{ display: "flex", flex: 1, minHeight: 0, minWidth: 0, flexDirection: "column", overflow: "hidden" }}>
+    <AiaBox sx={{ display: "flex", flex: 1, minHeight: 0, minWidth: 0, flexDirection: "column", overflow: "hidden" }}>
       <BuilderWorkspaceTabBar
         backgroundColor="#ffffff"
         tabs={[
@@ -548,17 +550,17 @@ export function SummaryWorkspace() {
       />
 
       {excelExportStage || gitPushNotice ? (
-        <Box sx={{ px: 2, pt: 1.5, pb: 0.5, backgroundColor: "#ffffff" }}>
+        <AiaBox sx={{ px: 2, pt: 1.5, pb: 0.5, backgroundColor: "#ffffff" }}>
           {excelExportStage ? (
-            <Alert
+            <AiaAlert
               severity={excelExportError ? "error" : excelExportLoading ? "info" : "success"}
               sx={{ borderRadius: 2, alignItems: "center", mb: gitPushNotice ? 1 : 0 }}
             >
-              <Typography sx={{ fontSize: "0.82rem", fontWeight: 700, mb: 0.35 }}>
+              <AiaText sx={{ fontSize: "0.82rem", fontWeight: 700, mb: 0.35 }}>
                 {excelExportStage}
-              </Typography>
+              </AiaText>
               {!excelExportError ? (
-                <LinearProgress
+                <AiaLinearProgress
                   variant={excelExportProgress > 0 ? "determinate" : "indeterminate"}
                   value={excelExportProgress}
                   sx={{
@@ -569,32 +571,32 @@ export function SummaryWorkspace() {
                   }}
                 />
               ) : (
-                <Typography sx={{ fontSize: "0.78rem", lineHeight: 1.5 }}>
+                <AiaText sx={{ fontSize: "0.78rem", lineHeight: 1.5 }}>
                   {excelExportError}
-                </Typography>
+                </AiaText>
               )}
-            </Alert>
+            </AiaAlert>
           ) : null}
           {excelExportNotice ? (
-            <Alert severity="warning" sx={{ borderRadius: 2, mb: gitPushNotice ? 1 : 0 }}>
-              <Typography sx={{ fontSize: "0.8rem", lineHeight: 1.5 }}>
+            <AiaAlert severity="warning" sx={{ borderRadius: 2, mb: gitPushNotice ? 1 : 0 }}>
+              <AiaText sx={{ fontSize: "0.8rem", lineHeight: 1.5 }}>
                 {excelExportNotice}
-              </Typography>
-            </Alert>
+              </AiaText>
+            </AiaAlert>
           ) : null}
           {gitPushNotice ? (
-            <Alert severity="info" sx={{ borderRadius: 2 }}>
-              <Typography sx={{ fontSize: "0.8rem", lineHeight: 1.5 }}>
+            <AiaAlert severity="info" sx={{ borderRadius: 2 }}>
+              <AiaText sx={{ fontSize: "0.8rem", lineHeight: 1.5 }}>
                 {gitPushNotice}
-              </Typography>
-            </Alert>
+              </AiaText>
+            </AiaAlert>
           ) : null}
-        </Box>
+        </AiaBox>
       ) : null}
 
-      <Box sx={{ display: "flex", flex: 1, minHeight: 0, minWidth: 0, overflow: "hidden" }}>
+      <AiaBox sx={{ display: "flex", flex: 1, minHeight: 0, minWidth: 0, overflow: "hidden" }}>
         {tab !== "data-lineage" ? (
-        <Box
+        <AiaBox
           sx={{
             display: "flex",
             width: aiSummaryCollapsed ? COLLAPSED_AI_SUMMARY_WIDTH : aiSummaryWidth,
@@ -609,7 +611,7 @@ export function SummaryWorkspace() {
           }}
         >
           {aiSummaryCollapsed ? (
-            <Box
+            <AiaBox
               sx={{
                 width: "100%",
                 height: "100%",
@@ -620,8 +622,8 @@ export function SummaryWorkspace() {
               }}
             >
               <SttmSidebarCollapsedRail items={[{ kind: "ai", label: "AI Summary" }]} />
-              <Box sx={{ mt: "auto", pb: 1.25 }}>
-                <IconButton
+              <AiaBox sx={{ mt: "auto", pb: 1.25 }}>
+                <AiaIconButton
                   size="small"
                   aria-label="Expand AI summary"
                   onClick={() => setAiSummaryCollapsed(false)}
@@ -639,12 +641,12 @@ export function SummaryWorkspace() {
                   }}
                 >
                   <KeyboardDoubleArrowRightRoundedIcon sx={{ fontSize: 18 }} />
-                </IconButton>
-              </Box>
-            </Box>
+                </AiaIconButton>
+              </AiaBox>
+            </AiaBox>
           ) : (
-            <Box sx={{ display: "flex", width: "100%", minWidth: 0, minHeight: 0, flex: 1 }}>
-              <Box
+            <AiaBox sx={{ display: "flex", width: "100%", minWidth: 0, minHeight: 0, flex: 1 }}>
+              <AiaBox
                 sx={{
                   minWidth: 0,
                   flex: 1,
@@ -660,18 +662,18 @@ export function SummaryWorkspace() {
                   narrative={narrative}
                   onCollapse={() => setAiSummaryCollapsed(true)}
                 />
-              </Box>
+              </AiaBox>
               <AiaResizeHandle
                 direction="horizontal"
                 onMouseDown={beginAiSummaryResize}
                 sx={{ alignSelf: "stretch", height: "100%" }}
               />
-            </Box>
+            </AiaBox>
           )}
-        </Box>
+        </AiaBox>
         ) : null}
 
-        <Box sx={{ flex: 1, minWidth: 0, minHeight: 0, overflow: "hidden", display: "flex", flexDirection: "column" }}>
+        <AiaBox sx={{ flex: 1, minWidth: 0, minHeight: 0, overflow: "hidden", display: "flex", flexDirection: "column" }}>
           {tab !== "data-lineage" ? (
             <SummaryStatsRow metrics={metrics} targetQualifiedName={selectedTargetQualifiedName} />
           ) : null}
@@ -697,8 +699,8 @@ export function SummaryWorkspace() {
             sourceQuerySql={sourceQueryPreviewSql}
             onCompleted={() => setDbtCacheVersion((current) => current + 1)}
           />
-        </Box>
-      </Box>
-    </Box>
+        </AiaBox>
+      </AiaBox>
+    </AiaBox>
   );
 }

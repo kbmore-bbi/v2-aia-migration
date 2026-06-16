@@ -1,7 +1,8 @@
 "use client";
+import { AiaBox, AiaButton } from '@/components/ui';
+import { AiaText } from '@/components/ui/aia-text';
 
 import type { ReactNode } from "react";
-import { Box, Button, Typography } from "@mui/material";
 
 export type BuilderWorkspaceTab<T extends string> = {
   key: T;
@@ -24,7 +25,7 @@ function TabBadge({ value }: { value: string | number }) {
   const label = String(value);
 
   return (
-    <Box
+    <AiaBox
       component="span"
       sx={{
         ml: 0.35,
@@ -41,7 +42,7 @@ function TabBadge({ value }: { value: string | number }) {
         flexShrink: 0,
       }}
     >
-      <Typography
+      <AiaText
         component="span"
         sx={{
           fontSize: "0.62rem",
@@ -52,8 +53,8 @@ function TabBadge({ value }: { value: string | number }) {
         }}
       >
         {label}
-      </Typography>
-    </Box>
+      </AiaText>
+    </AiaBox>
   );
 }
 
@@ -71,7 +72,7 @@ export function BuilderWorkspaceTabBar<T extends string>({
       {tabs.map((tab) => {
         const selected = activeTab === tab.key;
         return (
-          <Button
+          <AiaButton
             key={tab.key}
             variant="text"
             onClick={() => onTabChange(tab.key)}
@@ -103,28 +104,28 @@ export function BuilderWorkspaceTabBar<T extends string>({
             {tab.icon}
             {tab.label}
             {tab.badge !== undefined ? <TabBadge value={tab.badge} /> : null}
-          </Button>
+          </AiaButton>
         );
       })}
       {afterTabs}
       {trailing ? (
-        <Box sx={{ ml: "auto", display: "flex", alignItems: "center", minWidth: 0, flexShrink: 0 }}>
+        <AiaBox sx={{ ml: "auto", display: "flex", alignItems: "center", minWidth: 0, flexShrink: 0 }}>
           {trailing}
-        </Box>
+        </AiaBox>
       ) : null}
     </>
   );
 
   if (embedded) {
     return (
-      <Box sx={{ display: "flex", alignItems: "center", gap: 1.5, minWidth: 0, flexWrap: "wrap" }}>
+      <AiaBox sx={{ display: "flex", alignItems: "center", gap: 1.5, minWidth: 0, flexWrap: "wrap" }}>
         {content}
-      </Box>
+      </AiaBox>
     );
   }
 
   return (
-    <Box
+    <AiaBox
       sx={{
         display: "flex",
         alignItems: "center",
@@ -138,6 +139,6 @@ export function BuilderWorkspaceTabBar<T extends string>({
       }}
     >
       {content}
-    </Box>
+    </AiaBox>
   );
 }

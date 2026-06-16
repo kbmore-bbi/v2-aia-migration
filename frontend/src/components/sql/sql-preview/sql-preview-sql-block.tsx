@@ -1,6 +1,7 @@
 'use client';
+import { AiaBox } from '@/components/ui';
 
-import { Box } from '@mui/material';
+
 import { SqlEditorSurface } from '../sql-editor-surface';
 
 export type SqlPreviewSqlBlockProps = {
@@ -13,7 +14,7 @@ export function SqlPreviewSqlBlock({
   emptyText = '-- No columns mapped yet. Map columns to generate SQL.',
 }: SqlPreviewSqlBlockProps) {
   return (
-    <Box sx={{ minHeight: 0 }}>
+    <AiaBox sx={{ minHeight: 0 }}>
       <SqlEditorSurface
         value={sql}
         readOnly
@@ -21,6 +22,6 @@ export function SqlPreviewSqlBlock({
         compact
         emptyText={emptyText}
       />
-    </Box>
+    </AiaBox>
   );
 }

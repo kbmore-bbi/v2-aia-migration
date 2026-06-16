@@ -1,22 +1,9 @@
 'use client';
+import { AiaBox, AiaButton, AiaIconButton, AiaChip, AiaPaper, AiaTableBody, AiaTableCellPrimitive, AiaTableContainer, AiaTableHead, AiaTablePagination, AiaTablePrimitive, AiaTableRowPrimitive } from '@/components/ui';
+import { AiaText } from '@/components/ui/aia-text';
 import React, { useEffect, useMemo, useState } from 'react';
 import { ArrowForwardRoundedIcon, CheckRoundedIcon, CloseRoundedIcon, FileUploadOutlinedIcon } from '@/utils/icons';
-import {
-  Table,
-  TableBody,
-  TableCell,
-  TableContainer,
-  TableHead,
-  TableRow,
-  TablePagination,
-  Paper,
-  Typography,
-  Box,
-  Button,
-  Chip,
-  IconButton,
-  InputBase,
-} from '@mui/material';
+
 import { useSttmBuilderContext } from '@/features/sttm/context/sttm-builder-context';
 import type { MappingRuleType } from '@/features/sttm/types/sttm.types';
 import {
@@ -26,6 +13,7 @@ import {
   parseSourceColumns,
 } from './mapping-utils';
 import { AiaCheckbox } from '@/components/ui/aia-checkbox';
+import { AiaInput } from '@/components/ui/aia-input';
 import { AiaSelect } from '@/components/ui/aia-select';
 import { AiaCheckboxCell, AiaInputCell } from '@/components/ui/aia-table';
 import {
@@ -38,9 +26,15 @@ import {
 import { MappingDataPreviewCell } from './data-preview';
 import {
   MAPPING_TABLE_CONTAINER_SX,
+  MAPPING_TABLE_FILTER_INPUT_SX,
+  MAPPING_TABLE_FILTER_SELECT_SX,
   MAPPING_TABLE_HEADER_CELL_SX,
+  MAPPING_TABLE_HEADER_ROW_HEIGHT,
   MAPPING_TABLE_PAGINATION_SX,
   MAPPING_TABLE_ROW_SX,
+  MAPPING_TABLE_SEARCH_ROW_CELL_SX,
+  MAPPING_TABLE_SECONDARY_INPUT_SX,
+  MAPPING_TABLE_SECONDARY_INPUT_TYPOGRAPHY,
   mappingTableSx,
 } from './mapping-table-styles';
 
@@ -122,62 +116,8 @@ const STATUS_FILTER_OPTIONS = [
   { label: 'Unmapped', value: 'UNMAPPED' },
 ];
 
-const columnFilterControlSx = {
-  width: '100%',
-  minWidth: 0,
-  height: 28,
-  fontSize: '0.72rem',
-  lineHeight: 1.3,
-  borderRadius: '4px',
-  border: '1px solid #e5e7eb',
-  bgcolor: '#fff',
-  color: '#111827',
-  textAlign: 'left' as const,
-} as const;
-
-const columnFilterInputSx = {
-  ...columnFilterControlSx,
-  px: 0.75,
-  py: 0.35,
-  '&::placeholder': {
-    color: '#9ca3af',
-    opacity: 1,
-  },
-  '&:focus': {
-    outline: 'none',
-    borderColor: '#94a3b8',
-    boxShadow: '0 0 0 1px rgba(148, 163, 184, 0.35)',
-  },
-} as const;
-
-const columnFilterSelectSx = {
-  '& .MuiOutlinedInput-root': {
-    ...columnFilterControlSx,
-    display: 'flex',
-    alignItems: 'center',
-  },
-  '& .MuiSelect-select': {
-    py: '4px !important',
-    pl: '6px !important',
-    pr: '28px !important',
-    fontSize: '0.72rem',
-    lineHeight: 1.3,
-    textAlign: 'left',
-    display: 'flex',
-    alignItems: 'center',
-    overflow: 'hidden',
-    textOverflow: 'ellipsis',
-    whiteSpace: 'nowrap',
-  },
-  '& .MuiSelect-icon': {
-    right: 4,
-    fontSize: '1.1rem',
-    color: '#64748b',
-  },
-  '& .MuiOutlinedInput-notchedOutline': {
-    borderColor: '#e5e7eb',
-  },
-} as const;
+const headerCellSx = MAPPING_TABLE_HEADER_CELL_SX;
+const searchRowCellSx = MAPPING_TABLE_SEARCH_ROW_CELL_SX;
 
 /** Minimum column widths — table scrolls horizontally when viewport is narrower. */
 const MAPPING_COLUMN_MIN_WIDTH = {
@@ -198,18 +138,32 @@ const MAPPING_TABLE_MIN_WIDTH = Object.values(MAPPING_COLUMN_MIN_WIDTH).reduce(
   0,
 );
 
-const headerCellSx = MAPPING_TABLE_HEADER_CELL_SX;
-
 const multilineCellInputSx = {
+  ...MAPPING_TABLE_SECONDARY_INPUT_SX,
   '& .MuiOutlinedInput-root': {
+    ...MAPPING_TABLE_SECONDARY_INPUT_TYPOGRAPHY,
     alignItems: 'flex-start',
     minHeight: 44,
   },
   '& .MuiInputBase-input, & .MuiInputBase-inputMultiline': {
-    lineHeight: 1.45,
+    ...MAPPING_TABLE_SECONDARY_INPUT_TYPOGRAPHY,
     whiteSpace: 'pre-wrap',
     overflowWrap: 'anywhere',
     overflow: 'hidden !important',
+  },
+} as const;
+
+const mappingBodyInputSx = {
+  ...MAPPING_TABLE_SECONDARY_INPUT_SX,
+  '& .MuiOutlinedInput-root': {
+    ...MAPPING_TABLE_SECONDARY_INPUT_TYPOGRAPHY,
+    minHeight: 36,
+    borderRadius: '6px',
+    bgcolor: '#fff',
+  },
+  '& .MuiInputBase-input': {
+    ...MAPPING_TABLE_SECONDARY_INPUT_TYPOGRAPHY,
+    paddingY: '8px !important',
   },
 } as const;
 
@@ -238,13 +192,10 @@ function mappingFrozenCellSx(
   return {
     position: 'sticky' as const,
     left,
-    top: header ? 0 : searchRow ? 32 : undefined,
+    top: header ? 0 : searchRow ? MAPPING_TABLE_HEADER_ROW_HEIGHT : undefined,
     zIndex,
     bgcolor: backgroundColor,
     backgroundColor,
-    ...(lastFrozen
-      ? { boxShadow: '4px 0 8px -4px rgba(15, 23, 42, 0.12)' }
-      : {}),
   };
 }
 
@@ -265,7 +216,7 @@ const scrollableHeaderCellSx = {
 
 const scrollableSearchHeaderCellSx = {
   position: 'sticky' as const,
-  top: 32,
+  top: MAPPING_TABLE_HEADER_ROW_HEIGHT,
   zIndex: 2,
   bgcolor: '#fafafa',
   backgroundColor: '#fafafa',
@@ -281,12 +232,14 @@ function ColumnFilterInput({
   onChange: (value: string) => void;
 }) {
   return (
-    <InputBase
+    <AiaInput
       value={value}
-      onChange={(event) => onChange(event.target.value)}
+      onChange={onChange}
       placeholder={placeholder}
+      size="small"
+      fullWidth
       inputProps={{ 'aria-label': placeholder }}
-      sx={columnFilterInputSx}
+      sx={MAPPING_TABLE_FILTER_INPUT_SX}
     />
   );
 }
@@ -308,7 +261,7 @@ function ColumnFilterSelect({
       placeholder="All"
       size="small"
       fullWidth
-      sx={columnFilterSelectSx}
+      sx={MAPPING_TABLE_FILTER_SELECT_SX}
     />
   );
 }
@@ -442,7 +395,7 @@ const SourceTargetAttributeMapping = () => {
   };
 
   return (
-    <Box
+    <AiaBox
       sx={{
         width: '100%',
         flex: 1,
@@ -455,7 +408,7 @@ const SourceTargetAttributeMapping = () => {
       }}
     >
       {selectedMappingIds.length > 0 && (
-        <Box
+        <AiaBox
           sx={{
             px: 2,
             py: 1,
@@ -468,8 +421,8 @@ const SourceTargetAttributeMapping = () => {
             borderBottom: '1px solid #1f2937',
           }}
         >
-          <Box sx={{ display: 'flex', alignItems: 'center', gap: 1.25, minWidth: 0 }}>
-            <Box
+          <AiaBox sx={{ display: 'flex', alignItems: 'center', gap: 1.25, minWidth: 0 }}>
+            <AiaBox
               sx={{
                 width: 20,
                 height: 20,
@@ -482,34 +435,26 @@ const SourceTargetAttributeMapping = () => {
               }}
             >
               <CheckRoundedIcon sx={{ fontSize: 15, color: '#111827' }} />
-            </Box>
-            <Typography sx={{ fontSize: '0.85rem', fontWeight: 700, whiteSpace: 'nowrap' }}>
+            </AiaBox>
+            <AiaText sx={{ fontSize: '0.85rem', fontWeight: 700, whiteSpace: 'nowrap' }}>
               {selectedMappingIds.length} row{selectedMappingIds.length === 1 ? '' : 's'} selected
-            </Typography>
-            <Typography
+            </AiaText>
+            <AiaText
               sx={{ fontSize: '0.78rem', fontWeight: 500, color: '#94a3b8', whiteSpace: 'nowrap' }}
             >
               ({selectedMappedCount} mapped)
-            </Typography>
+            </AiaText>
             {selectedMappedCount > 0 && (
-              <Chip
+              <AiaChip
                 size="small"
+                color="success"
                 label={`${selectedMappedCount} Mapped`}
-                sx={{
-                  height: 22,
-                  fontSize: '0.7rem',
-                  fontWeight: 700,
-                  bgcolor: '#052e16',
-                  color: '#4ade80',
-                  border: '1px solid #166534',
-                  borderRadius: '999px',
-                }}
               />
             )}
-          </Box>
+          </AiaBox>
 
-          <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.75 }}>
-            <Button
+          <AiaBox sx={{ display: 'flex', alignItems: 'center', gap: 0.75 }}>
+            <AiaButton
               size="small"
               startIcon={<CheckRoundedIcon sx={{ fontSize: 16 }} />}
               onClick={() => bulkMarkMapped(selectedMappingIds)}
@@ -526,8 +471,8 @@ const SourceTargetAttributeMapping = () => {
               }}
             >
               Mark Mapped
-            </Button>
-            <Button
+            </AiaButton>
+            <AiaButton
               size="small"
               startIcon={<ArrowForwardRoundedIcon sx={{ fontSize: 16 }} />}
               onClick={() => bulkSetDirect(selectedMappingIds)}
@@ -544,8 +489,8 @@ const SourceTargetAttributeMapping = () => {
               }}
             >
               Set Direct
-            </Button>
-            <Button
+            </AiaButton>
+            <AiaButton
               size="small"
               startIcon={<FileUploadOutlinedIcon sx={{ fontSize: 16 }} />}
               sx={{
@@ -562,24 +507,24 @@ const SourceTargetAttributeMapping = () => {
               }}
             >
               Publish {selectedMappingIds.length} Mapping{selectedMappingIds.length === 1 ? '' : 's'}
-            </Button>
-            <IconButton
+            </AiaButton>
+            <AiaIconButton
               size="small"
               onClick={clearSelection}
               sx={{ color: '#94a3b8', ml: 0.25, '&:hover': { color: '#fff' } }}
             >
               <CloseRoundedIcon sx={{ fontSize: 18 }} />
-            </IconButton>
-          </Box>
-        </Box>
+            </AiaIconButton>
+          </AiaBox>
+        </AiaBox>
       )}
 
-      <TableContainer
-        component={Paper}
+      <AiaTableContainer
+        component={AiaPaper}
         elevation={0}
         sx={MAPPING_TABLE_CONTAINER_SX}
       >
-          <Table
+          <AiaTablePrimitive
             stickyHeader
             size="small"
             sx={mappingTableSx(MAPPING_TABLE_MIN_WIDTH)}
@@ -589,9 +534,9 @@ const SourceTargetAttributeMapping = () => {
               <col key={`mapping-col-${index}`} style={{ width: columnWidth }} />
             ))}
           </colgroup>
-          <TableHead>
-            <TableRow>
-              <TableCell
+          <AiaTableHead>
+            <AiaTableRowPrimitive>
+              <AiaTableCellPrimitive
                 padding="none"
                 sx={{
                   ...headerCellSx,
@@ -604,13 +549,13 @@ const SourceTargetAttributeMapping = () => {
                   verticalAlign: 'middle',
                 }}
               >
-                <Box
+                <AiaBox
                   sx={{
                     display: 'flex',
                     alignItems: 'center',
                     justifyContent: 'center',
                     width: '100%',
-                    minHeight: 30,
+                    minHeight: MAPPING_TABLE_HEADER_ROW_HEIGHT,
                   }}
                 >
                   <AiaCheckbox
@@ -636,9 +581,9 @@ const SourceTargetAttributeMapping = () => {
                       },
                     }}
                   />
-                </Box>
-              </TableCell>
-              <TableCell
+                </AiaBox>
+              </AiaTableCellPrimitive>
+              <AiaTableCellPrimitive
                 sx={{
                   ...headerCellSx,
                   ...mappingFrozenCellSx(FROZEN_COLUMN_LEFT.targetColumn, {
@@ -650,8 +595,8 @@ const SourceTargetAttributeMapping = () => {
                 }}
               >
                 Target Column
-              </TableCell>
-              <TableCell
+              </AiaTableCellPrimitive>
+              <AiaTableCellPrimitive
                 sx={{
                   ...headerCellSx,
                   ...scrollableHeaderCellSx,
@@ -660,8 +605,8 @@ const SourceTargetAttributeMapping = () => {
                 }}
               >
                 Pre-processing Rule
-              </TableCell>
-              <TableCell
+              </AiaTableCellPrimitive>
+              <AiaTableCellPrimitive
                 sx={{
                   ...headerCellSx,
                   ...scrollableHeaderCellSx,
@@ -670,8 +615,8 @@ const SourceTargetAttributeMapping = () => {
                 }}
               >
                 Source Column
-              </TableCell>
-              <TableCell
+              </AiaTableCellPrimitive>
+              <AiaTableCellPrimitive
                 sx={{
                   ...headerCellSx,
                   ...scrollableHeaderCellSx,
@@ -681,8 +626,8 @@ const SourceTargetAttributeMapping = () => {
                 }}
               >
                 Type (Preview)
-              </TableCell>
-              <TableCell
+              </AiaTableCellPrimitive>
+              <AiaTableCellPrimitive
                 sx={{
                   ...headerCellSx,
                   ...scrollableHeaderCellSx,
@@ -691,8 +636,8 @@ const SourceTargetAttributeMapping = () => {
                 }}
               >
                 NL Rule
-              </TableCell>
-              <TableCell
+              </AiaTableCellPrimitive>
+              <AiaTableCellPrimitive
                 sx={{
                   ...headerCellSx,
                   ...scrollableHeaderCellSx,
@@ -701,8 +646,8 @@ const SourceTargetAttributeMapping = () => {
                 }}
               >
                 Order
-              </TableCell>
-              <TableCell
+              </AiaTableCellPrimitive>
+              <AiaTableCellPrimitive
                 sx={{
                   ...headerCellSx,
                   ...scrollableHeaderCellSx,
@@ -710,22 +655,12 @@ const SourceTargetAttributeMapping = () => {
                   width: MAPPING_COLUMN_MIN_WIDTH.description,
                 }}
               >
-                <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.75 }}>
+                <AiaBox sx={{ display: 'flex', alignItems: 'center', gap: 0.75 }}>
                   Description
-                  <Chip
-                    label="AI"
-                    size="small"
-                    sx={{
-                      height: 18,
-                      fontSize: '0.6rem',
-                      fontWeight: 800,
-                      bgcolor: '#dbeafe',
-                      color: '#1d4ed8',
-                    }}
-                  />
-                </Box>
-              </TableCell>
-              <TableCell
+                  <AiaChip label="AI" size="small" color="primary" sx={{ height: 22, fontSize: '0.6rem', fontWeight: 800 }} />
+                </AiaBox>
+              </AiaTableCellPrimitive>
+              <AiaTableCellPrimitive
                 sx={{
                   ...headerCellSx,
                   ...scrollableHeaderCellSx,
@@ -734,8 +669,8 @@ const SourceTargetAttributeMapping = () => {
                 }}
               >
                 Status
-              </TableCell>
-              <TableCell
+              </AiaTableCellPrimitive>
+              <AiaTableCellPrimitive
                 sx={{
                   ...headerCellSx,
                   ...scrollableHeaderCellSx,
@@ -745,32 +680,29 @@ const SourceTargetAttributeMapping = () => {
                 }}
               >
                 Data Preview
-              </TableCell>
-            </TableRow>
-            <TableRow>
-              <TableCell
+              </AiaTableCellPrimitive>
+            </AiaTableRowPrimitive>
+            <AiaTableRowPrimitive>
+              <AiaTableCellPrimitive
                 padding="none"
                 sx={{
-                  ...headerCellSx,
+                  ...searchRowCellSx,
                   ...mappingFrozenCellSx(FROZEN_COLUMN_LEFT.checkbox, { searchRow: true }),
                   width: MAPPING_COLUMN_MIN_WIDTH.checkbox,
                   minWidth: MAPPING_COLUMN_MIN_WIDTH.checkbox,
                   maxWidth: MAPPING_COLUMN_MIN_WIDTH.checkbox,
                   px: 0.5,
-                  py: 0.45,
                 }}
               />
-              <TableCell
+              <AiaTableCellPrimitive
                 sx={{
-                  ...headerCellSx,
+                  ...searchRowCellSx,
                   ...mappingFrozenCellSx(FROZEN_COLUMN_LEFT.targetColumn, {
                     searchRow: true,
                     lastFrozen: true,
                   }),
                   minWidth: MAPPING_COLUMN_MIN_WIDTH.targetColumn,
                   width: MAPPING_COLUMN_MIN_WIDTH.targetColumn,
-                  px: 1,
-                  py: 0.45,
                 }}
               >
                 <ColumnFilterInput
@@ -778,15 +710,13 @@ const SourceTargetAttributeMapping = () => {
                   placeholder="Search..."
                   onChange={(value) => updateColumnFilter('targetColumn', value)}
                 />
-              </TableCell>
-              <TableCell
+              </AiaTableCellPrimitive>
+              <AiaTableCellPrimitive
                 sx={{
-                  ...headerCellSx,
+                  ...searchRowCellSx,
                   ...scrollableSearchHeaderCellSx,
                   minWidth: MAPPING_COLUMN_MIN_WIDTH.preProcessRule,
                   width: MAPPING_COLUMN_MIN_WIDTH.preProcessRule,
-                  px: 1,
-                  py: 0.45,
                 }}
               >
                 <ColumnFilterSelect
@@ -794,15 +724,13 @@ const SourceTargetAttributeMapping = () => {
                   options={RULE_FILTER_OPTIONS}
                   onChange={(value) => updateColumnFilter('preProcessRule', value)}
                 />
-              </TableCell>
-              <TableCell
+              </AiaTableCellPrimitive>
+              <AiaTableCellPrimitive
                 sx={{
-                  ...headerCellSx,
+                  ...searchRowCellSx,
                   ...scrollableSearchHeaderCellSx,
                   minWidth: MAPPING_COLUMN_MIN_WIDTH.sourceColumn,
                   width: MAPPING_COLUMN_MIN_WIDTH.sourceColumn,
-                  px: 1,
-                  py: 0.45,
                 }}
               >
                 <ColumnFilterInput
@@ -810,15 +738,13 @@ const SourceTargetAttributeMapping = () => {
                   placeholder="Search..."
                   onChange={(value) => updateColumnFilter('sourceColumn', value)}
                 />
-              </TableCell>
-              <TableCell
+              </AiaTableCellPrimitive>
+              <AiaTableCellPrimitive
                 sx={{
-                  ...headerCellSx,
+                  ...searchRowCellSx,
                   ...scrollableSearchHeaderCellSx,
                   minWidth: MAPPING_COLUMN_MIN_WIDTH.typePreview,
                   width: MAPPING_COLUMN_MIN_WIDTH.typePreview,
-                  px: 1,
-                  py: 0.45,
                 }}
               >
                 <ColumnFilterInput
@@ -826,15 +752,13 @@ const SourceTargetAttributeMapping = () => {
                   placeholder="Search..."
                   onChange={(value) => updateColumnFilter('typePreview', value)}
                 />
-              </TableCell>
-              <TableCell
+              </AiaTableCellPrimitive>
+              <AiaTableCellPrimitive
                 sx={{
-                  ...headerCellSx,
+                  ...searchRowCellSx,
                   ...scrollableSearchHeaderCellSx,
                   minWidth: MAPPING_COLUMN_MIN_WIDTH.nlRule,
                   width: MAPPING_COLUMN_MIN_WIDTH.nlRule,
-                  px: 1,
-                  py: 0.45,
                 }}
               >
                 <ColumnFilterInput
@@ -842,15 +766,13 @@ const SourceTargetAttributeMapping = () => {
                   placeholder="Search..."
                   onChange={(value) => updateColumnFilter('nlRule', value)}
                 />
-              </TableCell>
-              <TableCell
+              </AiaTableCellPrimitive>
+              <AiaTableCellPrimitive
                 sx={{
-                  ...headerCellSx,
+                  ...searchRowCellSx,
                   ...scrollableSearchHeaderCellSx,
                   minWidth: MAPPING_COLUMN_MIN_WIDTH.order,
                   width: MAPPING_COLUMN_MIN_WIDTH.order,
-                  px: 1,
-                  py: 0.45,
                 }}
               >
                 <ColumnFilterInput
@@ -858,15 +780,13 @@ const SourceTargetAttributeMapping = () => {
                   placeholder="Search..."
                   onChange={(value) => updateColumnFilter('order', value)}
                 />
-              </TableCell>
-              <TableCell
+              </AiaTableCellPrimitive>
+              <AiaTableCellPrimitive
                 sx={{
-                  ...headerCellSx,
+                  ...searchRowCellSx,
                   ...scrollableSearchHeaderCellSx,
                   minWidth: MAPPING_COLUMN_MIN_WIDTH.description,
                   width: MAPPING_COLUMN_MIN_WIDTH.description,
-                  px: 1,
-                  py: 0.45,
                 }}
               >
                 <ColumnFilterInput
@@ -874,15 +794,13 @@ const SourceTargetAttributeMapping = () => {
                   placeholder="Search..."
                   onChange={(value) => updateColumnFilter('description', value)}
                 />
-              </TableCell>
-              <TableCell
+              </AiaTableCellPrimitive>
+              <AiaTableCellPrimitive
                 sx={{
-                  ...headerCellSx,
+                  ...searchRowCellSx,
                   ...scrollableSearchHeaderCellSx,
                   minWidth: MAPPING_COLUMN_MIN_WIDTH.status,
                   width: MAPPING_COLUMN_MIN_WIDTH.status,
-                  px: 1,
-                  py: 0.45,
                 }}
               >
                 <ColumnFilterSelect
@@ -890,20 +808,18 @@ const SourceTargetAttributeMapping = () => {
                   options={STATUS_FILTER_OPTIONS}
                   onChange={(value) => updateColumnFilter('status', value)}
                 />
-              </TableCell>
-              <TableCell
+              </AiaTableCellPrimitive>
+              <AiaTableCellPrimitive
                 sx={{
-                  ...headerCellSx,
+                  ...searchRowCellSx,
                   ...scrollableSearchHeaderCellSx,
                   minWidth: MAPPING_COLUMN_MIN_WIDTH.dataPreview,
                   width: MAPPING_COLUMN_MIN_WIDTH.dataPreview,
-                  px: 1,
-                  py: 0.45,
                 }}
               />
-            </TableRow>
-          </TableHead>
-          <TableBody>
+            </AiaTableRowPrimitive>
+          </AiaTableHead>
+          <AiaTableBody>
             {paginatedMappings.map((row) => {
               const isSelected = selectedMappingIds.includes(row.id);
               const isProcessing =
@@ -917,7 +833,7 @@ const SourceTargetAttributeMapping = () => {
               const descriptionValue = resolveMappingDescription(row, sourceColumns, resolvedRule);
               const descriptionPlaceholder = 'Add description...';
               return (
-                <TableRow
+                <AiaTableRowPrimitive
                   key={row.id}
                   sx={MAPPING_TABLE_ROW_SX}
                 >
@@ -1018,6 +934,7 @@ const SourceTargetAttributeMapping = () => {
                     onChange={(value) => updateMapping(row.id, { loadOrder: value })}
                     width={MAPPING_COLUMN_MIN_WIDTH.order}
                     minWidth={MAPPING_COLUMN_MIN_WIDTH.order}
+                    inputSx={mappingBodyInputSx}
                     sx={scrollableBodyCellSx}
                   />
 
@@ -1052,23 +969,23 @@ const SourceTargetAttributeMapping = () => {
                     minWidth={MAPPING_COLUMN_MIN_WIDTH.dataPreview}
                     sx={scrollableBodyCellSx}
                   />
-                </TableRow>
+                </AiaTableRowPrimitive>
               );
             })}
             {!paginatedMappings.length ? (
-              <TableRow>
-                <TableCell colSpan={10} sx={{ py: 4, textAlign: 'center' }}>
-                  <Typography sx={{ fontSize: '0.82rem', color: '#64748b' }}>
+              <AiaTableRowPrimitive>
+                <AiaTableCellPrimitive colSpan={10} sx={{ py: 4, textAlign: 'center' }}>
+                  <AiaText sx={{ fontSize: '0.82rem', color: '#64748b' }}>
                     No mapping rows match the current column filters.
-                  </Typography>
-                </TableCell>
-              </TableRow>
+                  </AiaText>
+                </AiaTableCellPrimitive>
+              </AiaTableRowPrimitive>
             ) : null}
-          </TableBody>
-        </Table>
-      </TableContainer>
+          </AiaTableBody>
+        </AiaTablePrimitive>
+      </AiaTableContainer>
 
-      <TablePagination
+      <AiaTablePagination
         component="div"
         count={filteredMappings.length}
         page={page}
@@ -1083,7 +1000,7 @@ const SourceTargetAttributeMapping = () => {
       />
 
       {mappingLoading && (
-        <Box
+        <AiaBox
           sx={{
             position: 'absolute',
             top: 12,
@@ -1102,7 +1019,7 @@ const SourceTargetAttributeMapping = () => {
             pointerEvents: 'none',
           }}
         >
-          <Box
+          <AiaBox
             sx={{
               width: 18,
               height: 18,
@@ -1114,7 +1031,7 @@ const SourceTargetAttributeMapping = () => {
               flexShrink: 0,
             }}
           >
-            <Box
+            <AiaBox
               component="span"
               sx={{
                 width: 10,
@@ -1130,13 +1047,13 @@ const SourceTargetAttributeMapping = () => {
                 },
               }}
             />
-          </Box>
-          <Typography sx={{ fontSize: '0.8rem', color: '#e2e8f0', fontWeight: 600 }}>
+          </AiaBox>
+          <AiaText sx={{ fontSize: '0.8rem', color: '#e2e8f0', fontWeight: 600 }}>
             {autoMapStatusMessage || 'Running auto-map...'}
-          </Typography>
-        </Box>
+          </AiaText>
+        </AiaBox>
       )}
-    </Box>
+    </AiaBox>
   );
 };
 

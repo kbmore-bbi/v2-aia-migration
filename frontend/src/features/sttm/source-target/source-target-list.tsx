@@ -26,13 +26,17 @@ export default function SourceTargetList({ type, searchTerm = '' }: SourceTarget
           return haystack.includes(query);
         });
 
+    if (type === 'target') {
+      return baseItems;
+    }
+
     return [...baseItems].sort((left, right) => {
       if (left.isSelected === right.isSelected) {
         return 0;
       }
       return left.isSelected ? -1 : 1;
     });
-  }, [items, searchTerm]);
+  }, [items, searchTerm, type]);
 
   const selectHandler = (id: string) => {
     if (type === 'source') {

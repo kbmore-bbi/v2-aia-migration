@@ -1,6 +1,7 @@
 "use client";
+import { AiaBox } from '@/components/ui';
 
-import { Box } from "@mui/material";
+
 import AppSidebar from "./app-sidebar";
 import type { AppNavItem } from "./app-sidebar-types";
 
@@ -16,7 +17,7 @@ export default function AppShell({
   children,
 }: AppShellProps) {
   return (
-    <Box
+    <AiaBox
       sx={{
         display: "flex",
         flex: 1,
@@ -26,7 +27,7 @@ export default function AppShell({
       }}
     >
       <AppSidebar activeNav={activeNav} initialNewMappingOpen={initialNewMappingOpen} />
-      <Box
+      <AiaBox
         component="main"
         sx={{
           flex: 1,
@@ -38,7 +39,7 @@ export default function AppShell({
         }}
       >
         {children}
-      </Box>
-    </Box>
+      </AiaBox>
+    </AiaBox>
   );
 }

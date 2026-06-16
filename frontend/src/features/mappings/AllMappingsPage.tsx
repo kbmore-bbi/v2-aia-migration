@@ -1,8 +1,10 @@
 "use client";
+import { AiaBox, AiaButton, AiaMenu, AiaMenuItem, AiaPaper } from '@/components/ui';
+import { AiaText } from '@/components/ui/aia-text';
 
 import { useEffect, useMemo, useState } from "react";
 import { KeyboardArrowDownRoundedIcon } from "@/utils/icons";
-import { Box, Button, Menu, MenuItem, Paper, Typography } from "@mui/material";
+
 import { useRouter, useSearchParams } from "next/navigation";
 import { AiaSearchbox } from "@/components/ui/aia-searchbox";
 import { useAppDispatch } from "@/store/hooks";
@@ -30,6 +32,7 @@ import {
   MAPPINGS_BORDER_RADIUS,
   MAPPINGS_FONT_SIZE,
 } from "./mappings-ui-styles";
+import { SECTION_TITLE_SX, SECONDARY_TEXT_SX } from '@/config/typography-tokens';
 
 const filterButtonSx = (active: boolean) => ({
   minWidth: 0,
@@ -124,7 +127,7 @@ export default function AllMappingsPage() {
   };
 
   return (
-    <Box
+    <AiaBox
       sx={{
         display: "flex",
         flex: 1,
@@ -135,33 +138,30 @@ export default function AllMappingsPage() {
         bgcolor: "#F7F8FA",
       }}
     >
-      <Box sx={{ flex: 1, minHeight: 0, overflowY: "auto" }}>
-        <Box className="px-5 py-4">
-          <Box>
-            <Typography
-              className="font-semibold leading-[1.05] tracking-[-0.02em] text-[#111827]"
-              sx={{ fontSize: "1.5rem" }}
-            >
+      <AiaBox sx={{ flex: 1, minHeight: 0, overflowY: "auto" }}>
+        <AiaBox className="px-5 py-4">
+          <AiaBox>
+            <AiaText sx={{ ...SECTION_TITLE_SX, letterSpacing: "-0.02em" }}>
               All Mappings
-            </Typography>
-            <Typography className="mt-1 text-[14px] text-[#6B7280]">
+            </AiaText>
+            <AiaText sx={{ ...SECONDARY_TEXT_SX, mt: 0.5 }}>
               {filteredSummary.total} mapping{filteredSummary.total === 1 ? "" : "s"}
               {selectedProjectName ? ` in ${selectedProjectName}` : ""}
-            </Typography>
-          </Box>
+            </AiaText>
+          </AiaBox>
 
-          <Box className="mt-4 flex flex-wrap items-center gap-2">
+          <AiaBox className="mt-4 flex flex-wrap items-center gap-2">
             {STATUS_FILTERS.map((filter) => (
-              <Button
+              <AiaButton
                 key={filter.value}
                 onClick={() => setStatusFilter(filter.value)}
                 sx={filterButtonSx(statusFilter === filter.value)}
               >
                 {filter.label}
-              </Button>
+              </AiaButton>
             ))}
 
-            <Button
+            <AiaButton
               onClick={(event) => setSortAnchor(event.currentTarget)}
               endIcon={<KeyboardArrowDownRoundedIcon sx={{ fontSize: 14 }} />}
               sx={{
@@ -171,9 +171,9 @@ export default function AllMappingsPage() {
               }}
             >
               {selectedSortLabel}
-            </Button>
+            </AiaButton>
 
-            <Menu
+            <AiaMenu
               anchorEl={sortAnchor}
               open={Boolean(sortAnchor)}
               onClose={() => setSortAnchor(null)}
@@ -181,7 +181,7 @@ export default function AllMappingsPage() {
               transformOrigin={{ vertical: "top", horizontal: "left" }}
             >
               {SORT_OPTIONS.map((option) => (
-                <MenuItem
+                <AiaMenuItem
                   key={option.value}
                   selected={sortBy === option.value}
                   onClick={() => {
@@ -191,11 +191,11 @@ export default function AllMappingsPage() {
                   sx={{ fontSize: MAPPINGS_FONT_SIZE }}
                 >
                   {option.label}
-                </MenuItem>
+                </AiaMenuItem>
               ))}
-            </Menu>
+            </AiaMenu>
 
-            <Button
+            <AiaButton
               onClick={(event) => setProjectAnchor(event.currentTarget)}
               endIcon={<KeyboardArrowDownRoundedIcon sx={{ fontSize: 14 }} />}
               sx={{
@@ -205,9 +205,9 @@ export default function AllMappingsPage() {
               }}
             >
               {selectedProjectLabel}
-            </Button>
+            </AiaButton>
 
-            <Menu
+            <AiaMenu
               anchorEl={projectAnchor}
               open={Boolean(projectAnchor)}
               onClose={() => setProjectAnchor(null)}
@@ -215,18 +215,18 @@ export default function AllMappingsPage() {
               transformOrigin={{ vertical: "top", horizontal: "left" }}
             >
               {PROJECT_FILTER_OPTIONS.map((option) => (
-                <MenuItem
+                <AiaMenuItem
                   key={option.value}
                   selected={projectFilter === option.value}
                   onClick={() => handleProjectFilterChange(option.value)}
                   sx={{ fontSize: MAPPINGS_FONT_SIZE }}
                 >
                   {option.label}
-                </MenuItem>
+                </AiaMenuItem>
               ))}
-            </Menu>
+            </AiaMenu>
 
-            <Box sx={{ width: { xs: "100%", sm: 220 } }}>
+            <AiaBox sx={{ width: { xs: "100%", sm: 220 } }}>
               <AiaSearchbox
                 value={searchQuery}
                 onChange={setSearchQuery}
@@ -243,12 +243,12 @@ export default function AllMappingsPage() {
                   },
                 }}
               />
-            </Box>
-          </Box>
-        </Box>
+            </AiaBox>
+          </AiaBox>
+        </AiaBox>
 
-        <Box className="min-w-0 px-5 pb-5">
-          <Paper
+        <AiaBox className="min-w-0 px-5 pb-5">
+          <AiaPaper
             elevation={0}
             sx={{
               border: "1px solid #E5E7EB",
@@ -270,9 +270,9 @@ export default function AllMappingsPage() {
               onPageChange={setPage}
               onRowsPerPageChange={setRowsPerPage}
             />
-          </Paper>
-        </Box>
-      </Box>
-    </Box>
+          </AiaPaper>
+        </AiaBox>
+      </AiaBox>
+    </AiaBox>
   );
 }

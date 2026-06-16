@@ -1,16 +1,18 @@
 'use client';
+import { AiaBox } from '@/components/ui';
+import { AiaText } from '@/components/ui/aia-text';
 
 import { useCallback, useMemo, useState } from 'react';
-import { Box, Typography } from '@mui/material';
+
 import { MenuRoundedIcon } from '@/utils/icons';
-import { FocusChip } from '@/components/ui/focus-chip';
+import { AiaChip } from '@/components/ui/aia-chip';
 import {
   SQL_FUNCTION_CATEGORIES,
   SQL_FUNCTIONS_BY_CATEGORY,
   SQL_QUICK_ACTIONS,
 } from './function-library.config';
 import {
-  SQL_FUNCTION_CHIP_SX,
+  SQL_MONO_FONT,
   SQL_PANEL_SCROLL_SX,
 } from './sql-styles';
 import type {
@@ -92,7 +94,7 @@ export function SqlFunctionLibrary({
   );
 
   return (
-    <Box
+    <AiaBox
       sx={{
         width: '100%',
         height: '100%',
@@ -103,7 +105,7 @@ export function SqlFunctionLibrary({
         overflow: 'hidden',
       }}
     >
-      <Box
+      <AiaBox
         sx={{
           px: 2,
           py: 1.25,
@@ -115,12 +117,12 @@ export function SqlFunctionLibrary({
         }}
       >
         <MenuRoundedIcon sx={{ fontSize: 16, color: '#374151' }} />
-        <Typography sx={{ fontSize: '0.82rem', fontWeight: 700, color: '#111827' }}>
+        <AiaText sx={{ fontSize: '0.82rem', fontWeight: 700, color: '#111827' }}>
           Function Library
-        </Typography>
-      </Box>
+        </AiaText>
+      </AiaBox>
 
-      <Box
+      <AiaBox
         sx={{
           px: 1.5,
           pt: 1.25,
@@ -128,7 +130,7 @@ export function SqlFunctionLibrary({
           flexShrink: 0,
         }}
       >
-        <Box
+        <AiaBox
           sx={{
             display: 'flex',
             flexWrap: 'wrap',
@@ -139,18 +141,18 @@ export function SqlFunctionLibrary({
           }}
         >
           {categories.map((tab) => (
-            <Box
+            <AiaBox
               key={tab.id}
               onClick={() => handleCategoryChange(tab.id)}
               sx={categoryTabSx(selectedCategory === tab.id)}
             >
               {tab.label}
-            </Box>
+            </AiaBox>
           ))}
-        </Box>
-      </Box>
+        </AiaBox>
+      </AiaBox>
 
-      <Box
+      <AiaBox
         sx={{
           px: 1.5,
           py: 1.25,
@@ -164,19 +166,19 @@ export function SqlFunctionLibrary({
         }}
       >
         {quickActions.map((action) => (
-          <FocusChip
+          <AiaChip
             key={action.id}
             label={action.label}
             size="small"
             color="default"
-            variant="outlined"
+            clickable
             onClick={() => handleQuickAction(action)}
-            sx={SQL_FUNCTION_CHIP_SX}
+            sx={{ fontFamily: SQL_MONO_FONT, fontSize: '0.72rem' }}
           />
         ))}
-      </Box>
+      </AiaBox>
 
-      <Box
+      <AiaBox
         sx={{
           flex: 1,
           minHeight: 0,
@@ -190,17 +192,17 @@ export function SqlFunctionLibrary({
         }}
       >
         {categoryFunctions.map((fn) => (
-          <FocusChip
+          <AiaChip
             key={fn}
             label={fn}
             size="small"
             color="default"
-            variant="outlined"
+            clickable
             onClick={() => handleFunctionClick(fn)}
-            sx={SQL_FUNCTION_CHIP_SX}
+            sx={{ fontFamily: SQL_MONO_FONT, fontSize: '0.72rem' }}
           />
         ))}
-      </Box>
-    </Box>
+      </AiaBox>
+    </AiaBox>
   );
 }
