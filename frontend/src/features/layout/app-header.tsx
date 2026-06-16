@@ -16,6 +16,7 @@ import { usePathname, useRouter } from "next/navigation";
 import { authService } from "@/services/authService";
 import type { UserSession } from "@/types/user";
 import { CLIENT_CONFIG as config } from "@/config/client.config";
+import { SUBTITLE_SX } from "@/config/typography-tokens";
 import { useAppDispatch, useAppSelector } from "@/store/hooks";
 import { resolveBuilderSelectionState } from "@/features/sttm/shared/sttm-selection-utils";
 import BuilderContentHeader from "@/features/sttm/layout/builder-content-header";
@@ -161,8 +162,12 @@ export default function AppHeader({
         </AiaBox>
 
         <AiaText
-          className="text-[16px] font-semibold pt-2"
-          sx={{ fontFamily: "var(--font-body)" }}
+          sx={{
+            ...SUBTITLE_SX,
+            color: "inherit",
+            display: "flex",
+            alignItems: "center",
+          }}
         >
           AIA Migration Workbench
         </AiaText>

@@ -212,21 +212,14 @@ export default function AppSidebar({
               <AiaTooltip title="New Mapping" placement="right" arrow>
                 <AiaBox component="span" sx={{ display: "inline-flex" }}>
                   <AiaButton
-                    variant="contained"
+                    variant="outlined"
                     color="primary"
                     rounded="sm"
                     size="medium"
+                    customColor="var(--aia-button-color)"
+                    customBorderColor="var(--aia-button-color)"
                     aria-label="New Mapping"
                     onClick={() => setIsNewMappingOpen(true)}
-                    sx={{
-                      width: 36,
-                      height: 36,
-                      minWidth: 36,
-                      p: 0,
-                      display: "inline-flex",
-                      alignItems: "center",
-                      justifyContent: "center",
-                    }}
                   >
                     <AddRoundedIcon sx={{ fontSize: 18 }} />
                   </AiaButton>
@@ -234,19 +227,15 @@ export default function AppSidebar({
               </AiaTooltip>
             ) : (
               <AiaButton
-                variant="contained"
+                variant="outlined"
                 color="primary"
                 fullWidth
-                rounded="lg"
+                rounded="sm"
                 size="medium"
+                customColor="var(--aia-button-color)"
+                customBorderColor="var(--aia-button-color)"
                 startIcon={<AddRoundedIcon sx={{ fontSize: 18 }} />}
                 onClick={() => setIsNewMappingOpen(true)}
-                sx={{
-                  py: 1.25,
-                  borderRadius: "10px",
-                  fontWeight: 700,
-                  fontSize: "0.875rem",
-                }}
               >
                 New Mapping
               </AiaButton>
