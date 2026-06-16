@@ -77,6 +77,8 @@ const mappingFilterOutlinedRootSx = {
   },
 };
 
+export const MAPPING_TABLE_FILTER_CONTROL_ROOT_SX = mappingFilterOutlinedRootSx;
+
 export const MAPPING_TABLE_FILTER_INPUT_SX = {
   '& .MuiOutlinedInput-root': mappingFilterOutlinedRootSx,
   '& .MuiInputBase-input': {

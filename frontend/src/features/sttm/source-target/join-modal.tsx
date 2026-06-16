@@ -10,6 +10,7 @@ import type { JoinConfig, TableMeta } from "@/features/sttm/types/sttm.types";
 import { AiaButton } from "@/components/ui/aia-button";
 import { AiaChip } from "@/components/ui/aia-chip";
 import { AiaSelect } from "@/components/ui/aia-select";
+import { AiaAutocomplete } from "@/components/ui/aia-auto-complete";
 import { SqlEditor, SQL_EDITOR_FRAME_SX, SQL_EDITOR_PREVIEW_HEIGHT } from "@/components/sql";
 import { useSttmBuilderContext } from "@/features/sttm/context/sttm-builder-context";
 
@@ -378,12 +379,13 @@ export function JoinModal({
                 <AiaText sx={{ ...sectionLabelSx, mb: 1 }}>
                   RIGHT TABLE
                 </AiaText>
-                <AiaSelect
+                <AiaAutocomplete
+                  hideLabel
                   options={tableOptions}
                   value={rightTableId}
-                  placeholder="Select table"
+                  placeholder="Search table…"
                   onChange={(val) => {
-                    setRightTableId(String(val));
+                    setRightTableId(Array.isArray(val) ? val[0] ?? "" : String(val));
                     setRows((prev) => prev.map((r) => ({ ...r, rightColumn: "" })));
                   }}
                 />
@@ -437,11 +439,14 @@ export function JoinModal({
                   }}
                 >
                   <AiaBox sx={{ minWidth: 0 }}>
-                    <AiaSelect
-                      options={[{ label: "— column —", value: "" }, ...leftColumnOptions]}
+                    <AiaAutocomplete
+                      hideLabel
+                      options={leftColumnOptions}
                       value={row.leftColumn}
-                      placeholder="Column"
-                      onChange={(val) => updateRow(idx, { leftColumn: String(val) })}
+                      placeholder="Search column…"
+                      onChange={(val) =>
+                        updateRow(idx, { leftColumn: Array.isArray(val) ? val[0] ?? "" : String(val) })
+                      }
                       disabled={!leftTableId}
                       fullWidth
                     />
@@ -459,11 +464,14 @@ export function JoinModal({
                   </AiaBox>
 
                   <AiaBox sx={{ minWidth: 0 }}>
-                    <AiaSelect
-                      options={[{ label: "— column —", value: "" }, ...rightColumnOptions]}
+                    <AiaAutocomplete
+                      hideLabel
+                      options={rightColumnOptions}
                       value={row.rightColumn}
-                      placeholder="Column"
-                      onChange={(val) => updateRow(idx, { rightColumn: String(val) })}
+                      placeholder="Search column…"
+                      onChange={(val) =>
+                        updateRow(idx, { rightColumn: Array.isArray(val) ? val[0] ?? "" : String(val) })
+                      }
                       disabled={!rightTableId}
                       fullWidth
                     />

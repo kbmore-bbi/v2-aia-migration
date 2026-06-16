@@ -15,6 +15,7 @@ import {
 import { AiaCheckbox } from '@/components/ui/aia-checkbox';
 import { AiaInput } from '@/components/ui/aia-input';
 import { AiaSelect } from '@/components/ui/aia-select';
+import { AiaAutocomplete } from '@/components/ui/aia-auto-complete';
 import { AiaCheckboxCell, AiaInputCell } from '@/components/ui/aia-table';
 import {
   MappingRuleCell,
@@ -26,6 +27,7 @@ import {
 import { MappingDataPreviewCell } from './data-preview';
 import {
   MAPPING_TABLE_CONTAINER_SX,
+  MAPPING_TABLE_FILTER_CONTROL_ROOT_SX,
   MAPPING_TABLE_FILTER_INPUT_SX,
   MAPPING_TABLE_FILTER_SELECT_SX,
   MAPPING_TABLE_HEADER_CELL_SX,
@@ -118,6 +120,25 @@ const STATUS_FILTER_OPTIONS = [
 
 const headerCellSx = MAPPING_TABLE_HEADER_CELL_SX;
 const searchRowCellSx = MAPPING_TABLE_SEARCH_ROW_CELL_SX;
+
+const columnFilterAutocompleteSx = {
+  '& .MuiOutlinedInput-root': {
+    ...MAPPING_TABLE_FILTER_CONTROL_ROOT_SX,
+    display: 'flex',
+    alignItems: 'center',
+    py: '0 !important',
+    pr: '4px !important',
+  },
+  '& .MuiInputBase-input, & .MuiAutocomplete-input': {
+    py: '4px !important',
+    pl: '2px !important',
+    fontSize: '0.72rem',
+    lineHeight: 1.3,
+  },
+  '& .MuiOutlinedInput-notchedOutline': {
+    borderColor: '#e5e7eb',
+  },
+} as const;
 
 /** Minimum column widths — table scrolls horizontally when viewport is narrower. */
 const MAPPING_COLUMN_MIN_WIDTH = {
@@ -248,11 +269,28 @@ function ColumnFilterSelect({
   value,
   options,
   onChange,
+  searchable = false,
 }: {
   value: string;
   options: Array<{ label: string; value: string }>;
   onChange: (value: string) => void;
+  searchable?: boolean;
 }) {
+  if (searchable) {
+    return (
+      <AiaAutocomplete
+        hideLabel
+        value={value}
+        options={options}
+        onChange={(next) => onChange(Array.isArray(next) ? next[0] ?? '' : next)}
+        placeholder="All"
+        size="small"
+        fullWidth
+        sx={columnFilterAutocompleteSx}
+      />
+    );
+  }
+
   return (
     <AiaSelect
       value={value}
@@ -722,6 +760,7 @@ const SourceTargetAttributeMapping = () => {
                 <ColumnFilterSelect
                   value={columnFilters.preProcessRule}
                   options={RULE_FILTER_OPTIONS}
+                  searchable
                   onChange={(value) => updateColumnFilter('preProcessRule', value)}
                 />
               </AiaTableCellPrimitive>

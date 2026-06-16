@@ -17,14 +17,32 @@ import { AiaChip } from "@/components/ui/aia-chip";
 import { textStyleCssVars } from "@/config/typography-tokens";
 import { AddIcon, FilterListRoundedIcon } from "@/utils/icons";
 import { AiaSelect } from "@/components/ui/aia-select";
+import { AiaAutocomplete } from "@/components/ui/aia-auto-complete";
 import { AiaInput } from "@/components/ui/aia-input";
 import { SqlEditor, SQL_EDITOR_PREVIEW_HEIGHT } from "@/components/sql";
 
 export type { RuleLogic, RuleCondition, RuleGroup, RuleNode };
 
+export type GroupByItem = {
+  id: string;
+  field: string;
+};
+
+export type SortDirection = "ASC" | "DESC";
+
+export type OrderByItem = {
+  id: string;
+  field: string;
+  direction: SortDirection;
+};
+
 export type QueryBuilderClauses = {
   groups: RuleGroup[];
   whereSql: string;
+  groupBy: GroupByItem[];
+  orderBy: OrderByItem[];
+  groupBySql: string;
+  orderBySql: string;
 };
 
 export type FilterControlSizes = {
@@ -42,6 +60,8 @@ interface FilterConditionsProps {
   onChange?: (groups: RuleGroup[], sql: string) => void;
   onQueryChange?: (payload: QueryBuilderClauses) => void;
   initialGroups?: RuleGroup[];
+  initialGroupBy?: string[];
+  initialOrderBy?: string[];
   previewSql?: string;
   previewLabel?: string;
   showPreview?: boolean;
@@ -99,6 +119,8 @@ export function FilterConditions({
   onChange,
   onQueryChange,
   initialGroups,
+  initialGroupBy,
+  initialOrderBy,
   previewSql,
   previewLabel = "QUERY PREVIEW",
   showPreview = true,
@@ -120,6 +142,16 @@ export function FilterConditions({
       lineHeight: 1.35,
     },
   };
+
+  const fieldAutocompleteSx: SxProps<Theme> = {
+    ...selectDensitySx,
+    "& .MuiInputBase-input, & .MuiAutocomplete-input": {
+      py: "6px !important",
+      fontSize: 12,
+      lineHeight: 1.35,
+    },
+  };
+
   const allFields = useMemo(() => {
     return tables.flatMap((t) => {
       const schema = t.schema ?? "";
@@ -156,6 +188,12 @@ export function FilterConditions({
     [allFields]
   );
 
+  const toFieldValue = React.useCallback(
+    (val: string | string[]) =>
+      normalizeFieldValue(Array.isArray(val) ? val[0] ?? "" : String(val)),
+    [normalizeFieldValue]
+  );
+
   const normalizeRuleNode = React.useCallback(
     (node: RuleGroup | RuleCondition): RuleGroup | RuleCondition => {
       if (node.type === "condition") {
@@ -180,6 +218,23 @@ export function FilterConditions({
   );
 
   const [rootGroups, _setRootGroups] = useState<RuleGroup[]>(cloneRuleGroups(initialGroups));
+  const [activeTab, setActiveTab] = useState<"filters" | "grouping" | "sorting">("filters");
+  const [groupByItems, setGroupByItems] = useState<GroupByItem[]>(
+    (initialGroupBy ?? []).map((field) => ({
+      id: Math.random().toString(36).slice(2, 9),
+      field,
+    }))
+  );
+  const [orderByItems, setOrderByItems] = useState<OrderByItem[]>(
+    (initialOrderBy ?? []).map((value) => {
+      const match = value.trim().match(/^(.*?)(?:\s+(ASC|DESC))?$/i);
+      return {
+        id: Math.random().toString(36).slice(2, 9),
+        field: match?.[1]?.trim() ?? value,
+        direction: (match?.[2]?.toUpperCase() as SortDirection | undefined) ?? "ASC",
+      };
+    })
+  );
 
   React.useEffect(() => {
     if (initialGroups) {
@@ -193,6 +248,47 @@ export function FilterConditions({
       });
     }
   }, [initialGroups, normalizeRuleNode]);
+
+  React.useEffect(() => {
+    const next = initialGroupBy ?? [];
+    setGroupByItems((prev) => {
+      const currentFields = prev.map((item) => item.field);
+      if (
+        currentFields.length === next.length &&
+        currentFields.every((field, index) => field === next[index])
+      ) {
+        return prev;
+      }
+      return next.map((field) => ({
+        id: Math.random().toString(36).slice(2, 9),
+        field: normalizeFieldValue(field),
+      }));
+    });
+  }, [initialGroupBy, normalizeFieldValue]);
+
+  React.useEffect(() => {
+    const next = (initialOrderBy ?? []).map((value) => {
+      const match = value.trim().match(/^(.*?)(?:\s+(ASC|DESC))?$/i);
+      return {
+        field: match?.[1]?.trim() ?? value,
+        direction: (match?.[2]?.toUpperCase() as SortDirection | undefined) ?? "ASC",
+      };
+    });
+    setOrderByItems((prev) => {
+      const same =
+        prev.length === next.length &&
+        prev.every(
+          (item, index) =>
+            item.field === next[index]?.field && item.direction === next[index]?.direction
+        );
+      if (same) return prev;
+      return next.map((item) => ({
+        id: Math.random().toString(36).slice(2, 9),
+        field: normalizeFieldValue(item.field),
+        direction: item.direction,
+      }));
+    });
+  }, [initialOrderBy, normalizeFieldValue]);
 
   const generateSQL = React.useCallback((node: RuleNode, level: number = 0): string => {
     const indent = "  ".repeat(level);
@@ -280,13 +376,31 @@ export function FilterConditions({
     onChangeRef.current?.(rootGroups, sql);
   }, [rootGroups, generateSQL]);
 
+  const groupBySql = useMemo(
+    () => groupByItems.map((item) => item.field).filter(Boolean).join(", "),
+    [groupByItems]
+  );
+
+  const orderBySql = useMemo(
+    () =>
+      orderByItems
+        .filter((item) => item.field)
+        .map((item) => `${item.field} ${item.direction}`)
+        .join(", "),
+    [orderByItems]
+  );
+
   React.useEffect(() => {
     const whereSql = rootGroups.map((g) => generateSQL(g, 0)).join("\n\nAND\n\n");
     onQueryChangeRef.current?.({
       groups: rootGroups,
       whereSql,
+      groupBy: groupByItems,
+      orderBy: orderByItems,
+      groupBySql,
+      orderBySql,
     });
-  }, [generateSQL, rootGroups]);
+  }, [generateSQL, groupByItems, groupBySql, orderByItems, orderBySql, rootGroups]);
 
   const setRootGroups = (valOrUpdater: React.SetStateAction<RuleGroup[]>) => {
     _setRootGroups(valOrUpdater);
@@ -406,6 +520,47 @@ export function FilterConditions({
         children: [],
       },
     ]);
+  };
+
+  const handleAddGroupBy = () => {
+    setGroupByItems((prev) => [
+      ...prev,
+      {
+        id: generateId(),
+        field: allFields[0]?.value || "",
+      },
+    ]);
+  };
+
+  const handleUpdateGroupBy = (id: string, field: string) => {
+    setGroupByItems((prev) =>
+      prev.map((item) => (item.id === id ? { ...item, field } : item))
+    );
+  };
+
+  const handleDeleteGroupBy = (id: string) => {
+    setGroupByItems((prev) => prev.filter((item) => item.id !== id));
+  };
+
+  const handleAddOrderBy = () => {
+    setOrderByItems((prev) => [
+      ...prev,
+      {
+        id: generateId(),
+        field: allFields[0]?.value || "",
+        direction: "ASC",
+      },
+    ]);
+  };
+
+  const handleUpdateOrderBy = (id: string, updates: Partial<OrderByItem>) => {
+    setOrderByItems((prev) =>
+      prev.map((item) => (item.id === id ? { ...item, ...updates } : item))
+    );
+  };
+
+  const handleDeleteOrderBy = (id: string) => {
+    setOrderByItems((prev) => prev.filter((item) => item.id !== id));
   };
 
   const renderNode = (node: RuleNode, prefix: string) => {
@@ -556,13 +711,15 @@ export function FilterConditions({
             minWidth: 0,
           }}
         >
-          <AiaSelect
+          <AiaAutocomplete
+            hideLabel
+            freeSolo
             options={allFields}
             value={node.field}
-            placeholder="Select field…"
-            onChange={(val) => handleUpdateCondition(node.id, { field: String(val) })}
+            placeholder="Search field…"
+            onChange={(val) => handleUpdateCondition(node.id, { field: toFieldValue(val) })}
             fullWidth
-            sx={{ maxWidth: "100%", ...selectDensitySx }}
+            sx={{ maxWidth: "100%", ...fieldAutocompleteSx }}
           />
         </AiaBox>
 
@@ -621,13 +778,17 @@ export function FilterConditions({
               }}
             >
               {node.valueMode === "field" ? (
-                <AiaSelect
+                <AiaAutocomplete
+                  hideLabel
+                  freeSolo
                   options={allFields}
                   value={node.valueField ?? ""}
-                  placeholder="Select column…"
-                  onChange={(val) => handleUpdateCondition(node.id, { valueField: String(val) })}
+                  placeholder="Search column…"
+                  onChange={(val) =>
+                    handleUpdateCondition(node.id, { valueField: toFieldValue(val) })
+                  }
                   fullWidth
-                  sx={{ maxWidth: "100%", ...selectDensitySx }}
+                  sx={{ maxWidth: "100%", ...fieldAutocompleteSx }}
                 />
               ) : (
                 <AiaInput
@@ -671,15 +832,19 @@ export function FilterConditions({
                   }}
                 >
                   {node.secondaryValueMode === "field" ? (
-                    <AiaSelect
+                    <AiaAutocomplete
+                      hideLabel
+                      freeSolo
                       options={allFields}
                       value={node.secondaryValueField ?? ""}
-                      placeholder="Select column…"
+                      placeholder="Search column…"
                       onChange={(val) =>
-                        handleUpdateCondition(node.id, { secondaryValueField: String(val) })
+                        handleUpdateCondition(node.id, {
+                          secondaryValueField: toFieldValue(val),
+                        })
                       }
                       fullWidth
-                      sx={{ maxWidth: "100%", ...selectDensitySx }}
+                      sx={{ maxWidth: "100%", ...fieldAutocompleteSx }}
                     />
                   ) : (
                     <AiaInput
@@ -737,6 +902,8 @@ export function FilterConditions({
   const resolvedPreviewSql = [
     previewSql?.trim() ?? "",
     fullSql ? `WHERE\n${fullSql}` : "",
+    groupBySql ? `GROUP BY\n  ${groupBySql}` : "",
+    orderBySql ? `ORDER BY\n  ${orderBySql}` : "",
   ]
     .filter(Boolean)
     .join("\n\n");
@@ -744,6 +911,21 @@ export function FilterConditions({
   const rootCount = rootGroups.length;
   const rootBadgeLabel =
     rootCount === 1 ? "1 root group" : `${rootCount} root groups`;
+  const groupingBadgeLabel =
+    groupByItems.length === 1 ? "1 grouping" : `${groupByItems.length} groupings`;
+  const sortingBadgeLabel =
+    orderByItems.length === 1 ? "1 sort" : `${orderByItems.length} sorts`;
+
+  const tabButtonSx = (active: boolean): React.CSSProperties => ({
+    border: "none",
+    background: active ? "#eff6ff" : "transparent",
+    color: active ? "#1d4ed8" : "#64748b",
+    borderRadius: 999,
+    padding: "6px 12px",
+    fontSize: 12,
+    fontWeight: 700,
+    cursor: "pointer",
+  });
 
   return (
     <AiaBox
@@ -798,20 +980,63 @@ export function FilterConditions({
           <AiaText sx={{ fontSize: 12, color: "#64748b" }}>
             Query builder
           </AiaText>
-          <AiaChip size="small" color="primary" label={rootBadgeLabel} />
+          <AiaChip
+            size="small"
+            color="primary"
+            label={
+              activeTab === "filters"
+                ? rootBadgeLabel
+                : activeTab === "grouping"
+                  ? groupingBadgeLabel
+                  : sortingBadgeLabel
+            }
+          />
+          <AiaBox sx={{ display: "flex", alignItems: "center", gap: 1 }}>
+            <button
+              type="button"
+              style={tabButtonSx(activeTab === "filters")}
+              onClick={() => setActiveTab("filters")}
+            >
+              Filters
+            </button>
+            <button
+              type="button"
+              style={tabButtonSx(activeTab === "grouping")}
+              onClick={() => setActiveTab("grouping")}
+            >
+              Grouping
+            </button>
+            <button
+              type="button"
+              style={tabButtonSx(activeTab === "sorting")}
+              onClick={() => setActiveTab("sorting")}
+            >
+              Sorting
+            </button>
+          </AiaBox>
         </AiaBox>
         <AiaButton
           size="small"
           variant="outlined"
           startIcon={<AddIcon sx={{ fontSize: 18 }} />}
-          onClick={handleAddRootGroup}
+          onClick={
+            activeTab === "filters"
+              ? handleAddRootGroup
+              : activeTab === "grouping"
+                ? handleAddGroupBy
+                : handleAddOrderBy
+          }
           disabled={tables.length === 0}
           sx={{ minWidth: 0, boxShadow: "none", flexShrink: 0 }}
           customBorderColor="var(--aia-state-success-color)"
           customColor="var(--aia-state-success-color)"
           customHoverBackgroundColor="var(--aia-state-success-hover-bg)"
         >
-          Add Group
+          {activeTab === "filters"
+            ? "Add Group"
+            : activeTab === "grouping"
+              ? "Add Grouping"
+              : "Add Sort"}
         </AiaButton>
       </AiaBox>
 
@@ -833,7 +1058,7 @@ export function FilterConditions({
               here so you can define filter conditions.
             </div>
           </div>
-        ) : (
+        ) : activeTab === "filters" ? (
           <>
             <AiaBox
               sx={{
@@ -855,6 +1080,131 @@ export function FilterConditions({
               {rootGroups.map((group, idx) => renderNode(group, `${idx + 1}`))}
             </AiaBox>
           </>
+        ) : activeTab === "grouping" ? (
+          <AiaBox sx={{ mt: 2, display: "flex", flexDirection: "column", gap: 1.25 }}>
+            <AiaBox
+              sx={{
+                display: "grid",
+                gridTemplateColumns: "52px minmax(0, 320px) auto",
+                gap: 1.25,
+                alignItems: "center",
+                py: 1.25,
+                borderBottom: "1px solid #f1f5f9",
+                color: "#94a3b8",
+                fontSize: 10,
+                fontWeight: 800,
+                letterSpacing: "0.08em",
+              }}
+            >
+              <AiaBox sx={{ textAlign: "center" }}>#</AiaBox>
+              <AiaBox>GROUP BY FIELD</AiaBox>
+              <AiaBox />
+            </AiaBox>
+            {groupByItems.map((item, idx) => (
+              <AiaBox
+                key={item.id}
+                sx={{
+                  display: "grid",
+                  gridTemplateColumns: "52px minmax(0, 320px) auto",
+                  gap: 1.25,
+                  alignItems: "center",
+                  minHeight: 40,
+                }}
+              >
+                <AiaBox sx={{ textAlign: "center", color: "#64748b", fontSize: 12, fontWeight: 500 }}>
+                  {idx + 1}
+                </AiaBox>
+                <AiaAutocomplete
+                  hideLabel
+                  freeSolo
+                  options={allFields}
+                  value={item.field}
+                  placeholder="Search field…"
+                  onChange={(val) => handleUpdateGroupBy(item.id, toFieldValue(val))}
+                  fullWidth
+                  sx={{ maxWidth: 320, ...fieldAutocompleteSx }}
+                />
+                <AiaButton
+                  variant="text"
+                  size="small"
+                  rounded="full"
+                  onClick={() => handleDeleteGroupBy(item.id)}
+                  customColor="#ef4444"
+                >
+                  ✕
+                </AiaButton>
+              </AiaBox>
+            ))}
+          </AiaBox>
+        ) : (
+          <AiaBox sx={{ mt: 2, display: "flex", flexDirection: "column", gap: 1.25 }}>
+            <AiaBox
+              sx={{
+                display: "grid",
+                gridTemplateColumns: "52px minmax(0, 320px) 120px auto",
+                gap: 1.25,
+                alignItems: "center",
+                py: 1.25,
+                borderBottom: "1px solid #f1f5f9",
+                color: "#94a3b8",
+                fontSize: 10,
+                fontWeight: 800,
+                letterSpacing: "0.08em",
+              }}
+            >
+              <AiaBox sx={{ textAlign: "center" }}>#</AiaBox>
+              <AiaBox>SORT FIELD</AiaBox>
+              <AiaBox>DIRECTION</AiaBox>
+              <AiaBox />
+            </AiaBox>
+            {orderByItems.map((item, idx) => (
+              <AiaBox
+                key={item.id}
+                sx={{
+                  display: "grid",
+                  gridTemplateColumns: "52px minmax(0, 320px) 120px auto",
+                  gap: 1.25,
+                  alignItems: "center",
+                  minHeight: 40,
+                }}
+              >
+                <AiaBox sx={{ textAlign: "center", color: "#64748b", fontSize: 12, fontWeight: 500 }}>
+                  {idx + 1}
+                </AiaBox>
+                <AiaAutocomplete
+                  hideLabel
+                  freeSolo
+                  options={allFields}
+                  value={item.field}
+                  placeholder="Search field…"
+                  onChange={(val) =>
+                    handleUpdateOrderBy(item.id, { field: toFieldValue(val) })
+                  }
+                  fullWidth
+                  sx={{ maxWidth: 320, ...fieldAutocompleteSx }}
+                />
+                <AiaSelect
+                  options={[
+                    { label: "Ascending", value: "ASC" },
+                    { label: "Descending", value: "DESC" },
+                  ]}
+                  value={item.direction}
+                  onChange={(val) => handleUpdateOrderBy(item.id, { direction: val as SortDirection })}
+                  fullWidth
+                  sx={{ width: 120, ...selectDensitySx }}
+                />
+                <AiaButton
+                  variant="text"
+                  size="small"
+                  rounded="full"
+                  onClick={() => handleDeleteOrderBy(item.id)}
+                  customColor="#ef4444"
+                >
+                  ✕
+                </AiaButton>
+              </AiaBox>
+            ))}
+          </AiaBox>
         )}
       </AiaBox>
 

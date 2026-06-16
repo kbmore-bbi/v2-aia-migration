@@ -668,6 +668,8 @@ export default function SttmTableRelationshipFlow({
               groups: payload.groups,
               sql: payload.whereSql,
               baseSql: queryPreviewSql,
+              groupBySql: payload.groupBySql,
+              orderBySql: payload.orderBySql,
             })
           }
         />

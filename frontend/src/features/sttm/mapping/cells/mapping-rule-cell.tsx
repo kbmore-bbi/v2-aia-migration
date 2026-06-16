@@ -3,7 +3,7 @@ import { AiaBox, AiaTableCellPrimitive } from '@/components/ui';
 import type { SxProps, Theme } from '@mui/material/styles';
 import { AutoFixHighRoundedIcon } from '@/utils/icons';
 
-import { AiaSelect } from '@/components/ui/aia-select';
+import { AiaAutocomplete } from '@/components/ui/aia-auto-complete';
 import { AiaButton } from '@/components/ui/aia-button';
 import { aiaTableCellSx } from '@/components/ui/aia-table';
 import { MAPPING_TABLE_SECONDARY_INPUT_SX, MAPPING_TABLE_SECONDARY_INPUT_TYPOGRAPHY } from '../mapping-table-styles';
@@ -30,8 +30,9 @@ const BASE_SELECT_SX: SxProps<Theme> = {
     minHeight: 36,
     borderRadius: '6px',
     bgcolor: '#fff',
+    py: '0 !important',
   },
-  '& .MuiSelect-select': {
+  '& .MuiInputBase-input, & .MuiAutocomplete-input': {
     ...MAPPING_TABLE_SECONDARY_INPUT_TYPOGRAPHY,
     paddingTop: '8px !important',
     paddingBottom: '8px !important',
@@ -45,7 +46,7 @@ const HIGHLIGHTED_SELECT_SX: SxProps<Theme> = {
   '& .MuiOutlinedInput-root': {
     bgcolor: '#fef3c7',
   },
-  '& .MuiSelect-select': {
+  '& .MuiInputBase-input, & .MuiAutocomplete-input': {
     color: '#92400e',
     fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
     fontWeight: 600,
@@ -88,10 +89,11 @@ export const MappingRuleCell = ({
         }}
       >
         <AiaBox sx={{ flex: 1, minWidth: 0 }}>
-          <AiaSelect
+          <AiaAutocomplete
+            hideLabel
             value={value}
             options={selectOptions}
-            onChange={(next) => onRuleChange(Array.isArray(next) ? next[0] : next)}
+            onChange={(next) => onRuleChange(Array.isArray(next) ? next[0] ?? '' : next)}
             placeholder={placeholder}
             size="small"
             fullWidth
