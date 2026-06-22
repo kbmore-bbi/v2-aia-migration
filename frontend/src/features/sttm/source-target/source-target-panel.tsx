@@ -11,6 +11,7 @@ import { CAPTION_SX, textStyleCssVars, TYPOGRAPHY_TOKENS } from '@/config/typogr
 import { useSttmBuilderContext } from "@/features/sttm/context/sttm-builder-context";
 import { AiaSearchbox } from "@/components/ui/aia-searchbox";
 import { AddDerivedModal } from "./add-derived-modal";
+import { TOUR_TARGETS } from "@/features/tour/constants/tour-targets";
 
 export default function SourceTargetPanel({ type }: { type: "source" | "target" }) {
   const {
@@ -269,6 +270,7 @@ export default function SourceTargetPanel({ type }: { type: "source" | "target" 
               <AiaBox />
             )}
             <AiaButton
+              data-tour={TOUR_TARGETS.sttmAddDerived}
               size="small"
               variant="outlined"
               startIcon={<AddIcon sx={{ fontSize: 18 }} />}

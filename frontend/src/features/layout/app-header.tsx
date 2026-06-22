@@ -1,5 +1,5 @@
 "use client";
-import { AiaAvatar, AiaBox, AiaIconButton, AiaMenu, AiaMenuItem, AiaSwitch, AiaTooltip } from '@/components/ui';
+import { AiaAvatar, AiaBox, AiaButton, AiaIconButton, AiaMenu, AiaMenuItem, AiaSwitch, AiaTooltip } from '@/components/ui';
 import { AiaText } from '@/components/ui/aia-text';
 import { useEffect, useMemo, useState } from "react";
 import Image from "next/image";
@@ -26,6 +26,8 @@ import {
   evaluateAssistantSignals,
   updateAssistantPreferences as updateAssistantPreferencesThunk,
 } from "@/features/sttm/store/sttm-builder-slice";
+import { TOUR_TARGETS } from "@/features/tour/constants/tour-targets";
+import { useTour } from "@/features/tour/engine";
 
 type AppHeaderProps = {
   userName?: string;
@@ -44,6 +46,7 @@ export default function AppHeader({
   const pathname = usePathname();
   const router = useRouter();
   const dispatch = useAppDispatch();
+  const tour = useTour();
   const {
     sources,
     targets,
@@ -261,9 +264,35 @@ export default function AppHeader({
           </AiaIconButton>
         </AiaTooltip>
 
+        <AiaButton
+          variant="contained"
+          size="small"
+          onClick={() => tour.startTourForPath(pathname)}
+          aria-label="Start tour guide"
+          sx={{
+            textTransform: "none",
+            fontWeight: 700,
+            fontSize: 13,
+            borderRadius: "10px",
+            px: 1.5,
+            py: 0.6,
+            minHeight: 34,
+            flexShrink: 0,
+            backgroundColor: "var(--aia-primary-bg-color)",
+            color: "var(--aia-primary-bg-text-color)",
+            boxShadow: "none",
+            "&:hover": {
+              backgroundColor: "var(--aia-primary-bg-hover-color)",
+            },
+          }}
+        >
+          Tour Guide
+        </AiaButton>
+
         <AiaBox
           role="button"
           onClick={(event) => setMenuAnchorEl(event.currentTarget)}
+          data-tour={TOUR_TARGETS.userProfile}
           sx={{ display: "flex", alignItems: "center", gap: 1.25, cursor: "pointer" }}
         >
           <AiaAvatar
@@ -296,6 +325,8 @@ export default function AppHeader({
 
           <KeyboardArrowDownRoundedIcon sx={{ fontSize: 18, color: "currentColor" }} />
         </AiaBox>
+
+        {/* No dropdown list by design: this button is context-aware per page. */}
 
         <AiaMenu
           anchorEl={settingsAnchorEl}

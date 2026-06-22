@@ -16,6 +16,7 @@ import SourceRoundedIcon from "@mui/icons-material/SourceRounded";
 
 import { SqlEditorSurface } from "@/components/sql/sql-editor-surface";
 import { useSttmBuilderContext } from "@/features/sttm/context/sttm-builder-context";
+import { TOUR_TARGETS } from "@/features/tour/constants/tour-targets";
 import type {
   DbtConversionRequest,
   DbtConversionResponse,
@@ -931,6 +932,7 @@ export function DbtConversionTab({
 
   return (
     <AiaBox
+      data-tour={active ? TOUR_TARGETS.sttmDbtConversionPanel : undefined}
       sx={{
         display: active ? "flex" : "none",
         flex: 1,

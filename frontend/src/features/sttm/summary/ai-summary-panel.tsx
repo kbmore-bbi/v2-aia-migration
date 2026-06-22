@@ -13,6 +13,7 @@ import {
   WarningAmberRoundedIcon,
 } from "@/utils/icons";
 import { SttmSidebarSectionIcon } from "@/features/sttm/layout/sttm-sidebar-icons";
+import { TOUR_TARGETS } from "@/features/tour/constants/tour-targets";
 
 import type { SummaryMetrics } from "./summary-utils";
 import { getMappedSourceColumnLabel, summaryStatusLabel } from "./summary-utils";
@@ -327,7 +328,10 @@ export function AiSummaryPanel({
         overflow: "hidden",
       }}
     >
-      <AiaBox sx={{ px: 2, py: 1.5, borderBottom: "1px solid #e5e7eb", backgroundColor: "#fff" }}>
+      <AiaBox
+        data-tour={TOUR_TARGETS.sttmSummaryAiSummary}
+        sx={{ px: 2, py: 1.5, borderBottom: "1px solid #e5e7eb", backgroundColor: "#fff" }}
+      >
         <AiaStack direction="row" spacing={1} sx={{ alignItems: "center" }}>
           <SttmSidebarSectionIcon kind="ai" fontSize={18} />
           <AiaText sx={{ fontSize: "0.92rem", fontWeight: 700, color: "#111827" }}>

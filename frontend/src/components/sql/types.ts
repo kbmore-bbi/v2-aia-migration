@@ -50,6 +50,13 @@ export type SqlEditorProps = {
   functionsByCategory?: Record<SqlFunctionCategoryId, string[]>;
   defaultFunctionCategory?: SqlFunctionCategoryId;
 
+  /** Optional `data-tour` anchors for the function library panel (e.g. derived-table modal tour). */
+  functionLibraryTourTargets?: {
+    library?: string;
+    panel?: string;
+    tabs?: string;
+  };
+
   showLineNumbers?: boolean;
   /** Fill parent height with min/max bounds instead of a fixed height. */
   fillHeight?: boolean;

@@ -16,6 +16,8 @@ import { AiaResizeHandle } from "@/components/ui/aia-resize-handle";
 import { MappingSqlPreview } from "@/components/sql";
 import { SttmLineageWorkspacePanel } from "@/features/sttm/lineage/sttm-lineage-workspace-panel";
 import { useSttmBuilderContext } from "@/features/sttm/context/sttm-builder-context";
+import { TOUR_TARGETS } from "@/features/tour/constants/tour-targets";
+import { useTour } from "@/features/tour/engine/tour-context";
 import {
   buildFallbackSourceQuerySql,
   buildMappingInsertSql,
@@ -96,6 +98,11 @@ export function SummaryWorkspace() {
   } = useSttmBuilderContext();
 
   const [tab, setTab] = useState<SummaryTab>("sttm-sheet");
+  const { notifyTourContextChanged } = useTour();
+
+  useEffect(() => {
+    notifyTourContextChanged();
+  }, [tab, notifyTourContextChanged]);
   const [excelExportLoading, setExcelExportLoading] = useState(false);
   const [excelExportStage, setExcelExportStage] = useState<string | null>(null);
   const [excelExportProgress, setExcelExportProgress] = useState(0);
@@ -683,18 +690,27 @@ export function SummaryWorkspace() {
 
           {tab === "sttm-sheet" ? <SttmSheetTab mappings={mappings} /> : null}
           {tab === "sql-preview" ? (
-            <MappingSqlPreview
-              readOnly
-              targetLabel={selectedTargetQualifiedName?.split(".").pop() ?? null}
-              mappedCount={metrics.mappedCount}
-              tableCount={selectedInputCount}
-              filterCount={filterCount}
-              joinCount={relationships.length}
-              sourceQuerySql={sourceQueryPreviewSql}
-              generatedSql={finalGeneratedSql}
-            />
+            <AiaBox
+              data-tour={TOUR_TARGETS.sttmSqlPreviewPanel}
+              sx={{ flex: 1, minHeight: 0, minWidth: 0, display: "flex", flexDirection: "column", overflow: "hidden" }}
+            >
+              <MappingSqlPreview
+                readOnly
+                targetLabel={selectedTargetQualifiedName?.split(".").pop() ?? null}
+                mappedCount={metrics.mappedCount}
+                tableCount={selectedInputCount}
+                filterCount={filterCount}
+                joinCount={relationships.length}
+                sourceQuerySql={sourceQueryPreviewSql}
+                generatedSql={finalGeneratedSql}
+              />
+            </AiaBox>
           ) : null}
-          {tab === "data-lineage" ? <SttmLineageWorkspacePanel /> : null}
+          {tab === "data-lineage" ? (
+            <AiaBox data-tour={TOUR_TARGETS.sttmDataLineagePanel} sx={{ flex: 1, minHeight: 0, minWidth: 0, overflow: "hidden" }}>
+              <SttmLineageWorkspacePanel />
+            </AiaBox>
+          ) : null}
           {tab === "test-cases" ? <TestCasesTab /> : null}
           <DbtConversionTab
             active={tab === "dbt-conversion"}

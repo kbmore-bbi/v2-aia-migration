@@ -6,6 +6,7 @@ import { CLIENT_CONFIG as config } from "@/config/client.config";
 import { EastRoundedIcon, PublishRoundedIcon } from '@/utils/icons';
 import { BuilderHeaderStatsPill } from "./builder-header-stats-pill";
 import { BuilderStepNav, type BuilderStepId } from "./builder-step-nav";
+import { TOUR_TARGETS } from "@/features/tour/constants/tour-targets";
 
 type BuilderContentHeaderProps = {
   currentStep: BuilderStepId;
@@ -94,6 +95,7 @@ export default function BuilderContentHeader({
         {statsPill}
         {currentStep === 1 ? (
           <AiaButton
+            data-tour={TOUR_TARGETS.sttmNextButton}
             variant="outlined"
             rounded="sm"
             size="large"
@@ -107,6 +109,7 @@ export default function BuilderContentHeader({
           </AiaButton>
         ) : currentStep === 2 ? (
           <AiaButton
+            data-tour={TOUR_TARGETS.sttmNextButton}
             variant="outlined"
             rounded="sm"
             size="large"
@@ -119,6 +122,7 @@ export default function BuilderContentHeader({
           </AiaButton>
         ) : (
           <AiaButton
+            data-tour={TOUR_TARGETS.sttmSummaryPublishMapping}
             variant="outlined"
             rounded="sm"
             size="large"

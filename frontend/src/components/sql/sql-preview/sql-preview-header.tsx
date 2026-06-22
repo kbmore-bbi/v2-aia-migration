@@ -4,6 +4,7 @@ import { AiaText } from '@/components/ui/aia-text';
 import { useCallback, useEffect, useState, type ReactNode } from 'react';
 
 import { ContentCopyRoundedIcon } from '@/utils/icons';
+import { TOUR_TARGETS } from '@/features/tour/constants/tour-targets';
 import { SQL_PREVIEW_CHIP_PROPS } from './sql-preview-styles';
 import { SqlPreviewStatPills, type SqlPreviewStat } from './sql-preview-stat-pills';
 
@@ -107,7 +108,7 @@ export function SqlPreviewHeader({
         {actions}
         {showCopy ? (
           <AiaTooltip title={copied ? 'Copied' : 'Copy SQL'}>
-            <span>
+            <span data-tour={TOUR_TARGETS.sttmCopySql}>
               <AiaChip
                 label={copied ? 'Copied' : 'Copy SQL'}
                 icon={<ContentCopyRoundedIcon />}

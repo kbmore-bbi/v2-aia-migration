@@ -1,6 +1,7 @@
 "use client";
 import { AiaBox, AiaLinearProgress } from '@/components/ui';
 import { AiaText } from '@/components/ui/aia-text';
+import { TOUR_TARGETS } from '@/features/tour/constants/tour-targets';
 
 type MappingProgressIndicatorProps = {
   mappedCount: number;
@@ -11,7 +12,10 @@ export function MappingProgressIndicator({ mappedCount, totalCount }: MappingPro
   const progressValue = totalCount > 0 ? (mappedCount / totalCount) * 100 : 0;
 
   return (
-    <AiaBox sx={{ display: "flex", alignItems: "center", gap: 1, minWidth: 0, flexShrink: 0 }}>
+    <AiaBox
+      data-tour={TOUR_TARGETS.sttmMappingProgress}
+      sx={{ display: "flex", alignItems: "center", gap: 1, minWidth: 0, flexShrink: 0 }}
+    >
       <AiaText
         sx={{
           fontSize: "0.76rem",

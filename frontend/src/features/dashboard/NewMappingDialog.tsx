@@ -10,6 +10,7 @@ import {
   TerminalRoundedIcon,
   ViewKanbanRoundedIcon,
 } from "@/utils/icons";
+import { TOUR_TARGETS } from "@/features/tour/constants/tour-targets";
 
 
 type MappingCreationMode = "sql" | "excel" | "manual" | null;
@@ -134,6 +135,7 @@ export default function NewMappingDialog({
         aria-modal="true"
         aria-label="New Mapping"
         onClick={handleClose}
+        data-tour={TOUR_TARGETS.newMappingModal}
         sx={{
           position: "fixed",
           inset: 0,
@@ -220,6 +222,13 @@ export default function NewMappingDialog({
                     key={option.id}
                     variant="text"
                     onClick={() => setSelectedMode(option.id)}
+                    data-tour={
+                      option.id === "sql"
+                        ? TOUR_TARGETS.newMappingSqlUpload
+                        : option.id === "excel"
+                          ? TOUR_TARGETS.newMappingExcelUpload
+                          : TOUR_TARGETS.newMappingManual
+                    }
                     sx={{
                       width: "100%",
                       textTransform: "none",
@@ -366,6 +375,7 @@ export default function NewMappingDialog({
                 rounded="lg"
                 size="medium"
                 onClick={handleClose}
+                data-tour={TOUR_TARGETS.newMappingCancel}
                 sx={{
                   minWidth: 108,
                   height: 44,

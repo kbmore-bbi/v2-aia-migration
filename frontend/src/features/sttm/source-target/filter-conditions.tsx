@@ -20,6 +20,7 @@ import { AiaSelect } from "@/components/ui/aia-select";
 import { AiaAutocomplete } from "@/components/ui/aia-auto-complete";
 import { AiaInput } from "@/components/ui/aia-input";
 import { SqlEditor, SQL_EDITOR_PREVIEW_HEIGHT } from "@/components/sql";
+import { TOUR_TARGETS } from "@/features/tour/constants/tour-targets";
 
 export type { RuleLogic, RuleCondition, RuleGroup, RuleNode };
 
@@ -1016,6 +1017,7 @@ export function FilterConditions({
           </AiaBox>
         </AiaBox>
         <AiaButton
+          data-tour={TOUR_TARGETS.sttmAddGroup}
           size="small"
           variant="outlined"
           startIcon={<AddIcon sx={{ fontSize: 18 }} />}

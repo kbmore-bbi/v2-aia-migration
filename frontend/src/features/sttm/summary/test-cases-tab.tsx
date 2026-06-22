@@ -28,6 +28,7 @@ import {
   ScienceOutlinedIcon,
   TableRowsRoundedIcon,
 } from "@/utils/icons";
+import { TOUR_TARGETS } from "@/features/tour/constants/tour-targets";
 import {
   MAPPING_TABLE_CONTAINER_SX,
   MAPPING_TABLE_HEADER_CELL_SX,
@@ -373,7 +374,10 @@ export function TestCasesTab({ testCases = STATIC_TEST_CASES }: TestCasesTabProp
     suiteFilter === "all" ? "All Suites" : TEST_SUITE_LABELS[suiteFilter as TestSuiteKey];
 
   return (
-    <Box sx={{ display: "flex", flexDirection: "column", flex: 1, minHeight: 0, minWidth: 0, overflow: "hidden", bgcolor: "#fff" }}>
+    <Box
+      data-tour={TOUR_TARGETS.sttmTestCasesPanel}
+      sx={{ display: "flex", flexDirection: "column", flex: 1, minHeight: 0, minWidth: 0, overflow: "hidden", bgcolor: "#fff" }}
+    >
       {/* AI banner */}
       <Box
         sx={{

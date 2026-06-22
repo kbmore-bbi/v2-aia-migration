@@ -32,6 +32,7 @@ import type {
   SchemaNode,
   SelectionSide,
 } from "@/features/sttm/types/sttm.types";
+import { TOUR_TARGETS } from "@/features/tour/constants/tour-targets";
 
 function getDerivedSourceCounts(source: DerivedSource) {
   const sourceTableCount = source.tableIds?.length ?? source.baseSourceTables?.length ?? 0;
@@ -620,6 +621,7 @@ export default function DataSelectionPanel() {
               id: "source",
               title: "Source Selection",
               icon: <SttmSidebarSectionIcon kind="source" />,
+              tourTarget: TOUR_TARGETS.sttmSourceSelection,
               content: renderDatabaseSection(
                 fullData?.sources || [],
                 "source",
@@ -631,6 +633,7 @@ export default function DataSelectionPanel() {
               id: "target",
               title: "Target Selection",
               icon: <SttmSidebarSectionIcon kind="target" />,
+              tourTarget: TOUR_TARGETS.sttmTargetSelection,
               content: renderDatabaseSection(
                 fullData?.targets || [],
                 "target",
@@ -642,6 +645,7 @@ export default function DataSelectionPanel() {
               id: "derived",
               title: "Derived Sources Selection",
               icon: <SttmSidebarSectionIcon kind="derived" />,
+              tourTarget: TOUR_TARGETS.sttmDerivedSources,
               content: renderDerivedSourcesContent(),
             },
           ]}

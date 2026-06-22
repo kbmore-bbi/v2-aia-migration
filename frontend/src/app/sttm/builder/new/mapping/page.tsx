@@ -37,6 +37,8 @@ import { MappingSqlPreview } from '@/components/sql';
 import { MappingProgressIndicator } from '@/features/sttm/shared/mapping-progress-indicator';
 import { BuilderWorkspaceTabBar } from '@/features/sttm/shared/builder-workspace-tab-bar';
 import { CARD_TITLE_SX, BODY_SX } from '@/config/typography-tokens';
+import { TOUR_TARGETS } from '@/features/tour/constants/tour-targets';
+import { useTour } from '@/features/tour/engine/tour-context';
 import type {
   MappingSqlPreviewResponse,
   MappingSqlReviewResponse,
@@ -257,6 +259,11 @@ function MappingPageContent() {
   const dispatch = useAppDispatch();
   const lastValidatedReviewContextRef = useRef<string | null>(null);
   const [activeTab, setActiveTab] = useState<MappingTab>('mapping');
+  const { notifyTourContextChanged } = useTour();
+
+  useEffect(() => {
+    notifyTourContextChanged();
+  }, [activeTab, notifyTourContextChanged]);
   const [previewLoading, setPreviewLoading] = useState(false);
   const [previewError, setPreviewError] = useState<string | null>(null);
   const [reviewLoading, setReviewLoading] = useState(false);
@@ -1020,16 +1027,27 @@ function MappingPageContent() {
     }
   }, [previewResultRows.length, selectedPreviewRowIndex]);
 
-  const tabs: Array<{ key: MappingTab; label: string; icon: ReactNode; badge?: number }> = [
+  const tabs: Array<{ key: MappingTab; label: string; icon: ReactNode; badge?: number; tourTarget?: string }> = [
     { key: 'mapping', label: 'Mapping', icon: <ChecklistRtlRoundedIcon sx={{ fontSize: 17 }} /> },
     {
       key: 'sql-preview',
       label: 'SQL Preview',
       icon: <TerminalRoundedIcon sx={{ fontSize: 17 }} />,
       badge: mappedCount > 0 ? mappedCount : undefined,
+      tourTarget: TOUR_TARGETS.sttmSqlPreviewTab,
     },
-    { key: 'data-preview', label: 'Data Preview', icon: <TableRowsRoundedIcon sx={{ fontSize: 17 }} /> },
-    { key: 'data-lineage', label: 'Data Lineage', icon: <AccountTreeOutlinedIcon sx={{ fontSize: 17 }} /> },
+    {
+      key: 'data-preview',
+      label: 'Data Preview',
+      icon: <TableRowsRoundedIcon sx={{ fontSize: 17 }} />,
+      tourTarget: TOUR_TARGETS.sttmDataPreviewTab,
+    },
+    {
+      key: 'data-lineage',
+      label: 'Data Lineage',
+      icon: <AccountTreeOutlinedIcon sx={{ fontSize: 17 }} />,
+      tourTarget: TOUR_TARGETS.sttmDataLineageTab,
+    },
   ];
 
   const progressTrailing = (
@@ -1282,7 +1300,10 @@ function MappingPageContent() {
         ) : null}
 
         {activeTab === 'sql-preview' ? (
-          <AiaBox sx={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column' }}>
+          <AiaBox
+            data-tour={TOUR_TARGETS.sttmSqlPreviewPanel}
+            sx={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column' }}
+          >
             <MappingSqlPreview
               targetLabel={selectedTargetQualifiedName?.split('.').pop() ?? null}
               mappedCount={mappedCount}
@@ -1314,7 +1335,10 @@ function MappingPageContent() {
                   ) : null}
 
         {activeTab === 'data-preview' ? (
-          <AiaBox sx={{ flex: 1, width: '100%', minWidth: 0, minHeight: 0, overflow: 'auto', p: 2, backgroundColor: '#fff' }}>
+          <AiaBox
+            data-tour={TOUR_TARGETS.sttmDataPreviewPanel}
+            sx={{ flex: 1, width: '100%', minWidth: 0, minHeight: 0, overflow: 'auto', p: 2, backgroundColor: '#fff' }}
+          >
             <AiaPaper
               elevation={0}
               sx={{ border: '1px solid #e5e7eb', borderRadius: 3, overflow: 'hidden', width: '100%' }}
@@ -1589,7 +1613,9 @@ function MappingPageContent() {
           </AiaBox>
         ) : null}
         {activeTab === 'data-lineage' ? (
-          <SttmLineageWorkspacePanel />
+          <AiaBox data-tour={TOUR_TARGETS.sttmDataLineagePanel} sx={{ flex: 1, minHeight: 0, minWidth: 0, overflow: 'hidden' }}>
+            <SttmLineageWorkspacePanel />
+          </AiaBox>
         ) : null}
         </AiaBox>
       </AiaBox>

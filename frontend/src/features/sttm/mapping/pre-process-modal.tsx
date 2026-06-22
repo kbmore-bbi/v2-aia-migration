@@ -10,6 +10,8 @@ import {
 } from '@/components/sql';
 import { AiaSearchbox } from '@/components/ui/aia-searchbox';
 import { useSttmBuilderContext } from '@/features/sttm/context/sttm-builder-context';
+import { useTour } from '@/features/tour/engine/tour-context';
+import { TOUR_TARGETS } from '@/features/tour/constants/tour-targets';
 import type { ColumnGroup } from '@/features/sttm/types/sttm.types';
 import { formatSqlType, generateMappingDescription, parseSourceColumns } from './mapping-utils';
 import {
@@ -98,6 +100,7 @@ export default function PreProcessModal() {
     sourceAttributeGroups,
     relationships,
   } = useSttmBuilderContext();
+  const { registerModalTour, startTour } = useTour();
 
   const [expression, setExpression] = useState('');
   const [selectedColumns, setSelectedColumns] = useState<string[]>([]);
@@ -141,6 +144,15 @@ export default function PreProcessModal() {
       ),
     );
   }, [isPreProcessModalOpen, sourceAttributeGroups]);
+
+  useEffect(() => {
+    if (!isPreProcessModalOpen) {
+      registerModalTour(null);
+      return;
+    }
+    registerModalTour('sttm-preprocess');
+    return () => registerModalTour(null);
+  }, [isPreProcessModalOpen, registerModalTour]);
 
   const handleClose = () => {
     setPreProcessModalOpen(false);
@@ -302,20 +314,46 @@ export default function PreProcessModal() {
               ) : null}
             </AiaBox>
           </AiaBox>
-          <AiaButton
-            variant="text"
-            size="small"
-            onClick={handleClose}
-            sx={modalCloseButtonSx}
-            aria-label="Close"
-          >
-            ✕
-          </AiaButton>
+          <AiaBox sx={{ display: 'flex', alignItems: 'center', gap: 1, flexShrink: 0 }}>
+            <AiaButton
+              variant="contained"
+              size="small"
+              onClick={() => startTour('sttm-preprocess')}
+              aria-label="Start Pre-Processing Rule tour guide"
+              sx={{
+                textTransform: 'none',
+                fontWeight: 700,
+                fontSize: 13,
+                borderRadius: '10px',
+                px: 1.5,
+                py: 0.6,
+                minHeight: 34,
+                backgroundColor: 'var(--aia-primary-bg-color)',
+                color: 'var(--aia-primary-bg-text-color)',
+                boxShadow: 'none',
+                '&:hover': {
+                  backgroundColor: 'var(--aia-primary-bg-hover-color)',
+                },
+              }}
+            >
+              Tour Guide
+            </AiaButton>
+            <AiaButton
+              variant="text"
+              size="small"
+              onClick={handleClose}
+              sx={modalCloseButtonSx}
+              aria-label="Close"
+            >
+              ✕
+            </AiaButton>
+          </AiaBox>
         </AiaBox>
       </AiaBox>
 
       <AiaBox sx={{ display: 'flex', flex: 1, minHeight: 0 }}>
         <AiaBox
+          data-tour={TOUR_TARGETS.preprocessSourceTables}
           sx={{
             width: 300,
             flexShrink: 0,
@@ -500,6 +538,7 @@ export default function PreProcessModal() {
         </AiaBox>
 
         <AiaBox
+          data-tour={TOUR_TARGETS.preprocessSqlEditor}
           sx={{
             flex: 1,
             minWidth: 0,
@@ -518,6 +557,11 @@ export default function PreProcessModal() {
             placeholder={`-- Type or click a column from the left panel\n-- e.g. UPPER(a.NAME)   or   ROW_NUMBER() OVER(ORDER BY a.DATE_KEY)`}
             showFunctionLibrary
             showCopy
+            functionLibraryTourTargets={{
+              library: TOUR_TARGETS.preprocessFunctionLibrary,
+              tabs: TOUR_TARGETS.preprocessFunctionTabs,
+              panel: TOUR_TARGETS.preprocessFunctionLibrary,
+            }}
             fillHeight
             minHeight={SQL_EDITOR_PANEL_MIN_HEIGHT}
             maxHeight="100%"
@@ -544,6 +588,7 @@ export default function PreProcessModal() {
             variant="outlined"
             size="large"
             onClick={handleClose}
+            data-tour={TOUR_TARGETS.preprocessCancel}
             customBorderColor="var(--aia-primary-bg-color)"
             customColor="var(--aia-primary-bg-color)"
           >
@@ -554,6 +599,7 @@ export default function PreProcessModal() {
             size="large"
             color="primary"
             onClick={handleApply}
+            data-tour={TOUR_TARGETS.preprocessApplyRule}
             disabled={!expression.trim() && selectedColumns.length === 0}
             {...modalPrimaryButtonColors}
           >

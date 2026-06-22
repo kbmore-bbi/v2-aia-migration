@@ -6,6 +6,7 @@ import { AutoAwesomeRoundedIcon, CloseRoundedIcon, SmartToyIcon } from '@/utils/
 
 import AIAgentPanel from '@/features/ai-agent/ai-agent-panel';
 import { useSttmBuilderContext } from '@/features/sttm/context/sttm-builder-context';
+import { TOUR_TARGETS } from '@/features/tour/constants/tour-targets';
 
 const FAB_EDGE_OFFSET = 60;
 const AI_ASSISTANT_BUTTON_RADIUS = '4px';
@@ -125,6 +126,7 @@ export default function AIAgentPopover() {
             ) : null}
             <AiaFab
                 ref={fabRef}
+                data-tour={TOUR_TARGETS.sttmAiAssistant}
                 color="primary"
                 aria-label="AI Assistant"
                 aria-describedby={id}

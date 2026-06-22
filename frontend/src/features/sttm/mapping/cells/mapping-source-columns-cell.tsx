@@ -3,6 +3,7 @@ import { AiaText } from '@/components/ui/aia-text';
 
 import type { SxProps, Theme } from '@mui/material/styles';
 import { InfoOutlinedIcon } from '@/utils/icons';
+import { TOUR_TARGETS } from '@/features/tour/constants/tour-targets';
 
 import { aiaTableCellSx } from '@/components/ui/aia-table';
 import { AiaAutocomplete } from '@/components/ui/aia-auto-complete';
@@ -40,6 +41,7 @@ function ConfidenceMeta({
   if (confidenceScore !== null && confidenceScore !== undefined) {
     return (
       <AiaBox
+        data-tour={TOUR_TARGETS.sttmConfidenceScore}
         sx={{
           display: 'flex',
           alignItems: 'center',
