@@ -27,8 +27,8 @@ export const FOCUS_CONFIG: ClientConfig = {
     font: SHARED_CLIENT_FONT,
 
     colors: {
-      primary: '#0057D9',
-      secondary: '#00C9A7',
+      primary: '#2d2d2d',
+      secondary: '#9fd1ef',
 
       background: {
         primary: '#ffffff',
