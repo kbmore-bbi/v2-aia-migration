@@ -4,6 +4,9 @@
  */
 import AccountTreeOutlinedIcon from '@mui/icons-material/AccountTreeOutlined';
 import AccountTreeRoundedIcon from '@mui/icons-material/AccountTreeRounded';
+import AdminPanelSettingsOutlinedIcon from '@mui/icons-material/AdminPanelSettingsOutlined';
+import AdminPanelSettingsRoundedIcon from '@mui/icons-material/AdminPanelSettingsRounded';
+import AssignmentOutlinedIcon from '@mui/icons-material/AssignmentOutlined';
 import AddCircleOutlineRoundedIcon from '@mui/icons-material/AddCircleOutlineRounded';
 import AddIcon from '@mui/icons-material/Add';
 import AddRoundedIcon from '@mui/icons-material/AddRounded';
@@ -33,6 +36,8 @@ import DashboardRoundedIcon from '@mui/icons-material/DashboardRounded';
 import SwapHorizRoundedIcon from '@mui/icons-material/SwapHorizRounded';
 import EastRoundedIcon from '@mui/icons-material/EastRounded';
 import EditNoteRoundedIcon from '@mui/icons-material/EditNoteRounded';
+import EditOutlinedIcon from '@mui/icons-material/EditOutlined';
+import FileDownloadOutlinedIcon from '@mui/icons-material/FileDownloadOutlined';
 import ErrorOutlineRoundedIcon from '@mui/icons-material/ErrorOutlineRounded';
 import ExpandMoreIcon from '@mui/icons-material/ExpandMore';
 import FiberManualRecordIcon from '@mui/icons-material/FiberManualRecord';
@@ -60,6 +65,8 @@ import KeyboardArrowUpRoundedIcon from '@mui/icons-material/KeyboardArrowUpRound
 import KeyboardBackspaceOutlinedIcon from '@mui/icons-material/KeyboardBackspaceOutlined';
 import KeyboardDoubleArrowLeftRoundedIcon from '@mui/icons-material/KeyboardDoubleArrowLeftRounded';
 import KeyboardDoubleArrowRightRoundedIcon from '@mui/icons-material/KeyboardDoubleArrowRightRounded';
+import LockOpenOutlinedIcon from '@mui/icons-material/LockOpenOutlined';
+import LockOutlinedIcon from '@mui/icons-material/LockOutlined';
 import LightModeRoundedIcon from '@mui/icons-material/LightModeRounded';
 import LinkIcon from '@mui/icons-material/Link';
 import MenuRoundedIcon from '@mui/icons-material/MenuRounded';
@@ -67,6 +74,7 @@ import MoreVertIcon from '@mui/icons-material/MoreVert';
 import NorthEastRoundedIcon from '@mui/icons-material/NorthEastRounded';
 import OpenInFullIcon from '@mui/icons-material/OpenInFull';
 import PercentRoundedIcon from '@mui/icons-material/PercentRounded';
+import PeopleOutlineRoundedIcon from '@mui/icons-material/PeopleOutlineRounded';
 import PublishOutlinedIcon from '@mui/icons-material/PublishOutlined';
 import PublishRoundedIcon from '@mui/icons-material/PublishRounded';
 import PushPinOutlinedIcon from '@mui/icons-material/PushPinOutlined';
@@ -91,6 +99,9 @@ import TerminalRoundedIcon from '@mui/icons-material/TerminalRounded';
 import TrendingFlatRoundedIcon from '@mui/icons-material/TrendingFlatRounded';
 import UploadFileRoundedIcon from '@mui/icons-material/UploadFileRounded';
 import VerifiedRoundedIcon from '@mui/icons-material/VerifiedRounded';
+import VerifiedUserOutlinedIcon from '@mui/icons-material/VerifiedUserOutlined';
+import VisibilityOffOutlinedIcon from '@mui/icons-material/VisibilityOffOutlined';
+import VisibilityOutlinedIcon from '@mui/icons-material/VisibilityOutlined';
 import ViewKanbanRoundedIcon from '@mui/icons-material/ViewKanbanRounded';
 import ViewColumnOutlinedIcon from '@mui/icons-material/ViewColumnOutlined';
 import VisibilityIcon from '@mui/icons-material/Visibility';
@@ -101,6 +112,9 @@ import WarningAmberRoundedIcon from '@mui/icons-material/WarningAmberRounded';
 export {
   AccountTreeOutlinedIcon,
   AccountTreeRoundedIcon,
+  AdminPanelSettingsOutlinedIcon,
+  AdminPanelSettingsRoundedIcon,
+  AssignmentOutlinedIcon,
   AddCircleOutlineRoundedIcon,
   AddIcon,
   AddRoundedIcon,
@@ -129,10 +143,12 @@ export {
   DashboardRoundedIcon,
   EastRoundedIcon,
   EditNoteRoundedIcon,
+  EditOutlinedIcon,
   ErrorOutlineRoundedIcon,
   ExpandMoreIcon,
   FiberManualRecordIcon,
   FiberManualRecordRoundedIcon,
+  FileDownloadOutlinedIcon,
   FunctionsRoundedIcon,
   FileUploadOutlinedIcon,
   FilterAltOutlinedIcon,
@@ -158,10 +174,13 @@ export {
   KeyboardDoubleArrowRightRoundedIcon,
   LightModeRoundedIcon,
   LinkIcon,
+  LockOpenOutlinedIcon,
+  LockOutlinedIcon,
   MenuRoundedIcon,
   MoreVertIcon,
   NorthEastRoundedIcon,
   OpenInFullIcon,
+  PeopleOutlineRoundedIcon,
   PercentRoundedIcon,
   PublishOutlinedIcon,
   PublishRoundedIcon,
@@ -188,9 +207,12 @@ export {
   TrendingFlatRoundedIcon,
   UploadFileRoundedIcon,
   VerifiedRoundedIcon,
+  VerifiedUserOutlinedIcon,
   ViewColumnOutlinedIcon,
   ViewKanbanRoundedIcon,
   VisibilityIcon,
+  VisibilityOffOutlinedIcon,
+  VisibilityOutlinedIcon,
   VolumeUpIcon,
   VpnKeyRoundedIcon,
   WarningAmberRoundedIcon,

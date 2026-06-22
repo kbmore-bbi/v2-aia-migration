@@ -1,4 +1,5 @@
 export * from "./auth";
+export * from "./administration";
 export * from "./conversation";
 export * from "./dashboard";
 export * from "./db";

@@ -31,27 +31,9 @@ import {
 import {
   MAPPINGS_BORDER_RADIUS,
   MAPPINGS_FONT_SIZE,
+  mappingsFilterButtonSx,
 } from "./mappings-ui-styles";
 import { SECTION_TITLE_SX, SECONDARY_TEXT_SX } from '@/config/typography-tokens';
-
-const filterButtonSx = (active: boolean) => ({
-  minWidth: 0,
-  px: 1.5,
-  py: 0.65,
-  borderRadius: MAPPINGS_BORDER_RADIUS,
-  textTransform: "none" as const,
-  fontSize: MAPPINGS_FONT_SIZE,
-  fontWeight: 600,
-  boxShadow: "none",
-  border: active ? "1px solid #111827" : "1px solid #E5E7EB",
-  bgcolor: active ? "#111827" : "#FFFFFF",
-  color: active ? "#FFFFFF" : "#374151",
-  "&:hover": {
-    bgcolor: active ? "#1F2937" : "#F9FAFB",
-    borderColor: active ? "#1F2937" : "#D1D5DB",
-    boxShadow: "none",
-  },
-});
 
 const DEFAULT_ROWS_PER_PAGE = 5;
 const PROJECT_FILTER_OPTIONS = getProjectFilterOptions();
@@ -155,7 +137,7 @@ export default function AllMappingsPage() {
               <AiaButton
                 key={filter.value}
                 onClick={() => setStatusFilter(filter.value)}
-                sx={filterButtonSx(statusFilter === filter.value)}
+                sx={mappingsFilterButtonSx(statusFilter === filter.value)}
               >
                 {filter.label}
               </AiaButton>
@@ -165,7 +147,7 @@ export default function AllMappingsPage() {
               onClick={(event) => setSortAnchor(event.currentTarget)}
               endIcon={<KeyboardArrowDownRoundedIcon sx={{ fontSize: 14 }} />}
               sx={{
-                ...filterButtonSx(false),
+                ...mappingsFilterButtonSx(false),
                 minWidth: 160,
                 justifyContent: "space-between",
               }}
@@ -199,7 +181,7 @@ export default function AllMappingsPage() {
               onClick={(event) => setProjectAnchor(event.currentTarget)}
               endIcon={<KeyboardArrowDownRoundedIcon sx={{ fontSize: 14 }} />}
               sx={{
-                ...filterButtonSx(projectFilter !== PROJECT_FILTER_ALL),
+                ...mappingsFilterButtonSx(projectFilter !== PROJECT_FILTER_ALL),
                 minWidth: 170,
                 justifyContent: "space-between",
               }}

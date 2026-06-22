@@ -8,6 +8,7 @@ import { usePathname, useRouter } from "next/navigation";
 import {
   AccountTreeRoundedIcon,
   AddRoundedIcon,
+  AdminPanelSettingsRoundedIcon,
   DashboardRoundedIcon,
   FolderRoundedIcon,
   KeyboardDoubleArrowLeftRoundedIcon,
@@ -33,6 +34,11 @@ const navItems: Array<{
     label: "Dashboard",
     href: APP_NAV_ROUTES.Dashboard,
     icon: DashboardRoundedIcon,
+  },
+  {
+    label: "Administration",
+    href: APP_NAV_ROUTES.Administration,
+    icon: AdminPanelSettingsRoundedIcon,
   },
   {
     label: "Projects",

@@ -27,6 +27,8 @@ export function getAppTheme(mode: AppThemeMode) {
     },
 
     typography: {
+      // Make body text 16px across the application.
+      fontSize: config.theme.typography.body.fontSize,
       fontFamily: "museo-sans, sans-serif",
       h1: {
         fontFamily: "Gilroy-ExtraBold, museo-sans, sans-serif",
@@ -144,6 +146,7 @@ export function getAppTheme(mode: AppThemeMode) {
           },
           body: {
             fontFamily: "museo-sans, sans-serif",
+            fontSize: `${config.theme.typography.body.fontSize}px`,
             backgroundColor: isDark ? "#151515" : "#f7f8fa",
             color: isDark ? "#f3f4f6" : "#2d2d2d",
           },

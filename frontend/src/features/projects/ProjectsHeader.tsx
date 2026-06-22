@@ -48,26 +48,10 @@ export default function ProjectsHeader({
         </AiaText>
         <AiaButton
           variant="contained"
-          startIcon={<AddRoundedIcon sx={{ fontSize: 16, color: "#FFFFFF" }} />}
+          color="primary"
+          size="medium"
+          startIcon={<AddRoundedIcon sx={{ fontSize: 18 }} />}
           onClick={onNewProject}
-          sx={{
-            textTransform: "none",
-            borderRadius: "10px",
-            bgcolor: "#111827",
-            color: "#FFFFFF",
-            border: "1px solid #111827",
-            fontWeight: 700,
-            fontSize: 13,
-            px: 1.75,
-            py: 0.85,
-            boxShadow: "none",
-            whiteSpace: "nowrap",
-            "&:hover": {
-              bgcolor: "#1F2937",
-              borderColor: "#1F2937",
-              boxShadow: "none",
-            },
-          }}
         >
           New Project
         </AiaButton>

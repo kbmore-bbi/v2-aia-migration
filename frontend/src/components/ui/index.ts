@@ -78,6 +78,18 @@ export {
   AiaChipCell,
   AiaInputCell,
   AiaSelectCell,
+  AiaDataTable,
+  AiaDataTableTextCell,
 } from './aia-table';
 
-export type { AiaTableCellProps } from './aia-table';
+export type {
+  AiaTableCellProps,
+  AiaDataTableColumnDef,
+  AiaDataTableColumnFilter,
+  AiaDataTableFilterOption,
+  AiaDataTableProps,
+  AiaDataTableSelectFilter,
+  AiaDataTableSortDirection,
+  AiaDataTableTextCellProps,
+  AiaDataTableTextFilter,
+} from './aia-table';

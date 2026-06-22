@@ -6,7 +6,7 @@ import { AutoFixHighRoundedIcon } from '@/utils/icons';
 import { AiaAutocomplete } from '@/components/ui/aia-auto-complete';
 import { AiaButton } from '@/components/ui/aia-button';
 import { aiaTableCellSx } from '@/components/ui/aia-table';
-import { MAPPING_TABLE_SECONDARY_INPUT_SX, MAPPING_TABLE_SECONDARY_INPUT_TYPOGRAPHY } from '../mapping-table-styles';
+import { MAPPING_TABLE_SECONDARY_INPUT_SX, MAPPING_TABLE_SECONDARY_INPUT_TYPOGRAPHY, MAPPING_PREPROCESS_RULE_ROW_SX, MAPPING_PREPROCESS_RULE_SELECT_FIT_SX } from '../mapping-table-styles';
 
 type MappingRuleCellProps = {
   value: string;
@@ -56,6 +56,8 @@ const HIGHLIGHTED_SELECT_SX: SxProps<Theme> = {
   },
 };
 
+const RULE_SELECT_FIT_CONTENT_SX: SxProps<Theme> = MAPPING_PREPROCESS_RULE_SELECT_FIT_SX;
+
 export const MappingRuleCell = ({
   value,
   options,
@@ -74,21 +76,13 @@ export const MappingRuleCell = ({
     : options;
 
   const selectSx: SxProps<Theme> = highlighted
-    ? ([BASE_SELECT_SX, HIGHLIGHTED_SELECT_SX] as SxProps<Theme>)
-    : BASE_SELECT_SX;
+    ? ([BASE_SELECT_SX, HIGHLIGHTED_SELECT_SX, RULE_SELECT_FIT_CONTENT_SX] as SxProps<Theme>)
+    : ([BASE_SELECT_SX, RULE_SELECT_FIT_CONTENT_SX] as SxProps<Theme>);
 
   return (
-    <AiaTableCellPrimitive sx={aiaTableCellSx({ width, minWidth, sx }, { overflow: 'hidden' })}>
-      <AiaBox
-        sx={{
-          display: 'flex',
-          alignItems: 'flex-start',
-          gap: 1,
-          width: '100%',
-          flexWrap: 'wrap',
-        }}
-      >
-        <AiaBox sx={{ flex: 1, minWidth: 0 }}>
+    <AiaTableCellPrimitive sx={aiaTableCellSx({ width, minWidth, sx }, { overflow: 'visible' })}>
+      <AiaBox sx={MAPPING_PREPROCESS_RULE_ROW_SX}>
+        <AiaBox sx={{ width: 'max-content', minWidth: 'max-content', flexShrink: 0 }}>
           <AiaAutocomplete
             hideLabel
             value={value}
@@ -96,7 +90,7 @@ export const MappingRuleCell = ({
             onChange={(next) => onRuleChange(Array.isArray(next) ? next[0] ?? '' : next)}
             placeholder={placeholder}
             size="small"
-            fullWidth
+            fullWidth={false}
             sx={selectSx}
           />
         </AiaBox>

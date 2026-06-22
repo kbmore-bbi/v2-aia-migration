@@ -26,6 +26,8 @@ import {
   mappingsBodyEmphasisSx,
   mappingsHeaderCellSx,
   mappingsMutedTextSx,
+  mappingsPrimaryColor,
+  mappingsPrimaryTextColor,
 } from "./mappings-ui-styles";
 
 const TABLE_COLUMNS = [
@@ -131,8 +133,8 @@ export default function AllMappingsTable({ rows, onOpen }: AllMappingsTableProps
                     sx={{
                       width: 28,
                       height: 28,
-                      bgcolor: "#111827",
-                      color: "#FFFFFF",
+                      bgcolor: mappingsPrimaryColor,
+                      color: mappingsPrimaryTextColor,
                       fontSize: 11,
                       fontWeight: 700,
                     }}

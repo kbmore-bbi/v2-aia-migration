@@ -118,15 +118,13 @@ const SourceTargetAttributeList = ({ embedded = false }: SourceTargetAttributeLi
 
   const autoMapButton = (
     <AiaButton
+      variant="contained"
+      color="primary"
       size="small"
       fullWidth
       disabled={mappingLoading || !hasAvailableSourceColumns}
       startIcon={<AutoAwesomeRoundedIcon sx={{ fontSize: 14 }} />}
       onClick={() => runAutoMap()}
-      customColor="#ffffff"
-      customBackgroundColor="#0f172a"
-      customHoverBackgroundColor="#1e293b"
-      customBorderColor="#0f172a"
       sx={{
         ...primaryActionButtonSx,
         width: '100%',

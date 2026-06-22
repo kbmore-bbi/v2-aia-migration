@@ -1,164 +1,44 @@
-import { BODY_SX, SECONDARY_TEXT_SX, TYPOGRAPHY_TOKENS, tokenLineHeight } from '@/config/typography-tokens';
+import {
+  aiaDataTableSx,
+  AIA_DATA_TABLE_BODY_CELL_SX as MAPPING_TABLE_BODY_CELL_SX,
+  AIA_DATA_TABLE_BODY_TEXT_SX as MAPPING_TABLE_BODY_TEXT_SX,
+  AIA_DATA_TABLE_CONTAINER_SX as MAPPING_TABLE_CONTAINER_SX,
+  AIA_DATA_TABLE_FILTER_CONTROL_HEIGHT as MAPPING_TABLE_FILTER_CONTROL_HEIGHT,
+  AIA_DATA_TABLE_FILTER_CONTROL_ROOT_SX as MAPPING_TABLE_FILTER_CONTROL_ROOT_SX,
+  AIA_DATA_TABLE_FILTER_INPUT_SX as MAPPING_TABLE_FILTER_INPUT_SX,
+  AIA_DATA_TABLE_FILTER_SELECT_SX as MAPPING_TABLE_FILTER_SELECT_SX,
+  AIA_DATA_TABLE_HEADER_CELL_SX as MAPPING_TABLE_HEADER_CELL_SX,
+  AIA_DATA_TABLE_HEADER_ROW_HEIGHT as MAPPING_TABLE_HEADER_ROW_HEIGHT,
+  AIA_DATA_TABLE_PAGINATION_SX as MAPPING_TABLE_PAGINATION_SX,
+  AIA_DATA_TABLE_ROW_SX as MAPPING_TABLE_ROW_SX,
+  AIA_DATA_TABLE_SCROLLBAR_SX as MAPPING_TABLE_SCROLLBAR_SX,
+  AIA_DATA_TABLE_SEARCH_ROW_CELL_SX as MAPPING_TABLE_SEARCH_ROW_CELL_SX,
+  AIA_DATA_TABLE_SEARCH_ROW_HEIGHT as MAPPING_TABLE_SEARCH_ROW_HEIGHT,
+  AIA_DATA_TABLE_SECONDARY_INPUT_SX as MAPPING_TABLE_SECONDARY_INPUT_SX,
+  AIA_DATA_TABLE_SECONDARY_INPUT_TYPOGRAPHY as MAPPING_TABLE_SECONDARY_INPUT_TYPOGRAPHY,
+} from '@/components/ui/aia-table/aia-data-table-styles';
 
-export const MAPPING_TABLE_HEADER_ROW_HEIGHT = 44;
-export const MAPPING_TABLE_FILTER_CONTROL_HEIGHT = 40;
-export const MAPPING_TABLE_SEARCH_ROW_HEIGHT = 52;
-
-const bodyInputTypography = {
-  fontSize: `${TYPOGRAPHY_TOKENS.secondaryText.fontSize}px`,
-  fontWeight: TYPOGRAPHY_TOKENS.secondaryText.fontWeight,
-  lineHeight: tokenLineHeight(TYPOGRAPHY_TOKENS.secondaryText),
-  color: TYPOGRAPHY_TOKENS.body.color,
+export {
+  MAPPING_TABLE_BODY_CELL_SX,
+  MAPPING_TABLE_BODY_TEXT_SX,
+  MAPPING_TABLE_CONTAINER_SX,
+  MAPPING_TABLE_FILTER_CONTROL_HEIGHT,
+  MAPPING_TABLE_FILTER_CONTROL_ROOT_SX,
+  MAPPING_TABLE_FILTER_INPUT_SX,
+  MAPPING_TABLE_FILTER_SELECT_SX,
+  MAPPING_TABLE_HEADER_CELL_SX,
+  MAPPING_TABLE_HEADER_ROW_HEIGHT,
+  MAPPING_TABLE_PAGINATION_SX,
+  MAPPING_TABLE_ROW_SX,
+  MAPPING_TABLE_SCROLLBAR_SX,
+  MAPPING_TABLE_SEARCH_ROW_CELL_SX,
+  MAPPING_TABLE_SEARCH_ROW_HEIGHT,
+  MAPPING_TABLE_SECONDARY_INPUT_SX,
+  MAPPING_TABLE_SECONDARY_INPUT_TYPOGRAPHY,
 };
-
-export const MAPPING_TABLE_BODY_TEXT_SX = {
-  ...SECONDARY_TEXT_SX,
-  color: TYPOGRAPHY_TOKENS.body.color,
-};
-
-export const MAPPING_TABLE_SECONDARY_INPUT_SX = {
-  '& .MuiOutlinedInput-root': bodyInputTypography,
-  '& .MuiInputBase-input, & .MuiInputBase-inputMultiline, & .MuiAutocomplete-input': bodyInputTypography,
-  '& .MuiSelect-select': bodyInputTypography,
-} as const;
-
-export const MAPPING_TABLE_SECONDARY_INPUT_TYPOGRAPHY = bodyInputTypography;
-
-export const MAPPING_TABLE_HEADER_CELL_SX = {
-  ...BODY_SX,
-  color: TYPOGRAPHY_TOKENS.secondaryText.color,
-  textAlign: 'left' as const,
-  borderBottom: '1px solid #e5e7eb',
-  bgcolor: '#fafafa',
-  minHeight: MAPPING_TABLE_HEADER_ROW_HEIGHT,
-  py: 1.25,
-  px: 1.5,
-  whiteSpace: 'nowrap' as const,
-  verticalAlign: 'middle' as const,
-};
-
-export const MAPPING_TABLE_SEARCH_ROW_CELL_SX = {
-  borderBottom: '1px solid #e5e7eb',
-  bgcolor: '#fafafa',
-  minHeight: MAPPING_TABLE_SEARCH_ROW_HEIGHT,
-  py: 0.75,
-  px: 1,
-  verticalAlign: 'middle' as const,
-};
-
-const mappingFilterFieldTypography = {
-  fontSize: `${TYPOGRAPHY_TOKENS.body.fontSize}px`,
-  fontWeight: TYPOGRAPHY_TOKENS.body.fontWeight,
-  lineHeight: tokenLineHeight(TYPOGRAPHY_TOKENS.body),
-  color: TYPOGRAPHY_TOKENS.secondaryText.color,
-};
-
-const mappingFilterOutlinedRootSx = {
-  height: `${MAPPING_TABLE_FILTER_CONTROL_HEIGHT}px`,
-  minHeight: `${MAPPING_TABLE_FILTER_CONTROL_HEIGHT}px`,
-  borderRadius: '8px',
-  backgroundColor: '#ffffff',
-  boxSizing: 'border-box' as const,
-  display: 'flex',
-  alignItems: 'center',
-  transition: 'border-color 120ms ease, box-shadow 120ms ease',
-  '& fieldset': {
-    borderColor: '#e5e7eb',
-  },
-  '&:hover fieldset': {
-    borderColor: '#e5e7eb',
-  },
-  '&.Mui-focused': {
-    backgroundColor: '#ffffff',
-    boxShadow: '0 0 0 2px rgba(0, 115, 160, 0.12)',
-    '& fieldset': {
-      borderColor: 'var(--color-primary-save, #0073a0)',
-    },
-  },
-};
-
-export const MAPPING_TABLE_FILTER_CONTROL_ROOT_SX = mappingFilterOutlinedRootSx;
-
-export const MAPPING_TABLE_FILTER_INPUT_SX = {
-  '& .MuiOutlinedInput-root': mappingFilterOutlinedRootSx,
-  '& .MuiInputBase-input': {
-    ...mappingFilterFieldTypography,
-    py: '0 !important',
-    px: '12px !important',
-    height: `${MAPPING_TABLE_FILTER_CONTROL_HEIGHT}px`,
-    boxSizing: 'border-box',
-    '&::placeholder': {
-      color: 'var(--color-muted, #9ca3af)',
-      opacity: 1,
-    },
-  },
-} as const;
-
-export const MAPPING_TABLE_FILTER_SELECT_SX = {
-  ...mappingFilterOutlinedRootSx,
-  width: '100%',
-  '& .MuiSelect-select': {
-    ...mappingFilterFieldTypography,
-    py: '0 !important',
-    pl: '12px !important',
-    pr: '32px !important',
-    height: `${MAPPING_TABLE_FILTER_CONTROL_HEIGHT}px !important`,
-    minHeight: `${MAPPING_TABLE_FILTER_CONTROL_HEIGHT}px !important`,
-    display: 'flex',
-    alignItems: 'center',
-    boxSizing: 'border-box',
-    overflow: 'hidden',
-    textOverflow: 'ellipsis',
-    whiteSpace: 'nowrap',
-  },
-  '& .MuiSelect-icon': {
-    right: 8,
-    top: 'calc(50% - 12px)',
-    fontSize: '1.5rem',
-    color: 'var(--color-muted, #9ca3af)',
-  },
-} as const;
-
-export const MAPPING_TABLE_BODY_CELL_SX = {
-  ...SECONDARY_TEXT_SX,
-  color: TYPOGRAPHY_TOKENS.body.color,
-  borderBottom: '1px solid #edf2f7',
-  verticalAlign: 'top' as const,
-  textAlign: 'left' as const,
-  py: 1.2,
-};
-
-export const MAPPING_TABLE_SCROLLBAR_SX = {
-  scrollbarWidth: 'thin',
-  scrollbarColor: '#cbd5e1 transparent',
-  '&::-webkit-scrollbar': { width: 8, height: 8 },
-  '&::-webkit-scrollbar-thumb': {
-    backgroundColor: '#cbd5e1',
-    borderRadius: 999,
-  },
-  '&::-webkit-scrollbar-track': { backgroundColor: 'transparent' },
-} as const;
-
-export const MAPPING_TABLE_CONTAINER_SX = {
-  flex: 1,
-  minHeight: 0,
-  width: '100%',
-  border: 'none',
-  borderRadius: 0,
-  overflow: 'auto',
-  ...MAPPING_TABLE_SCROLLBAR_SX,
-} as const;
 
 export function mappingTableSx(minWidth: number) {
-  return {
-    width: '100%',
-    minWidth,
-    tableLayout: 'fixed' as const,
-    '& .MuiTableBody-root .MuiTableCell-root': MAPPING_TABLE_BODY_CELL_SX,
-    '& .MuiTableBody-root .MuiTableRow-root:last-of-type .MuiTableCell-root': {
-      borderBottom: '1px solid #edf2f7',
-    },
-  };
+  return aiaDataTableSx(minWidth);
 }
 
 export function scrollableMappingTableSx(minWidth: number) {
@@ -168,23 +48,85 @@ export function scrollableMappingTableSx(minWidth: number) {
   };
 }
 
-export const MAPPING_TABLE_PAGINATION_SX = {
-  flexShrink: 0,
-  borderTop: '1px solid #e5e7eb',
-  bgcolor: '#fff',
-  '.MuiTablePagination-toolbar': {
-    minHeight: 44,
-    px: 1.5,
+export const MAPPING_TABLE_CHECKBOX_SX = {
+  color: '#cbd5e1',
+  '&.Mui-checked': {
+    color: 'var(--color-primary)',
   },
-  '.MuiTablePagination-selectLabel, .MuiTablePagination-displayedRows': {
-    ...SECONDARY_TEXT_SX,
-    color: TYPOGRAPHY_TOKENS.body.color,
+  '&.MuiCheckbox-indeterminate': {
+    color: 'var(--color-primary)',
   },
 } as const;
 
-export const MAPPING_TABLE_ROW_SX = {
-  bgcolor: '#fff',
-  '&.MuiTableRow-root:hover': {
-    bgcolor: '#fff',
+export const MAPPING_SELECTION_BAR_SX = {
+  px: 2,
+  py: 1,
+  bgcolor: 'var(--color-primary)',
+  color: '#fff',
+  display: 'flex',
+  alignItems: 'center',
+  justifyContent: 'space-between',
+  gap: 2,
+  borderBottom: '1px solid color-mix(in srgb, var(--color-primary) 75%, #000000)',
+} as const;
+
+/** Matches longest preprocessing rule option label width. */
+export const MAPPING_PREPROCESS_RULE_INPUT_MIN_WIDTH = '34ch';
+
+export const MAPPING_PREPROCESS_RULE_ROW_SX = {
+  display: 'flex',
+  alignItems: 'flex-start',
+  gap: 1,
+  width: 'max-content',
+  maxWidth: '100%',
+} as const;
+
+/** Aligns filter row search field with body rule select beside Pre-process button. */
+export const MAPPING_PREPROCESS_RULE_BUTTON_SPACER_SX = {
+  minWidth: 112,
+  flexShrink: 0,
+} as const;
+
+export const MAPPING_PREPROCESS_RULE_SELECT_FIT_SX = {
+  width: 'max-content',
+  minWidth: 'max-content',
+  '& .MuiOutlinedInput-root': {
+    width: 'max-content',
+    minWidth: 'max-content',
+    height: 36,
+    minHeight: 36,
+  },
+  '& .MuiInputBase-input, & .MuiAutocomplete-input': {
+    width: 'auto !important',
+    minWidth: MAPPING_PREPROCESS_RULE_INPUT_MIN_WIDTH,
+    whiteSpace: 'nowrap',
+  },
+} as const;
+
+export const MAPPING_PREPROCESS_RULE_FILTER_FIT_SX = {
+  width: 'max-content',
+  minWidth: 'max-content',
+  '& .MuiOutlinedInput-root': {
+    ...MAPPING_TABLE_FILTER_CONTROL_ROOT_SX,
+    width: 'max-content',
+    minWidth: 'max-content',
+    height: 36,
+    minHeight: 36,
+    display: 'flex',
+    alignItems: 'center',
+    py: '0 !important',
+    pr: '4px !important',
+    borderRadius: '6px',
+  },
+  '& .MuiInputBase-input, & .MuiAutocomplete-input': {
+    ...MAPPING_TABLE_SECONDARY_INPUT_TYPOGRAPHY,
+    width: 'auto !important',
+    minWidth: MAPPING_PREPROCESS_RULE_INPUT_MIN_WIDTH,
+    whiteSpace: 'nowrap',
+    py: '8px !important',
+    pl: '12px !important',
+  },
+  '& .MuiOutlinedInput-notchedOutline': {
+    borderColor: '#e5e7eb',
   },
 } as const;

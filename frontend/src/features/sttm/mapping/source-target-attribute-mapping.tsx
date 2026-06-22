@@ -26,7 +26,9 @@ import {
 } from './cells';
 import { MappingDataPreviewCell } from './data-preview';
 import {
+  MAPPING_TABLE_CHECKBOX_SX,
   MAPPING_TABLE_CONTAINER_SX,
+  MAPPING_SELECTION_BAR_SX,
   MAPPING_TABLE_FILTER_CONTROL_ROOT_SX,
   MAPPING_TABLE_FILTER_INPUT_SX,
   MAPPING_TABLE_FILTER_SELECT_SX,
@@ -37,6 +39,9 @@ import {
   MAPPING_TABLE_SEARCH_ROW_CELL_SX,
   MAPPING_TABLE_SECONDARY_INPUT_SX,
   MAPPING_TABLE_SECONDARY_INPUT_TYPOGRAPHY,
+  MAPPING_PREPROCESS_RULE_BUTTON_SPACER_SX,
+  MAPPING_PREPROCESS_RULE_FILTER_FIT_SX,
+  MAPPING_PREPROCESS_RULE_ROW_SX,
   mappingTableSx,
 } from './mapping-table-styles';
 
@@ -140,11 +145,56 @@ const columnFilterAutocompleteSx = {
   },
 } as const;
 
+const columnFilterAutocompleteFitContentSx = {
+  ...columnFilterAutocompleteSx,
+  width: 'max-content',
+  minWidth: 'max-content',
+  '& .MuiOutlinedInput-root': {
+    ...columnFilterAutocompleteSx['& .MuiOutlinedInput-root'],
+    width: 'max-content',
+    minWidth: 'max-content',
+  },
+  '& .MuiInputBase-input, & .MuiAutocomplete-input': {
+    ...columnFilterAutocompleteSx['& .MuiInputBase-input, & .MuiAutocomplete-input'],
+    width: 'auto !important',
+    minWidth: '12ch',
+    whiteSpace: 'nowrap',
+  },
+} as const;
+
+function PreProcessRuleColumnFilter({
+  value,
+  options,
+  onChange,
+}: {
+  value: string;
+  options: Array<{ label: string; value: string }>;
+  onChange: (value: string) => void;
+}) {
+  return (
+    <AiaBox sx={MAPPING_PREPROCESS_RULE_ROW_SX}>
+      <AiaBox sx={{ width: 'max-content', minWidth: 'max-content', flexShrink: 0 }}>
+        <AiaAutocomplete
+          hideLabel
+          value={value}
+          options={options}
+          onChange={(next) => onChange(Array.isArray(next) ? next[0] ?? '' : next)}
+          placeholder="All"
+          size="small"
+          fullWidth={false}
+          sx={MAPPING_PREPROCESS_RULE_FILTER_FIT_SX}
+        />
+      </AiaBox>
+      <AiaBox sx={MAPPING_PREPROCESS_RULE_BUTTON_SPACER_SX} aria-hidden />
+    </AiaBox>
+  );
+}
+
 /** Minimum column widths — table scrolls horizontally when viewport is narrower. */
 const MAPPING_COLUMN_MIN_WIDTH = {
   checkbox: 64,
   targetColumn: 168,
-  preProcessRule: 248,
+  preProcessRule: 400,
   sourceColumn: 300,
   typePreview: 112,
   nlRule: 220,
@@ -270,11 +320,13 @@ function ColumnFilterSelect({
   options,
   onChange,
   searchable = false,
+  fitContent = false,
 }: {
   value: string;
   options: Array<{ label: string; value: string }>;
   onChange: (value: string) => void;
   searchable?: boolean;
+  fitContent?: boolean;
 }) {
   if (searchable) {
     return (
@@ -285,8 +337,8 @@ function ColumnFilterSelect({
         onChange={(next) => onChange(Array.isArray(next) ? next[0] ?? '' : next)}
         placeholder="All"
         size="small"
-        fullWidth
-        sx={columnFilterAutocompleteSx}
+        fullWidth={!fitContent}
+        sx={fitContent ? columnFilterAutocompleteFitContentSx : columnFilterAutocompleteSx}
       />
     );
   }
@@ -446,19 +498,7 @@ const SourceTargetAttributeMapping = () => {
       }}
     >
       {selectedMappingIds.length > 0 && (
-        <AiaBox
-          sx={{
-            px: 2,
-            py: 1,
-            bgcolor: '#0f172a',
-            color: '#fff',
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            gap: 2,
-            borderBottom: '1px solid #1f2937',
-          }}
-        >
+        <AiaBox sx={MAPPING_SELECTION_BAR_SX}>
           <AiaBox sx={{ display: 'flex', alignItems: 'center', gap: 1.25, minWidth: 0 }}>
             <AiaBox
               sx={{
@@ -472,7 +512,7 @@ const SourceTargetAttributeMapping = () => {
                 flexShrink: 0,
               }}
             >
-              <CheckRoundedIcon sx={{ fontSize: 15, color: '#111827' }} />
+              <CheckRoundedIcon sx={{ fontSize: 15, color: 'var(--color-primary)' }} />
             </AiaBox>
             <AiaText sx={{ fontSize: '0.85rem', fontWeight: 700, whiteSpace: 'nowrap' }}>
               {selectedMappingIds.length} row{selectedMappingIds.length === 1 ? '' : 's'} selected
@@ -605,19 +645,7 @@ const SourceTargetAttributeMapping = () => {
                         checked,
                       )
                     }
-                    sx={{
-                      color: '#cbd5e1',
-                      '&.Mui-checked': {
-                        color: '#fff',
-                        bgcolor: '#111827',
-                        borderRadius: '4px',
-                      },
-                      '&.MuiCheckbox-indeterminate': {
-                        color: '#fff',
-                        bgcolor: '#111827',
-                        borderRadius: '4px',
-                      },
-                    }}
+                    sx={MAPPING_TABLE_CHECKBOX_SX}
                   />
                 </AiaBox>
               </AiaTableCellPrimitive>
@@ -757,10 +785,9 @@ const SourceTargetAttributeMapping = () => {
                   width: MAPPING_COLUMN_MIN_WIDTH.preProcessRule,
                 }}
               >
-                <ColumnFilterSelect
+                <PreProcessRuleColumnFilter
                   value={columnFilters.preProcessRule}
                   options={RULE_FILTER_OPTIONS}
-                  searchable
                   onChange={(value) => updateColumnFilter('preProcessRule', value)}
                 />
               </AiaTableCellPrimitive>
@@ -881,6 +908,7 @@ const SourceTargetAttributeMapping = () => {
                     onChange={() => toggleMappingSelection(row.id)}
                     width={MAPPING_COLUMN_MIN_WIDTH.checkbox}
                     minWidth={MAPPING_COLUMN_MIN_WIDTH.checkbox}
+                    checkboxSx={MAPPING_TABLE_CHECKBOX_SX}
                     sx={mappingFrozenCellSx(FROZEN_COLUMN_LEFT.checkbox)}
                   />
 

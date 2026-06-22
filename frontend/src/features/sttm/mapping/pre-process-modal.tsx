@@ -258,7 +258,7 @@ export default function PreProcessModal() {
                 width: 36,
                 height: 36,
                 borderRadius: '50%',
-                bgcolor: '#111827',
+                bgcolor: 'var(--color-primary)',
                 display: 'flex',
                 alignItems: 'center',
                 justifyContent: 'center',
