@@ -20,6 +20,7 @@ import {
 
 import { useSttmBuilderContext } from "@/features/sttm/context/sttm-builder-context";
 import type { Column, DerivedSource, JoinConfig, TableMeta } from "@/features/sttm/types/sttm.types";
+import { TOUR_TARGETS } from "@/features/tour/constants/tour-targets";
 
 import { FilterConditions } from "./filter-conditions";
 import { JoinModal } from "./join-modal";
@@ -584,6 +585,7 @@ export default function SttmTableRelationshipFlow({
             <AiaChip size="small" color="primary" label={joinBadgeLabel} />
           </div>
           <AiaButton
+            data-tour={TOUR_TARGETS.sttmAddJoin}
             size="small"
             variant="outlined"
             startIcon={<AddIcon sx={{ fontSize: 18 }} />}

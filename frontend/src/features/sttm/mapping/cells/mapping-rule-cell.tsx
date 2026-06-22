@@ -6,6 +6,7 @@ import { AutoFixHighRoundedIcon } from '@/utils/icons';
 import { AiaAutocomplete } from '@/components/ui/aia-auto-complete';
 import { AiaButton } from '@/components/ui/aia-button';
 import { aiaTableCellSx } from '@/components/ui/aia-table';
+import { TOUR_TARGETS } from '@/features/tour/constants/tour-targets';
 import { MAPPING_TABLE_SECONDARY_INPUT_SX, MAPPING_TABLE_SECONDARY_INPUT_TYPOGRAPHY } from '../mapping-table-styles';
 
 type MappingRuleCellProps = {
@@ -101,6 +102,7 @@ export const MappingRuleCell = ({
           />
         </AiaBox>
         <AiaButton
+          data-tour={TOUR_TARGETS.sttmPreprocessButton}
           variant="outlined"
           size="small"
           disabled={preProcessDisabled}

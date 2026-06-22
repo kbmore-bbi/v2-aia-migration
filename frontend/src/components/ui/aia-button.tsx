@@ -4,7 +4,7 @@ import React from 'react';
 import { Button } from '@mui/material';
 import { BUTTON_SIZE_TOKENS, getButtonSizeSx, type AiaButtonSize } from '@/config/button-tokens';
 
-interface AiaButtonProps {
+interface AiaButtonProps extends Omit<React.ButtonHTMLAttributes<HTMLButtonElement>, 'color'> {
     children?: React.ReactNode;
     className?: string;
 
@@ -142,6 +142,7 @@ const AiaButton = ({
     customBorderColor,
     fullWidth = false,
     sx,
+    ...rest
 }: AiaButtonProps) => {
     const isIconOnly = !children;
     const isOutlined = variant === 'outlined';
@@ -157,6 +158,7 @@ const AiaButton = ({
 
     return (
         <Button
+            {...rest}
             className={className}
             color={color}
             variant={variant}

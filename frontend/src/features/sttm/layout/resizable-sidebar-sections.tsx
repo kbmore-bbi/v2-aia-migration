@@ -23,6 +23,7 @@ export type ResizableSidebarSection = {
   title: string;
   content: ReactNode;
   icon?: ReactNode;
+  tourTarget?: string;
 };
 
 type ResizableSidebarSectionsProps = {
@@ -223,6 +224,7 @@ export function ResizableSidebarSections({
           >
             <AiaBox
               onClick={() => toggleSection(section.id)}
+              data-tour={section.tourTarget}
               sx={{
                 height: "var(--aia-sidebar-nav-item-height)",
                 minHeight: "var(--aia-sidebar-nav-item-height)",

@@ -3,6 +3,8 @@ import { AiaBox, AiaButton, AiaIconButton, AiaChip, AiaPaper, AiaTableBody, AiaT
 import { AiaText } from '@/components/ui/aia-text';
 import React, { useEffect, useMemo, useState } from 'react';
 import { ArrowForwardRoundedIcon, CheckRoundedIcon, CloseRoundedIcon, FileUploadOutlinedIcon } from '@/utils/icons';
+import { TOUR_TARGETS } from '@/features/tour/constants/tour-targets';
+import { useTour } from '@/features/tour/engine/tour-context';
 
 import { useSttmBuilderContext } from '@/features/sttm/context/sttm-builder-context';
 import type { MappingRuleType } from '@/features/sttm/types/sttm.types';
@@ -320,6 +322,7 @@ const SourceTargetAttributeMapping = () => {
     sourceAttributeGroups,
     derivedSources,
   } = useSttmBuilderContext();
+  const { notifyTourContextChanged } = useTour();
 
   const [columnFilters, setColumnFilters] = useState<MappingColumnFilters>(EMPTY_COLUMN_FILTERS);
   const [page, setPage] = useState(0);
@@ -414,6 +417,12 @@ const SourceTargetAttributeMapping = () => {
   }, [columnFilters, rowsPerPage]);
 
   useEffect(() => {
+    if (selectedMappingIds.length > 0) {
+      notifyTourContextChanged();
+    }
+  }, [notifyTourContextChanged, selectedMappingIds.length]);
+
+  useEffect(() => {
     const maxPage = Math.max(0, Math.ceil(filteredMappings.length / rowsPerPage) - 1);
     if (page > maxPage) {
       setPage(maxPage);
@@ -447,6 +456,7 @@ const SourceTargetAttributeMapping = () => {
     >
       {selectedMappingIds.length > 0 && (
         <AiaBox
+          data-tour={TOUR_TARGETS.sttmRowSelectionBar}
           sx={{
             px: 2,
             py: 1,
@@ -493,6 +503,7 @@ const SourceTargetAttributeMapping = () => {
 
           <AiaBox sx={{ display: 'flex', alignItems: 'center', gap: 0.75 }}>
             <AiaButton
+              data-tour={TOUR_TARGETS.sttmMarkMapped}
               size="small"
               startIcon={<CheckRoundedIcon sx={{ fontSize: 16 }} />}
               onClick={() => bulkMarkMapped(selectedMappingIds)}
@@ -511,6 +522,7 @@ const SourceTargetAttributeMapping = () => {
               Mark Mapped
             </AiaButton>
             <AiaButton
+              data-tour={TOUR_TARGETS.sttmSetDirect}
               size="small"
               startIcon={<ArrowForwardRoundedIcon sx={{ fontSize: 16 }} />}
               onClick={() => bulkSetDirect(selectedMappingIds)}
@@ -529,6 +541,7 @@ const SourceTargetAttributeMapping = () => {
               Set Direct
             </AiaButton>
             <AiaButton
+              data-tour={TOUR_TARGETS.sttmPublishRowMapping}
               size="small"
               startIcon={<FileUploadOutlinedIcon sx={{ fontSize: 16 }} />}
               sx={{
@@ -560,6 +573,7 @@ const SourceTargetAttributeMapping = () => {
       <AiaTableContainer
         component={AiaPaper}
         elevation={0}
+        data-tour={TOUR_TARGETS.sttmMappingGrid}
         sx={MAPPING_TABLE_CONTAINER_SX}
       >
           <AiaTablePrimitive
@@ -622,6 +636,7 @@ const SourceTargetAttributeMapping = () => {
                 </AiaBox>
               </AiaTableCellPrimitive>
               <AiaTableCellPrimitive
+                data-tour={TOUR_TARGETS.sttmTargetColumn}
                 sx={{
                   ...headerCellSx,
                   ...mappingFrozenCellSx(FROZEN_COLUMN_LEFT.targetColumn, {
@@ -686,6 +701,7 @@ const SourceTargetAttributeMapping = () => {
                 Order
               </AiaTableCellPrimitive>
               <AiaTableCellPrimitive
+                data-tour={TOUR_TARGETS.sttmDescriptionAi}
                 sx={{
                   ...headerCellSx,
                   ...scrollableHeaderCellSx,
@@ -699,6 +715,7 @@ const SourceTargetAttributeMapping = () => {
                 </AiaBox>
               </AiaTableCellPrimitive>
               <AiaTableCellPrimitive
+                data-tour={TOUR_TARGETS.sttmMappedStatus}
                 sx={{
                   ...headerCellSx,
                   ...scrollableHeaderCellSx,

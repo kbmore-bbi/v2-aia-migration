@@ -20,6 +20,7 @@ import type { AppNavItem } from "./app-sidebar-types";
 import { APP_NAV_ROUTES, resolveAppNavItem } from "./app-sidebar-types";
 import { useAppSidebar } from "./app-sidebar-context";
 import { SIDEBAR_NAV_TOKENS } from "@/config/sidebar-nav-tokens";
+import { TOUR_TARGETS } from "@/features/tour/constants/tour-targets";
 
 export const EXPANDED_APP_SIDEBAR_WIDTH = 260;
 export const COLLAPSED_APP_SIDEBAR_WIDTH = 70;
@@ -117,9 +118,17 @@ function SidebarNavItem({ href, label, icon: Icon, isActive, collapsed }: Sideba
     </AiaBox>
   );
 
+  const dataTour =
+    label === "Dashboard"
+      ? TOUR_TARGETS.sidebarDashboard
+      : label === "Projects"
+        ? TOUR_TARGETS.sidebarProjects
+        : TOUR_TARGETS.sidebarMappings;
+
   const link = (
     <Link
       href={href}
+      data-tour={dataTour}
       aria-current={isActive ? "page" : undefined}
       style={{
         textDecoration: "none",
@@ -160,6 +169,7 @@ export default function AppSidebar({
   return (
     <>
       <AiaBox
+        data-tour={TOUR_TARGETS.sidebar}
         sx={{
           display: "flex",
           width: hydrated ? sidebarWidth : EXPANDED_APP_SIDEBAR_WIDTH,
@@ -212,6 +222,7 @@ export default function AppSidebar({
               <AiaTooltip title="New Mapping" placement="right" arrow>
                 <AiaBox component="span" sx={{ display: "inline-flex" }}>
                   <AiaButton
+                    data-tour={TOUR_TARGETS.newMappingButton}
                     variant="outlined"
                     color="primary"
                     rounded="sm"
@@ -227,6 +238,7 @@ export default function AppSidebar({
               </AiaTooltip>
             ) : (
               <AiaButton
+                data-tour={TOUR_TARGETS.newMappingButton}
                 variant="outlined"
                 color="primary"
                 fullWidth

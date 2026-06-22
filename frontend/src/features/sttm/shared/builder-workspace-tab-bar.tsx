@@ -9,6 +9,7 @@ export type BuilderWorkspaceTab<T extends string> = {
   label: string;
   icon?: ReactNode;
   badge?: string | number;
+  tourTarget?: string;
 };
 
 type BuilderWorkspaceTabBarProps<T extends string> = {
@@ -75,6 +76,7 @@ export function BuilderWorkspaceTabBar<T extends string>({
           <AiaButton
             key={tab.key}
             variant="text"
+            data-tour={tab.tourTarget}
             onClick={() => onTabChange(tab.key)}
             sx={{
               minWidth: 0,

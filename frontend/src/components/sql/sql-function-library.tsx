@@ -49,6 +49,12 @@ export type SqlFunctionLibraryProps = {
   categories?: SqlFunctionCategory[];
   functionsByCategory?: Record<SqlFunctionCategoryId, string[]>;
   defaultCategory?: SqlFunctionCategoryId;
+  /** `data-tour` value for the library header and category tabs. */
+  libraryTourTarget?: string;
+  /** `data-tour` value for the category tabs container. */
+  tabsTourTarget?: string;
+  /** `data-tour` value for the clickable function chips panel. */
+  panelTourTarget?: string;
 };
 
 export function SqlFunctionLibrary({
@@ -59,6 +65,9 @@ export function SqlFunctionLibrary({
   categories = SQL_FUNCTION_CATEGORIES,
   functionsByCategory = SQL_FUNCTIONS_BY_CATEGORY,
   defaultCategory = 'string',
+  libraryTourTarget,
+  tabsTourTarget,
+  panelTourTarget,
 }: SqlFunctionLibraryProps) {
   const [internalCategory, setInternalCategory] = useState<SqlFunctionCategoryId>(defaultCategory);
   const selectedCategory = activeCategory ?? internalCategory;
@@ -105,50 +114,53 @@ export function SqlFunctionLibrary({
         overflow: 'hidden',
       }}
     >
-      <AiaBox
-        sx={{
-          px: 2,
-          py: 1.25,
-          borderBottom: '1px solid #e2e8f0',
-          display: 'flex',
-          alignItems: 'center',
-          gap: 0.75,
-          flexShrink: 0,
-        }}
-      >
-        <MenuRoundedIcon sx={{ fontSize: 16, color: '#374151' }} />
-        <AiaText sx={{ fontSize: '0.82rem', fontWeight: 700, color: '#111827' }}>
-          Function Library
-        </AiaText>
-      </AiaBox>
-
-      <AiaBox
-        sx={{
-          px: 1.5,
-          pt: 1.25,
-          pb: 1,
-          flexShrink: 0,
-        }}
-      >
+      <AiaBox data-tour={libraryTourTarget}>
         <AiaBox
           sx={{
+            px: 2,
+            py: 1.25,
+            borderBottom: '1px solid #e2e8f0',
             display: 'flex',
-            flexWrap: 'wrap',
-            gap: 0.5,
-            p: 0.5,
-            bgcolor: '#f3f4f6',
-            borderRadius: '10px',
+            alignItems: 'center',
+            gap: 0.75,
+            flexShrink: 0,
           }}
         >
-          {categories.map((tab) => (
-            <AiaBox
-              key={tab.id}
-              onClick={() => handleCategoryChange(tab.id)}
-              sx={categoryTabSx(selectedCategory === tab.id)}
-            >
-              {tab.label}
-            </AiaBox>
-          ))}
+          <MenuRoundedIcon sx={{ fontSize: 16, color: '#374151' }} />
+          <AiaText sx={{ fontSize: '0.82rem', fontWeight: 700, color: '#111827' }}>
+            Function Library
+          </AiaText>
+        </AiaBox>
+
+        <AiaBox
+          sx={{
+            px: 1.5,
+            pt: 1.25,
+            pb: 1,
+            flexShrink: 0,
+          }}
+        >
+        <AiaBox
+          data-tour={tabsTourTarget}
+            sx={{
+              display: 'flex',
+              flexWrap: 'wrap',
+              gap: 0.5,
+              p: 0.5,
+              bgcolor: '#f3f4f6',
+              borderRadius: '10px',
+            }}
+          >
+            {categories.map((tab) => (
+              <AiaBox
+                key={tab.id}
+                onClick={() => handleCategoryChange(tab.id)}
+                sx={categoryTabSx(selectedCategory === tab.id)}
+              >
+                {tab.label}
+              </AiaBox>
+            ))}
+          </AiaBox>
         </AiaBox>
       </AiaBox>
 
@@ -179,6 +191,7 @@ export function SqlFunctionLibrary({
       </AiaBox>
 
       <AiaBox
+        data-tour={panelTourTarget}
         sx={{
           flex: 1,
           minHeight: 0,

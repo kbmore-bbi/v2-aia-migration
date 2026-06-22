@@ -8,6 +8,7 @@ import {
   TableChartOutlinedIcon,
 } from "@/utils/icons";
 import { MappingProgressIndicator } from "@/features/sttm/shared/mapping-progress-indicator";
+import { TOUR_TARGETS } from "@/features/tour/constants/tour-targets";
 
 type SummaryExportActionsProps = {
   onExportExcel?: () => void;
@@ -48,6 +49,7 @@ export function SummaryExportActions({
     <AiaBox sx={{ display: "flex", alignItems: "center", gap: 1.25, flexWrap: "nowrap" }}>
       <AiaStack direction="row" spacing={0.75} sx={{ flexShrink: 0 }}>
         <AiaButton
+          data-tour={TOUR_TARGETS.sttmSummaryExcel}
           variant="outlined"
           size="small"
           {...SUCCESS_OUTLINED_BUTTON_PROPS}
@@ -64,6 +66,7 @@ export function SummaryExportActions({
           {excelLabel}
         </AiaButton>
         <AiaButton
+          data-tour={TOUR_TARGETS.sttmSummarySql}
           variant="outlined"
           size="small"
           {...SUCCESS_OUTLINED_BUTTON_PROPS}
@@ -80,6 +83,7 @@ export function SummaryExportActions({
           {sqlLabel}
         </AiaButton>
         <AiaButton
+          data-tour={TOUR_TARGETS.sttmSummaryPushToGit}
           variant="outlined"
           size="small"
           {...SUCCESS_OUTLINED_BUTTON_PROPS}

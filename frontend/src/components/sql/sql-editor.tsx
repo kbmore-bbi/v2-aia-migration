@@ -43,6 +43,7 @@ export function SqlEditor({
   functionCategories = SQL_FUNCTION_CATEGORIES,
   functionsByCategory = SQL_FUNCTIONS_BY_CATEGORY,
   defaultFunctionCategory = 'string',
+  functionLibraryTourTargets,
   showLineNumbers = true,
   fillHeight = false,
   minHeight = SQL_EDITOR_DEFAULT_HEIGHT,
@@ -197,6 +198,9 @@ export function SqlEditor({
             categories={functionCategories}
             functionsByCategory={functionsByCategory}
             defaultCategory={defaultFunctionCategory}
+            libraryTourTarget={functionLibraryTourTargets?.library}
+            tabsTourTarget={functionLibraryTourTargets?.tabs}
+            panelTourTarget={functionLibraryTourTargets?.panel}
           />
         </AiaBox>
       </AiaBox>

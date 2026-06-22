@@ -3,6 +3,7 @@ import { AiaBox, AiaIcon } from '@/components/ui';
 import { AiaText } from '@/components/ui/aia-text';
 
 import { KeyboardArrowRightRoundedIcon } from '@/utils/icons';
+import { TOUR_TARGETS } from "@/features/tour/constants/tour-targets";
 
 export type BuilderStepId = 1 | 2 | 3;
 
@@ -128,7 +129,10 @@ export function BuilderStepNav({
   const headerText = "var(--color-header-text)";
 
   return (
-    <AiaBox sx={{ display: "flex", alignItems: "center", gap: 0.75, minWidth: 0 }}>
+    <AiaBox
+      data-tour={TOUR_TARGETS.sttmStepper}
+      sx={{ display: "flex", alignItems: "center", gap: 0.75, minWidth: 0 }}
+    >
       {BUILDER_STEPS.map((step, index) => {
         const active = currentStep === step.id;
         const completed = currentStep > step.id;

@@ -16,6 +16,7 @@ import { GlobalErrorProvider } from "@/components/error/global-error-provider";
 import { AppSidebarProvider } from "@/features/layout/app-sidebar-context";
 import ChatWidget from "@/features/ai-agent/chat-widget";
 import { SttmBuilderProvider } from "@/features/sttm/context/sttm-builder-context";
+import { TourOverlay, TourProvider } from "@/features/tour/engine";
 
 type ThemeModeContextValue = {
   mode: AppThemeMode;
@@ -67,15 +68,20 @@ export default function Providers({ children }: { children: ReactNode }) {
   return (
     <ThemeModeContext.Provider value={value}>
       <ReduxProvider store={store}>
-        <SttmBuilderProvider>
-          <ThemeProvider theme={theme}>
-            <CssBaseline />
-            <GlobalErrorProvider>
-              <AppSidebarProvider>{children}</AppSidebarProvider>
-              <ChatWidget />
-            </GlobalErrorProvider>
-          </ThemeProvider>
-        </SttmBuilderProvider>
+        <TourProvider>
+          <SttmBuilderProvider>
+            <ThemeProvider theme={theme}>
+              <CssBaseline />
+              <GlobalErrorProvider>
+                <AppSidebarProvider>
+                  {children}
+                  <TourOverlay />
+                </AppSidebarProvider>
+                <ChatWidget />
+              </GlobalErrorProvider>
+            </ThemeProvider>
+          </SttmBuilderProvider>
+        </TourProvider>
       </ReduxProvider>
     </ThemeModeContext.Provider>
   );

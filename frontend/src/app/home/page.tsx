@@ -10,6 +10,7 @@ import { AutoFixHighIcon, BoltIcon, CloseIcon, OpenInFullIcon, SmartToyIcon, Vis
 import { useRouter } from 'next/navigation';
 import Footer from '@/features/layout/app-footer';
 import { CLIENT_CONFIG as config } from '@/config/client.config';
+import { TOUR_TARGETS } from "@/features/tour/constants/tour-targets";
 
 /* --- FEATURE CARD SUB-COMPONENT --- */
 const FeatureCard = ({ icon, title }: { icon: any, title: string }) => (
@@ -109,7 +110,9 @@ export default function HomePage() {
               ))}
             </AiaStack>
 
-            <AiaButton variant="contained"
+            <AiaButton
+              data-tour={TOUR_TARGETS.landingGetStarted}
+              variant="contained"
               sx={{ bgcolor: 'var(--aia-button-color)', textTransform: 'none', px: 5, py: 1.5, borderRadius: '10px', fontWeight: 700 }}
               onClick={() => router.push('/dashboard')} >
               Get Started

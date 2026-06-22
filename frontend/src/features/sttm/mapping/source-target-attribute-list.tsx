@@ -23,6 +23,8 @@ import { ResizableSidebarSections } from '@/features/sttm/layout/resizable-sideb
 import { SttmSidebarCollapseFooter } from '@/features/sttm/layout/sttm-sidebar-collapse-footer';
 import { SttmSidebarCollapsedRail } from '@/features/sttm/layout/sttm-sidebar-collapsed-rail';
 import { SttmSidebarSectionIcon } from '@/features/sttm/layout/sttm-sidebar-icons';
+import { TOUR_TARGETS } from '@/features/tour/constants/tour-targets';
+import { useTour } from '@/features/tour/engine/tour-context';
 import { AiaSearchbox } from '@/components/ui/aia-searchbox';
 import {
   sttmSidebarBodyTextMutedSx,
@@ -67,6 +69,7 @@ const SourceTargetAttributeList = ({ embedded = false }: SourceTargetAttributeLi
     runAutoMap,
     mappingLoading,
   } = useSttmBuilderContext();
+  const { notifyTourContextChanged } = useTour();
 
   const selectedSources = sources.filter((t) => t.isSelected);
   const selectedTarget = targets.find((t) => t.isSelected);
@@ -118,11 +121,15 @@ const SourceTargetAttributeList = ({ embedded = false }: SourceTargetAttributeLi
 
   const autoMapButton = (
     <AiaButton
+      data-tour={TOUR_TARGETS.sttmAutoMapButton}
       size="small"
       fullWidth
       disabled={mappingLoading || !hasAvailableSourceColumns}
       startIcon={<AutoAwesomeRoundedIcon sx={{ fontSize: 14 }} />}
-      onClick={() => runAutoMap()}
+      onClick={() => {
+        void runAutoMap();
+        window.setTimeout(() => notifyTourContextChanged(), 800);
+      }}
       customColor="#ffffff"
       customBackgroundColor="#0f172a"
       customHoverBackgroundColor="#1e293b"
@@ -277,6 +284,7 @@ const SourceTargetAttributeList = ({ embedded = false }: SourceTargetAttributeLi
 
   return (
     <AiaBox
+      data-tour={TOUR_TARGETS.sttmSourceColumnsPanel}
       sx={{
         width: '100%',
         minWidth: 0,

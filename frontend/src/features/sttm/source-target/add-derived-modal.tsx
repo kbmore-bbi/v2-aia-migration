@@ -30,6 +30,8 @@ import {
 } from "./sql-hydration";
 import { TableNode, type TableNodeData } from "./table-node";
 import { RelationshipFlowView } from "./relationship-flow-view";
+import { useTour } from "@/features/tour/engine/tour-context";
+import { TOUR_TARGETS } from "@/features/tour/constants/tour-targets";
 import {
   isTableHeaderHandle,
   resolveTableHeaderHandleId,
@@ -357,6 +359,16 @@ export function AddDerivedModal({
   onConfirm,
 }: AddDerivedModalProps) {
   const { fullData, drivingTableId, relationships, sourceAttributeGroups, derivedSources } = useSttmBuilderContext();
+  const { registerModalTour, startTour } = useTour();
+
+  useEffect(() => {
+    if (!isOpen) {
+      registerModalTour(null);
+      return;
+    }
+    registerModalTour("sttm-derived-table");
+    return () => registerModalTour(null);
+  }, [isOpen, registerModalTour]);
 
   const availableTables = useMemo<TableMeta[]>(() => {
     const groupsByQualifiedName = new Map(
@@ -1378,15 +1390,40 @@ export function AddDerivedModal({
               ))}
             </AiaBox>
           </AiaBox>
-          <AiaButton
-            variant="text"
-            size="small"
-            onClick={onClose}
-            sx={derivedCloseButtonSx}
-            aria-label="Close"
-          >
-            ✕
-          </AiaButton>
+          <AiaBox sx={{ display: "flex", alignItems: "center", gap: 1, flexShrink: 0 }}>
+            <AiaButton
+              variant="contained"
+              size="small"
+              onClick={() => startTour("sttm-derived-table")}
+              aria-label="Start Add Derived Table tour guide"
+              sx={{
+                textTransform: "none",
+                fontWeight: 700,
+                fontSize: 13,
+                borderRadius: "10px",
+                px: 1.5,
+                py: 0.6,
+                minHeight: 34,
+                backgroundColor: "var(--aia-primary-bg-color)",
+                color: "var(--aia-primary-bg-text-color)",
+                boxShadow: "none",
+                "&:hover": {
+                  backgroundColor: "var(--aia-primary-bg-hover-color)",
+                },
+              }}
+            >
+              Tour Guide
+            </AiaButton>
+            <AiaButton
+              variant="text"
+              size="small"
+              onClick={onClose}
+              sx={derivedCloseButtonSx}
+              aria-label="Close"
+            >
+              ✕
+            </AiaButton>
+          </AiaBox>
         </AiaBox>
       </AiaBox>
 
@@ -1401,7 +1438,10 @@ export function AddDerivedModal({
             overflowX: "hidden",
           }}
         >
-          <AiaBox sx={{ p: 2, borderBottom: "1px solid #e2e8f0", flexShrink: 0 }}>
+          <AiaBox
+            sx={{ p: 2, borderBottom: "1px solid #e2e8f0", flexShrink: 0 }}
+            data-tour={TOUR_TARGETS.derivedSourceName}
+          >
             <AiaText sx={{ ...DERIVED_SIDEBAR_SECTION_LABEL_SX, mb: 0.75 }}>Derived Source Name</AiaText>
             <AiaInput
               fullWidth
@@ -1411,7 +1451,10 @@ export function AddDerivedModal({
             />
           </AiaBox>
 
-          <AiaBox sx={{ p: 2, flex: 1, overflowY: "auto", overflowX: "hidden", minWidth: 0 }}>
+          <AiaBox
+            sx={{ p: 2, flex: 1, overflowY: "auto", overflowX: "hidden", minWidth: 0 }}
+            data-tour={TOUR_TARGETS.derivedAvailableTables}
+          >
             <AiaText sx={{ ...DERIVED_SIDEBAR_SECTION_LABEL_SX, mb: 0.75 }}>Available Tables</AiaText>
             <AiaBox>
               {availableTables.map((table) => {
@@ -1440,6 +1483,7 @@ export function AddDerivedModal({
             <AiaBox sx={{ display: "flex", borderBottom: "1px solid #e2e8f0", px: 3, pt: 2, gap: 3, bgcolor: "#ffffff" }}>
               <AiaBox
                 onClick={() => setActiveTab("SQL")}
+                data-tour={TOUR_TARGETS.derivedSqlViewTab}
                 sx={{
                   pb: 1.5,
                   borderBottom: activeTab === "SQL" ? "2px solid #22c55e" : "2px solid transparent",
@@ -1452,6 +1496,7 @@ export function AddDerivedModal({
               </AiaBox>
               <AiaBox
                 onClick={() => setActiveTab("Preview")}
+                data-tour={TOUR_TARGETS.derivedColumnsPreviewTab}
                 sx={{
                   pb: 1.5,
                   borderBottom: activeTab === "Preview" ? "2px solid #22c55e" : "2px solid transparent",
@@ -1503,6 +1548,10 @@ export function AddDerivedModal({
                       showCopy
                       showUpload
                       showFunctionLibrary
+                      functionLibraryTourTargets={{
+                        library: TOUR_TARGETS.derivedFunctionLibrary,
+                        panel: TOUR_TARGETS.derivedFunctionPanel,
+                      }}
                       minHeight={SQL_EDITOR_DERIVED_HEIGHT}
                       maxHeight={SQL_EDITOR_DERIVED_HEIGHT}
                       sx={{ width: '100%' }}
@@ -1852,6 +1901,7 @@ export function AddDerivedModal({
             color="primary"
             onClick={handleValidateSql}
             disabled={!selectedTableIds.length || isValidating}
+            data-tour={TOUR_TARGETS.derivedValidateSql}
             {...derivedPrimaryButtonColors}
           >
             {isValidating ? "Validating..." : "Validate SQL"}
@@ -1861,6 +1911,7 @@ export function AddDerivedModal({
             size="large"
             color="primary"
             onClick={handleConfirm}
+            data-tour={TOUR_TARGETS.derivedAddTable}
             disabled={
               !sourceName.trim() ||
               selectedTableIds.length === 0 ||
