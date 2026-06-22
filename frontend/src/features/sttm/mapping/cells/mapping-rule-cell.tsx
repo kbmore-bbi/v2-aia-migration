@@ -11,7 +11,8 @@ import {
   MAPPING_TABLE_SECONDARY_INPUT_SX,
   MAPPING_TABLE_SECONDARY_INPUT_TYPOGRAPHY,
   MAPPING_PREPROCESS_RULE_ROW_SX,
-  MAPPING_PREPROCESS_RULE_SELECT_FIT_SX,
+  MAPPING_PREPROCESS_RULE_SELECT_SX,
+  MAPPING_PREPROCESS_RULE_SELECT_WRAPPER_SX,
 } from '../mapping-table-styles';
 
 type MappingRuleCellProps = {
@@ -62,7 +63,7 @@ const HIGHLIGHTED_SELECT_SX: SxProps<Theme> = {
   },
 };
 
-const RULE_SELECT_FIT_CONTENT_SX: SxProps<Theme> = MAPPING_PREPROCESS_RULE_SELECT_FIT_SX;
+const RULE_SELECT_SX: SxProps<Theme> = MAPPING_PREPROCESS_RULE_SELECT_SX;
 
 export const MappingRuleCell = ({
   value,
@@ -82,13 +83,13 @@ export const MappingRuleCell = ({
     : options;
 
   const selectSx: SxProps<Theme> = highlighted
-    ? ([BASE_SELECT_SX, HIGHLIGHTED_SELECT_SX, RULE_SELECT_FIT_CONTENT_SX] as SxProps<Theme>)
-    : ([BASE_SELECT_SX, RULE_SELECT_FIT_CONTENT_SX] as SxProps<Theme>);
+    ? ([BASE_SELECT_SX, HIGHLIGHTED_SELECT_SX, RULE_SELECT_SX] as SxProps<Theme>)
+    : ([BASE_SELECT_SX, RULE_SELECT_SX] as SxProps<Theme>);
 
   return (
     <AiaTableCellPrimitive sx={aiaTableCellSx({ width, minWidth, sx }, { overflow: 'visible' })}>
       <AiaBox sx={MAPPING_PREPROCESS_RULE_ROW_SX}>
-        <AiaBox sx={{ width: 'max-content', minWidth: 'max-content', flexShrink: 0 }}>
+        <AiaBox sx={MAPPING_PREPROCESS_RULE_SELECT_WRAPPER_SX}>
           <AiaAutocomplete
             hideLabel
             value={value}
@@ -96,7 +97,7 @@ export const MappingRuleCell = ({
             onChange={(next) => onRuleChange(Array.isArray(next) ? next[0] ?? '' : next)}
             placeholder={placeholder}
             size="small"
-            fullWidth={false}
+            fullWidth
             sx={selectSx}
           />
         </AiaBox>

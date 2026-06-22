@@ -159,9 +159,9 @@ export default function PublishMappingModal({
                 width: 36,
                 height: 36,
                 borderRadius: "10px",
-                border: "1px solid #0f172a",
+                border: "1px solid var(--color-primary)",
                 bgcolor: "#fff",
-                color: "#0f172a",
+                color: "var(--color-primary)",
                 display: "flex",
                 alignItems: "center",
                 justifyContent: "center",
@@ -306,9 +306,10 @@ export default function PublishMappingModal({
                     textTransform: "none",
                     fontSize: 13,
                     fontWeight: active ? 700 : 500,
-                    color: active ? "#0f172a" : "#64748b",
-                    borderBottom: active ? "2px solid #0f172a" : "2px solid transparent",
+                    color: active ? "var(--color-primary)" : "#64748b",
+                    borderBottom: active ? "2px solid var(--color-primary)" : "2px solid transparent",
                     "& .MuiButton-startIcon": { mr: 0.5 },
+                    "& .MuiSvgIcon-root": { color: "inherit" },
                   }}
                 >
                   {tab.label}
@@ -451,26 +452,15 @@ export default function PublishMappingModal({
           </AiaButton>
           <AiaButton
             variant="contained"
+            color="primary"
             disabled={!canPublish}
             onClick={handlePublish}
             sx={{
               minWidth: 160,
               height: 38,
               borderRadius: "10px",
-              backgroundColor: "#0f172a",
-              color: "#fff",
               fontSize: 14,
               fontWeight: 700,
-              textTransform: "none",
-              boxShadow: "none",
-              "&:hover": {
-                backgroundColor: "#1e293b",
-                boxShadow: "none",
-              },
-              "&.Mui-disabled": {
-                backgroundColor: "#e5e7eb",
-                color: "#94a3b8",
-              },
             }}
           >
             Publish to Project

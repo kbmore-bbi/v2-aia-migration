@@ -3,7 +3,6 @@
 import { useMemo, useState } from "react";
 import {
   Box,
-  Button,
   IconButton,
   Menu,
   MenuItem,
@@ -16,6 +15,7 @@ import {
   TableRow,
   Typography,
 } from "@mui/material";
+import { AiaButton } from "@/components/ui";
 import {
   AutoAwesomeRoundedIcon,
   BoltIcon,
@@ -419,24 +419,21 @@ export function TestCasesTab({ testCases = STATIC_TEST_CASES }: TestCasesTabProp
           <Typography sx={{ fontSize: "0.72rem", fontWeight: 600, color: "#047857" }}>
             {stats.total} tests
           </Typography>
-          <Button
+          <AiaButton
+            variant="contained"
+            color="primary"
+            size="small"
             onClick={(event) => setDownloadAnchor(event.currentTarget)}
             endIcon={<KeyboardArrowDownRoundedIcon sx={{ fontSize: 15 }} />}
             sx={{
               height: 30,
               px: 1.5,
-              bgcolor: "#0f172a",
-              color: "#fff",
-              borderRadius: "8px",
-              textTransform: "none",
               fontSize: "0.74rem",
               fontWeight: 700,
-              boxShadow: "none",
-              "&:hover": { bgcolor: "#1e293b", boxShadow: "none" },
             }}
           >
             Download
-          </Button>
+          </AiaButton>
           <Menu
             anchorEl={downloadAnchor}
             open={Boolean(downloadAnchor)}
@@ -595,7 +592,7 @@ export function TestCasesTab({ testCases = STATIC_TEST_CASES }: TestCasesTabProp
                         px: 0.7,
                         py: 0.1,
                         borderRadius: "999px",
-                        backgroundColor: selected ? "#0f172a" : "#e2e8f0",
+                        backgroundColor: selected ? "var(--color-primary)" : "#e2e8f0",
                         color: selected ? "#fff" : "#475569",
                         fontSize: "0.64rem",
                         fontWeight: 700,

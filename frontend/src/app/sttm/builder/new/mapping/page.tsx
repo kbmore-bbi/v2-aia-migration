@@ -1379,7 +1379,8 @@ function MappingPageContent() {
                   <AiaButton
                     variant="outlined"
                     size="medium"
-                    color="primary"
+                    customColor="var(--color-primary)"
+                    customBorderColor="var(--color-primary)"
                     sx={{ mt: 1.5 }}
                     onClick={() => {
                       setActiveTab('sql-preview');

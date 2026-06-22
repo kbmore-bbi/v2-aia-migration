@@ -1,7 +1,7 @@
 'use client';
 import { AiaChip } from '@/components/ui';
 
-import { SQL_PREVIEW_CHIP_PROPS } from './sql-preview-styles';
+import { SQL_PREVIEW_COUNT_CHIP_PROPS } from './sql-preview-styles';
 
 export type SqlPreviewStat = {
   id: string;
@@ -20,7 +20,7 @@ export function SqlPreviewStatPills({ stats }: SqlPreviewStatPillsProps) {
   return (
     <>
       {stats.map((stat) => (
-        <AiaChip key={stat.id} label={stat.label} {...SQL_PREVIEW_CHIP_PROPS} />
+        <AiaChip key={stat.id} label={stat.label} {...SQL_PREVIEW_COUNT_CHIP_PROPS} />
       ))}
     </>
   );

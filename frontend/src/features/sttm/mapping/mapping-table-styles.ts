@@ -70,8 +70,15 @@ export const MAPPING_SELECTION_BAR_SX = {
   borderBottom: '1px solid color-mix(in srgb, var(--color-primary) 75%, #000000)',
 } as const;
 
-/** Matches longest preprocessing rule option label width. */
-export const MAPPING_PREPROCESS_RULE_INPUT_MIN_WIDTH = '34ch';
+/** Fixed width for rule autocomplete — fits longest option without resizing on selection. */
+export const MAPPING_PREPROCESS_RULE_SELECT_WIDTH = 240;
+
+export const MAPPING_PREPROCESS_RULE_SELECT_WRAPPER_SX = {
+  width: MAPPING_PREPROCESS_RULE_SELECT_WIDTH,
+  minWidth: MAPPING_PREPROCESS_RULE_SELECT_WIDTH,
+  maxWidth: MAPPING_PREPROCESS_RULE_SELECT_WIDTH,
+  flexShrink: 0,
+} as const;
 
 export const MAPPING_PREPROCESS_RULE_ROW_SX = {
   display: 'flex',
@@ -87,29 +94,31 @@ export const MAPPING_PREPROCESS_RULE_BUTTON_SPACER_SX = {
   flexShrink: 0,
 } as const;
 
-export const MAPPING_PREPROCESS_RULE_SELECT_FIT_SX = {
-  width: 'max-content',
-  minWidth: 'max-content',
+const preprocessRuleInputFieldSx = {
+  width: '100% !important',
+  minWidth: '0 !important',
+  overflow: 'hidden',
+  textOverflow: 'ellipsis',
+  whiteSpace: 'nowrap',
+} as const;
+
+export const MAPPING_PREPROCESS_RULE_SELECT_SX = {
+  ...MAPPING_PREPROCESS_RULE_SELECT_WRAPPER_SX,
   '& .MuiOutlinedInput-root': {
-    width: 'max-content',
-    minWidth: 'max-content',
+    width: '100%',
+    minWidth: '100%',
     height: 36,
     minHeight: 36,
   },
-  '& .MuiInputBase-input, & .MuiAutocomplete-input': {
-    width: 'auto !important',
-    minWidth: MAPPING_PREPROCESS_RULE_INPUT_MIN_WIDTH,
-    whiteSpace: 'nowrap',
-  },
+  '& .MuiInputBase-input, & .MuiAutocomplete-input': preprocessRuleInputFieldSx,
 } as const;
 
-export const MAPPING_PREPROCESS_RULE_FILTER_FIT_SX = {
-  width: 'max-content',
-  minWidth: 'max-content',
+export const MAPPING_PREPROCESS_RULE_FILTER_SX = {
+  ...MAPPING_PREPROCESS_RULE_SELECT_WRAPPER_SX,
   '& .MuiOutlinedInput-root': {
     ...MAPPING_TABLE_FILTER_CONTROL_ROOT_SX,
-    width: 'max-content',
-    minWidth: 'max-content',
+    width: '100%',
+    minWidth: '100%',
     height: 36,
     minHeight: 36,
     display: 'flex',
@@ -120,9 +129,7 @@ export const MAPPING_PREPROCESS_RULE_FILTER_FIT_SX = {
   },
   '& .MuiInputBase-input, & .MuiAutocomplete-input': {
     ...MAPPING_TABLE_SECONDARY_INPUT_TYPOGRAPHY,
-    width: 'auto !important',
-    minWidth: MAPPING_PREPROCESS_RULE_INPUT_MIN_WIDTH,
-    whiteSpace: 'nowrap',
+    ...preprocessRuleInputFieldSx,
     py: '8px !important',
     pl: '12px !important',
   },

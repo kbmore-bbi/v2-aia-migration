@@ -42,8 +42,9 @@ import {
   MAPPING_TABLE_SECONDARY_INPUT_SX,
   MAPPING_TABLE_SECONDARY_INPUT_TYPOGRAPHY,
   MAPPING_PREPROCESS_RULE_BUTTON_SPACER_SX,
-  MAPPING_PREPROCESS_RULE_FILTER_FIT_SX,
+  MAPPING_PREPROCESS_RULE_FILTER_SX,
   MAPPING_PREPROCESS_RULE_ROW_SX,
+  MAPPING_PREPROCESS_RULE_SELECT_WRAPPER_SX,
   mappingTableSx,
 } from './mapping-table-styles';
 
@@ -175,7 +176,7 @@ function PreProcessRuleColumnFilter({
 }) {
   return (
     <AiaBox sx={MAPPING_PREPROCESS_RULE_ROW_SX}>
-      <AiaBox sx={{ width: 'max-content', minWidth: 'max-content', flexShrink: 0 }}>
+      <AiaBox sx={MAPPING_PREPROCESS_RULE_SELECT_WRAPPER_SX}>
         <AiaAutocomplete
           hideLabel
           value={value}
@@ -183,8 +184,8 @@ function PreProcessRuleColumnFilter({
           onChange={(next) => onChange(Array.isArray(next) ? next[0] ?? '' : next)}
           placeholder="All"
           size="small"
-          fullWidth={false}
-          sx={MAPPING_PREPROCESS_RULE_FILTER_FIT_SX}
+          fullWidth
+          sx={MAPPING_PREPROCESS_RULE_FILTER_SX}
         />
       </AiaBox>
       <AiaBox sx={MAPPING_PREPROCESS_RULE_BUTTON_SPACER_SX} aria-hidden />

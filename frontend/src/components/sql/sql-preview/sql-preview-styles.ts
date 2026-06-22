@@ -7,6 +7,13 @@ export const SQL_PREVIEW_CHIP_PROPS = {
   customBorderColor: 'rgba(148,163,184,0.18)',
 } as const;
 
+/** Count badges (mapped, tables, filters, joins, tab counts). */
+export const SQL_PREVIEW_COUNT_CHIP_PROPS = {
+  customBackgroundColor: 'var(--color-primary)',
+  customColor: '#ffffff',
+  customBorderColor: 'var(--color-primary)',
+} as const;
+
 export const SQL_PREVIEW_SECTION_SX = {
   mb: 2.25,
   borderRadius: 3,

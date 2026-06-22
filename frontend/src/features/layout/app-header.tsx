@@ -19,7 +19,10 @@ import { CLIENT_CONFIG as config } from "@/config/client.config";
 import { SUBTITLE_SX } from "@/config/typography-tokens";
 import { useAppDispatch, useAppSelector } from "@/store/hooks";
 import { resolveBuilderSelectionState } from "@/features/sttm/shared/sttm-selection-utils";
-import BuilderContentHeader from "@/features/sttm/layout/builder-content-header";
+import BuilderContentHeader, {
+  builderHeaderActionButtonSx,
+  builderHeaderActionStrokeColor,
+} from "@/features/sttm/layout/builder-content-header";
 import PublishMappingModal from "@/features/sttm/summary/publish-mapping-modal";
 import { buildSummaryMetrics } from "@/features/sttm/summary/summary-utils";
 import {
@@ -265,26 +268,13 @@ export default function AppHeader({
         </AiaTooltip>
 
         <AiaButton
-          variant="contained"
-          size="small"
+          variant="outlined"
+          rounded="sm"
+          size="large"
+          customColor={builderHeaderActionStrokeColor}
           onClick={() => tour.startTourForPath(pathname)}
           aria-label="Start tour guide"
-          sx={{
-            textTransform: "none",
-            fontWeight: 700,
-            fontSize: 13,
-            borderRadius: "10px",
-            px: 1.5,
-            py: 0.6,
-            minHeight: 34,
-            flexShrink: 0,
-            backgroundColor: "var(--aia-primary-bg-color)",
-            color: "var(--aia-primary-bg-text-color)",
-            boxShadow: "none",
-            "&:hover": {
-              backgroundColor: "var(--aia-primary-bg-hover-color)",
-            },
-          }}
+          sx={builderHeaderActionButtonSx}
         >
           Tour Guide
         </AiaButton>

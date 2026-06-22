@@ -23,7 +23,9 @@ type BuilderContentHeaderProps = {
 
 const headerActionStrokeColor = config.branding.colors.button.secondary;
 
-const nextButtonSx = {
+export const builderHeaderActionStrokeColor = headerActionStrokeColor;
+
+export const builderHeaderActionButtonSx = {
   minWidth: 0,
   gap: 0.5,
   flexShrink: 0,
@@ -32,6 +34,8 @@ const nextButtonSx = {
     transform: "scale(0.96)",
   },
 } as const;
+
+const nextButtonSx = builderHeaderActionButtonSx;
 
 export default function BuilderContentHeader({
   currentStep,
