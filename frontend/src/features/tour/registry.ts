@@ -1,6 +1,8 @@
 import type { TourDefinition, TourId, TourStep } from "./types/tour.types";
 import { landingTour } from "./content/landing.tour";
 import { dashboardTour } from "./content/dashboard.tour";
+import { projectsTour } from "./content/projects.tour";
+import { mappingsTour } from "./content/mappings.tour";
 import { newMappingTour } from "./content/new-mapping.tour";
 import { sttmTableSelectionTour } from "./content/sttm-table-selection.tour";
 import { sttmTablesSelectedTour } from "./content/sttm-tables-selected.tour";
@@ -20,6 +22,8 @@ import { sttmTestCasesTour } from "./content/sttm-test-cases.tour";
 export const TOUR_REGISTRY: Record<TourId, TourDefinition> = {
   landing: landingTour,
   dashboard: dashboardTour,
+  projects: projectsTour,
+  mappings: mappingsTour,
   "new-mapping": newMappingTour,
   "sttm-table-selection": sttmTableSelectionTour,
   "sttm-tables-selected": sttmTablesSelectedTour,
@@ -69,6 +73,7 @@ export function getAllTours(): TourDefinition[] {
  * not sttm-data-lineage / sttm-sql-preview, etc.
  */
 export const CONTEXTUAL_TOUR_IDS = new Set<TourId>([
+  "new-mapping",
   "sttm-tables-selected",
   "sttm-derived-table",
   "sttm-mapping-automap",

@@ -6,6 +6,7 @@ import {
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
   type ReactNode,
 } from "react";
@@ -18,8 +19,12 @@ import {
 } from "../registry";
 import type { TourDefinition, TourId, TourStep } from "../types/tour.types";
 import { TourAutoLaunch } from "./tour-auto-launch";
-import { markTourSeen } from "./tour-persistence";
+import { hasSeenTour, markPrimaryTourSeenForPath, markTourSeen } from "./tour-persistence";
 import { resolveTourIdForContext } from "./tour-resolve";
+
+type StartTourOptions = {
+  autoLaunch?: boolean;
+};
 
 type ActiveTour = {
   id: TourId | "combined";
@@ -34,7 +39,7 @@ type TourContextValue = {
   currentStep: TourStep | null;
   stepCount: number;
   availableTours: TourDefinition[];
-  startTour: (tourId: TourId) => void;
+  startTour: (tourId: TourId, options?: StartTourOptions) => void;
   startCombinedTour: (tourIds: TourId[], label: string) => void;
   startTourForPath: (pathname?: string) => boolean;
   /** When a modal is open, its tour takes priority over the page tour. */
@@ -71,7 +76,9 @@ export function TourProvider({ children }: { children: ReactNode }) {
   const [stepIndex, setStepIndex] = useState(0);
   const [isOpen, setIsOpen] = useState(false);
   const [modalTourId, setModalTourId] = useState<TourId | null>(null);
-  const [autoLaunchKey, setAutoLaunchKey] = useState(0);
+  const [navigationLaunchKey, setNavigationLaunchKey] = useState(0);
+  const [contextLaunchKey, setContextLaunchKey] = useState(0);
+  const pathnameRef = useRef(pathname);
 
   const availableTours = useMemo(() => getAllTours(), []);
 
@@ -91,11 +98,20 @@ export function TourProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const startTour = useCallback(
-    (tourId: TourId) => {
+    (tourId: TourId, options?: StartTourOptions) => {
+      if (options?.autoLaunch && hasSeenTour(tourId)) {
+        return;
+      }
+
       const tour = getTourById(tourId);
       setActiveTour({ id: tour.id, label: tour.label, steps: tour.steps });
       setStepIndex(0);
       setIsOpen(true);
+
+      if (options?.autoLaunch) {
+        markTourSeen(tourId);
+      }
+
       navigateToStepRoute(router, pathname, tour.steps[0]);
     },
     [pathname, router],
@@ -115,15 +131,20 @@ export function TourProvider({ children }: { children: ReactNode }) {
   const registerModalTour = useCallback((tourId: TourId | null) => {
     setModalTourId(tourId);
     if (tourId) {
+      setActiveTour((current) => {
+        if (current && current.id !== "combined") {
+          markTourSeen(current.id);
+        }
+        return null;
+      });
       setIsOpen(false);
-      setActiveTour(null);
       setStepIndex(0);
-      setAutoLaunchKey((key) => key + 1);
+      setNavigationLaunchKey((key) => key + 1);
     }
   }, []);
 
   const notifyTourContextChanged = useCallback(() => {
-    setAutoLaunchKey((key) => key + 1);
+    setContextLaunchKey((key) => key + 1);
   }, []);
 
   const startTourForPath = useCallback(
@@ -162,10 +183,21 @@ export function TourProvider({ children }: { children: ReactNode }) {
   }, [close]);
 
   useEffect(() => {
+    const previousPath = pathnameRef.current;
+    if (previousPath !== pathname) {
+      markPrimaryTourSeenForPath(previousPath);
+      pathnameRef.current = pathname;
+    }
+
+    setActiveTour((current) => {
+      if (current && current.id !== "combined") {
+        markTourSeen(current.id);
+      }
+      return null;
+    });
     setIsOpen(false);
-    setActiveTour(null);
     setStepIndex(0);
-    setAutoLaunchKey((key) => key + 1);
+    setNavigationLaunchKey((key) => key + 1);
   }, [pathname]);
 
   const value = useMemo<TourContextValue>(
@@ -213,7 +245,8 @@ export function TourProvider({ children }: { children: ReactNode }) {
         modalTourId={modalTourId}
         isOpen={isOpen}
         startTour={startTour}
-        relaunchKey={autoLaunchKey}
+        navigationLaunchKey={navigationLaunchKey}
+        contextLaunchKey={contextLaunchKey}
       />
     </TourContext>
   );

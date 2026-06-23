@@ -1,16 +1,15 @@
 "use client";
-import { AiaAvatar, AiaBox, AiaButton, AiaIconButton, AiaMenu, AiaMenuItem, AiaSwitch, AiaTooltip } from '@/components/ui';
+import { AiaAvatar, AiaBox, AiaButton, AiaDivider, AiaMenu, AiaMenuItem, AiaSwitch } from '@/components/ui';
 import { AiaText } from '@/components/ui/aia-text';
 import { useEffect, useMemo, useState } from "react";
 import Image from "next/image";
 import {
-  DarkModeRoundedIcon,
   KeyboardArrowDownRoundedIcon,
-  LightModeRoundedIcon,
+  LogoutRoundedIcon,
   SettingsOutlinedIcon,
 } from '@/utils/icons';
 
-import { useThemeMode } from "@/app/Providers";
+// import { useThemeMode } from "@/app/Providers";
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import { authService } from "@/services/authService";
@@ -41,7 +40,7 @@ export default function AppHeader({
   userName = "Shane Watson",
   role = "Publisher",
 }: AppHeaderProps) {
-  const { mode, toggleMode } = useThemeMode();
+  // const { mode, toggleMode } = useThemeMode();
   const [session, setSession] = useState<UserSession | null>(null);
   const [menuAnchorEl, setMenuAnchorEl] = useState<HTMLElement | null>(null);
   const [settingsAnchorEl, setSettingsAnchorEl] = useState<HTMLElement | null>(null);
@@ -140,6 +139,17 @@ export default function AppHeader({
     window.dispatchEvent(new CustomEvent("sttm:proceed-to-mapping"));
   };
 
+  const handleOpenAssistantSettings = () => {
+    const anchor = menuAnchorEl;
+    setMenuAnchorEl(null);
+    setSettingsAnchorEl(anchor);
+  };
+
+  const handleLogout = () => {
+    setMenuAnchorEl(null);
+    setSettingsAnchorEl(null);
+  };
+
   const menuOpen = Boolean(menuAnchorEl);
   const settingsOpen = Boolean(settingsAnchorEl);
 
@@ -225,6 +235,7 @@ export default function AppHeader({
       ) : null}
 
       <AiaBox className="flex shrink-0 items-center gap-3">
+        {/* Theme toggle — hidden for now
         <AiaTooltip title={mode === "light" ? "Switch to dark mode" : "Switch to light mode"}>
           <AiaIconButton
             onClick={toggleMode}
@@ -247,25 +258,7 @@ export default function AppHeader({
             )}
           </AiaIconButton>
         </AiaTooltip>
-
-        <AiaTooltip title="Assistant settings">
-          <AiaIconButton
-            onClick={(event) => setSettingsAnchorEl(event.currentTarget)}
-            aria-label="Open assistant settings"
-            sx={{
-              width: 32,
-              height: 32,
-              borderRadius: "4px",
-              color: "inherit",
-              border: "1px solid rgba(255,255,255,0.28)",
-              "&:hover": {
-                backgroundColor: "rgba(255,255,255,0.08)",
-              },
-            }}
-          >
-            <SettingsOutlinedIcon sx={{ fontSize: 18 }} />
-          </AiaIconButton>
-        </AiaTooltip>
+        */}
 
         <AiaButton
           variant="outlined"
@@ -315,8 +308,6 @@ export default function AppHeader({
 
           <KeyboardArrowDownRoundedIcon sx={{ fontSize: 18, color: "currentColor" }} />
         </AiaBox>
-
-        {/* No dropdown list by design: this button is context-aware per page. */}
 
         <AiaMenu
           anchorEl={settingsAnchorEl}
@@ -404,10 +395,23 @@ export default function AppHeader({
           anchorOrigin={{ vertical: "bottom", horizontal: "right" }}
           transformOrigin={{ vertical: "top", horizontal: "right" }}
         >
-          <AiaMenuItem disableRipple>
-            <AiaBox>
+          {/* <AiaMenuItem disableRipple sx={{ cursor: "default", "&:hover": { backgroundColor: "transparent" } }}>
+            {/* <AiaBox>
               <AiaText sx={{ fontSize: 13, fontWeight: 700 }}>{resolvedUserName}</AiaText>
               <AiaText sx={{ fontSize: 12, color: "#64748b" }}>{resolvedRole}</AiaText>
+            </AiaBox> *
+          </AiaMenuItem> */}
+          {/* <AiaDivider /> */}
+          <AiaMenuItem onClick={handleOpenAssistantSettings}>
+            <AiaBox sx={{ display: "flex", alignItems: "center", gap: 1.25 }}>
+              <SettingsOutlinedIcon sx={{ fontSize: 18, color: "#64748b" }} />
+              <AiaText sx={{ fontSize: 13, fontWeight: 600 }}>Assistant Settings</AiaText>
+            </AiaBox>
+          </AiaMenuItem>
+          <AiaMenuItem onClick={handleLogout}>
+            <AiaBox sx={{ display: "flex", alignItems: "center", gap: 1.25 }}>
+              <LogoutRoundedIcon sx={{ fontSize: 18, color: "#64748b" }} />
+              <AiaText sx={{ fontSize: 13, fontWeight: 600 }}>Logout</AiaText>
             </AiaBox>
           </AiaMenuItem>
         </AiaMenu>

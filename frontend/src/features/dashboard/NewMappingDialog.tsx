@@ -1,7 +1,7 @@
 "use client";
 import { AiaBox, AiaButton, AiaIconButton, AiaStack } from '@/components/ui';
 import { AiaText } from '@/components/ui/aia-text';
-import { useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   AddRoundedIcon,
   ArrowForwardRoundedIcon,
@@ -11,6 +11,7 @@ import {
   ViewKanbanRoundedIcon,
 } from "@/utils/icons";
 import { TOUR_TARGETS } from "@/features/tour/constants/tour-targets";
+import { useTour } from "@/features/tour/engine/tour-context";
 
 
 type MappingCreationMode = "sql" | "excel" | "manual" | null;
@@ -65,9 +66,19 @@ export default function NewMappingDialog({
   onClose,
   onBuildManually,
 }: NewMappingDialogProps) {
+  const { registerModalTour, startTour } = useTour();
   const [selectedMode, setSelectedMode] = useState<MappingCreationMode>(null);
   const sqlInputRef = useRef<HTMLInputElement | null>(null);
   const excelInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    if (!open) {
+      registerModalTour(null);
+      return;
+    }
+    registerModalTour("new-mapping");
+    return () => registerModalTour(null);
+  }, [open, registerModalTour]);
 
   const selectedOption = useMemo(
     () => OPTIONS.find((option) => option.id === selectedMode) ?? null,
@@ -135,7 +146,6 @@ export default function NewMappingDialog({
         aria-modal="true"
         aria-label="New Mapping"
         onClick={handleClose}
-        data-tour={TOUR_TARGETS.newMappingModal}
         sx={{
           position: "fixed",
           inset: 0,
@@ -150,6 +160,7 @@ export default function NewMappingDialog({
         }}
       >
         <AiaBox
+          data-tour={TOUR_TARGETS.newMappingModal}
           onClick={(event) => event.stopPropagation()}
           sx={{
             width: "100%",
@@ -197,8 +208,32 @@ export default function NewMappingDialog({
               </AiaBox>
             </AiaStack>
 
-            <AiaIconButton
-              onClick={handleClose}
+            <AiaStack direction="row" spacing={1} sx={{ alignItems: "center", flexShrink: 0 }}>
+              <AiaButton
+                variant="contained"
+                size="small"
+                onClick={() => startTour("new-mapping")}
+                aria-label="Start New Mapping tour guide"
+                sx={{
+                  textTransform: "none",
+                  fontWeight: 700,
+                  fontSize: 13,
+                  borderRadius: "10px",
+                  px: 1.5,
+                  py: 0.6,
+                  minHeight: 34,
+                  backgroundColor: "var(--aia-primary-bg-color)",
+                  color: "var(--aia-primary-bg-text-color)",
+                  boxShadow: "none",
+                  "&:hover": {
+                    backgroundColor: "var(--aia-primary-bg-hover-color)",
+                  },
+                }}
+              >
+                Tour Guide
+              </AiaButton>
+              <AiaIconButton
+                onClick={handleClose}
               sx={{
                 border: "1px solid #e2e8f0",
                 color: "#64748b",
@@ -210,6 +245,7 @@ export default function NewMappingDialog({
             >
               <CloseRoundedIcon sx={{ fontSize: 18 }} />
             </AiaIconButton>
+            </AiaStack>
           </AiaBox>
 
           <AiaBox sx={{ px: 4, py: 3.5 }}>

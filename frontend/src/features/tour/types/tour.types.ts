@@ -1,6 +1,8 @@
 export type TourId =
   | "landing"
   | "dashboard"
+  | "projects"
+  | "mappings"
   | "new-mapping"
   | "sttm-table-selection"
   | "sttm-tables-selected"

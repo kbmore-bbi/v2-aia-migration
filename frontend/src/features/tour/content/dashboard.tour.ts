@@ -43,6 +43,15 @@ export const dashboardTour: TourDefinition = {
       route: "/dashboard",
     },
     {
+      id: "dashboard-new-mapping",
+      screen: "Screen 2",
+      title: "New Mapping",
+      body: "The primary action button on the Dashboard. Opens the 'New Mapping' modal where the user selects how to create a new source-to-target mapping. The tour guide should highlight this as the starting point for all new mapping workflows.",
+      target: tourSelector(TOUR_TARGETS.newMappingButton),
+      placement: "right",
+      route: "/dashboard",
+    },
+    {
       id: "dashboard-user-profile",
       screen: "Screen 2",
       title: "User Profile",

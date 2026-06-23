@@ -67,6 +67,7 @@ import KeyboardDoubleArrowLeftRoundedIcon from '@mui/icons-material/KeyboardDoub
 import KeyboardDoubleArrowRightRoundedIcon from '@mui/icons-material/KeyboardDoubleArrowRightRounded';
 import LockOpenOutlinedIcon from '@mui/icons-material/LockOpenOutlined';
 import LockOutlinedIcon from '@mui/icons-material/LockOutlined';
+import LogoutRoundedIcon from '@mui/icons-material/LogoutRounded';
 import LightModeRoundedIcon from '@mui/icons-material/LightModeRounded';
 import LinkIcon from '@mui/icons-material/Link';
 import MenuRoundedIcon from '@mui/icons-material/MenuRounded';
@@ -172,6 +173,7 @@ export {
   KeyboardBackspaceOutlinedIcon,
   KeyboardDoubleArrowLeftRoundedIcon,
   KeyboardDoubleArrowRightRoundedIcon,
+  LogoutRoundedIcon,
   LightModeRoundedIcon,
   LinkIcon,
   LockOpenOutlinedIcon,

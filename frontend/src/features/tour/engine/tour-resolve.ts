@@ -16,6 +16,20 @@ export function resolveActiveTabTourId(): TourId | null {
   return null;
 }
 
+/**
+ * Primary page tour for auto-launch — one per route, ignoring tabs/modals/contextual UI.
+ * Ensures revisiting a page does not pick a different unseen contextual tour id.
+ */
+export function resolvePrimaryTourIdForPath(effectivePath: string): TourId | null {
+  const normalized = effectivePath.replace(/\/$/, "") || "/";
+
+  if (normalized.startsWith("/sttm/builder/new/mapping")) return "sttm-mapping";
+  if (normalized.startsWith("/sttm/builder/new/summary")) return "sttm-summary";
+  if (normalized.startsWith("/sttm/builder/new")) return "sttm-table-selection";
+
+  return resolveTourForPath(normalized)?.id ?? null;
+}
+
 /** Pick the best tour for the current route, open tab, modal, or contextual UI state. */
 export function resolveTourIdForContext(
   effectivePath: string,
@@ -45,6 +59,14 @@ export function resolveTourIdForContext(
   }
 
   return resolved.id;
+}
+
+/** Contextual tour (row selection, automap, tabs) — differs from the primary page tour. */
+export function resolveContextualTourIdForPath(effectivePath: string): TourId | null {
+  const primary = resolvePrimaryTourIdForPath(effectivePath);
+  const contextual = resolveTourIdForContext(effectivePath, null);
+  if (!contextual || contextual === primary) return null;
+  return contextual;
 }
 
 export function isTourStepReady(tourId: TourId, stepIndex = 0) {

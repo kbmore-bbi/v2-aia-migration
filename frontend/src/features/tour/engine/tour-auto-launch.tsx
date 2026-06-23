@@ -3,9 +3,18 @@
 import { useEffect, useRef } from "react";
 
 import type { TourId } from "../types/tour.types";
-import { resolveTourIdForContext } from "./tour-resolve";
+import { hasSeenTour } from "./tour-persistence";
+import {
+  resolveContextualTourIdForPath,
+  resolvePrimaryTourIdForPath,
+} from "./tour-resolve";
 
-const AUTO_START_DELAY_MS = 600;
+type StartTourOptions = {
+  autoLaunch?: boolean;
+};
+
+const NAV_AUTO_START_DELAY_MS = 600;
+const CONTEXT_AUTO_START_DELAY_MS = 400;
 const AUTO_START_RETRY_MS = 300;
 const AUTO_START_MAX_ATTEMPTS = 30;
 
@@ -13,9 +22,11 @@ type TourAutoLaunchProps = {
   pathname: string;
   modalTourId: TourId | null;
   isOpen: boolean;
-  startTour: (tourId: TourId) => void;
-  /** Bump to re-run auto-launch (e.g. tab change within the same route). */
-  relaunchKey?: string | number;
+  startTour: (tourId: TourId, options?: StartTourOptions) => void;
+  /** Bumps on route change or modal open. */
+  navigationLaunchKey?: string | number;
+  /** Bumps on row selection, automap, tab change, etc. */
+  contextLaunchKey?: string | number;
 };
 
 export function TourAutoLaunch({
@@ -23,7 +34,8 @@ export function TourAutoLaunch({
   modalTourId,
   isOpen,
   startTour,
-  relaunchKey = 0,
+  navigationLaunchKey = 0,
+  contextLaunchKey = 0,
 }: TourAutoLaunchProps) {
   const isOpenRef = useRef(isOpen);
   isOpenRef.current = isOpen;
@@ -31,15 +43,8 @@ export function TourAutoLaunch({
   const startTourRef = useRef(startTour);
   startTourRef.current = startTour;
 
-  const lastAutoLaunchKeyRef = useRef<string | null>(null);
-
+  /** Primary page tour — first visit per session when navigating to a route. */
   useEffect(() => {
-    lastAutoLaunchKeyRef.current = null;
-  }, [pathname]);
-
-  useEffect(() => {
-    if (isOpen) return;
-
     let cancelled = false;
     let attempts = 0;
     let retryTimer: number | undefined;
@@ -47,7 +52,7 @@ export function TourAutoLaunch({
     const attempt = () => {
       if (cancelled || isOpenRef.current) return;
 
-      const tourId = resolveTourIdForContext(pathname, modalTourId);
+      const tourId = modalTourId ?? resolvePrimaryTourIdForPath(pathname);
       if (!tourId) {
         attempts += 1;
         if (attempts < AUTO_START_MAX_ATTEMPTS) {
@@ -56,21 +61,53 @@ export function TourAutoLaunch({
         return;
       }
 
-      const launchKey = `${pathname}|${modalTourId ?? ""}|${tourId}|${relaunchKey}`;
-      if (lastAutoLaunchKeyRef.current === launchKey) return;
-      lastAutoLaunchKeyRef.current = launchKey;
+      if (hasSeenTour(tourId)) return;
 
-      startTourRef.current(tourId);
+      startTourRef.current(tourId, { autoLaunch: true });
     };
 
-    const startTimer = window.setTimeout(attempt, AUTO_START_DELAY_MS);
+    const startTimer = window.setTimeout(attempt, NAV_AUTO_START_DELAY_MS);
 
     return () => {
       cancelled = true;
       window.clearTimeout(startTimer);
       if (retryTimer) window.clearTimeout(retryTimer);
     };
-  }, [isOpen, modalTourId, pathname, relaunchKey]);
+  }, [modalTourId, pathname, navigationLaunchKey]);
+
+  /** Contextual tour — row selection, automap, tabs (first time per session only). */
+  useEffect(() => {
+    if (modalTourId) return;
+
+    let cancelled = false;
+    let attempts = 0;
+    let retryTimer: number | undefined;
+
+    const attempt = () => {
+      if (cancelled || isOpenRef.current) return;
+
+      const tourId = resolveContextualTourIdForPath(pathname);
+      if (!tourId) {
+        attempts += 1;
+        if (attempts < AUTO_START_MAX_ATTEMPTS) {
+          retryTimer = window.setTimeout(attempt, AUTO_START_RETRY_MS);
+        }
+        return;
+      }
+
+      if (hasSeenTour(tourId)) return;
+
+      startTourRef.current(tourId, { autoLaunch: true });
+    };
+
+    const startTimer = window.setTimeout(attempt, CONTEXT_AUTO_START_DELAY_MS);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(startTimer);
+      if (retryTimer) window.clearTimeout(retryTimer);
+    };
+  }, [contextLaunchKey, isOpen, modalTourId, pathname]);
 
   return null;
 }
