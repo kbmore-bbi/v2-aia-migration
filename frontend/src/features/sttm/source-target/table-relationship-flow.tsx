@@ -1,6 +1,6 @@
 "use client";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { AddIcon, AllInclusiveIcon, KeyIcon, LinkIcon } from '@/utils/icons';
+import { AllInclusiveIcon, KeyIcon, LinkIcon } from '@/utils/icons';
 import { AiaResizeHandle } from '@/components/ui';
 import { AIA_RESIZE_HANDLE_THICKNESS } from '@/components/ui/aia-resize-handle';
 import { AiaButton } from '@/components/ui/aia-button';
@@ -701,7 +701,7 @@ export default function SttmTableRelationshipFlow({
             data-tour={TOUR_TARGETS.sttmAddJoin}
             size="small"
             variant="outlined"
-            startIcon={<AddIcon sx={{ fontSize: 18 }} />}
+            startIcon={<AllInclusiveIcon sx={{ fontSize: 18 }} />}
             onClick={() => {
               setEditingJoin(null);
               setIsJoinDefinitionsOpen(true);
@@ -712,7 +712,7 @@ export default function SttmTableRelationshipFlow({
             customColor="var(--aia-state-success-color)"
             customHoverBackgroundColor="var(--aia-state-success-hover-bg)"
           >
-            Add Join
+            Join Definition
           </AiaButton>
         </div>
 
@@ -752,7 +752,7 @@ export default function SttmTableRelationshipFlow({
             ))}
             <span className="canvas-legend__hint">
               <span className="canvas-legend__dash" />
-              No join — click + Add Join or connect column handles
+              No join — click Join Definition or connect column handles
             </span>
             <span className="canvas-legend__key">
               <KeyIcon sx={{ fontSize: 18, color: "#ca8a04" }} />
@@ -799,6 +799,7 @@ export default function SttmTableRelationshipFlow({
         onClose={() => setIsJoinDefinitionsOpen(false)}
         joins={currentJoins}
         tables={activeTables}
+        recommendations={relationshipCandidates}
         onCreateJoin={() => {
           setEditingJoin(null);
           setIsJoinModalOpen(true);
@@ -809,6 +810,24 @@ export default function SttmTableRelationshipFlow({
         }}
         onDeleteJoin={(joinId) => {
           setJoinState((prev) => prev.filter((item) => item.id !== joinId));
+        }}
+        onAcceptRecommendation={(join) => {
+          setJoinState((prev) => {
+            const next = prev.filter((item) => item.id !== join.id);
+            return [
+              ...next,
+              {
+                ...join,
+                source: join.source ?? "SEMANTIC_VIEW",
+                reviewRequired: false,
+                locked: join.locked ?? false,
+              },
+            ];
+          });
+          if (join.id) {
+            rejectRelationshipCandidate(String(join.id));
+          }
+          window.setTimeout(() => refreshAssistantSignals("join_completed"), 0);
         }}
       />
 

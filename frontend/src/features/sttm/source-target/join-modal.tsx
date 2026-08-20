@@ -102,7 +102,7 @@ export function JoinModal({
       leftTableId,
       rightTableId,
       constraintName: editingJoin?.constraintName,
-      source: editingJoin ? "USER_DEFINED" : "USER_DEFINED",
+      source: editingJoin?.source ?? "USER_DEFINED",
       locked: false,
       conditions: validRows.map((r) => ({
         leftColumn: r.leftColumn,

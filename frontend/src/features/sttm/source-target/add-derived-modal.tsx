@@ -361,7 +361,7 @@ export function AddDerivedModal({
   draftSource,
   onConfirm,
 }: AddDerivedModalProps) {
-  const { fullData, sources, drivingTableId, relationships, sourceAttributeGroups, derivedSources, refreshAssistantSignals } = useSttmBuilderContext();
+  const { fullData, sources, drivingTableId, relationships, sourceAttributeGroups, derivedSources, refreshAssistantSignals, relationshipCandidates, rejectRelationshipCandidate } = useSttmBuilderContext();
   const {
     isOpen: isAssistantOpen,
     effectiveSidebarWidth,
@@ -1836,7 +1836,7 @@ export function AddDerivedModal({
                 <AiaButton
                   size="small"
                   variant="outlined"
-                  startIcon={<AddIcon sx={{ fontSize: 18 }} />}
+                  startIcon={<AllInclusiveIcon sx={{ fontSize: 18 }} />}
                   onClick={() => {
                     setEditingJoin(null);
                     setIsJoinDefinitionsOpen(true);
@@ -1847,7 +1847,7 @@ export function AddDerivedModal({
                   customColor="var(--aia-state-success-color)"
                   customHoverBackgroundColor="var(--aia-state-success-hover-bg)"
                 >
-                  Add Join
+                  Join Definition
                 </AiaButton>
               </div>
 
@@ -1889,7 +1889,7 @@ export function AddDerivedModal({
                   ))}
                   <span className="canvas-legend__hint">
                     <span className="canvas-legend__dash" />
-                    No join — click + Add Join or connect column handles
+                    No join — click Join Definition or connect column handles
                   </span>
                   <span className="canvas-legend__key">
                     <KeyIcon sx={{ fontSize: 18, color: "#ca8a04" }} />
@@ -1987,6 +1987,7 @@ export function AddDerivedModal({
         onClose={() => setIsJoinDefinitionsOpen(false)}
         joins={joins}
         tables={selectedTables}
+        recommendations={relationshipCandidates}
         onCreateJoin={() => {
           setEditingJoin(null);
           setIsJoinModalOpen(true);
@@ -1997,6 +1998,23 @@ export function AddDerivedModal({
         }}
         onDeleteJoin={(joinId) => {
           setJoins((prev) => prev.filter((item) => item.id !== joinId));
+        }}
+        onAcceptRecommendation={(join) => {
+          setJoins((prev) => {
+            const next = prev.filter((item) => item.id !== join.id);
+            return [
+              ...next,
+              {
+                ...join,
+                source: join.source ?? "SEMANTIC_VIEW",
+                reviewRequired: false,
+                locked: join.locked ?? false,
+              },
+            ];
+          });
+          if (join.id) {
+            rejectRelationshipCandidate(String(join.id));
+          }
         }}
       />
 

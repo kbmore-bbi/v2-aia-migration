@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { AiaBox } from "@/components/ui";
 import { AiaButton } from "@/components/ui/aia-button";
 import { AiaText } from "@/components/ui/aia-text";
@@ -14,15 +14,20 @@ import {
 } from "@/utils/icons";
 
 type JoinType = NonNullable<JoinConfig["joinType"]>;
+type JoinDefinitionsTab = "joins" | "recommendations";
+type RecommendationBand = "HIGH" | "MEDIUM" | "LOW";
 
 type JoinDefinitionsModalProps = {
   isOpen: boolean;
   onClose: () => void;
   joins: JoinConfig[];
   tables: TableMeta[];
+  recommendations?: JoinConfig[];
   onCreateJoin: () => void;
   onEditJoin: (join: JoinConfig) => void;
   onDeleteJoin: (joinId: string) => void;
+  /** Add a recommended join into the Joins tab immediately. */
+  onAcceptRecommendation?: (join: JoinConfig) => void;
 };
 
 const JOIN_TYPE_COLORS: Record<JoinType, { bg: string; fg: string }> = {
@@ -34,11 +39,24 @@ const JOIN_TYPE_COLORS: Record<JoinType, { bg: string; fg: string }> = {
 
 const JOIN_TYPE_OPTIONS: JoinType[] = ["INNER", "LEFT", "RIGHT", "FULL"];
 
+const RECOMMENDATION_GROUPS: Array<{ key: RecommendationBand; title: string }> = [
+  { key: "HIGH", title: "High Confidence" },
+  { key: "MEDIUM", title: "Medium Confidence" },
+  { key: "LOW", title: "Low Confidence" },
+];
+
 function tableDisplayName(table: TableMeta | undefined): string {
   if (!table) return "Table";
   const schema = table.schema?.trim();
   const name = table.name?.trim() || "Table";
   return schema ? `${schema}.${name}` : name;
+}
+
+function resolveTableLabel(tables: TableMeta[], tableId?: string): string {
+  if (!tableId) return "Table";
+  const match = tables.find((table) => table.id === tableId);
+  if (match) return tableDisplayName(match);
+  return tableId;
 }
 
 function columnDisplayInfo(
@@ -86,6 +104,134 @@ function ColumnDisplayText({
   );
 }
 
+function recommendationBand(join: JoinConfig): RecommendationBand {
+  const score = join.confidence ?? 0;
+  if (score >= 0.8) return "HIGH";
+  if (score >= 0.6) return "MEDIUM";
+  return "LOW";
+}
+
+function pickColumn(table: TableMeta | undefined, preferredNames: string[]): string {
+  const columns = table?.columns ?? [];
+  for (const preferred of preferredNames) {
+    const match = columns.find(
+      (column) => column.name?.toLowerCase() === preferred.toLowerCase(),
+    );
+    if (match?.name) return match.name;
+  }
+  return columns[0]?.name ?? "ID";
+}
+
+function buildMockRecommendations(tables: TableMeta[]): JoinConfig[] {
+  if (tables.length < 2) {
+    return [
+      {
+        id: "mock-rec-high-1",
+        joinType: "INNER",
+        leftTableId: tables[0]?.id ?? "SOURCE_A",
+        rightTableId: tables[0]?.id ?? "SOURCE_B",
+        source: "SEMANTIC_VIEW",
+        reviewRequired: true,
+        confidence: 0.92,
+        reviewReason: "Strong semantic key match between related entities.",
+        conditions: [
+          { leftColumn: pickColumn(tables[0], ["ID", "AGENT_ID"]), operator: "=", rightColumn: "ID" },
+        ],
+      },
+      {
+        id: "mock-rec-medium-1",
+        joinType: "LEFT",
+        leftTableId: tables[0]?.id ?? "SOURCE_A",
+        rightTableId: tables[0]?.id ?? "SOURCE_C",
+        source: "SEMANTIC_VIEW",
+        reviewRequired: true,
+        confidence: 0.71,
+        reviewReason: "Likely foreign-key style relationship from naming patterns.",
+        conditions: [
+          {
+            leftColumn: pickColumn(tables[0], ["CREATED_BY", "USER_ID"]),
+            operator: "=",
+            rightColumn: pickColumn(tables[0], ["AGENT_ID", "ID"]),
+          },
+        ],
+      },
+      {
+        id: "mock-rec-low-1",
+        joinType: "FULL",
+        leftTableId: tables[0]?.id ?? "SOURCE_A",
+        rightTableId: tables[0]?.id ?? "SOURCE_D",
+        source: "SEMANTIC_VIEW",
+        reviewRequired: true,
+        confidence: 0.48,
+        reviewReason: "Weak overlap — review column mapping before accepting.",
+        conditions: [
+          {
+            leftColumn: pickColumn(tables[0], ["NAME", "AGENT_NAME"]),
+            operator: "=",
+            rightColumn: pickColumn(tables[0], ["FULL_NAME", "NAME"]),
+          },
+        ],
+      },
+    ];
+  }
+
+  const pairs: Array<[TableMeta, TableMeta]> = [];
+  for (let i = 0; i < tables.length; i += 1) {
+    for (let j = i + 1; j < tables.length; j += 1) {
+      pairs.push([tables[i], tables[j]]);
+      if (pairs.length >= 6) break;
+    }
+    if (pairs.length >= 6) break;
+  }
+
+  const joinTypes: JoinType[] = ["INNER", "LEFT", "RIGHT", "FULL"];
+  const scores = [0.94, 0.86, 0.74, 0.65, 0.52, 0.41];
+  const reasons = [
+    "Exact semantic key alignment detected.",
+    "High-confidence foreign key pattern from column names.",
+    "Moderate overlap on shared business keys.",
+    "Possible relationship based on schema metadata.",
+    "Low confidence — columns share naming tokens only.",
+    "Weak candidate — verify join condition before use.",
+  ];
+
+  return pairs.map(([left, right], index) => {
+    const leftColumn = pickColumn(left, ["ID", "AGENT_ID", "USER_ID", "CREATED_BY"]);
+    const rightColumn = pickColumn(right, ["ID", "AGENT_ID", "USER_ID", "CREATED_BY"]);
+    return {
+      id: `mock-rec-${left.id}-${right.id}-${index}`,
+      joinType: joinTypes[index % joinTypes.length],
+      leftTableId: left.id,
+      rightTableId: right.id,
+      source: "SEMANTIC_VIEW" as const,
+      reviewRequired: true,
+      confidence: scores[index] ?? 0.5,
+      reviewReason: reasons[index] ?? "Semantic join candidate.",
+      conditions: [
+        { leftColumn, operator: "=", rightColumn },
+        ...(index % 2 === 0
+          ? [
+              {
+                leftColumn: pickColumn(left, ["NAME", "AGENT_NAME", "CODE"]),
+                operator: "=",
+                rightColumn: pickColumn(right, ["NAME", "FULL_NAME", "CODE"]),
+              },
+            ]
+          : []),
+      ],
+    };
+  });
+}
+
+function isSameJoin(left: JoinConfig, right: JoinConfig): boolean {
+  if (left.id && right.id && left.id === right.id) return true;
+  return (
+    left.leftTableId === right.leftTableId
+    && left.rightTableId === right.rightTableId
+    && (left.joinType ?? "INNER") === (right.joinType ?? "INNER")
+  );
+}
+
 const closeButtonSx = {
   minWidth: 28,
   width: 28,
@@ -127,16 +273,262 @@ const tableColumnBlockSx = {
   py: 0.85,
 } as const;
 
+function JoinRelationCard({
+  join,
+  index,
+  tables,
+  onEdit,
+  onDelete,
+  onAdd,
+  showAddInsteadOfDelete = false,
+  isAdded = false,
+}: {
+  join: JoinConfig;
+  index: number;
+  tables: TableMeta[];
+  onEdit: (join: JoinConfig) => void;
+  onDelete?: (joinId: string) => void;
+  onAdd?: (join: JoinConfig) => void;
+  showAddInsteadOfDelete?: boolean;
+  isAdded?: boolean;
+}) {
+  const joinType = (join.joinType ?? "INNER") as JoinType;
+  const palette = JOIN_TYPE_COLORS[joinType];
+  const leftLabel = resolveTableLabel(tables, join.leftTableId);
+  const rightLabel = resolveTableLabel(tables, join.rightTableId);
+  const isFromRecommendation = join.source === "SEMANTIC_VIEW";
+  // Origin chips use fixed palettes so every User Created / AI Suggested chip matches.
+  const originLabel = isFromRecommendation ? "AI Suggested" : "User Created";
+  const originPalette = isFromRecommendation
+    ? { bg: "#ede9fe", fg: "#5b21b6" }
+    : { bg: "#e0f2fe", fg: "#0369a1" };
+
+  return (
+    <AiaBox
+      sx={{
+        display: "grid",
+        gridTemplateColumns: "28px minmax(0, 1fr) auto minmax(0, 1fr) auto",
+        alignItems: "center",
+        columnGap: 2,
+        rowGap: 1.5,
+        pl: 1.5,
+        pr: 2,
+        py: 1.25,
+        border: "1px solid #e5e7eb",
+        borderRadius: "12px",
+        bgcolor: "#fff",
+        cursor: "pointer",
+        "&:hover": {
+          borderColor: "#cbd5e1",
+          bgcolor: "#f8fafc",
+        },
+      }}
+      onClick={() => onEdit(join)}
+    >
+      <AiaBox
+        sx={{
+          width: 24,
+          height: 24,
+          borderRadius: "50%",
+          border: "1px solid #e2e8f0",
+          color: "#475569",
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "center",
+          fontSize: 12,
+          fontWeight: 600,
+          bgcolor: "#fff",
+        }}
+      >
+        {index + 1}
+      </AiaBox>
+      <AiaBox sx={tableColumnBlockSx}>
+        <AiaText sx={{ ...textStyleCssVars("caption"), color: "#64748b", ...wrapTextSx }}>
+          {leftLabel}
+        </AiaText>
+        <ColumnDisplayText join={join} side="left" />
+      </AiaBox>
+      <AiaBox
+        sx={{
+          display: "flex",
+          flexDirection: "column",
+          alignItems: "center",
+          justifyContent: "center",
+          gap: 1.25,
+          flexShrink: 0,
+          px: 0.5,
+        }}
+      >
+        <AiaBox
+          sx={{
+            px: 1.25,
+            py: 0.35,
+            borderRadius: 999,
+            bgcolor: palette.bg,
+            color: palette.fg,
+            fontSize: 11,
+            fontWeight: 700,
+            letterSpacing: "0.04em",
+            whiteSpace: "nowrap",
+          }}
+        >
+          {joinType} JOIN
+        </AiaBox>
+        <AiaBox sx={{ width: 42, height: 2, bgcolor: "#2563eb", position: "relative" }}>
+          <AiaBox
+            sx={{
+              position: "absolute",
+              right: -1,
+              top: "50%",
+              width: 0,
+              height: 0,
+              borderTop: "4px solid transparent",
+              borderBottom: "4px solid transparent",
+              borderLeft: "6px solid #2563eb",
+              transform: "translateY(-50%)",
+            }}
+          />
+        </AiaBox>
+        {isAdded ? (
+          <AiaBox
+            sx={{
+              px: 1,
+              py: 0.2,
+              borderRadius: 999,
+              bgcolor: "#dcfce7",
+              color: "#166534",
+              fontSize: 12,
+              fontWeight: 500,
+              letterSpacing: "0.05em",
+              whiteSpace: "nowrap",
+            }}
+          >
+            Added To Joins
+          </AiaBox>
+        ) : null}
+        {!showAddInsteadOfDelete ? (
+          <AiaBox
+            sx={{
+              px: 1,
+              py: 0.2,
+              borderRadius: 999,
+              bgcolor: originPalette.bg,
+              color: originPalette.fg,
+              fontSize: 12,
+              fontWeight: 500,
+              letterSpacing: "0.05em",
+              whiteSpace: "nowrap",
+            }}
+          >
+            {originLabel}
+          </AiaBox>
+        ) : null}
+      </AiaBox>
+      <AiaBox sx={tableColumnBlockSx}>
+        <AiaText sx={{ ...textStyleCssVars("caption"), color: "#64748b", ...wrapTextSx }}>
+          {rightLabel}
+        </AiaText>
+        <ColumnDisplayText join={join} side="right" />
+      </AiaBox>
+        <AiaBox
+          sx={{ display: "flex", alignItems: "center", gap: 0.75, flexShrink: 0, ml: 1.5 }}
+          onClick={(event) => event.stopPropagation()}
+        >
+          {showAddInsteadOfDelete ? (
+            <>
+              {isAdded ? null : (
+                <AiaButton
+                  variant="outlined"
+                  size="small"
+                  onClick={() => onAdd?.(join)}
+                  sx={iconButtonSx}
+                  customBorderColor="var(--aia-state-success-color, #16a34a)"
+                  customColor="var(--aia-state-success-color, #16a34a)"
+                  aria-label="Add recommendation as join"
+                >
+                  <AddIcon sx={{ fontSize: 18 }} />
+                </AiaButton>
+              )}
+              <AiaButton
+                variant="outlined"
+                size="small"
+                onClick={() => onEdit(join)}
+                sx={iconButtonSx}
+                customBorderColor="#cbd5e1"
+                customColor="#475569"
+                aria-label="Edit join"
+              >
+                <EditOutlinedIcon sx={{ fontSize: 16 }} />
+              </AiaButton>
+            </>
+          ) : (
+            <>
+              <AiaButton
+                variant="outlined"
+                size="small"
+                onClick={() => onEdit(join)}
+                sx={iconButtonSx}
+                customBorderColor="#cbd5e1"
+                customColor="#475569"
+                aria-label="Edit join"
+              >
+                <EditOutlinedIcon sx={{ fontSize: 16 }} />
+              </AiaButton>
+              <AiaButton
+                variant="outlined"
+                size="small"
+                onClick={() => join.id && onDelete?.(join.id)}
+                sx={iconButtonSx}
+                customBorderColor="var(--aia-state-error-color, #dc2626)"
+                customColor="var(--aia-state-error-color, #dc2626)"
+                aria-label="Delete join"
+              >
+                <DeleteOutlinedIcon sx={{ fontSize: 16 }} />
+              </AiaButton>
+            </>
+          )}
+        </AiaBox>
+    </AiaBox>
+  );
+}
+
 export function JoinDefinitionsModal({
   isOpen,
   onClose,
   joins,
   tables,
+  recommendations = [],
   onCreateJoin,
   onEditJoin,
   onDeleteJoin,
+  onAcceptRecommendation,
 }: JoinDefinitionsModalProps) {
+  const [activeTab, setActiveTab] = useState<JoinDefinitionsTab>("joins");
   const [selectedJoinType, setSelectedJoinType] = useState<JoinType | "ALL">("ALL");
+  const [localRecommendations, setLocalRecommendations] = useState<JoinConfig[]>([]);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    setActiveTab("joins");
+    setSelectedJoinType("ALL");
+    const seed =
+      recommendations.length > 0 ? recommendations : buildMockRecommendations(tables);
+    setLocalRecommendations(seed);
+  }, [isOpen, recommendations, tables]);
+
+  const visibleRecommendations = localRecommendations;
+
+  const groupedRecommendations = useMemo(() => {
+    const groups: Record<RecommendationBand, JoinConfig[]> = {
+      HIGH: [],
+      MEDIUM: [],
+      LOW: [],
+    };
+    visibleRecommendations.forEach((join) => {
+      groups[recommendationBand(join)].push(join);
+    });
+    return groups;
+  }, [visibleRecommendations]);
 
   const filteredJoins = useMemo(() => {
     if (selectedJoinType === "ALL") return joins;
@@ -149,13 +541,69 @@ export function JoinDefinitionsModal({
     joins.length === 1
       ? "1 join configured across source tables"
       : `${joins.length} joins configured across source tables`;
-  const totalLabel = joins.length === 1 ? "1 join total" : `${joins.length} joins total`;
+  const totalLabel =
+    activeTab === "joins"
+      ? joins.length === 1
+        ? "1 join total"
+        : `${joins.length} joins total`
+      : visibleRecommendations.length === 1
+        ? "1 AI recommendation"
+        : `${visibleRecommendations.length} AI recommendations`;
+
+  const isRecommendationAdded = (recommendation: JoinConfig) =>
+    joins.some((join) => isSameJoin(join, recommendation));
+
+  const handleAddRecommendation = (join: JoinConfig) => {
+    if (isRecommendationAdded(join)) return;
+    const accepted: JoinConfig = {
+      ...join,
+      id: join.id ?? `${join.leftTableId}__${join.rightTableId}`,
+      source: join.source ?? "SEMANTIC_VIEW",
+      reviewRequired: false,
+      locked: false,
+    };
+    onAcceptRecommendation?.(accepted);
+  };
+
+  const handleEditRecommendation = (join: JoinConfig) => {
+    onEditJoin({
+      ...join,
+      id: join.id ?? `${join.leftTableId}__${join.rightTableId}`,
+      source: join.source ?? "SEMANTIC_VIEW",
+      reviewRequired: true,
+    });
+  };
+
+  const tabButtonSx = (active: boolean) =>
+    ({
+      flex: 1,
+      minWidth: 0,
+      width: "100%",
+      px: 2,
+      py: 1.35,
+      borderRadius: 0,
+      border: "none",
+      borderBottom: active ? "2px solid #2563eb" : "2px solid transparent",
+      boxShadow: "none",
+      fontWeight: active ? 700 : 600,
+      fontSize: 15,
+      lineHeight: 1.3,
+      color: active ? "#1e40af" : "#64748b",
+      backgroundColor: "transparent",
+      justifyContent: "center",
+      "&:hover": {
+        backgroundColor: "color-mix(in srgb, #2563eb 6%, transparent)",
+        borderBottom: active ? "2px solid #2563eb" : "2px solid transparent",
+      },
+    }) as const;
+
+  let recommendationIndex = 0;
 
   return (
     <div className="join-definitions-overlay">
       <div className="join-definitions-modal">
-        <AiaBox sx={{ px: 3, pt: 2.5, pb: 2, borderBottom: "1px solid #f1f5f9" }}>
-          <AiaBox sx={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 2 }}>
+        <AiaBox sx={{ px: 3, pt: 2.5, pb: 0, borderBottom: "1px solid #f1f5f9", flexShrink: 0 }}>
+          <AiaBox sx={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 2, mb: 2 }}>
             <AiaBox
               sx={{
                 display: "flex",
@@ -194,200 +642,196 @@ export function JoinDefinitionsModal({
               ✕
             </AiaButton>
           </AiaBox>
+
+          <AiaBox sx={{ display: "flex", alignItems: "stretch", width: "100%" }}>
+            <AiaButton
+              variant="text"
+              size="medium"
+              onClick={() => setActiveTab("joins")}
+              sx={tabButtonSx(activeTab === "joins")}
+            >
+              Joins ({joins.length})
+            </AiaButton>
+            <AiaButton
+              variant="text"
+              size="medium"
+              onClick={() => setActiveTab("recommendations")}
+              sx={tabButtonSx(activeTab === "recommendations")}
+            >
+              AI Recommendations ({visibleRecommendations.length})
+            </AiaButton>
+          </AiaBox>
         </AiaBox>
 
         <AiaBox
           sx={{
             px: 3,
             py: 1.5,
-            bgcolor: "#f8fafc",
+            minHeight: 56,
+            bgcolor: activeTab === "joins" ? "#f8fafc" : "#f8fafc",
             borderBottom: "1px solid #eef2f7",
             display: "flex",
             alignItems: "center",
             gap: 1.25,
             flexWrap: "wrap",
+            flexShrink: 0,
           }}
         >
-          <AiaText
-            sx={{
-              ...textStyleCssVars("caption"),
-              letterSpacing: "0.08em",
-              textTransform: "uppercase",
-              color: "#64748b",
-              mr: 0.5,
-            }}
-          >
-            Join types:
-          </AiaText>
-          <AiaButton
-            size="small"
-            variant={selectedJoinType === "ALL" ? "contained" : "outlined"}
-            onClick={() => setSelectedJoinType("ALL")}
-            sx={{ minWidth: 0 }}
-            {...(selectedJoinType === "ALL"
-              ? {
-                  customBackgroundColor: "#334155",
-                  customColor: "#ffffff",
-                  customBorderColor: "#334155",
-                }
-              : {
-                  customBorderColor: "#cbd5e1",
-                  customColor: "#475569",
-                })}
-          >
-            ALL
-          </AiaButton>
-          {JOIN_TYPE_OPTIONS.map((joinType) => {
-            const palette = JOIN_TYPE_COLORS[joinType];
-            const active = selectedJoinType === joinType;
-            return (
+          {activeTab === "joins" ? (
+            <>
+              <AiaText
+                sx={{
+                  ...textStyleCssVars("caption"),
+                  letterSpacing: "0.08em",
+                  textTransform: "uppercase",
+                  color: "#64748b",
+                  mr: 0.5,
+                }}
+              >
+                Join types:
+              </AiaText>
               <AiaButton
-                key={joinType}
                 size="small"
-                variant={active ? "contained" : "outlined"}
-                onClick={() => setSelectedJoinType(joinType)}
+                variant={selectedJoinType === "ALL" ? "contained" : "outlined"}
+                onClick={() => setSelectedJoinType("ALL")}
                 sx={{ minWidth: 0 }}
-                {...(active
+                {...(selectedJoinType === "ALL"
                   ? {
-                      customBackgroundColor: palette.bg,
-                      customColor: palette.fg,
-                      customBorderColor: palette.bg,
+                      customBackgroundColor: "#334155",
+                      customColor: "#ffffff",
+                      customBorderColor: "#334155",
                     }
                   : {
-                      customBackgroundColor: `color-mix(in srgb, ${palette.bg} 12%, #ffffff)`,
-                      customColor: palette.bg,
-                      customBorderColor: `color-mix(in srgb, ${palette.bg} 30%, #ffffff)`,
+                      customBorderColor: "#cbd5e1",
+                      customColor: "#475569",
                     })}
               >
-                {joinType} JOIN
+                ALL
               </AiaButton>
-            );
-          })}
+              {JOIN_TYPE_OPTIONS.map((joinType) => {
+                const palette = JOIN_TYPE_COLORS[joinType];
+                const active = selectedJoinType === joinType;
+                return (
+                  <AiaButton
+                    key={joinType}
+                    size="small"
+                    variant={active ? "contained" : "outlined"}
+                    onClick={() => setSelectedJoinType(joinType)}
+                    sx={{ minWidth: 0 }}
+                    {...(active
+                      ? {
+                          customBackgroundColor: palette.bg,
+                          customColor: palette.fg,
+                          customBorderColor: palette.bg,
+                        }
+                      : {
+                          customBackgroundColor: `color-mix(in srgb, ${palette.bg} 12%, #ffffff)`,
+                          customColor: palette.bg,
+                          customBorderColor: `color-mix(in srgb, ${palette.bg} 30%, #ffffff)`,
+                        })}
+                  >
+                    {joinType} JOIN
+                  </AiaButton>
+                );
+              })}
+            </>
+          ) : (
+            <AiaText sx={{ ...textStyleCssVars("caption"), color: "#64748b" }}>
+              Semantic join recommendations for the selected tables. Use Add to copy a
+              recommendation into Joins. Added items stay listed here without the Add action.
+            </AiaText>
+          )}
         </AiaBox>
 
-        <AiaBox sx={{ px: 3, py: 2.5, minHeight: 220, maxHeight: "min(52vh, 420px)", overflowY: "auto" }}>
-          {filteredJoins.length === 0 ? (
-            <AiaBox sx={{ py: 6, textAlign: "center" }}>
+        <AiaBox
+          sx={{
+            px: 3,
+            py: 2.5,
+            flex: 1,
+            minHeight: 0,
+            overflowY: "auto",
+          }}
+        >
+          {activeTab === "joins" ? (
+            filteredJoins.length === 0 ? (
+              <AiaBox sx={{ py: 6, textAlign: "center", minHeight: "100%", display: "flex", alignItems: "center", justifyContent: "center" }}>
+                <AiaText sx={{ ...textStyleCssVars("secondaryText") }}>
+                  {joins.length === 0
+                    ? "No joins configured yet. Click Create Join to add one."
+                    : "No joins match the selected join type."}
+                </AiaText>
+              </AiaBox>
+            ) : (
+              <AiaBox sx={{ display: "flex", flexDirection: "column", gap: 1.25 }}>
+                {filteredJoins.map((join, index) => (
+                  <JoinRelationCard
+                    key={join.id ?? `${join.leftTableId}-${join.rightTableId}-${index}`}
+                    join={join}
+                    index={index}
+                    tables={tables}
+                    onEdit={onEditJoin}
+                    onDelete={onDeleteJoin}
+                  />
+                ))}
+              </AiaBox>
+            )
+          ) : visibleRecommendations.length === 0 ? (
+            <AiaBox sx={{ py: 6, textAlign: "center", minHeight: "100%", display: "flex", alignItems: "center", justifyContent: "center" }}>
               <AiaText sx={{ ...textStyleCssVars("secondaryText") }}>
-                {joins.length === 0
-                  ? "No joins configured yet. Click Create Join to add one."
-                  : "No joins match the selected join type."}
+                No semantic join recommendations for the selected tables yet.
               </AiaText>
             </AiaBox>
           ) : (
-            <AiaBox sx={{ display: "flex", flexDirection: "column", gap: 1.25 }}>
-              {filteredJoins.map((join, index) => {
-                const joinType = (join.joinType ?? "INNER") as JoinType;
-                const palette = JOIN_TYPE_COLORS[joinType];
-                const leftTable = tables.find((table) => table.id === join.leftTableId);
-                const rightTable = tables.find((table) => table.id === join.rightTableId);
+            <AiaBox sx={{ display: "flex", flexDirection: "column", gap: 2.5 }}>
+              {RECOMMENDATION_GROUPS.map((group) => {
+                const sectionJoins = groupedRecommendations[group.key];
                 return (
-                  <AiaBox
-                    key={join.id ?? `${join.leftTableId}-${join.rightTableId}-${index}`}
-                    sx={{
-                      display: "grid",
-                      gridTemplateColumns: "28px minmax(0, 1fr) auto minmax(0, 1fr) auto",
-                      alignItems: "center",
-                      columnGap: 2,
-                      rowGap: 1.5,
-                      pl: 1.5,
-                      pr: 2,
-                      py: 1.25,
-                      border: "1px solid #e5e7eb",
-                      borderRadius: "12px",
-                      bgcolor: "#fff",
-                      cursor: "pointer",
-                      "&:hover": { borderColor: "#cbd5e1", bgcolor: "#f8fafc" },
-                    }}
-                    onClick={() => onEditJoin(join)}
-                  >
-                    <AiaBox
+                  <AiaBox key={group.key} sx={{ display: "flex", flexDirection: "column", gap: 1.25 }}>
+                    <AiaText
                       sx={{
-                        width: 24,
-                        height: 24,
-                        borderRadius: "50%",
-                        border: "1px solid #e2e8f0",
+                        ...textStyleCssVars("caption"),
+                        letterSpacing: "0.06em",
+                        textTransform: "uppercase",
                         color: "#475569",
-                        display: "flex",
-                        alignItems: "center",
-                        justifyContent: "center",
-                        fontSize: 12,
-                        fontWeight: 600,
+                        fontWeight: 700,
+                        px: 0.25,
                       }}
                     >
-                      {index + 1}
-                    </AiaBox>
-                    <AiaBox sx={tableColumnBlockSx}>
-                      <AiaText sx={{ ...textStyleCssVars("caption"), color: "#64748b", ...wrapTextSx }}>
-                        {tableDisplayName(leftTable)}
-                      </AiaText>
-                      <ColumnDisplayText join={join} side="left" />
-                    </AiaBox>
-                    <AiaBox sx={{ display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", gap: 1.25, flexShrink: 0, px: 0.5 }}>
+                      {group.title} ({sectionJoins.length})
+                    </AiaText>
+                    {sectionJoins.length === 0 ? (
                       <AiaBox
                         sx={{
-                          px: 1.25,
-                          py: 0.35,
-                          borderRadius: 999,
-                          bgcolor: palette.bg,
-                          color: palette.fg,
-                          fontSize: 11,
-                          fontWeight: 700,
-                          letterSpacing: "0.04em",
-                          whiteSpace: "nowrap",
+                          px: 1.5,
+                          py: 1.25,
+                          border: "1px dashed #e2e8f0",
+                          borderRadius: "12px",
+                          bgcolor: "#fafbfc",
                         }}
                       >
-                        {joinType} JOIN
+                        <AiaText sx={{ ...textStyleCssVars("secondaryText"), fontSize: 12 }}>
+                          No recommendations in this group.
+                        </AiaText>
                       </AiaBox>
-                      <AiaBox sx={{ width: 42, height: 2, bgcolor: "#2563eb", position: "relative" }}>
-                        <AiaBox
-                          sx={{
-                            position: "absolute",
-                            right: -1,
-                            top: "50%",
-                            width: 0,
-                            height: 0,
-                            borderTop: "4px solid transparent",
-                            borderBottom: "4px solid transparent",
-                            borderLeft: "6px solid #2563eb",
-                            transform: "translateY(-50%)",
-                          }}
-                        />
-                      </AiaBox>
-                    </AiaBox>
-                    <AiaBox sx={tableColumnBlockSx}>
-                      <AiaText sx={{ ...textStyleCssVars("caption"), color: "#64748b", ...wrapTextSx }}>
-                        {tableDisplayName(rightTable)}
-                      </AiaText>
-                      <ColumnDisplayText join={join} side="right" />
-                    </AiaBox>
-                    <AiaBox
-                      sx={{ display: "flex", alignItems: "center", gap: 0.75, flexShrink: 0, ml: 1.5 }}
-                      onClick={(event) => event.stopPropagation()}
-                    >
-                      <AiaButton
-                        variant="outlined"
-                        size="small"
-                        onClick={() => onEditJoin(join)}
-                        sx={iconButtonSx}
-                        customBorderColor="#cbd5e1"
-                        customColor="#475569"
-                        aria-label="Edit join"
-                      >
-                        <EditOutlinedIcon sx={{ fontSize: 16 }} />
-                      </AiaButton>
-                      <AiaButton
-                        variant="outlined"
-                        size="small"
-                        onClick={() => join.id && onDeleteJoin(join.id)}
-                        sx={iconButtonSx}
-                        customBorderColor="var(--aia-state-error-color, #dc2626)"
-                        customColor="var(--aia-state-error-color, #dc2626)"
-                        aria-label="Delete join"
-                      >
-                        <DeleteOutlinedIcon sx={{ fontSize: 16 }} />
-                      </AiaButton>
-                    </AiaBox>
+                    ) : (
+                      sectionJoins.map((join) => {
+                        const index = recommendationIndex;
+                        recommendationIndex += 1;
+                        const isAdded = isRecommendationAdded(join);
+                        return (
+                          <JoinRelationCard
+                            key={join.id ?? `recommendation-${index}`}
+                            join={join}
+                            index={index}
+                            tables={tables}
+                            onEdit={handleEditRecommendation}
+                            onAdd={handleAddRecommendation}
+                            showAddInsteadOfDelete
+                            isAdded={isAdded}
+                          />
+                        );
+                      })
+                    )}
                   </AiaBox>
                 );
               })}
@@ -404,21 +848,26 @@ export function JoinDefinitionsModal({
             alignItems: "center",
             justifyContent: "space-between",
             gap: 2,
+            flexShrink: 0,
           }}
         >
           <AiaText sx={{ ...textStyleCssVars("secondaryText") }}>{totalLabel}</AiaText>
-          <AiaButton
-            variant="contained"
-            size="large"
-            startIcon={<AddIcon sx={{ fontSize: 18 }} />}
-            onClick={onCreateJoin}
-            customBackgroundColor="var(--aia-primary-bg-color)"
-            customColor="var(--aia-primary-bg-text-color)"
-            customBorderColor="var(--aia-primary-bg-color)"
-            customHoverBackgroundColor="var(--aia-primary-bg-hover-color)"
-          >
-            Create Join
-          </AiaButton>
+          {activeTab === "joins" ? (
+            <AiaButton
+              variant="contained"
+              size="large"
+              startIcon={<AddIcon sx={{ fontSize: 18 }} />}
+              onClick={onCreateJoin}
+              customBackgroundColor="var(--aia-primary-bg-color)"
+              customColor="var(--aia-primary-bg-text-color)"
+              customBorderColor="var(--aia-primary-bg-color)"
+              customHoverBackgroundColor="var(--aia-primary-bg-hover-color)"
+            >
+              Create Join
+            </AiaButton>
+          ) : (
+            <AiaBox />
+          )}
         </AiaBox>
       </div>
     </div>
