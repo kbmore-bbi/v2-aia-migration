@@ -23,6 +23,7 @@ import { AiaChip } from "@/components/ui/aia-chip";
 import { AiaTable } from "@/components/ui/aia-table/aia-table";
 import { SqlEditor, SQL_EDITOR_DERIVED_HEIGHT } from "@/components/sql";
 import { FilterConditions, type RuleGroup } from "./filter-conditions";
+import { JoinDefinitionsModal } from "./join-definitions-modal";
 import { JoinModal } from "./join-modal";
 import {
   hydrateBuilderFromSql,
@@ -491,6 +492,7 @@ export function AddDerivedModal({
     having: string | null;
     orderBy: string[];
   }>({ groupBy: [], having: null, orderBy: [] });
+  const [isJoinDefinitionsOpen, setIsJoinDefinitionsOpen] = useState(false);
   const [isJoinModalOpen, setIsJoinModalOpen] = useState(false);
   const [editingJoin, setEditingJoin] = useState<JoinConfig | null>(null);
   const [isValidating, setIsValidating] = useState(false);
@@ -642,6 +644,7 @@ export function AddDerivedModal({
     setQueryClauses({ groupBy: [], having: null, orderBy: [] });
     setActiveTab("SQL");
     setEditingJoin(null);
+    setIsJoinDefinitionsOpen(false);
     setIsJoinModalOpen(false);
     setPreviewColumnsState(
       editingSource?.previewColumns?.map((column) => ({
@@ -1836,7 +1839,7 @@ export function AddDerivedModal({
                   startIcon={<AddIcon sx={{ fontSize: 18 }} />}
                   onClick={() => {
                     setEditingJoin(null);
-                    setIsJoinModalOpen(true);
+                    setIsJoinDefinitionsOpen(true);
                   }}
                   disabled={selectedTables.length === 0}
                   sx={{ minWidth: 0, boxShadow: "none" }}
@@ -1979,11 +1982,34 @@ export function AddDerivedModal({
         </AiaBox>
       </AiaBox>
 
+      <JoinDefinitionsModal
+        isOpen={isJoinDefinitionsOpen}
+        onClose={() => setIsJoinDefinitionsOpen(false)}
+        joins={joins}
+        tables={selectedTables}
+        onCreateJoin={() => {
+          setEditingJoin(null);
+          setIsJoinModalOpen(true);
+        }}
+        onEditJoin={(join) => {
+          setEditingJoin(join);
+          setIsJoinModalOpen(true);
+        }}
+        onDeleteJoin={(joinId) => {
+          setJoins((prev) => prev.filter((item) => item.id !== joinId));
+        }}
+      />
+
       <JoinModal
         isOpen={isJoinModalOpen}
         onClose={() => {
           setIsJoinModalOpen(false);
           setEditingJoin(null);
+        }}
+        onBack={() => {
+          setIsJoinModalOpen(false);
+          setEditingJoin(null);
+          setIsJoinDefinitionsOpen(true);
         }}
         tables={selectedTables}
         drivingTableIdOverride={drivingTable}

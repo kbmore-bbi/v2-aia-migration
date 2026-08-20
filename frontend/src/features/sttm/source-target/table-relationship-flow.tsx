@@ -24,6 +24,7 @@ import type { Column, DerivedSource, JoinConfig, TableMeta } from "@/features/st
 import { TOUR_TARGETS } from "@/features/tour/constants/tour-targets";
 
 import { FilterConditions } from "./filter-conditions";
+import { JoinDefinitionsModal } from "./join-definitions-modal";
 import { JoinModal } from "./join-modal";
 import { TableNode, type TableNodeData } from "./table-node";
 import { AddDerivedModal } from "./add-derived-modal";
@@ -211,6 +212,7 @@ export default function SttmTableRelationshipFlow({
 
   const [editingDerivedSource, setEditingDerivedSource] = useState<DerivedSource | null>(null);
   const [isDerivedModalOpen, setIsDerivedModalOpen] = useState(false);
+  const [isJoinDefinitionsOpen, setIsJoinDefinitionsOpen] = useState(false);
   const [isJoinModalOpen, setIsJoinModalOpen] = useState(false);
   const [flowHostHeight, setFlowHostHeight] = useState(CANVAS_FLOW_HOST_DEFAULT_HEIGHT);
   const headerRef = useRef<HTMLDivElement>(null);
@@ -702,7 +704,7 @@ export default function SttmTableRelationshipFlow({
             startIcon={<AddIcon sx={{ fontSize: 18 }} />}
             onClick={() => {
               setEditingJoin(null);
-              setIsJoinModalOpen(true);
+              setIsJoinDefinitionsOpen(true);
             }}
             disabled={activeTables.length === 0}
             sx={{ minWidth: 0, boxShadow: "none" }}
@@ -792,11 +794,34 @@ export default function SttmTableRelationshipFlow({
         />
       ) : null}
 
+      <JoinDefinitionsModal
+        isOpen={isJoinDefinitionsOpen}
+        onClose={() => setIsJoinDefinitionsOpen(false)}
+        joins={currentJoins}
+        tables={activeTables}
+        onCreateJoin={() => {
+          setEditingJoin(null);
+          setIsJoinModalOpen(true);
+        }}
+        onEditJoin={(join) => {
+          setEditingJoin(join);
+          setIsJoinModalOpen(true);
+        }}
+        onDeleteJoin={(joinId) => {
+          setJoinState((prev) => prev.filter((item) => item.id !== joinId));
+        }}
+      />
+
       <JoinModal
         isOpen={isJoinModalOpen}
         onClose={() => {
           setIsJoinModalOpen(false);
           setEditingJoin(null);
+        }}
+        onBack={() => {
+          setIsJoinModalOpen(false);
+          setEditingJoin(null);
+          setIsJoinDefinitionsOpen(true);
         }}
         tables={activeTables}
         drivingTableIdOverride={effectiveDrivingTableId}
