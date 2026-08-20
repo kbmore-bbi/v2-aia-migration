@@ -169,7 +169,8 @@ export default function AppSidebar({
   const [isNewMappingOpen, setIsNewMappingOpen] = useState(initialNewMappingOpen);
 
   const currentNav = activeNav ?? resolveAppNavItem(pathname);
-  const sidebarWidth = collapsed ? COLLAPSED_APP_SIDEBAR_WIDTH : EXPANDED_APP_SIDEBAR_WIDTH;
+  const displayCollapsed = hydrated && collapsed;
+  const sidebarWidth = displayCollapsed ? COLLAPSED_APP_SIDEBAR_WIDTH : EXPANDED_APP_SIDEBAR_WIDTH;
 
   return (
     <>
@@ -177,8 +178,8 @@ export default function AppSidebar({
         data-tour={TOUR_TARGETS.sidebar}
         sx={{
           display: "flex",
-          width: hydrated ? sidebarWidth : EXPANDED_APP_SIDEBAR_WIDTH,
-          minWidth: hydrated ? sidebarWidth : EXPANDED_APP_SIDEBAR_WIDTH,
+          width: sidebarWidth,
+          minWidth: sidebarWidth,
           flexShrink: 0,
           flexDirection: "column",
           height: "100%",
@@ -195,9 +196,9 @@ export default function AppSidebar({
             minHeight: 0,
             display: "flex",
             flexDirection: "column",
-            alignItems: collapsed ? "center" : "stretch",
-            px: collapsed ? 0 : 2.5,
-            py: collapsed ? 2 : 3,
+            alignItems: displayCollapsed ? "center" : "stretch",
+            px: displayCollapsed ? 0 : 2.5,
+            py: displayCollapsed ? 2 : 3,
             overflow: "hidden",
             width: "100%",
           }}
@@ -210,7 +211,7 @@ export default function AppSidebar({
                 label={item.label}
                 icon={item.icon}
                 isActive={currentNav === item.label}
-                collapsed={collapsed}
+                collapsed={displayCollapsed}
               />
             ))}
           </AiaBox>
@@ -219,10 +220,10 @@ export default function AppSidebar({
 
         <AiaBox
           sx={{
-            px: collapsed ? 0 : 1.5,
+            px: displayCollapsed ? 0 : 1.5,
             py: 1,
             display: "flex",
-            justifyContent: collapsed ? "center" : "flex-start",
+            justifyContent: displayCollapsed ? "center" : "flex-start",
             width: "100%",
             alignItems: "center",
             flexShrink: 0,
@@ -230,7 +231,7 @@ export default function AppSidebar({
             backgroundColor: "#FFFFFF",
           }}
         >
-          {collapsed ? (
+          {displayCollapsed ? (
             <AiaTooltip title="Expand sidebar" placement="right" arrow>
               <AiaIconButton
                 aria-label="Expand sidebar"

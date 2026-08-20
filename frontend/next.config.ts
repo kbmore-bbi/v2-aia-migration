@@ -9,6 +9,13 @@ const nextConfig: NextConfig = {
   turbopack: {
     root: frontendRoot,
   },
+  webpack: (config, { dev, isServer }) => {
+    if (!isServer && dev) {
+      config.output = config.output ?? {};
+      config.output.chunkLoadTimeout = 120000;
+    }
+    return config;
+  },
   async rewrites() {
     const backendOrigin =
       process.env.BACKEND_DEV_ORIGIN ?? "http://127.0.0.1:8000";

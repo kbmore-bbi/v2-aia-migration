@@ -1,25 +1,29 @@
 'use client';
 
-import { ReactNode } from 'react';
+import type { ReactNode } from 'react';
 import { ThemeProvider as MuiThemeProvider } from '@mui/material/styles';
 import CssBaseline from '@mui/material/CssBaseline';
 import { CacheProvider } from '@emotion/react';
 import { createEmotionCache } from '@/theme/emotionCache';
-import { getAppTheme } from './theme';
+import { getAppTheme, type AppThemeMode } from './theme';
 
-const clientEmotionCache = createEmotionCache();
+const clientSideEmotionCache = createEmotionCache();
 
-interface ThemeProviderProps {
+type AppThemeProviderProps = {
   children: ReactNode;
-}
+  mode?: AppThemeMode;
+};
 
-export default function ThemeProvider({ children }: ThemeProviderProps) {
+export default function AppThemeProvider({
+  children,
+  mode = 'light',
+}: AppThemeProviderProps) {
   return (
-    <CacheProvider value={clientEmotionCache}>
-      <MuiThemeProvider theme={getAppTheme('light')}>
+    <CacheProvider value={clientSideEmotionCache}>
+      <MuiThemeProvider theme={getAppTheme(mode)}>
         <CssBaseline />
         {children}
-      </MuiThemeProvider >
+      </MuiThemeProvider>
     </CacheProvider>
   );
 }
