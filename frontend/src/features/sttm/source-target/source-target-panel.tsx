@@ -82,7 +82,7 @@ export default function SourceTargetPanel({ type }: { type: "source" | "target" 
       ? "Source tables"
       : type === "target"
         ? "Target tables"
-        : "Derived sources";
+        : "CTE Sources";
   const selectedCount = React.useMemo(() => {
     if (type === "derived") {
       return derivedSources.filter((source) => source.isSelected).length;

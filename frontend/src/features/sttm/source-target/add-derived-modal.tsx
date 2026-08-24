@@ -1418,7 +1418,7 @@ export function AddDerivedModal({
                   letterSpacing: "-0.01em",
                 }}
               >
-                Add Derived Table
+                Create CTE
               </AiaText>
               <AiaText
                 sx={{
@@ -1427,7 +1427,7 @@ export function AddDerivedModal({
                   display: "block",
                 }}
               >
-                Build a derived source from selected tables, joins, and chosen columns.
+                Build a CTE source from selected tables, joins, and chosen columns.
               </AiaText>
             </AiaBox>
             <AiaBox sx={{ display: "flex", gap: 1, ml: 3, flexWrap: "wrap", flexShrink: 0 }}>
@@ -1496,7 +1496,7 @@ export function AddDerivedModal({
             sx={{ p: 2, borderBottom: "1px solid #e2e8f0", flexShrink: 0 }}
             data-tour={TOUR_TARGETS.derivedSourceName}
           >
-            <AiaText sx={{ ...DERIVED_SIDEBAR_SECTION_LABEL_SX, mb: 0.75 }}>Derived Source Name</AiaText>
+            <AiaText sx={{ ...DERIVED_SIDEBAR_SECTION_LABEL_SX, mb: 0.75 }}>CTE Source Name</AiaText>
             <AiaInput
               fullWidth
               value={sourceName}
@@ -1977,7 +1977,7 @@ export function AddDerivedModal({
             }
             {...derivedPrimaryButtonColors}
           >
-            {isSaving ? "Saving..." : "Add Derived Table"}
+            {isSaving ? "Saving..." : "Create CTE"}
           </AiaButton>
         </AiaBox>
       </AiaBox>

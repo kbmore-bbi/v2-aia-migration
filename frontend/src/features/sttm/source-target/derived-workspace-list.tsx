@@ -43,7 +43,7 @@ export default function DerivedWorkspaceList({
   if (workspaceItems.length === 0) {
     return (
       <WorkspaceEmptyMessage>
-        Drag derived sources from Derived Sources Selection into this area.
+        Drag CTE sources from CTE Library into this area.
       </WorkspaceEmptyMessage>
     );
   }

@@ -183,7 +183,7 @@ export default function DataSelectionPanel() {
           items={[
             { kind: "source", label: "Source Selection" },
             { kind: "target", label: "Target Selection" },
-            { kind: "derived", label: "Derived Sources Selection" },
+            { kind: "derived", label: "CTE Library" },
           ]}
         />
       </AiaBox>
@@ -684,7 +684,7 @@ export default function DataSelectionPanel() {
             },
             {
               id: "derived",
-              title: "Derived Sources Selection",
+              title: "CTE Library",
               icon: <SttmSidebarSectionIcon kind="derived" />,
               tourTarget: TOUR_TARGETS.sttmDerivedSources,
               content: renderDerivedSourcesContent(),
