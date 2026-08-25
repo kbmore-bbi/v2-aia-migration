@@ -2,6 +2,10 @@
 
 import { AiaBox, AiaChip, AiaTableCellPrimitive, AiaTableRowPrimitive } from '@/components/ui';
 import { AiaText } from '@/components/ui/aia-text';
+import {
+  KeyboardArrowDownRoundedIcon,
+  KeyboardArrowRightRoundedIcon,
+} from '@/utils/icons';
 
 import {
   CONFIDENCE_GROUP_CONFIG,
@@ -12,28 +16,59 @@ type MappingConfidenceGroupHeaderRowProps = {
   groupId: ConfidenceGroupId;
   rowCount: number;
   colSpan: number;
+  expanded: boolean;
+  onToggle: () => void;
 };
 
 export function MappingConfidenceGroupHeaderRow({
   groupId,
   rowCount,
   colSpan,
+  expanded,
+  onToggle,
 }: MappingConfidenceGroupHeaderRowProps) {
   const config = CONFIDENCE_GROUP_CONFIG[groupId];
   const rowLabel = `${rowCount} row${rowCount === 1 ? '' : 's'}`;
+  const ChevronIcon = expanded
+    ? KeyboardArrowDownRoundedIcon
+    : KeyboardArrowRightRoundedIcon;
 
   return (
     <AiaTableRowPrimitive>
       <AiaTableCellPrimitive
         colSpan={colSpan}
+        onClick={onToggle}
+        role="button"
+        tabIndex={0}
+        aria-expanded={expanded}
+        aria-label={`${expanded ? 'Collapse' : 'Expand'} ${config.title}`}
+        onKeyDown={(event) => {
+          if (event.key === 'Enter' || event.key === ' ') {
+            event.preventDefault();
+            onToggle();
+          }
+        }}
         sx={{
           backgroundColor: config.backgroundColor,
           borderBottom: '1px solid #edf2f7',
           py: 1.1,
           px: 2,
+          cursor: 'pointer',
+          userSelect: 'none',
+          '&:hover': {
+            filter: 'brightness(0.985)',
+          },
         }}
       >
         <AiaBox sx={{ display: 'flex', alignItems: 'center', gap: 1.25, minWidth: 0 }}>
+          <ChevronIcon
+            sx={{
+              fontSize: 18,
+              color: config.titleColor,
+              flexShrink: 0,
+            }}
+            aria-hidden
+          />
           <AiaBox
             sx={{
               width: 8,

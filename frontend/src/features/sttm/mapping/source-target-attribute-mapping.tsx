@@ -1,7 +1,7 @@
 'use client';
 import { AiaBox, AiaButton, AiaIconButton, AiaChip, AiaPaper, AiaTableBody, AiaTableCellPrimitive, AiaTableContainer, AiaTableHead, AiaTablePagination, AiaTablePrimitive, AiaTableRowPrimitive } from '@/components/ui';
 import { AiaText } from '@/components/ui/aia-text';
-import React, { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { ArrowForwardRoundedIcon, CheckRoundedIcon, CloseRoundedIcon, FileUploadOutlinedIcon } from '@/utils/icons';
 import { TOUR_TARGETS } from '@/features/tour/constants/tour-targets';
 import { useTour } from '@/features/tour/engine/tour-context';
@@ -25,6 +25,7 @@ import { AiaAutocomplete } from '@/components/ui/aia-auto-complete';
 import { AiaCheckboxCell, AiaInputCell } from '@/components/ui/aia-table';
 import {
   MappingConfidenceCell,
+  MappingExpandableTextCell,
   MappingRuleCell,
   MappingSourceColumnsCell,
   MappingStatusCell,
@@ -51,7 +52,6 @@ import {
   MAPPING_TABLE_SEARCH_ROW_CELL_SX,
   MAPPING_TABLE_SECONDARY_INPUT_SX,
   MAPPING_TABLE_SECONDARY_INPUT_TYPOGRAPHY,
-  MAPPING_PREPROCESS_RULE_BUTTON_SPACER_SX,
   MAPPING_PREPROCESS_RULE_FILTER_SX,
   MAPPING_PREPROCESS_RULE_ROW_SX,
   MAPPING_PREPROCESS_RULE_SELECT_WRAPPER_SX,
@@ -64,12 +64,20 @@ import {
   useMappingColumnWidths,
 } from './use-mapping-column-widths';
 import {
+  CONFIDENCE_GROUP_ORDER,
   countMappingsByConfidenceGroup,
   getConfidenceGroup,
   hasConfidenceScore,
   sortMappingsByConfidenceGroups,
+  type ConfidenceGroupId,
 } from './mapping-confidence-groups';
 import { MappingConfidenceGroupHeaderRow } from './mapping-confidence-group-header';
+
+const DEFAULT_EXPANDED_CONFIDENCE_GROUPS: Record<ConfidenceGroupId, boolean> = {
+  high: true,
+  medium: true,
+  low: true,
+};
 
 const BUILT_IN_RULES = [
   'Direct',
@@ -211,7 +219,6 @@ function PreProcessRuleColumnFilter({
           sx={MAPPING_PREPROCESS_RULE_FILTER_SX}
         />
       </AiaBox>
-      <AiaBox sx={MAPPING_PREPROCESS_RULE_BUTTON_SPACER_SX} aria-hidden />
     </AiaBox>
   );
 }
@@ -238,7 +245,8 @@ const multilineCellInputSx = {
   '& .MuiOutlinedInput-root': {
     ...MAPPING_TABLE_SECONDARY_INPUT_TYPOGRAPHY,
     alignItems: 'flex-start',
-    minHeight: 44,
+    minHeight: 0,
+    height: 'auto',
   },
   '& .MuiInputBase-input, & .MuiInputBase-inputMultiline': {
     ...MAPPING_TABLE_SECONDARY_INPUT_TYPOGRAPHY,
@@ -403,6 +411,9 @@ const SourceTargetAttributeMapping = () => {
   const [columnFilters, setColumnFilters] = useState<MappingColumnFilters>(EMPTY_COLUMN_FILTERS);
   const [page, setPage] = useState(0);
   const [rowsPerPage, setRowsPerPage] = useState(DEFAULT_ROWS_PER_PAGE);
+  const [expandedConfidenceGroups, setExpandedConfidenceGroups] = useState<
+    Record<ConfidenceGroupId, boolean>
+  >(DEFAULT_EXPANDED_CONFIDENCE_GROUPS);
   const [applicableRecommendations, setApplicableRecommendations] = useState<ApplicableRecommendation[]>([]);
   const [recommendationUndoByRow, setRecommendationUndoByRow] = useState<Record<string, {
     sourceColumn: string | null;
@@ -564,19 +575,131 @@ const SourceTargetAttributeMapping = () => {
     [filteredMappings],
   );
 
+  const toggleConfidenceGroup = (groupId: ConfidenceGroupId) => {
+    setExpandedConfidenceGroups((prev) => ({
+      ...prev,
+      [groupId]: !prev[groupId],
+    }));
+    setPage(0);
+  };
+
+  /** Rows that remain visible after collapsing confidence groups (pagination counts these). */
+  const expandableRowsForDisplay = useMemo(() => {
+    if (!confidenceGroupingActive) {
+      return sortedForDisplay;
+    }
+    return sortedForDisplay.filter((row) => {
+      const groupId = getConfidenceGroup(row.confidenceScore, row.status);
+      return expandedConfidenceGroups[groupId] !== false;
+    });
+  }, [confidenceGroupingActive, sortedForDisplay, expandedConfidenceGroups]);
+
+  type MappingTableBodyItem =
+    | { kind: 'header'; groupId: ConfidenceGroupId }
+    | { kind: 'row'; row: (typeof sortedForDisplay)[number] };
+
+  const mappingTableBodyItems = useMemo((): MappingTableBodyItem[] => {
+    if (!confidenceGroupingActive) {
+      return expandableRowsForDisplay.map((row) => ({ kind: 'row' as const, row }));
+    }
+
+    const items: MappingTableBodyItem[] = [];
+    for (const groupId of CONFIDENCE_GROUP_ORDER) {
+      const groupRows = sortedForDisplay.filter(
+        (row) => getConfidenceGroup(row.confidenceScore, row.status) === groupId,
+      );
+      if (!groupRows.length) {
+        continue;
+      }
+      items.push({ kind: 'header', groupId });
+      if (expandedConfidenceGroups[groupId] !== false) {
+        for (const row of groupRows) {
+          items.push({ kind: 'row', row });
+        }
+      }
+    }
+    return items;
+  }, [
+    confidenceGroupingActive,
+    expandableRowsForDisplay,
+    sortedForDisplay,
+    expandedConfidenceGroups,
+  ]);
+
   useEffect(() => {
     if (confidenceGroupingActive) {
       setPage(0);
     }
   }, [confidenceGroupingActive]);
 
-  const maxPage = Math.max(0, Math.ceil(sortedForDisplay.length / rowsPerPage) - 1);
+  const maxPage = Math.max(0, Math.ceil(expandableRowsForDisplay.length / rowsPerPage) - 1);
   const safePage = Math.min(page, maxPage);
 
-  const paginatedMappings = useMemo(() => {
+  const paginatedBodyItems = useMemo((): MappingTableBodyItem[] => {
+    if (!confidenceGroupingActive) {
+      const start = safePage * rowsPerPage;
+      return mappingTableBodyItems.slice(start, start + rowsPerPage);
+    }
+
     const start = safePage * rowsPerPage;
-    return sortedForDisplay.slice(start, start + rowsPerPage);
-  }, [sortedForDisplay, safePage, rowsPerPage]);
+    const end = start + rowsPerPage;
+    const pageItems: MappingTableBodyItem[] = [];
+    let rowIndex = 0;
+    let pendingHeader: MappingTableBodyItem | null = null;
+
+    for (const item of mappingTableBodyItems) {
+      if (item.kind === 'header') {
+        const isExpanded = expandedConfidenceGroups[item.groupId] !== false;
+        if (!isExpanded) {
+          // Collapsed groups still show their header in the correct order without using a row slot.
+          const isOnPage =
+            (rowIndex >= start && rowIndex < end)
+            || (
+              rowIndex === end
+              && end === expandableRowsForDisplay.length
+              && end > start
+              && safePage === maxPage
+            );
+          if (isOnPage) {
+            pageItems.push(item);
+          }
+          pendingHeader = null;
+          continue;
+        }
+        pendingHeader = item;
+        continue;
+      }
+
+      if (rowIndex >= start && rowIndex < end) {
+        if (pendingHeader) {
+          pageItems.push(pendingHeader);
+          pendingHeader = null;
+        }
+        pageItems.push(item);
+      } else {
+        pendingHeader = null;
+      }
+      rowIndex += 1;
+    }
+
+    return pageItems;
+  }, [
+    confidenceGroupingActive,
+    mappingTableBodyItems,
+    safePage,
+    rowsPerPage,
+    expandedConfidenceGroups,
+    expandableRowsForDisplay.length,
+    maxPage,
+  ]);
+
+  const paginatedMappings = useMemo(
+    () =>
+      paginatedBodyItems
+        .filter((item): item is Extract<MappingTableBodyItem, { kind: 'row' }> => item.kind === 'row')
+        .map((item) => item.row),
+    [paginatedBodyItems],
+  );
 
   useEffect(() => {
     if (!activeProjectId || !activeSttmId || !paginatedMappings.length) {
@@ -1118,24 +1241,21 @@ const SourceTargetAttributeMapping = () => {
             </AiaTableRowPrimitive>
           </AiaTableHead>
           <AiaTableBody>
-            {paginatedMappings.map((row, rowIndex) => {
-              const pageStart = safePage * rowsPerPage;
-              const globalIndex = pageStart + rowIndex;
-              const currentConfidenceGroup = confidenceGroupingActive
-                ? getConfidenceGroup(row.confidenceScore, row.status)
-                : null;
-              const previousConfidenceGroup =
-                confidenceGroupingActive && globalIndex > 0
-                  ? getConfidenceGroup(
-                      sortedForDisplay[globalIndex - 1].confidenceScore,
-                      sortedForDisplay[globalIndex - 1].status,
-                    )
-                  : null;
-              const showConfidenceGroupHeader =
-                confidenceGroupingActive
-                && currentConfidenceGroup != null
-                && currentConfidenceGroup !== previousConfidenceGroup;
+            {paginatedBodyItems.map((item) => {
+              if (item.kind === 'header') {
+                return (
+                  <MappingConfidenceGroupHeaderRow
+                    key={`confidence-group-${item.groupId}`}
+                    groupId={item.groupId}
+                    rowCount={confidenceGroupCounts[item.groupId]}
+                    colSpan={visibleColumnKeys.length}
+                    expanded={expandedConfidenceGroups[item.groupId] !== false}
+                    onToggle={() => toggleConfidenceGroup(item.groupId)}
+                  />
+                );
+              }
 
+              const row = item.row;
               const isSelected = selectedMappingIds.includes(row.id);
               const isProcessing =
                 autoMapProcessingIds.includes(row.id) || row.status === 'PROCESSING';
@@ -1148,15 +1268,8 @@ const SourceTargetAttributeMapping = () => {
               const descriptionValue = resolveMappingDescription(row, sourceColumns, resolvedRule);
               const descriptionPlaceholder = 'Add description...';
               return (
-                <React.Fragment key={row.id}>
-                  {showConfidenceGroupHeader ? (
-                    <MappingConfidenceGroupHeaderRow
-                      groupId={currentConfidenceGroup}
-                      rowCount={confidenceGroupCounts[currentConfidenceGroup]}
-                      colSpan={visibleColumnKeys.length}
-                    />
-                  ) : null}
                 <AiaTableRowPrimitive
+                  key={row.id}
                   sx={MAPPING_TABLE_ROW_SX}
                 >
                   <AiaCheckboxCell
@@ -1458,15 +1571,12 @@ const SourceTargetAttributeMapping = () => {
                     sx={scrollableBodyCellSx}
                   />
 
-                  <AiaInputCell
+                  <MappingExpandableTextCell
                     placeholder="Add NL rule..."
                     value={row.nlRule ?? ''}
                     onChange={(value) => updateMapping(row.id, { nlRule: value })}
                     width={columnWidths.nlRule}
                     minWidth={MAPPING_COLUMN_MIN_WIDTH.nlRule}
-                    multiline
-                    minRows={1}
-                    maxRows={10}
                     inputSx={multilineCellInputSx}
                     sx={scrollableBodyCellSx}
                   />
@@ -1481,7 +1591,7 @@ const SourceTargetAttributeMapping = () => {
                     sx={scrollableBodyCellSx}
                   />
 
-                  <AiaInputCell
+                  <MappingExpandableTextCell
                     placeholder={descriptionPlaceholder}
                     value={descriptionValue}
                     onChange={(value) =>
@@ -1492,9 +1602,6 @@ const SourceTargetAttributeMapping = () => {
                     }
                     width={columnWidths.description}
                     minWidth={MAPPING_COLUMN_MIN_WIDTH.description}
-                    multiline
-                    minRows={1}
-                    maxRows={10}
                     inputSx={multilineCellInputSx}
                     sx={scrollableBodyCellSx}
                   />
@@ -1513,10 +1620,9 @@ const SourceTargetAttributeMapping = () => {
                     sx={scrollableBodyCellSx}
                   />
                 </AiaTableRowPrimitive>
-                </React.Fragment>
               );
             })}
-            {!paginatedMappings.length ? (
+            {!paginatedBodyItems.length ? (
               <AiaTableRowPrimitive>
                 <AiaTableCellPrimitive colSpan={visibleColumnKeys.length} sx={{ py: 4, textAlign: 'center' }}>
                   <AiaText sx={{ fontSize: '0.82rem', color: '#64748b' }}>
@@ -1531,7 +1637,7 @@ const SourceTargetAttributeMapping = () => {
 
       <AiaTablePagination
         component="div"
-        count={filteredMappings.length}
+        count={expandableRowsForDisplay.length}
         page={safePage}
         onPageChange={(_, nextPage) => setPage(nextPage)}
         rowsPerPage={rowsPerPage}

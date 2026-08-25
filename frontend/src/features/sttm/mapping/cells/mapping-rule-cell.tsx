@@ -103,14 +103,24 @@ export const MappingRuleCell = ({
         </AiaBox>
         <AiaButton
           data-tour={TOUR_TARGETS.sttmPreprocessButton}
-          variant="outlined"
+          variant="text"
+          color="primary"
           size="small"
+          fullWidth
           disabled={preProcessDisabled}
           startIcon={<AutoFixHighRoundedIcon sx={{ fontSize: 18 }} />}
           onClick={onPreProcess}
-          sx={{ minWidth: 0, boxShadow: 'none', flexShrink: 0 }}
-          customBorderColor="var(--aia-primary-bg-color)"
-          customColor="var(--aia-primary-bg-color)"
+          sx={{
+            minWidth: 0,
+            boxShadow: 'none',
+            flexShrink: 0,
+            textTransform: 'none',
+            color: 'var(--aia-primary-bg-color)',
+            bgcolor: 'transparent',
+            '&:hover': {
+              bgcolor: 'color-mix(in srgb, var(--aia-primary-bg-color) 8%, transparent)',
+            },
+          }}
         >
           Pre-process
         </AiaButton>
