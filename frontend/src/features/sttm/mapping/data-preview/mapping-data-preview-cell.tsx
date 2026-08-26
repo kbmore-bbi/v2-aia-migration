@@ -26,14 +26,16 @@ export function MappingDataPreviewCell({
   if (!preview.displayValue || mapping.status !== 'MAPPED') {
     return (
       <AiaTableCellPrimitive sx={aiaTableCellSx({ width, minWidth, sx })}>
-        <AiaText sx={{ ...MAPPING_TABLE_BODY_TEXT_SX, color: '#94a3b8' }}>—</AiaText>
+        <AiaText sx={{ ...MAPPING_TABLE_BODY_TEXT_SX, color: '#94a3b8', textAlign: 'center', width: '100%' }}>
+          —
+        </AiaText>
       </AiaTableCellPrimitive>
     );
   }
 
   return (
     <AiaTableCellPrimitive sx={aiaTableCellSx({ width, minWidth, sx })}>
-      <AiaBox sx={{ minWidth: 0 }}>
+      <AiaBox sx={{ minWidth: 0, display: 'flex', justifyContent: 'center' }}>
         {preview.hasTransform ? (
           <MappingDataPreviewValuePill
             value={preview.transformedValue}

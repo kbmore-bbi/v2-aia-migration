@@ -1,24 +1,30 @@
 'use client';
 
-import { useLayoutEffect, useRef, useState } from 'react';
+import { useCallback, useLayoutEffect, useRef, useState } from 'react';
 import type { SxProps, Theme } from '@mui/material/styles';
 
-import { AiaBox, AiaButton, AiaTableCellPrimitive } from '@/components/ui';
+import { AiaBox, AiaIconButton, AiaTableCellPrimitive } from '@/components/ui';
 import { AiaInput } from '@/components/ui/aia-input';
 import { aiaTableCellSx } from '@/components/ui/aia-table';
 import { TYPOGRAPHY_TOKENS, tokenLineHeight } from '@/config/typography-tokens';
 import {
+  KeyboardArrowDownRoundedIcon,
+  KeyboardArrowRightRoundedIcon,
+} from '@/utils/icons';
+import {
+  MAPPING_SOURCE_COLUMN_DEFAULT_HEIGHT_PX,
   MAPPING_TABLE_SECONDARY_INPUT_SX,
   MAPPING_TABLE_SECONDARY_INPUT_TYPOGRAPHY,
 } from '../mapping-table-styles';
 
-const COLLAPSED_MAX_ROWS = 3;
+const EXPAND_TOGGLE_WIDTH = 28;
 const INPUT_PADDING_Y_PX = 8;
 const FONT_SIZE_PX = TYPOGRAPHY_TOKENS.secondaryText.fontSize;
 const LINE_HEIGHT = tokenLineHeight(TYPOGRAPHY_TOKENS.secondaryText);
 const LINE_HEIGHT_PX = Math.round(FONT_SIZE_PX * LINE_HEIGHT);
+/** Collapsed cap — same total height as source column, minus textarea padding. */
 const COLLAPSED_TEXTAREA_MAX_HEIGHT_PX =
-  LINE_HEIGHT_PX * COLLAPSED_MAX_ROWS + INPUT_PADDING_Y_PX * 2;
+  MAPPING_SOURCE_COLUMN_DEFAULT_HEIGHT_PX - INPUT_PADDING_Y_PX * 2;
 
 type MappingExpandableTextCellProps = {
   placeholder: string;
@@ -30,28 +36,31 @@ type MappingExpandableTextCellProps = {
   sx?: SxProps<Theme>;
 };
 
-function measureNeedsExpansion(textarea: HTMLTextAreaElement): boolean {
-  const clone = textarea.cloneNode(false) as HTMLTextAreaElement;
-  clone.value = textarea.value;
-  clone.style.cssText = [
-    'position:absolute',
-    'visibility:hidden',
-    'height:auto',
-    'max-height:none',
-    'overflow:hidden',
-    `width:${textarea.clientWidth}px`,
-    `font-size:${FONT_SIZE_PX}px`,
-    `line-height:${LINE_HEIGHT_PX}px`,
-    `padding:${INPUT_PADDING_Y_PX}px 14px`,
-    'border:0',
-    'box-sizing:border-box',
-    'white-space:pre-wrap',
-    'overflow-wrap:anywhere',
-  ].join(';');
-  document.body.appendChild(clone);
-  const fullHeight = clone.scrollHeight;
-  document.body.removeChild(clone);
-  return fullHeight > COLLAPSED_TEXTAREA_MAX_HEIGHT_PX + 1;
+function measureFullContentHeight(textarea: HTMLTextAreaElement): number {
+  const previousHeight = textarea.style.height;
+  const previousMaxHeight = textarea.style.maxHeight;
+  textarea.style.maxHeight = 'none';
+  textarea.style.height = '0px';
+  const fullHeight = textarea.scrollHeight;
+  textarea.style.height = previousHeight;
+  textarea.style.maxHeight = previousMaxHeight;
+  return fullHeight;
+}
+
+function syncTextareaHeight(textarea: HTMLTextAreaElement, expanded: boolean) {
+  const fullHeight = measureFullContentHeight(textarea);
+  if (expanded) {
+    textarea.style.maxHeight = 'none';
+    textarea.style.overflowY = fullHeight > COLLAPSED_TEXTAREA_MAX_HEIGHT_PX ? 'auto' : 'hidden';
+    textarea.style.height = `${fullHeight}px`;
+    return fullHeight;
+  }
+
+  const visibleHeight = Math.min(fullHeight, COLLAPSED_TEXTAREA_MAX_HEIGHT_PX);
+  textarea.style.maxHeight = `${COLLAPSED_TEXTAREA_MAX_HEIGHT_PX}px`;
+  textarea.style.overflowY = 'hidden';
+  textarea.style.height = `${visibleHeight}px`;
+  return fullHeight;
 }
 
 export const MappingExpandableTextCell = ({
@@ -67,19 +76,27 @@ export const MappingExpandableTextCell = ({
   const [expanded, setExpanded] = useState(false);
   const [canExpand, setCanExpand] = useState(false);
 
-  useLayoutEffect(() => {
+  const syncHeight = useCallback(() => {
     const textarea = containerRef.current?.querySelector('textarea');
     if (!textarea) {
       setCanExpand(false);
       return;
     }
 
-    const needsExpansion = measureNeedsExpansion(textarea);
+    const fullHeight = syncTextareaHeight(textarea, expanded);
+    const needsExpansion = fullHeight > COLLAPSED_TEXTAREA_MAX_HEIGHT_PX + 1;
     setCanExpand(needsExpansion);
     if (!needsExpansion && expanded) {
       setExpanded(false);
     }
-  }, [value, expanded, width]);
+  }, [expanded]);
+
+  useLayoutEffect(() => {
+    syncHeight();
+  }, [value, expanded, width, syncHeight]);
+
+  const toggleEnabled = canExpand || expanded;
+  const ChevronIcon = expanded ? KeyboardArrowDownRoundedIcon : KeyboardArrowRightRoundedIcon;
 
   return (
     <AiaTableCellPrimitive sx={aiaTableCellSx({ width, minWidth, sx }, { overflow: 'visible' })}>
@@ -87,85 +104,82 @@ export const MappingExpandableTextCell = ({
         ref={containerRef}
         sx={{
           display: 'flex',
-          flexDirection: 'column',
           alignItems: 'stretch',
-          gap: 0.5,
           width: '100%',
           minWidth: 0,
+          border: '1px solid #e5e7eb',
+          borderRadius: '6px',
+          bgcolor: '#fff',
+          overflow: 'hidden',
         }}
       >
-        <AiaInput
-          value={value}
-          onChange={onChange}
-          placeholder={placeholder}
-          size="small"
-          fullWidth
-          multiline
-          minRows={1}
-          maxRows={expanded ? 20 : COLLAPSED_MAX_ROWS}
-          sx={[
-            MAPPING_TABLE_SECONDARY_INPUT_SX,
-            ...(inputSx ? (Array.isArray(inputSx) ? inputSx : [inputSx]) : []),
-            {
-              '& .MuiOutlinedInput-root': {
-                ...MAPPING_TABLE_SECONDARY_INPUT_TYPOGRAPHY,
-                alignItems: 'flex-start',
-                minHeight: 0,
-                borderRadius: '6px',
-                bgcolor: '#fff',
-                py: '0 !important',
-              },
-              '& .MuiInputBase-input, & .MuiInputBase-inputMultiline': {
-                ...MAPPING_TABLE_SECONDARY_INPUT_TYPOGRAPHY,
-                fontSize: `${FONT_SIZE_PX}px !important`,
-                lineHeight: `${LINE_HEIGHT_PX}px !important`,
-                paddingTop: `${INPUT_PADDING_Y_PX}px !important`,
-                paddingBottom: `${INPUT_PADDING_Y_PX}px !important`,
-                whiteSpace: 'pre-wrap',
-                overflowWrap: 'anywhere',
-                overflowX: 'hidden !important',
-                overflowY: 'hidden !important',
-                boxSizing: 'border-box',
-                ...(!expanded
-                  ? {
-                      maxHeight: `${COLLAPSED_TEXTAREA_MAX_HEIGHT_PX}px !important`,
-                      height: 'auto !important',
-                    }
-                  : null),
-              },
-              '& .MuiOutlinedInput-notchedOutline': {
-                borderColor: '#e5e7eb',
-              },
-            },
-          ]}
-        />
-        <AiaButton
+        <AiaIconButton
           type="button"
-          variant="text"
-          color="primary"
           size="small"
-          fullWidth
-          disabled={!canExpand && !expanded}
+          disabled={!toggleEnabled}
+          aria-expanded={expanded}
+          aria-label={expanded ? 'Collapse text' : 'Expand text'}
           onClick={() => setExpanded((prev) => !prev)}
           sx={{
-            minWidth: 0,
-            boxShadow: 'none',
             flexShrink: 0,
-            textTransform: 'none',
-            fontSize: '0.72rem',
-            fontWeight: 600,
-            color: 'var(--aia-primary-bg-color)',
-            bgcolor: 'transparent',
+            width: EXPAND_TOGGLE_WIDTH,
+            minWidth: EXPAND_TOGGLE_WIDTH,
+            alignSelf: 'stretch',
+            borderRadius: 0,
+            borderRight: '1px solid #e5e7eb',
+            color: toggleEnabled ? 'var(--aia-primary-bg-color)' : '#cbd5e1',
+            bgcolor: '#fafafa',
             '&:hover': {
-              bgcolor: 'color-mix(in srgb, var(--aia-primary-bg-color) 8%, transparent)',
-            },
-            '&.Mui-disabled': {
-              color: '#94a3b8',
+              bgcolor: toggleEnabled
+                ? 'color-mix(in srgb, var(--aia-primary-bg-color) 8%, #fafafa)'
+                : '#fafafa',
             },
           }}
         >
-          {expanded ? 'View less' : 'View more'}
-        </AiaButton>
+          <ChevronIcon sx={{ fontSize: 18 }} />
+        </AiaIconButton>
+        <AiaBox sx={{ flex: 1, minWidth: 0, display: 'flex', alignItems: 'flex-start' }}>
+          <AiaInput
+            value={value}
+            onChange={onChange}
+            placeholder={placeholder}
+            size="small"
+            fullWidth
+            multiline
+            minRows={1}
+            sx={[
+              MAPPING_TABLE_SECONDARY_INPUT_SX,
+              ...(inputSx ? (Array.isArray(inputSx) ? inputSx : [inputSx]) : []),
+              {
+                width: '100%',
+                '& .MuiOutlinedInput-root': {
+                  ...MAPPING_TABLE_SECONDARY_INPUT_TYPOGRAPHY,
+                  alignItems: 'flex-start',
+                  minHeight: 0,
+                  height: 'auto',
+                  borderRadius: 0,
+                  bgcolor: '#fff',
+                  py: '0 !important',
+                },
+                '& .MuiOutlinedInput-notchedOutline': {
+                  border: 'none',
+                },
+                '& .MuiInputBase-input, & .MuiInputBase-inputMultiline': {
+                  ...MAPPING_TABLE_SECONDARY_INPUT_TYPOGRAPHY,
+                  fontSize: `${FONT_SIZE_PX}px !important`,
+                  lineHeight: `${LINE_HEIGHT_PX}px !important`,
+                  paddingTop: `${INPUT_PADDING_Y_PX}px !important`,
+                  paddingBottom: `${INPUT_PADDING_Y_PX}px !important`,
+                  whiteSpace: 'pre-wrap',
+                  overflowWrap: 'anywhere',
+                  overflowX: 'hidden',
+                  boxSizing: 'border-box',
+                  resize: 'none',
+                },
+              },
+            ]}
+          />
+        </AiaBox>
       </AiaBox>
     </AiaTableCellPrimitive>
   );

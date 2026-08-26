@@ -53,6 +53,7 @@ import {
   MAPPING_TABLE_SECONDARY_INPUT_SX,
   MAPPING_TABLE_SECONDARY_INPUT_TYPOGRAPHY,
   MAPPING_PREPROCESS_RULE_FILTER_SX,
+  MAPPING_PREPROCESS_RULE_ICON_BUTTON_SPACER_SX,
   MAPPING_PREPROCESS_RULE_ROW_SX,
   MAPPING_PREPROCESS_RULE_SELECT_WRAPPER_SX,
   mappingTableSx,
@@ -219,12 +220,13 @@ function PreProcessRuleColumnFilter({
           sx={MAPPING_PREPROCESS_RULE_FILTER_SX}
         />
       </AiaBox>
+      <AiaBox sx={MAPPING_PREPROCESS_RULE_ICON_BUTTON_SPACER_SX} aria-hidden />
     </AiaBox>
   );
 }
 
-/** Minimum column widths — table scrolls horizontally when viewport is narrower. */
-const MAPPING_COLUMN_MIN_WIDTH = {
+/** Default column widths on first render. */
+const MAPPING_COLUMN_DEFAULT_WIDTH = {
   checkbox: 52,
   targetColumn: 168,
   sourceColumn: 300,
@@ -236,6 +238,21 @@ const MAPPING_COLUMN_MIN_WIDTH = {
   description: 240,
   status: 136,
   dataPreview: 168,
+} as const;
+
+/** Resize floor — columns can shrink below the default down to these values. */
+const MAPPING_COLUMN_MIN_WIDTH = {
+  checkbox: 40,
+  targetColumn: 72,
+  sourceColumn: 96,
+  preProcessRule: 96,
+  confidence: 64,
+  typePreview: 56,
+  nlRule: 80,
+  order: 48,
+  description: 80,
+  status: 64,
+  dataPreview: 72,
 } as const;
 
 const FROZEN_CHECKBOX_LEFT = 0;
@@ -437,7 +454,11 @@ const SourceTargetAttributeMapping = () => {
     [showConfidenceColumn],
   );
   const { columnWidths, onResizeStart, tableMinWidth, frozenTargetColumnLeft } =
-    useMappingColumnWidths(MAPPING_COLUMN_MIN_WIDTH, MAPPING_COLUMN_MIN_WIDTH, visibleColumnKeys);
+    useMappingColumnWidths(
+      MAPPING_COLUMN_DEFAULT_WIDTH,
+      MAPPING_COLUMN_MIN_WIDTH,
+      visibleColumnKeys,
+    );
 
   const sortedMappings = mappings;
   const sourceColumnOptions = buildSourceColumnOptions(sourceAttributeGroups, derivedSources);
@@ -491,6 +512,12 @@ const SourceTargetAttributeMapping = () => {
         : parseSourceColumns(row.sourceColumn);
 
     const updates: Partial<typeof row> = { rule: newRule as MappingRuleType };
+    if (newRule === 'Custom') {
+      // Custom source values come from the pre-process popup only.
+      updates.mappingMode = 'source';
+      updates.constantValue = null;
+      updates.attributeName = null;
+    }
     if (!row.descriptionEdited) {
       updates.description =
         generateMappingDescription({
@@ -966,18 +993,6 @@ const SourceTargetAttributeMapping = () => {
                 Target Column
               </MappingResizableHeaderCell>
               <MappingResizableHeaderCell
-                width={columnWidths.sourceColumn}
-                minWidth={MAPPING_COLUMN_MIN_WIDTH.sourceColumn}
-                resizeKey="sourceColumn"
-                onResizeStart={onResizeStart}
-                sx={{
-                  ...headerCellSx,
-                  ...scrollableHeaderCellSx,
-                }}
-              >
-                Source Column
-              </MappingResizableHeaderCell>
-              <MappingResizableHeaderCell
                 width={columnWidths.preProcessRule}
                 minWidth={MAPPING_COLUMN_MIN_WIDTH.preProcessRule}
                 resizeKey="preProcessRule"
@@ -988,6 +1003,18 @@ const SourceTargetAttributeMapping = () => {
                 }}
               >
                 Pre-processing Rule
+              </MappingResizableHeaderCell>
+              <MappingResizableHeaderCell
+                width={columnWidths.sourceColumn}
+                minWidth={MAPPING_COLUMN_MIN_WIDTH.sourceColumn}
+                resizeKey="sourceColumn"
+                onResizeStart={onResizeStart}
+                sx={{
+                  ...headerCellSx,
+                  ...scrollableHeaderCellSx,
+                }}
+              >
+                Source Column
               </MappingResizableHeaderCell>
               {showConfidenceColumn ? (
                 <MappingResizableHeaderCell
@@ -1053,7 +1080,7 @@ const SourceTargetAttributeMapping = () => {
               >
                 <AiaBox sx={{ display: 'flex', alignItems: 'center', gap: 0.75 }}>
                   Description
-                  <AiaChip label="AI" size="small" color="primary" sx={{ height: 22, fontSize: '0.6rem', fontWeight: 800 }} />
+                  <AiaChip label="AI" size="small" color="primary" sx={{ height: 18, fontSize: '0.6rem', fontWeight: 800 }} />
                 </AiaBox>
               </MappingResizableHeaderCell>
               <MappingResizableHeaderCell
@@ -1118,21 +1145,6 @@ const SourceTargetAttributeMapping = () => {
                   ...searchRowCellSx,
                   ...mappingColumnDividerSx,
                   ...scrollableSearchHeaderCellSx,
-                  minWidth: MAPPING_COLUMN_MIN_WIDTH.sourceColumn,
-                  width: columnWidths.sourceColumn,
-                }}
-              >
-                <ColumnFilterInput
-                  value={columnFilters.sourceColumn}
-                  placeholder="Search..."
-                  onChange={(value) => updateColumnFilter('sourceColumn', value)}
-                />
-              </AiaTableCellPrimitive>
-              <AiaTableCellPrimitive
-                sx={{
-                  ...searchRowCellSx,
-                  ...mappingColumnDividerSx,
-                  ...scrollableSearchHeaderCellSx,
                   minWidth: MAPPING_COLUMN_MIN_WIDTH.preProcessRule,
                   width: columnWidths.preProcessRule,
                 }}
@@ -1141,6 +1153,21 @@ const SourceTargetAttributeMapping = () => {
                   value={columnFilters.preProcessRule}
                   options={RULE_FILTER_OPTIONS}
                   onChange={(value) => updateColumnFilter('preProcessRule', value)}
+                />
+              </AiaTableCellPrimitive>
+              <AiaTableCellPrimitive
+                sx={{
+                  ...searchRowCellSx,
+                  ...mappingColumnDividerSx,
+                  ...scrollableSearchHeaderCellSx,
+                  minWidth: MAPPING_COLUMN_MIN_WIDTH.sourceColumn,
+                  width: columnWidths.sourceColumn,
+                }}
+              >
+                <ColumnFilterInput
+                  value={columnFilters.sourceColumn}
+                  placeholder="Search..."
+                  onChange={(value) => updateColumnFilter('sourceColumn', value)}
                 />
               </AiaTableCellPrimitive>
               {showConfidenceColumn ? (
@@ -1298,16 +1325,33 @@ const SourceTargetAttributeMapping = () => {
                     }}
                   />
 
+                  <MappingRuleCell
+                    value={resolveMappingRuleSelectValue(row.rule)}
+                    options={RULE_OPTIONS}
+                    configureValue={PREPROCESS_CONFIGURE_VALUE}
+                    placeholder="Select rule..."
+                    width={columnWidths.preProcessRule}
+                    minWidth={MAPPING_COLUMN_MIN_WIDTH.preProcessRule}
+                    preProcessDisabled={resolveMappingRuleSelectValue(row.rule) !== 'Custom'}
+                    onRuleChange={(value) => handleRuleChange(row.id, value)}
+                    onPreProcess={() => setPreProcessModalOpen(true, row.id)}
+                    sx={scrollableBodyCellSx}
+                  />
+
                   <MappingSourceColumnsCell
                     value={row.sourceColumn}
                     options={sourceColumnOptions}
                     disabled={!resolvedRule && row.mappingMode !== "constant" && row.mappingMode !== "attribute"}
-                    displayAsPlainText={resolvedRule === 'Custom' && row.mappingMode !== "constant" && row.mappingMode !== "attribute"}
+                    displayAsPlainText={resolvedRule === 'Custom'}
                     mappingMode={row.mappingMode ?? "source"}
                     constantValue={row.constantValue}
                     attributeName={row.attributeName}
                     attributeOptions={attributeOptions}
                     onMappingModeChange={(mode: MappingMode) => {
+                      // Mode buttons are only for non-Custom rules; Custom sources come from preprocess.
+                      if (resolveMappingRuleSelectValue(row.rule) === 'Custom') {
+                        return;
+                      }
                       const isConstant = mode === "constant";
                       const isAttribute = mode === "attribute";
                       updateMapping(row.id, {
@@ -1539,19 +1583,6 @@ const SourceTargetAttributeMapping = () => {
                     sx={scrollableBodyCellSx}
                   />
 
-                  <MappingRuleCell
-                    value={resolveMappingRuleSelectValue(row.rule)}
-                    options={RULE_OPTIONS}
-                    configureValue={PREPROCESS_CONFIGURE_VALUE}
-                    placeholder="Select rule..."
-                    width={columnWidths.preProcessRule}
-                    minWidth={MAPPING_COLUMN_MIN_WIDTH.preProcessRule}
-                    preProcessDisabled={resolveMappingRuleSelectValue(row.rule) !== 'Custom'}
-                    onRuleChange={(value) => handleRuleChange(row.id, value)}
-                    onPreProcess={() => setPreProcessModalOpen(true, row.id)}
-                    sx={scrollableBodyCellSx}
-                  />
-
                   {showConfidenceColumn ? (
                     <MappingConfidenceCell
                       confidenceScore={row.confidenceScore}
@@ -1608,6 +1639,7 @@ const SourceTargetAttributeMapping = () => {
 
                   <MappingStatusCell
                     status={isProcessing ? 'PROCESSING' : row.status}
+                    align="center"
                     width={columnWidths.status}
                     minWidth={MAPPING_COLUMN_MIN_WIDTH.status}
                     sx={scrollableBodyCellSx}

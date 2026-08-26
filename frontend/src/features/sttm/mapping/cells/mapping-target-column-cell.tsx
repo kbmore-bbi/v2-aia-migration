@@ -30,9 +30,11 @@ export const MappingTargetColumnCell = ({
       sx={{
         display: 'flex',
         alignItems: 'center',
+        justifyContent: 'center',
         gap: 0.5,
         minWidth: 0,
         flexWrap: 'wrap',
+        textAlign: 'center',
       }}
     >
       <AiaText
@@ -42,6 +44,7 @@ export const MappingTargetColumnCell = ({
           whiteSpace: 'normal',
           overflowWrap: 'anywhere',
           minWidth: 0,
+          textAlign: 'center',
         }}
       >
         {name}

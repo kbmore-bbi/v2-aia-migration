@@ -22,12 +22,12 @@ export type MappingColumnWidths = {
 
 export type MappingColumnKey = keyof MappingColumnWidths;
 
-/** Default column order: Target → Source → Pre-process → Confidence → ... */
+/** Default column order: Target → Pre-process → Source → Confidence → ... */
 export const MAPPING_COLUMN_KEYS: MappingColumnKey[] = [
   'checkbox',
   'targetColumn',
-  'sourceColumn',
   'preProcessRule',
+  'sourceColumn',
   'confidence',
   'typePreview',
   'nlRule',

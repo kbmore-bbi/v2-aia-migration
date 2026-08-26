@@ -1,15 +1,15 @@
-import { AiaBox, AiaTableCellPrimitive } from '@/components/ui';
+import { AiaBox, AiaIconButton, AiaTableCellPrimitive, AiaTooltip } from '@/components/ui';
 
 import type { SxProps, Theme } from '@mui/material/styles';
 import { AutoFixHighRoundedIcon } from '@/utils/icons';
 
 import { AiaAutocomplete } from '@/components/ui/aia-auto-complete';
-import { AiaButton } from '@/components/ui/aia-button';
 import { aiaTableCellSx } from '@/components/ui/aia-table';
 import { TOUR_TARGETS } from '@/features/tour/constants/tour-targets';
 import {
   MAPPING_TABLE_SECONDARY_INPUT_SX,
   MAPPING_TABLE_SECONDARY_INPUT_TYPOGRAPHY,
+  MAPPING_PREPROCESS_RULE_ICON_BUTTON_SX,
   MAPPING_PREPROCESS_RULE_ROW_SX,
   MAPPING_PREPROCESS_RULE_SELECT_SX,
   MAPPING_PREPROCESS_RULE_SELECT_WRAPPER_SX,
@@ -87,7 +87,9 @@ export const MappingRuleCell = ({
     : ([BASE_SELECT_SX, RULE_SELECT_SX] as SxProps<Theme>);
 
   return (
-    <AiaTableCellPrimitive sx={aiaTableCellSx({ width, minWidth, sx }, { overflow: 'visible' })}>
+    <AiaTableCellPrimitive
+      sx={aiaTableCellSx({ width, minWidth, sx }, { overflow: 'visible', maxWidth: width })}
+    >
       <AiaBox sx={MAPPING_PREPROCESS_RULE_ROW_SX}>
         <AiaBox sx={MAPPING_PREPROCESS_RULE_SELECT_WRAPPER_SX}>
           <AiaAutocomplete
@@ -101,29 +103,20 @@ export const MappingRuleCell = ({
             sx={selectSx}
           />
         </AiaBox>
-        <AiaButton
-          data-tour={TOUR_TARGETS.sttmPreprocessButton}
-          variant="text"
-          color="primary"
-          size="small"
-          fullWidth
-          disabled={preProcessDisabled}
-          startIcon={<AutoFixHighRoundedIcon sx={{ fontSize: 18 }} />}
-          onClick={onPreProcess}
-          sx={{
-            minWidth: 0,
-            boxShadow: 'none',
-            flexShrink: 0,
-            textTransform: 'none',
-            color: 'var(--aia-primary-bg-color)',
-            bgcolor: 'transparent',
-            '&:hover': {
-              bgcolor: 'color-mix(in srgb, var(--aia-primary-bg-color) 8%, transparent)',
-            },
-          }}
-        >
-          Pre-process
-        </AiaButton>
+        <AiaTooltip title="Pre-process" arrow placement="top">
+          <span>
+            <AiaIconButton
+              data-tour={TOUR_TARGETS.sttmPreprocessButton}
+              size="small"
+              disabled={preProcessDisabled}
+              aria-label="Pre-process"
+              onClick={onPreProcess}
+              sx={MAPPING_PREPROCESS_RULE_ICON_BUTTON_SX}
+            >
+              <AutoFixHighRoundedIcon sx={{ fontSize: 18 }} />
+            </AiaIconButton>
+          </span>
+        </AiaTooltip>
       </AiaBox>
     </AiaTableCellPrimitive>
   );

@@ -96,18 +96,20 @@ export function MappingConfidenceCell({
         sx={{
           display: 'flex',
           flexDirection: 'column',
+          alignItems: 'center',
           gap: 0.6,
           minWidth: 0,
           width: '100%',
         }}
       >
-        <AiaBox sx={{ display: 'flex', alignItems: 'center', gap: 0.5 }}>
+        <AiaBox sx={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 0.5 }}>
           <AiaText
             sx={{
               fontSize: '0.75rem',
               fontWeight: 800,
               color: colors.text,
               lineHeight: 1.2,
+              textAlign: 'center',
             }}
           >
             {percent == null ? '—' : `${Math.round(percent)}%`}

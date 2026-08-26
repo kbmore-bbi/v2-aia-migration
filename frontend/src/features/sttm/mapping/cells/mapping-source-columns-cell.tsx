@@ -9,10 +9,31 @@ import { AiaAutocomplete } from '@/components/ui/aia-auto-complete';
 import type { AiaAutocompleteOption } from '@/components/ui/aia-auto-complete';
 import type { MappingMode } from '@/features/sttm/types/sttm.types';
 import {
+  MAPPING_SOURCE_COLUMN_BUTTON_ROW_HEIGHT,
+  MAPPING_SOURCE_COLUMN_DEFAULT_HEIGHT_PX,
+  MAPPING_SOURCE_COLUMN_INPUT_MIN_HEIGHT,
+  MAPPING_SOURCE_COLUMN_ROW_GAP_PX,
   MAPPING_TABLE_BODY_TEXT_SX,
   MAPPING_TABLE_SECONDARY_INPUT_SX,
   MAPPING_TABLE_SECONDARY_INPUT_TYPOGRAPHY,
 } from '../mapping-table-styles';
+
+const SOURCE_MODE_BUTTON_SX = {
+  height: MAPPING_SOURCE_COLUMN_BUTTON_ROW_HEIGHT,
+  minHeight: MAPPING_SOURCE_COLUMN_BUTTON_ROW_HEIGHT,
+  px: 1,
+  borderRadius: '6px',
+  textTransform: 'none' as const,
+  fontSize: '0.7rem',
+  boxShadow: 'none',
+};
+
+const SOURCE_FIELD_ROOT_SX = {
+  ...MAPPING_TABLE_SECONDARY_INPUT_TYPOGRAPHY,
+  height: MAPPING_SOURCE_COLUMN_INPUT_MIN_HEIGHT,
+  minHeight: MAPPING_SOURCE_COLUMN_INPUT_MIN_HEIGHT,
+  borderRadius: '6px',
+};
 
 type MappingSourceColumnsCellProps = {
   value: string | null;
@@ -109,57 +130,67 @@ export const MappingSourceColumnsCell = ({
     .slice(0, 3);
   const candidateLabels = compactCandidateLabels(visibleCandidates);
   const visibleFirCandidates = firCandidates.slice(0, 3);
+  const plainTextValue = value?.trim() ?? '';
 
+  // Custom rule: source comes from the pre-process popup — no Column/Value/Project Value controls.
+  // Keep the same reserved height as Direct so switching rules does not resize the row.
   if (displayAsPlainText) {
-    const displayValue =
-      mappingMode === "constant"
-        ? constantValue?.trim() ?? ""
-        : mappingMode === "attribute"
-          ? attributeName?.trim() ?? ""
-        : value?.trim() ?? '';
-
     return (
       <AiaTableCellPrimitive sx={aiaTableCellSx({ width, minWidth, sx })}>
-        <AiaText
-          component="div"
+        <AiaBox
           sx={{
+            display: 'flex',
+            alignItems: 'center',
+            height: MAPPING_SOURCE_COLUMN_DEFAULT_HEIGHT_PX,
+            minHeight: MAPPING_SOURCE_COLUMN_DEFAULT_HEIGHT_PX,
+            maxHeight: MAPPING_SOURCE_COLUMN_DEFAULT_HEIGHT_PX,
+            width: '100%',
             minWidth: 0,
-            ...MAPPING_TABLE_BODY_TEXT_SX,
-            color: displayValue ? undefined : '#94a3b8',
-            whiteSpace: 'normal',
-            wordBreak: 'break-word',
-            overflowWrap: 'anywhere',
-            lineHeight: 1.45,
+            boxSizing: 'border-box',
           }}
         >
-          {displayValue || (
-            mappingMode === "constant"
-              ? "Enter a hard-coded value..."
-              : mappingMode === "attribute"
-                ? "Select a project value..."
-                : "Use Pre-process to add source columns..."
-          )}
-        </AiaText>
+          <AiaText
+            component="div"
+            sx={{
+              minWidth: 0,
+              maxHeight: '100%',
+              overflow: 'hidden',
+              ...MAPPING_TABLE_BODY_TEXT_SX,
+              color: plainTextValue ? undefined : '#94a3b8',
+              whiteSpace: 'normal',
+              wordBreak: 'break-word',
+              overflowWrap: 'anywhere',
+              lineHeight: 1.45,
+              textAlign: 'left',
+            }}
+          >
+            {plainTextValue || 'Use Pre-process to add source columns...'}
+          </AiaText>
+        </AiaBox>
       </AiaTableCellPrimitive>
     );
   }
 
   return (
     <AiaTableCellPrimitive sx={aiaTableCellSx({ width, minWidth, sx }, { overflow: 'hidden' })}>
-      <AiaBox sx={{ display: 'grid', gap: 0.55 }}>
-        <AiaBox sx={{ display: "flex", alignItems: "center", gap: 0.5 }}>
+      <AiaBox sx={{ display: 'grid', gap: `${MAPPING_SOURCE_COLUMN_ROW_GAP_PX}px` }}>
+        <AiaBox
+          sx={{
+            display: 'grid',
+            gap: `${MAPPING_SOURCE_COLUMN_ROW_GAP_PX}px`,
+            height: MAPPING_SOURCE_COLUMN_DEFAULT_HEIGHT_PX,
+            minHeight: MAPPING_SOURCE_COLUMN_DEFAULT_HEIGHT_PX,
+            maxHeight: MAPPING_SOURCE_COLUMN_DEFAULT_HEIGHT_PX,
+            alignContent: 'start',
+            boxSizing: 'border-box',
+          }}
+        >
+        <AiaBox sx={{ display: "flex", alignItems: "center", gap: 0.5, height: MAPPING_SOURCE_COLUMN_BUTTON_ROW_HEIGHT }}>
           <AiaButton
             size="small"
             variant={mappingMode === "source" ? "contained" : "text"}
             onClick={() => onMappingModeChange?.("source")}
-            sx={{
-              minHeight: 26,
-              px: 1,
-              borderRadius: "6px",
-              textTransform: "none",
-              fontSize: "0.7rem",
-              boxShadow: "none",
-            }}
+            sx={SOURCE_MODE_BUTTON_SX}
           >
             Column
           </AiaButton>
@@ -167,14 +198,7 @@ export const MappingSourceColumnsCell = ({
             size="small"
             variant={mappingMode === "constant" ? "contained" : "text"}
             onClick={() => onMappingModeChange?.("constant")}
-            sx={{
-              minHeight: 26,
-              px: 1,
-              borderRadius: "6px",
-              textTransform: "none",
-              fontSize: "0.7rem",
-              boxShadow: "none",
-            }}
+            sx={SOURCE_MODE_BUTTON_SX}
           >
             Value
           </AiaButton>
@@ -182,19 +206,12 @@ export const MappingSourceColumnsCell = ({
             size="small"
             variant={mappingMode === "attribute" ? "contained" : "text"}
             onClick={() => onMappingModeChange?.("attribute")}
-            sx={{
-              minHeight: 26,
-              px: 1,
-              borderRadius: "6px",
-              textTransform: "none",
-              fontSize: "0.7rem",
-              boxShadow: "none",
-            }}
+            sx={SOURCE_MODE_BUTTON_SX}
           >
             Project Value
           </AiaButton>
         </AiaBox>
-        <AiaBox sx={{ minWidth: 0, width: '100%' }}>
+        <AiaBox sx={{ minWidth: 0, width: '100%', height: MAPPING_SOURCE_COLUMN_INPUT_MIN_HEIGHT }}>
             {mappingMode === "constant" ? (
               <AiaInput
                 fullWidth
@@ -205,9 +222,7 @@ export const MappingSourceColumnsCell = ({
                 sx={{
                   ...MAPPING_TABLE_SECONDARY_INPUT_SX,
                   "& .MuiOutlinedInput-root": {
-                    ...MAPPING_TABLE_SECONDARY_INPUT_TYPOGRAPHY,
-                    minHeight: 38,
-                    borderRadius: "6px",
+                    ...SOURCE_FIELD_ROOT_SX,
                     backgroundColor: "#fff",
                   },
                 }}
@@ -226,9 +241,7 @@ export const MappingSourceColumnsCell = ({
                 sx={{
                   ...MAPPING_TABLE_SECONDARY_INPUT_SX,
                   "& .MuiOutlinedInput-root": {
-                    ...MAPPING_TABLE_SECONDARY_INPUT_TYPOGRAPHY,
-                    minHeight: 38,
-                    borderRadius: "6px",
+                    ...SOURCE_FIELD_ROOT_SX,
                     bgcolor: attributeOptions.length === 0 ? DISABLED_SOURCE_FIELD_BG : "#fff",
                   },
                 }}
@@ -252,9 +265,7 @@ export const MappingSourceColumnsCell = ({
               sx={{
                 ...MAPPING_TABLE_SECONDARY_INPUT_SX,
                 '& .MuiOutlinedInput-root': {
-                  ...MAPPING_TABLE_SECONDARY_INPUT_TYPOGRAPHY,
-                  minHeight: 38,
-                  borderRadius: '6px',
+                  ...SOURCE_FIELD_ROOT_SX,
                   bgcolor: disabled ? DISABLED_SOURCE_FIELD_BG : '#fff',
                   ...(disabled
                     ? {
@@ -283,6 +294,7 @@ export const MappingSourceColumnsCell = ({
               />
             )}
           </AiaBox>
+        </AiaBox>
         {mappingMode === "source" && (visibleFirCandidates.length || visibleCandidates.length) ? (
           <AiaBox sx={{ display: 'grid', gap: 0.5 }}>
             <AiaButton

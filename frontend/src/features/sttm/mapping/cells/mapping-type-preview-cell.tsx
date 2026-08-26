@@ -22,6 +22,7 @@ export const MappingTypePreviewCell = ({
     <AiaText
       sx={{
         ...MAPPING_TABLE_BODY_TEXT_SX,
+        textAlign: 'center',
         ...(dataType ? null : { color: '#94a3b8' }),
       }}
     >
