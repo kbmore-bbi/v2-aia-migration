@@ -118,6 +118,65 @@ def test_relationships_use_one_semantic_query_for_large_selection() -> None:
     assert result[0].conditions[0].left_column == "CUSTOMER_ID"
 
 
+def test_relationship_discovery_reuses_active_lookup_for_full_recommendations() -> None:
+    service, _ = _service()
+    relationships = [
+        MagicMock(review_required=False),
+        MagicMock(review_required=True),
+    ]
+    service.list_relationships_for_tables = MagicMock(return_value=relationships)
+    tables = [TableRef(database="DB", schema="SRC", table="NOTE")]
+
+    active, recommendations = service.list_relationship_discovery_for_tables(tables)
+
+    assert active == [relationships[0]]
+    assert recommendations == relationships
+    service.list_relationships_for_tables.assert_called_once_with(tables)
+
+
+def test_relationship_lookup_returns_active_and_review_semantic_confidences() -> None:
+    service, _ = _service()
+    note = TableRef(database="DB", schema="SRC", table="NOTE")
+    customer = TableRef(database="DB", schema="SRC", table="CUSTOMER")
+    address = TableRef(database="DB", schema="SRC", table="ADDRESS")
+    service._settings.low_confidence_join_review_v1 = True
+    service._semantic_knowledge.relationship_payloads = MagicMock(
+        return_value={
+            note.qualified_name.upper(): {
+                "outgoing": [
+                    {
+                        "schema": "SRC",
+                        "table": "CUSTOMER",
+                        "confidence": "HIGH",
+                        "column_mappings": [{"fk_column": "CUSTOMER_ID", "pk_column": "ID"}],
+                        "source": "SEMANTIC_VIEW",
+                    }
+                ],
+                "incoming": [],
+                "review_outgoing": [
+                    {
+                        "schema": "SRC",
+                        "table": "ADDRESS",
+                        "confidence": "MEDIUM",
+                        "column_mappings": [{"fk_column": "ADDRESS_ID", "pk_column": "ID"}],
+                        "source": "SEMANTIC_VIEW",
+                        "review_reason": "Needs human review.",
+                    }
+                ],
+                "review_incoming": [],
+            },
+            customer.qualified_name.upper(): {"outgoing": [], "incoming": []},
+            address.qualified_name.upper(): {"outgoing": [], "incoming": []},
+        }
+    )
+
+    result = service._list_relationships_for_tables_uncached([note, customer, address])
+
+    assert len(result) == 2
+    assert {item.review_required for item in result} == {False, True}
+    assert next(item for item in result if item.review_required).review_reason == "Needs human review."
+
+
 def test_single_table_column_lookup_used_by_derived_validation() -> None:
     service, session = _service()
     service._primary_key_columns = MagicMock(return_value={"ID"})

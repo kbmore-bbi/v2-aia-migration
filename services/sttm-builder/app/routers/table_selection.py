@@ -14,6 +14,7 @@ from app.schema.table_selection import (
     ListSchemasRequestData,
     ListTablesRequestData,
     RelationshipItem,
+    RelationshipDiscoveryResponse,
     RelationshipRequest,
     RelationshipReviewRequest,
     SchemaItem,
@@ -191,7 +192,47 @@ def get_relationships(
     )
 
 
-@router.post("/relationships/review", response_model=ApiResponseEnvelope[dict[str, bool]])
+@router.post(
+    "/relationships/recommendations",
+    response_model=ApiResponseEnvelope[RelationshipDiscoveryResponse],
+)
+def get_relationship_recommendations(
+    body: ApiRequestEnvelope[RelationshipRequest] | RelationshipRequest,
+    request: Request,
+    svc: TableSelectionService = Depends(get_table_selection_service),
+):
+    """Return active joins plus every semantic candidate for the review UI."""
+    if isinstance(body, RelationshipRequest):
+        tables = body.tables
+        request_id = None
+        actor = None
+        context: dict[str, object] = {}
+        warnings = []
+        meta: dict[str, object] = {}
+    else:
+        tables = body.data.tables
+        request_id = body.request_id
+        actor = body.actor
+        context = body.context
+        warnings = body.warnings
+        meta = body.meta
+    active, recommendations = svc.list_relationship_discovery_for_tables(tables)
+    return build_response_envelope(
+        operation="table_selection.relationship_recommendations",
+        request=request,
+        request_id=request_id,
+        actor=actor,
+        context=context,
+        warnings=warnings,
+        meta=meta,
+        data=RelationshipDiscoveryResponse(
+            active=active,
+            recommendations=recommendations,
+        ),
+    )
+
+
+@router.post("/relationships/review", response_model=ApiResponseEnvelope[dict[str, bool | str]])
 def review_relationship(
     body: ApiRequestEnvelope[RelationshipReviewRequest] | RelationshipReviewRequest,
     request: Request,
@@ -205,7 +246,7 @@ def review_relationship(
         relationship.left_table.qualified_name,
         relationship.right_table.qualified_name,
     ]
-    memory.record_fir_event(
+    event_id = memory.record_fir_event(
         event_type=f"semantic_relationship.{payload.outcome}",
         user_id=str(principal.user_id),
         session_id=None,
@@ -229,5 +270,5 @@ def review_relationship(
         request=request,
         request_id=request_id,
         context={"project_id": payload.project_id, "sttm_id": payload.sttm_id},
-        data={"recorded": True},
+        data={"recorded": True, "event_id": event_id},
     )

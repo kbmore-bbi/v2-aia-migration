@@ -143,6 +143,11 @@ type RelationshipItem = {
   }>;
 };
 
+type RelationshipDiscovery = {
+  active: RelationshipItem[];
+  recommendations: RelationshipItem[];
+};
+
 type DerivedSourcePayload = {
   derived_source_id?: string | null;
   derived_source_name: string;
@@ -496,9 +501,27 @@ export const dbService = {
     return request;
   },
 
+  getRelationshipRecommendations: async (
+    tables: TableRef[],
+  ): Promise<RelationshipDiscovery> => {
+    if (useMockDb) {
+      throwMockError();
+      return { active: [], recommendations: [] };
+    }
+    return postEnvelopeData<RelationshipDiscovery>(
+      API_ROUTES.tableSelection.relationshipRecommendations,
+      buildApiEnvelope(
+        "table_selection.relationship_recommendations",
+        { tables },
+        { tables },
+      ),
+      { timeout: 120000, skipGlobalError: true },
+    );
+  },
+
   recordRelationshipReview: async (
     relationship: RelationshipItem,
-    outcome: "accepted" | "rejected",
+    outcome: "accepted" | "rejected" | "used",
     context: {
       project_id?: string | null;
       sttm_id?: string | null;

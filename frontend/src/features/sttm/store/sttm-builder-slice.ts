@@ -3417,6 +3417,17 @@ export const submitChatFeedback = createAsyncThunk(
           rating: payload.rating,
           comment: payload.comment ?? null,
           target_request_id: payload.requestId ?? null,
+          feedback_type: "assistant_response_rating",
+          entity_type: "assistant_response",
+          entity_id: payload.requestId ?? payload.messageId,
+          context_key: state.workspaceContextHash,
+          selection_context: {
+            project_id: state.activeProjectId,
+            sttm_id: state.activeSttmId,
+            target_table: state.targetAttributeGroup?.qualifiedName ?? null,
+            source_tables: resolveSelectedSourceTables(state).map((table) => table.qualifiedName),
+            semantic_bundle_id: state.semanticBundleId,
+          },
         },
       });
       return {
@@ -4018,7 +4029,10 @@ export const sttmBuilderSlice = createSlice({
         ...candidate,
         reviewRequired: false,
         locked: false,
-        source: "USER_DEFINED",
+        // Preserve semantic provenance after human acceptance. The join is
+        // active, while the canvas and FIR feedback can still label it as an
+        // AI/semantic suggestion rather than a manually authored rule.
+        source: candidate.source ?? "SEMANTIC_VIEW",
       });
       state.sourceQuerySql = "";
     },

@@ -305,6 +305,19 @@ class TableSelectionService:
         key = "relationships:" + "|".join(sorted(table.qualified_name.upper() for table in tables))
         return _cached(self._cache_key(key), lambda: self._list_relationships_for_tables_uncached(tables))
 
+    def list_relationship_discovery_for_tables(
+        self,
+        tables: list[TableRef],
+    ) -> tuple[list[RelationshipItem], list[RelationshipItem]]:
+        """Return active joins and every semantic recommendation.
+
+        The legacy list endpoint and this endpoint share the same cached result,
+        so rendering both Join and AI Recommendation tabs does not trigger a
+        second semantic-view query.
+        """
+        relationships = self.list_relationships_for_tables(tables)
+        return [item for item in relationships if not item.review_required], relationships
+
     def _list_relationships_for_tables_uncached(self, tables: list[TableRef]) -> list[RelationshipItem]:
         started = time.perf_counter()
         selected = {table.qualified_name.upper(): table for table in tables}
@@ -390,7 +403,21 @@ class TableSelectionService:
                         if item.get("constraint_name") is not None
                         else None
                     )
-                    edge_id = constraint_name or f"{left_table.qualified_name}->{right_table.qualified_name}"
+                    # A table pair can have several independent joins. Include
+                    # normalized predicates so one active edge cannot conceal a
+                    # lower-confidence candidate between the same two tables.
+                    condition_signature = "&".join(
+                        sorted(
+                            f"{condition.left_column}{condition.operator}{condition.right_column}"
+                            for condition in conditions
+                        )
+                    )
+                    edge_id = constraint_name or hashlib.sha256(
+                        (
+                            f"{left_table.qualified_name.upper()}|"
+                            f"{right_table.qualified_name.upper()}|{condition_signature.upper()}"
+                        ).encode("utf-8")
+                    ).hexdigest()[:24]
 
                     # Don't overwrite existing relationships (dedup)
                     if edge_id not in relationships:
