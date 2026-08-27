@@ -34,6 +34,8 @@ def _determine_inference_type(source_type: str, event_type: str, feedback_payloa
             return 'mapping_pattern'
     elif source_type == 'implicit' and 'derived_source' in event_type:
         return 'derived_source_pattern'
+    elif source_type == 'implicit' and 'relationship' in event_type:
+        return 'relationship_pattern'
     elif source_type == 'conversation':
         return 'conversation_pattern'
     elif source_type == 'document_upload':
@@ -56,6 +58,7 @@ def _generate_inference_summary(inference_type: str, feedback_payload: dict, sou
         'mapping_pattern': f"Mapping pattern: {feedback_payload.get('source_column', '?')} → {feedback_payload.get('target_column', '?')} with rule {feedback_payload.get('processing_rule', 'DIRECT')}",
         'mapping_correction': f"Mapping corrected: {feedback_payload.get('source_column', '?')} → {feedback_payload.get('target_column', '?')} (user modified)",
         'derived_source_pattern': f"Derived source '{feedback_payload.get('derived_source_name', 'unknown')}' created for: {feedback_payload.get('purpose', 'data preparation')}",
+        'relationship_pattern': f"Relationship {feedback_payload.get('review_outcome', 'reviewed')}: {feedback_payload.get('relationship', {}).get('left_table', {}).get('table', '?')} to {feedback_payload.get('relationship', {}).get('right_table', {}).get('table', '?')}",
         'conversation_pattern': f"Conversation with {feedback_payload.get('agent_name', 'agent')} - {feedback_payload.get('content_length', 0)} chars",
         'explicit_feedback': f"User feedback: {feedback_payload.get('category', 'general')} - {feedback_payload.get('option_selected', feedback_payload.get('rating', 'N/A'))}",
         'document_sql_pattern': f"Uploaded SQL script '{feedback_payload.get('title', 'unknown')}': {feedback_payload.get('sql_kind', 'historical_mapping')} ({feedback_payload.get('sql_length', 0)} chars)",
@@ -92,6 +95,23 @@ def _extract_business_understanding(inference_type: str, feedback_payload: dict)
             'business_description': feedback_payload.get('business_description'),
             'source_tables': feedback_payload.get('source_tables'),
             'relationships': feedback_payload.get('relationships')
+        }
+
+    elif inference_type == 'relationship_pattern':
+        relationship = feedback_payload.get('relationship') or {}
+        if not isinstance(relationship, dict):
+            relationship = {}
+        understanding['relationship'] = {
+            'left_table': relationship.get('left_table'),
+            'right_table': relationship.get('right_table'),
+            'join_type': relationship.get('join_type') or 'INNER',
+            'conditions': relationship.get('conditions') or [],
+            'constraint_name': relationship.get('constraint_name'),
+            'semantic_source': relationship.get('source'),
+            'semantic_confidence': relationship.get('confidence'),
+            'evidence': relationship.get('evidence'),
+            'review_outcome': feedback_payload.get('review_outcome'),
+            'reviewed_by_human': True,
         }
 
     elif inference_type == 'semantic_evolution':

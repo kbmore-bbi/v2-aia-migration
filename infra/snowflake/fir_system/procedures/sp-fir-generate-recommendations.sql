@@ -30,6 +30,9 @@ def _determine_trigger_type(source_type: str, event_type: str, inference_type: s
         ('implicit', 'derived_source.create', 'derived_source_pattern'): 'derived_source_planning',
         ('implicit', 'derived_source.update', 'derived_source_pattern'): 'derived_source_selected',
         ('implicit', 'semantic_view.update', 'semantic_evolution'): 'selection_changed',
+        ('implicit', 'semantic_relationship.accepted', 'relationship_pattern'): 'selection_changed',
+        ('implicit', 'semantic_relationship.used', 'relationship_pattern'): 'selection_changed',
+        ('implicit', 'semantic_relationship.rejected', 'relationship_pattern'): 'selection_changed',
         ('explicit', 'conversation.feedback', 'explicit_feedback'): 'analyst_answer_review',
         ('conversation', 'conversation.turn', 'conversation_pattern'): 'analyst_answer_review',
         ('document_upload', 'document.sql_upload', 'document_sql_pattern'): 'before_auto_map',
@@ -51,6 +54,8 @@ def _determine_recommendation_type(inference_type: str, business_understanding: 
     elif inference_type == 'derived_source_pattern':
         return 'derived_source_suggestion'
     elif inference_type == 'semantic_evolution':
+        return 'relationship_hint'
+    elif inference_type == 'relationship_pattern':
         return 'relationship_hint'
     elif inference_type == 'explicit_feedback':
         return 'business_rule'
@@ -200,6 +205,9 @@ def _format_for_sttm_builder(inference_payload: dict, business_understanding: di
             'rationale': rel.get('rationale')
         }
 
+    if 'relationship' in business_understanding:
+        payload['relationship_hint'] = business_understanding['relationship']
+
     if 'document_upload' in business_understanding:
         doc = business_understanding['document_upload']
         payload['historical_mapping'] = {
@@ -237,6 +245,9 @@ def _format_for_source_mapping(inference_payload: dict, business_understanding: 
         if inference_payload.get('inference_type') == 'mapping_correction':
             payload['is_correction'] = True
             payload['warning'] = f"User corrected AI suggestion for {rel.get('source')} → {rel.get('target')}"
+
+    if 'relationship' in business_understanding:
+        payload['relationship_pattern'] = business_understanding['relationship']
 
     if 'document_upload' in business_understanding:
         doc = business_understanding['document_upload']
@@ -305,6 +316,20 @@ def _get_applicable_filters(inference_payload: dict, business_understanding: dic
             if isinstance(tables, list):
                 filters['applicable_tables'] = tables
 
+    if 'relationship' in business_understanding:
+        relationship = business_understanding['relationship']
+        tables = []
+        for side in ('left_table', 'right_table'):
+            table = relationship.get(side)
+            if isinstance(table, dict):
+                fqn = '.'.join(str(table.get(key) or '') for key in ('database', 'schema', 'table'))
+            else:
+                fqn = str(table or '')
+            if fqn:
+                tables.append(fqn)
+        if tables:
+            filters['applicable_tables'] = tables
+
     return filters
 
 
@@ -348,6 +373,28 @@ def generate_recommendations(session, batch_size: int = 100) -> dict:
                 target_agents = json.loads(row['TARGET_AGENTS']) if isinstance(row['TARGET_AGENTS'], str) else (row['TARGET_AGENTS'] or [])
                 business_understanding = inference_payload.get('business_understanding', {})
                 inference_type = inference_payload.get('inference_type', 'general_pattern')
+                relationship_feedback = business_understanding.get('relationship') or {}
+                if not isinstance(relationship_feedback, dict):
+                    relationship_feedback = {}
+
+                # A rejection is valuable negative evidence for FIR, but must
+                # not be returned as another relationship suggestion. Mark it
+                # completed after collection so it cannot loop forever.
+                if (
+                    inference_type == 'relationship_pattern'
+                    and str(relationship_feedback.get('review_outcome') or '').lower() == 'rejected'
+                ):
+                    session.sql("""
+                        UPDATE __STTM_METADATA_NAMESPACE__.TBL_AGENT_FIR_360
+                        SET PROCESSING_STAGE = 'completed',
+                            RECOMMENDATION_PAYLOAD = PARSE_JSON(?),
+                            UPDATED_AT = CURRENT_TIMESTAMP()
+                        WHERE FIR_RECORD_ID = ?
+                    """, [
+                        json.dumps({'recommendation_ids': [], 'suppressed_reason': 'human_rejected_relationship'}),
+                        row['FIR_RECORD_ID'],
+                    ]).collect()
+                    continue
 
                 trigger_type = _determine_trigger_type(row['SOURCE_TYPE'], row['SOURCE_EVENT_TYPE'], inference_type)
                 recommendation_type = _determine_recommendation_type(inference_type, business_understanding)

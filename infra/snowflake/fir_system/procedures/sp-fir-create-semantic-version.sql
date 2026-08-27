@@ -176,6 +176,41 @@ def _extract_relationship_rules(inferences: list, existing: list) -> list:
                             })
                             seen_keys.add(key)
 
+        # Only a human-approved or actually used semantic relationship can be
+        # promoted into a curated version. Rejections are retained as FIR
+        # feedback but must never become an executable semantic rule.
+        if 'relationship' in bu:
+            relationship = bu['relationship']
+            outcome = str(relationship.get('review_outcome') or '').lower()
+            if outcome not in ('accepted', 'used'):
+                continue
+            left = relationship.get('left_table') or {}
+            right = relationship.get('right_table') or {}
+            left_fqn = (
+                '.'.join(str(left.get(key) or '') for key in ('database', 'schema', 'table'))
+                if isinstance(left, dict) else str(left or '')
+            )
+            right_fqn = (
+                '.'.join(str(right.get(key) or '') for key in ('database', 'schema', 'table'))
+                if isinstance(right, dict) else str(right or '')
+            )
+            join_type = str(relationship.get('join_type') or 'INNER')
+            key = f"{left_fqn}|{right_fqn}|{join_type}"
+            if left_fqn and right_fqn and key not in seen_keys:
+                rules.append({
+                    'source_table': left_fqn,
+                    'target_table': right_fqn,
+                    'join_type': join_type,
+                    'join_columns': relationship.get('conditions') or [],
+                    'business_context': 'Human-approved semantic relationship',
+                    'confidence': inf['confidence'],
+                    'source_inference': inf['inference_id'],
+                    'reviewed_by_human': True,
+                    'semantic_source': relationship.get('semantic_source'),
+                    'evidence': relationship.get('evidence'),
+                })
+                seen_keys.add(key)
+
     return rules
 
 

@@ -37,6 +37,11 @@ def _get_initial_confidence(source_type: str, event_type: str) -> float:
         ('implicit', 'derived_source.create'): 0.6,
         ('implicit', 'derived_source.update'): 0.6,
         ('implicit', 'semantic_view.update'): 0.55,
+        # A human decision over a semantic join is stronger evidence than the
+        # generated join itself. Rejections remain negative evidence only.
+        ('implicit', 'semantic_relationship.accepted'): 0.92,
+        ('implicit', 'semantic_relationship.used'): 0.96,
+        ('implicit', 'semantic_relationship.rejected'): 0.80,
         ('conversation', 'conversation.turn'): 0.5,
         ('collaborative', 'collaborative.edit'): 0.7,
         ('document_upload', 'document.sql_upload'): 0.96,
@@ -75,6 +80,8 @@ def _determine_target_agents(source_type: str, event_type: str, entity_type: str
         if event_type in ('sttm.publish', 'sttm.save'):
             agents.append('AGT_STTM_BUILDER')
     elif source_type == 'implicit' and 'derived_source' in event_type:
+        agents.extend(['AGT_STTM_BUILDER', 'AGT_SOURCE_MAPPING'])
+    elif source_type == 'implicit' and 'relationship' in event_type:
         agents.extend(['AGT_STTM_BUILDER', 'AGT_SOURCE_MAPPING'])
     elif source_type == 'conversation':
         agents.append('AGT_WORKBENCH_CONVERSATION')

@@ -609,6 +609,7 @@ export default function AIAgentPanel({
     requestSemanticRefresh,
     refreshPreparedWorkspaceContext,
     sendChatMessage,
+    submitChatFeedback,
     // For CoCo snapshot building
     sources,
     targets,
@@ -2652,14 +2653,32 @@ export default function AIAgentPanel({
                     </AiaIconButton>
                     <AiaIconButton
                       size="small"
-                      sx={{ color: "#94a3b8", "&:hover": { color: "#16a34a" } }}
+                      onClick={() => {
+                        if (message.id) {
+                          submitChatFeedback({ messageId: message.id, rating: 5 });
+                        }
+                      }}
+                      disabled={!message.id || message.feedbackStatus === "sent"}
+                      sx={{
+                        color: message.feedbackRating === 5 ? "#16a34a" : "#94a3b8",
+                        "&:hover": { color: "#16a34a" },
+                      }}
                       title="This was helpful"
                     >
                       <ThumbUpAltOutlinedIcon sx={{ fontSize: 16 }} />
                     </AiaIconButton>
                     <AiaIconButton
                       size="small"
-                      sx={{ color: "#94a3b8", "&:hover": { color: "#dc2626" } }}
+                      onClick={() => {
+                        if (message.id) {
+                          submitChatFeedback({ messageId: message.id, rating: 1 });
+                        }
+                      }}
+                      disabled={!message.id || message.feedbackStatus === "sent"}
+                      sx={{
+                        color: message.feedbackRating === 1 ? "#dc2626" : "#94a3b8",
+                        "&:hover": { color: "#dc2626" },
+                      }}
                       title="This wasn't helpful"
                     >
                       <ThumbDownAltOutlinedIcon sx={{ fontSize: 16 }} />

@@ -448,7 +448,7 @@ class Settings(BaseSettings):
         alias="RELATIONSHIP_PROC_FAST_GUARDS_V1",
     )
     low_confidence_join_review_v1: bool = Field(
-        default=False,
+        default=True,
         alias="LOW_CONFIDENCE_JOIN_REVIEW_V1",
     )
     conversation_memory_v2: bool = Field(

@@ -28,10 +28,10 @@ def test_safe_powershell_renderer_exports_every_service_placeholder() -> None:
         assert placeholders <= exported, sorted(placeholders - exported)
 
 
-def test_low_confidence_review_is_off_in_backend_defaults() -> None:
+def test_low_confidence_review_is_enabled_in_backend_defaults() -> None:
     config = (ROOT / "services/sttm-builder/app/core/config.py").read_text()
     match = re.search(
         r"low_confidence_join_review_v1: bool = Field\(\s*default=(True|False)",
         config,
     )
-    assert match and match.group(1) == "False"
+    assert match and match.group(1) == "True"

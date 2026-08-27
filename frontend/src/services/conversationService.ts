@@ -157,6 +157,12 @@ export const conversationService = {
         rating?: number | null;
         comment?: string | null;
         target_request_id?: string | null;
+        feedback_type?: string;
+        entity_type?: string | null;
+        entity_id?: string | null;
+        selection_context?: Record<string, unknown> | null;
+        context_key?: string | null;
+        snapshot_id?: string | null;
       } | null;
     },
   ): Promise<ConversationEnvelopeResponse> => {
