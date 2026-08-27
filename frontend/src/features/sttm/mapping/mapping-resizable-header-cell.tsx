@@ -94,8 +94,7 @@ export function MappingResizableHeaderCell({
         sx={{
           width: '100%',
           minWidth: 0,
-          overflow: 'hidden',
-          textOverflow: 'ellipsis',
+          overflow: 'visible',
           boxSizing: 'border-box',
         }}
       >

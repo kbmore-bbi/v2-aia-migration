@@ -22,9 +22,8 @@ const INPUT_PADDING_Y_PX = 8;
 const FONT_SIZE_PX = TYPOGRAPHY_TOKENS.secondaryText.fontSize;
 const LINE_HEIGHT = tokenLineHeight(TYPOGRAPHY_TOKENS.secondaryText);
 const LINE_HEIGHT_PX = Math.round(FONT_SIZE_PX * LINE_HEIGHT);
-/** Collapsed cap — same total height as source column, minus textarea padding. */
-const COLLAPSED_TEXTAREA_MAX_HEIGHT_PX =
-  MAPPING_SOURCE_COLUMN_DEFAULT_HEIGHT_PX - INPUT_PADDING_Y_PX * 2;
+/** Collapsed control matches source-column / single-line expand height. */
+const COLLAPSED_CONTROL_HEIGHT_PX = MAPPING_SOURCE_COLUMN_DEFAULT_HEIGHT_PX;
 
 type MappingExpandableTextCellProps = {
   placeholder: string;
@@ -50,16 +49,17 @@ function measureFullContentHeight(textarea: HTMLTextAreaElement): number {
 function syncTextareaHeight(textarea: HTMLTextAreaElement, expanded: boolean) {
   const fullHeight = measureFullContentHeight(textarea);
   if (expanded) {
+    const nextHeight = Math.max(fullHeight, COLLAPSED_CONTROL_HEIGHT_PX);
     textarea.style.maxHeight = 'none';
-    textarea.style.overflowY = fullHeight > COLLAPSED_TEXTAREA_MAX_HEIGHT_PX ? 'auto' : 'hidden';
-    textarea.style.height = `${fullHeight}px`;
+    textarea.style.overflowY = nextHeight > COLLAPSED_CONTROL_HEIGHT_PX ? 'auto' : 'hidden';
+    textarea.style.height = `${nextHeight}px`;
     return fullHeight;
   }
 
-  const visibleHeight = Math.min(fullHeight, COLLAPSED_TEXTAREA_MAX_HEIGHT_PX);
-  textarea.style.maxHeight = `${COLLAPSED_TEXTAREA_MAX_HEIGHT_PX}px`;
+  // Empty / short collapsed rows keep the same height as single-line expand mode.
+  textarea.style.maxHeight = `${COLLAPSED_CONTROL_HEIGHT_PX}px`;
   textarea.style.overflowY = 'hidden';
-  textarea.style.height = `${visibleHeight}px`;
+  textarea.style.height = `${COLLAPSED_CONTROL_HEIGHT_PX}px`;
   return fullHeight;
 }
 
@@ -79,12 +79,11 @@ export const MappingExpandableTextCell = ({
   const syncHeight = useCallback(() => {
     const textarea = containerRef.current?.querySelector('textarea');
     if (!textarea) {
-      setCanExpand(false);
       return;
     }
 
     const fullHeight = syncTextareaHeight(textarea, expanded);
-    const needsExpansion = fullHeight > COLLAPSED_TEXTAREA_MAX_HEIGHT_PX + 1;
+    const needsExpansion = fullHeight > COLLAPSED_CONTROL_HEIGHT_PX + 1;
     setCanExpand(needsExpansion);
     if (!needsExpansion && expanded) {
       setExpanded(false);
@@ -92,7 +91,10 @@ export const MappingExpandableTextCell = ({
   }, [expanded]);
 
   useLayoutEffect(() => {
-    syncHeight();
+    const frame = window.requestAnimationFrame(() => {
+      syncHeight();
+    });
+    return () => window.cancelAnimationFrame(frame);
   }, [value, expanded, width, syncHeight]);
 
   const toggleEnabled = canExpand || expanded;
@@ -107,6 +109,8 @@ export const MappingExpandableTextCell = ({
           alignItems: 'stretch',
           width: '100%',
           minWidth: 0,
+          height: expanded ? 'auto' : COLLAPSED_CONTROL_HEIGHT_PX,
+          minHeight: COLLAPSED_CONTROL_HEIGHT_PX,
           border: '1px solid #e5e7eb',
           borderRadius: '6px',
           bgcolor: '#fff',
@@ -155,7 +159,7 @@ export const MappingExpandableTextCell = ({
                 '& .MuiOutlinedInput-root': {
                   ...MAPPING_TABLE_SECONDARY_INPUT_TYPOGRAPHY,
                   alignItems: 'flex-start',
-                  minHeight: 0,
+                  minHeight: COLLAPSED_CONTROL_HEIGHT_PX,
                   height: 'auto',
                   borderRadius: 0,
                   bgcolor: '#fff',

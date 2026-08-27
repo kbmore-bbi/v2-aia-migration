@@ -19,14 +19,10 @@ export const MappingTypePreviewCell = ({
   sx,
 }: MappingTypePreviewCellProps) => (
   <AiaTableCellPrimitive sx={aiaTableCellSx({ width, minWidth, sx })}>
-    <AiaText
-      sx={{
-        ...MAPPING_TABLE_BODY_TEXT_SX,
-        textAlign: 'center',
-        ...(dataType ? null : { color: '#94a3b8' }),
-      }}
-    >
-      {dataType ? formatSqlType(dataType).toLowerCase() : '—'}
-    </AiaText>
+    {dataType ? (
+      <AiaText sx={{ ...MAPPING_TABLE_BODY_TEXT_SX, textAlign: 'left' }}>
+        {formatSqlType(dataType).toLowerCase()}
+      </AiaText>
+    ) : null}
   </AiaTableCellPrimitive>
 );

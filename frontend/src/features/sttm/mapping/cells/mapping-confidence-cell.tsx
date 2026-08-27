@@ -91,69 +91,71 @@ export function MappingConfidenceCell({
 
   return (
     <AiaTableCellPrimitive sx={aiaTableCellSx({ width, minWidth, sx })}>
-      <AiaBox
-        data-tour={TOUR_TARGETS.sttmConfidenceScore}
-        sx={{
-          display: 'flex',
-          flexDirection: 'column',
-          alignItems: 'center',
-          gap: 0.6,
-          minWidth: 0,
-          width: '100%',
-        }}
-      >
-        <AiaBox sx={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 0.5 }}>
-          <AiaText
-            sx={{
-              fontSize: '0.75rem',
-              fontWeight: 800,
-              color: colors.text,
-              lineHeight: 1.2,
-              textAlign: 'center',
-            }}
-          >
-            {percent == null ? '—' : `${Math.round(percent)}%`}
-          </AiaText>
-          {tooltipContent ? (
-            <AiaTooltip
-              title={tooltipContent}
-              placement="top"
-              arrow
-              enterDelay={200}
-              slotProps={{
-                tooltip: {
-                  sx: {
-                    fontSize: '0.72rem',
-                    maxWidth: 360,
-                    lineHeight: 1.5,
-                  },
-                },
-              }}
-            >
-              <InfoOutlinedIcon sx={{ fontSize: 15, color: '#64748b', cursor: 'help' }} />
-            </AiaTooltip>
-          ) : null}
-        </AiaBox>
+      {percent == null ? null : (
         <AiaBox
+          data-tour={TOUR_TARGETS.sttmConfidenceScore}
           sx={{
+            display: 'flex',
+            flexDirection: 'column',
+            alignItems: 'flex-start',
+            gap: 0.6,
+            minWidth: 0,
             width: '100%',
-            height: 6,
-            borderRadius: 999,
-            bgcolor: colors.track,
-            overflow: 'hidden',
           }}
         >
+          <AiaBox sx={{ display: 'flex', alignItems: 'center', justifyContent: 'flex-start', gap: 0.5 }}>
+            <AiaText
+              sx={{
+                fontSize: '0.75rem',
+                fontWeight: 800,
+                color: colors.text,
+                lineHeight: 1.2,
+                textAlign: 'left',
+              }}
+            >
+              {`${Math.round(percent)}%`}
+            </AiaText>
+            {tooltipContent ? (
+              <AiaTooltip
+                title={tooltipContent}
+                placement="top"
+                arrow
+                enterDelay={200}
+                slotProps={{
+                  tooltip: {
+                    sx: {
+                      fontSize: '0.72rem',
+                      maxWidth: 360,
+                      lineHeight: 1.5,
+                    },
+                  },
+                }}
+              >
+                <InfoOutlinedIcon sx={{ fontSize: 15, color: '#64748b', cursor: 'help' }} />
+              </AiaTooltip>
+            ) : null}
+          </AiaBox>
           <AiaBox
             sx={{
-              width: `${percent ?? 0}%`,
-              height: '100%',
+              width: '100%',
+              height: 6,
               borderRadius: 999,
-              bgcolor: colors.bar,
-              transition: 'width 160ms ease',
+              bgcolor: colors.track,
+              overflow: 'hidden',
             }}
-          />
+          >
+            <AiaBox
+              sx={{
+                width: `${percent}%`,
+                height: '100%',
+                borderRadius: 999,
+                bgcolor: colors.bar,
+                transition: 'width 160ms ease',
+              }}
+            />
+          </AiaBox>
         </AiaBox>
-      </AiaBox>
+      )}
     </AiaTableCellPrimitive>
   );
 }

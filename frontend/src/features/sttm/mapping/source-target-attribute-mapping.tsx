@@ -7,11 +7,12 @@ import { TOUR_TARGETS } from '@/features/tour/constants/tour-targets';
 import { useTour } from '@/features/tour/engine/tour-context';
 
 import { useSttmBuilderContext } from '@/features/sttm/context/sttm-builder-context';
-import type { MappingMode, MappingRuleType } from '@/features/sttm/types/sttm.types';
+import type { MappingMode } from '@/features/sttm/types/sttm.types';
 import {
   listProjectAttributes,
   type ProjectAttributeRecord,
 } from '@/services/projectService';
+import DirectSourcePickerModal from './direct-source-picker-modal';
 import {
   buildSourceColumnOptions,
   formatSqlType,
@@ -20,8 +21,6 @@ import {
 } from './mapping-utils';
 import { AiaCheckbox } from '@/components/ui/aia-checkbox';
 import { AiaInput } from '@/components/ui/aia-input';
-import { AiaSelect } from '@/components/ui/aia-select';
-import { AiaAutocomplete } from '@/components/ui/aia-auto-complete';
 import { AiaCheckboxCell, AiaInputCell } from '@/components/ui/aia-table';
 import {
   MappingConfidenceCell,
@@ -42,23 +41,16 @@ import {
   MAPPING_TABLE_CHECKBOX_SX,
   MAPPING_TABLE_CONTAINER_SX,
   MAPPING_SELECTION_BAR_SX,
-  MAPPING_TABLE_FILTER_CONTROL_ROOT_SX,
-  MAPPING_TABLE_FILTER_INPUT_SX,
-  MAPPING_TABLE_FILTER_SELECT_SX,
   MAPPING_TABLE_HEADER_CELL_SX,
   MAPPING_TABLE_HEADER_ROW_HEIGHT,
   MAPPING_TABLE_PAGINATION_SX,
   MAPPING_TABLE_ROW_SX,
-  MAPPING_TABLE_SEARCH_ROW_CELL_SX,
   MAPPING_TABLE_SECONDARY_INPUT_SX,
   MAPPING_TABLE_SECONDARY_INPUT_TYPOGRAPHY,
-  MAPPING_PREPROCESS_RULE_FILTER_SX,
-  MAPPING_PREPROCESS_RULE_ICON_BUTTON_SPACER_SX,
-  MAPPING_PREPROCESS_RULE_ROW_SX,
-  MAPPING_PREPROCESS_RULE_SELECT_WRAPPER_SX,
   mappingTableSx,
 } from './mapping-table-styles';
 import { MappingResizableHeaderCell } from './mapping-resizable-header-cell';
+import { MappingHeaderSearchLabel } from './mapping-header-search-label';
 import { mappingColumnDividerSx } from './mapping-column-divider';
 import {
   getVisibleMappingColumnKeys,
@@ -80,29 +72,37 @@ const DEFAULT_EXPANDED_CONFIDENCE_GROUPS: Record<ConfidenceGroupId, boolean> = {
   low: true,
 };
 
-const BUILT_IN_RULES = [
-  'Direct',
-  'Custom',
-  'Concatenate',
-  'UPPER',
-  'LOWER',
-  'TRIM',
-  'CAST',
-  'COALESCE',
-  'DATE_FORMAT',
-  'SUBSTRING',
-  'REPLACE',
-  'NULLIF',
+const MAPPING_TYPE_DIRECT = 'direct';
+const MAPPING_TYPE_ATTRIBUTE = 'attribute';
+const MAPPING_TYPE_CUSTOM = 'custom';
+
+const MAPPING_TYPE_OPTIONS = [
+  { label: 'Attribute', value: MAPPING_TYPE_ATTRIBUTE },
+  { label: 'Custom', value: MAPPING_TYPE_CUSTOM },
+  { label: 'Direct', value: MAPPING_TYPE_DIRECT },
 ];
 
-const PREPROCESS_CONFIGURE_VALUE = 'Configure Pre-processing Rule...';
-
-const RULE_OPTIONS = BUILT_IN_RULES.map((rule) => ({ label: rule, value: rule }));
-
-const RULE_FILTER_OPTIONS = [{ label: 'All', value: '' }, ...RULE_OPTIONS];
+const MAPPING_TYPE_FILTER_OPTIONS = [
+  { label: 'All', value: '' },
+  ...MAPPING_TYPE_OPTIONS,
+];
 
 function resolveMappingRuleSelectValue(rule: string | null | undefined): string {
   return rule && rule !== 'Select...' ? rule : '';
+}
+
+function resolveMappingTypeSelectValue(row: {
+  rule?: string | null;
+  mappingMode?: MappingMode | null;
+}): string {
+  const resolvedRule = resolveMappingRuleSelectValue(row.rule);
+  if (resolvedRule === 'Custom') {
+    return MAPPING_TYPE_CUSTOM;
+  }
+  if (row.mappingMode === 'attribute') {
+    return MAPPING_TYPE_ATTRIBUTE;
+  }
+  return MAPPING_TYPE_DIRECT;
 }
 
 function resolveMappingDescription(
@@ -159,100 +159,35 @@ const STATUS_FILTER_OPTIONS = [
 ];
 
 const headerCellSx = MAPPING_TABLE_HEADER_CELL_SX;
-const searchRowCellSx = MAPPING_TABLE_SEARCH_ROW_CELL_SX;
-
-const columnFilterAutocompleteSx = {
-  '& .MuiOutlinedInput-root': {
-    ...MAPPING_TABLE_FILTER_CONTROL_ROOT_SX,
-    display: 'flex',
-    alignItems: 'center',
-    py: '0 !important',
-    pr: '4px !important',
-  },
-  '& .MuiInputBase-input, & .MuiAutocomplete-input': {
-    py: '4px !important',
-    pl: '2px !important',
-    fontSize: '0.72rem',
-    lineHeight: 1.3,
-  },
-  '& .MuiOutlinedInput-notchedOutline': {
-    borderColor: '#e5e7eb',
-  },
-} as const;
-
-const columnFilterAutocompleteFitContentSx = {
-  ...columnFilterAutocompleteSx,
-  width: 'max-content',
-  minWidth: 'max-content',
-  '& .MuiOutlinedInput-root': {
-    ...columnFilterAutocompleteSx['& .MuiOutlinedInput-root'],
-    width: 'max-content',
-    minWidth: 'max-content',
-  },
-  '& .MuiInputBase-input, & .MuiAutocomplete-input': {
-    ...columnFilterAutocompleteSx['& .MuiInputBase-input, & .MuiAutocomplete-input'],
-    width: 'auto !important',
-    minWidth: '12ch',
-    whiteSpace: 'nowrap',
-  },
-} as const;
-
-function PreProcessRuleColumnFilter({
-  value,
-  options,
-  onChange,
-}: {
-  value: string;
-  options: Array<{ label: string; value: string }>;
-  onChange: (value: string) => void;
-}) {
-  return (
-    <AiaBox sx={MAPPING_PREPROCESS_RULE_ROW_SX}>
-      <AiaBox sx={MAPPING_PREPROCESS_RULE_SELECT_WRAPPER_SX}>
-        <AiaAutocomplete
-          hideLabel
-          value={value}
-          options={options}
-          onChange={(next) => onChange(Array.isArray(next) ? next[0] ?? '' : next)}
-          placeholder="All"
-          size="small"
-          fullWidth
-          sx={MAPPING_PREPROCESS_RULE_FILTER_SX}
-        />
-      </AiaBox>
-      <AiaBox sx={MAPPING_PREPROCESS_RULE_ICON_BUTTON_SPACER_SX} aria-hidden />
-    </AiaBox>
-  );
-}
 
 /** Default column widths on first render. */
 const MAPPING_COLUMN_DEFAULT_WIDTH = {
   checkbox: 52,
-  targetColumn: 168,
-  sourceColumn: 300,
-  preProcessRule: 400,
-  confidence: 120,
-  typePreview: 112,
-  nlRule: 220,
-  order: 96,
-  description: 240,
-  status: 136,
-  dataPreview: 168,
+  targetColumn: 320,
+  sourceColumn: 320,
+  preProcessRule: 200,
+  confidence: 140,
+  typePreview: 190,
+  nlRule: 240,
+  order: 150,
+  description: 280,
+  status: 170,
+  dataPreview: 180,
 } as const;
 
 /** Resize floor — columns can shrink below the default down to these values. */
 const MAPPING_COLUMN_MIN_WIDTH = {
-  checkbox: 40,
-  targetColumn: 72,
-  sourceColumn: 96,
-  preProcessRule: 96,
-  confidence: 64,
-  typePreview: 56,
-  nlRule: 80,
-  order: 48,
-  description: 80,
-  status: 64,
-  dataPreview: 72,
+  checkbox: 48,
+  targetColumn: 220,
+  sourceColumn: 200,
+  preProcessRule: 180,
+  confidence: 120,
+  typePreview: 160,
+  nlRule: 140,
+  order: 120,
+  description: 200,
+  status: 150,
+  dataPreview: 150,
 } as const;
 
 const FROZEN_CHECKBOX_LEFT = 0;
@@ -330,77 +265,6 @@ const scrollableHeaderCellSx = {
   backgroundColor: '#fafafa',
 } as const;
 
-const scrollableSearchHeaderCellSx = {
-  position: 'sticky' as const,
-  top: MAPPING_TABLE_HEADER_ROW_HEIGHT,
-  zIndex: 2,
-  bgcolor: '#fafafa',
-  backgroundColor: '#fafafa',
-} as const;
-
-function ColumnFilterInput({
-  value,
-  placeholder,
-  onChange,
-}: {
-  value: string;
-  placeholder: string;
-  onChange: (value: string) => void;
-}) {
-  return (
-    <AiaInput
-      value={value}
-      onChange={onChange}
-      placeholder={placeholder}
-      size="small"
-      fullWidth
-      inputProps={{ 'aria-label': placeholder }}
-      sx={MAPPING_TABLE_FILTER_INPUT_SX}
-    />
-  );
-}
-
-function ColumnFilterSelect({
-  value,
-  options,
-  onChange,
-  searchable = false,
-  fitContent = false,
-}: {
-  value: string;
-  options: Array<{ label: string; value: string }>;
-  onChange: (value: string) => void;
-  searchable?: boolean;
-  fitContent?: boolean;
-}) {
-  if (searchable) {
-    return (
-      <AiaAutocomplete
-        hideLabel
-        value={value}
-        options={options}
-        onChange={(next) => onChange(Array.isArray(next) ? next[0] ?? '' : next)}
-        placeholder="All"
-        size="small"
-        fullWidth={!fitContent}
-        sx={fitContent ? columnFilterAutocompleteFitContentSx : columnFilterAutocompleteSx}
-      />
-    );
-  }
-
-  return (
-    <AiaSelect
-      value={value}
-      options={options}
-      onChange={(next) => onChange(Array.isArray(next) ? next[0] ?? '' : next)}
-      placeholder="All"
-      size="small"
-      fullWidth
-      sx={MAPPING_TABLE_FILTER_SELECT_SX}
-    />
-  );
-}
-
 const SourceTargetAttributeMapping = () => {
   const {
     mappings,
@@ -417,6 +281,8 @@ const SourceTargetAttributeMapping = () => {
     autoMapGroupingEnabled,
     sourceAttributeGroups,
     derivedSources,
+    sourceDatabases,
+    fullData,
     activeProjectId,
     activeProjectName,
     activeSttmId,
@@ -442,6 +308,11 @@ const SourceTargetAttributeMapping = () => {
   }>>({});
   const [recommendationActionErrors, setRecommendationActionErrors] = useState<Record<string, string>>({});
   const [projectAttributes, setProjectAttributes] = useState<ProjectAttributeRecord[]>([]);
+  const [directPickerMappingId, setDirectPickerMappingId] = useState<string | null>(null);
+  const directPickerMapping = useMemo(
+    () => mappings.find((mapping) => mapping.id === directPickerMappingId) ?? null,
+    [directPickerMappingId, mappings],
+  );
   const showConfidenceColumn = useMemo(
     () =>
       autoMapGroupingEnabled
@@ -498,35 +369,61 @@ const SourceTargetAttributeMapping = () => {
       false,
     );
 
-  const handleRuleChange = (id: string, newRule: string) => {
-    if (newRule === PREPROCESS_CONFIGURE_VALUE) {
-      setPreProcessModalOpen(true, id);
-      return;
-    }
-
+  const handleMappingTypeChange = (id: string, mappingType: string) => {
     const row = mappings.find((mapping) => mapping.id === id);
     if (!row) return;
+
     const sourceColumns =
       row.sourceColumns && row.sourceColumns.length
         ? row.sourceColumns
         : parseSourceColumns(row.sourceColumn);
 
-    const updates: Partial<typeof row> = { rule: newRule as MappingRuleType };
-    if (newRule === 'Custom') {
-      // Custom source values come from the pre-process popup only.
+    const updates: Partial<typeof row> = {};
+
+    if (mappingType === MAPPING_TYPE_CUSTOM) {
+      updates.rule = 'Custom';
       updates.mappingMode = 'source';
       updates.constantValue = null;
       updates.attributeName = null;
+    } else if (mappingType === MAPPING_TYPE_ATTRIBUTE) {
+      updates.rule = 'Direct';
+      updates.mappingMode = 'attribute';
+      updates.sourceColumn = null;
+      updates.sourceColumns = [];
+      updates.sourceType = null;
+      updates.expression = null;
+      updates.constantValue = row.attributeName
+        ? row.constantValue
+        : null;
+      updates.attributeName = row.attributeName ?? null;
+      updates.status = (row.attributeName ?? '').trim() ? 'MAPPED' : 'UNMAPPED';
+      updates.confidenceScore = null;
+      updates.confidenceReason = (row.attributeName ?? '').trim()
+        ? 'A project value was assigned manually.'
+        : null;
+    } else {
+      updates.rule = 'Direct';
+      updates.mappingMode = 'source';
+      updates.constantValue = null;
+      updates.attributeName = null;
+      updates.status =
+        row.sourceColumns?.length || row.sourceColumn ? 'MAPPED' : 'UNMAPPED';
+      updates.confidenceScore = null;
+      updates.confidenceReason = null;
     }
+
+    const nextRule = (updates.rule ?? row.rule) as string;
     if (!row.descriptionEdited) {
       updates.description =
         generateMappingDescription({
-          rule: newRule,
-          sourceColumns,
+          rule: nextRule,
+          sourceColumns:
+            mappingType === MAPPING_TYPE_ATTRIBUTE ? [] : sourceColumns,
           targetColumn: row.targetColumn,
-          expression: row.expression,
+          expression: mappingType === MAPPING_TYPE_CUSTOM ? row.expression : null,
         }) || null;
     }
+
     updateMapping(id, updates);
   };
 
@@ -563,8 +460,7 @@ const SourceTargetAttributeMapping = () => {
         return false;
       }
       if (columnFilters.preProcessRule) {
-        const rowRule = resolveMappingRuleSelectValue(row.rule);
-        if (rowRule !== columnFilters.preProcessRule) {
+        if (resolveMappingTypeSelectValue(row) !== columnFilters.preProcessRule) {
           return false;
         }
       }
@@ -822,72 +718,59 @@ const SourceTargetAttributeMapping = () => {
       {selectedMappingIds.length > 0 && (
         <AiaBox data-tour={TOUR_TARGETS.sttmRowSelectionBar} sx={MAPPING_SELECTION_BAR_SX}>
           <AiaBox sx={{ display: 'flex', alignItems: 'center', gap: 1.25, minWidth: 0 }}>
-            <AiaBox
-              sx={{
-                width: 20,
-                height: 20,
-                borderRadius: '4px',
-                bgcolor: '#fff',
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-                flexShrink: 0,
-              }}
-            >
-              <CheckRoundedIcon sx={{ fontSize: 15, color: 'var(--color-primary)' }} />
-            </AiaBox>
-            <AiaText sx={{ fontSize: '0.85rem', fontWeight: 700, whiteSpace: 'nowrap' }}>
+            <AiaText sx={{ fontSize: '0.85rem', fontWeight: 700, color: '#0f172a', whiteSpace: 'nowrap' }}>
               {selectedMappingIds.length} row{selectedMappingIds.length === 1 ? '' : 's'} selected
             </AiaText>
             <AiaText
-              sx={{ fontSize: '0.78rem', fontWeight: 500, color: '#94a3b8', whiteSpace: 'nowrap' }}
+              sx={{ fontSize: '0.78rem', fontWeight: 500, color: '#64748b', whiteSpace: 'nowrap' }}
             >
               ({selectedMappedCount} mapped)
             </AiaText>
-            {selectedMappedCount > 0 && (
-              <AiaChip
-                size="small"
-                color="success"
-                label={`${selectedMappedCount} Mapped`}
-              />
-            )}
           </AiaBox>
 
           <AiaBox sx={{ display: 'flex', alignItems: 'center', gap: 0.75 }}>
             <AiaButton
               data-tour={TOUR_TARGETS.sttmMarkMapped}
+              variant="outlined"
               size="small"
               startIcon={<CheckRoundedIcon sx={{ fontSize: 16 }} />}
               onClick={() => bulkMarkMapped(selectedMappingIds)}
               sx={{
-                color: '#e2e8f0',
+                color: '#0f172a',
                 textTransform: 'none',
                 fontSize: '0.78rem',
                 fontWeight: 600,
                 px: 1.25,
-                border: '1px solid #334155',
+                borderColor: '#cbd5e1',
                 borderRadius: '8px',
                 bgcolor: 'transparent',
-                '&:hover': { bgcolor: '#1e293b', borderColor: '#475569' },
+                '&:hover': {
+                  bgcolor: 'rgba(15, 23, 42, 0.06)',
+                  borderColor: '#94a3b8',
+                },
               }}
             >
               Mark Mapped
             </AiaButton>
             <AiaButton
               data-tour={TOUR_TARGETS.sttmSetDirect}
+              variant="outlined"
               size="small"
               startIcon={<ArrowForwardRoundedIcon sx={{ fontSize: 16 }} />}
               onClick={() => bulkSetDirect(selectedMappingIds)}
               sx={{
-                color: '#e2e8f0',
+                color: '#0f172a',
                 textTransform: 'none',
                 fontSize: '0.78rem',
                 fontWeight: 600,
                 px: 1.25,
-                border: '1px solid #334155',
+                borderColor: '#cbd5e1',
                 borderRadius: '8px',
                 bgcolor: 'transparent',
-                '&:hover': { bgcolor: '#1e293b', borderColor: '#475569' },
+                '&:hover': {
+                  bgcolor: 'rgba(15, 23, 42, 0.06)',
+                  borderColor: '#94a3b8',
+                },
               }}
             >
               Set Direct
@@ -897,8 +780,8 @@ const SourceTargetAttributeMapping = () => {
               size="small"
               startIcon={<FileUploadOutlinedIcon sx={{ fontSize: 16 }} />}
               sx={{
-                color: '#0f172a',
-                bgcolor: '#fff',
+                color: 'var(--aia-primary-bg-text-color)',
+                bgcolor: 'var(--aia-primary-bg-color)',
                 textTransform: 'none',
                 fontSize: '0.78rem',
                 fontWeight: 700,
@@ -906,7 +789,10 @@ const SourceTargetAttributeMapping = () => {
                 ml: 0.5,
                 borderRadius: '8px',
                 boxShadow: 'none',
-                '&:hover': { bgcolor: '#e2e8f0', boxShadow: 'none' },
+                '&:hover': {
+                  bgcolor: 'var(--aia-primary-bg-hover-color)',
+                  boxShadow: 'none',
+                },
               }}
             >
               Publish {selectedMappingIds.length} Mapping{selectedMappingIds.length === 1 ? '' : 's'}
@@ -914,7 +800,7 @@ const SourceTargetAttributeMapping = () => {
             <AiaIconButton
               size="small"
               onClick={clearSelection}
-              sx={{ color: '#94a3b8', ml: 0.25, '&:hover': { color: '#fff' } }}
+              sx={{ color: '#64748b', ml: 0.25, '&:hover': { color: '#0f172a', bgcolor: 'rgba(15, 23, 42, 0.06)' } }}
             >
               <CloseRoundedIcon sx={{ fontSize: 18 }} />
             </AiaIconButton>
@@ -990,7 +876,11 @@ const SourceTargetAttributeMapping = () => {
                   }),
                 }}
               >
-                Target Column
+                <MappingHeaderSearchLabel
+                  title="Target Column"
+                  value={columnFilters.targetColumn}
+                  onChange={(value) => updateColumnFilter('targetColumn', value)}
+                />
               </MappingResizableHeaderCell>
               <MappingResizableHeaderCell
                 width={columnWidths.preProcessRule}
@@ -1002,7 +892,14 @@ const SourceTargetAttributeMapping = () => {
                   ...scrollableHeaderCellSx,
                 }}
               >
-                Pre-processing Rule
+                <MappingHeaderSearchLabel
+                  title="Transform Rule"
+                  value={columnFilters.preProcessRule}
+                  mode="select"
+                  options={MAPPING_TYPE_FILTER_OPTIONS}
+                  placeholder="All"
+                  onChange={(value) => updateColumnFilter('preProcessRule', value)}
+                />
               </MappingResizableHeaderCell>
               <MappingResizableHeaderCell
                 width={columnWidths.sourceColumn}
@@ -1014,7 +911,11 @@ const SourceTargetAttributeMapping = () => {
                   ...scrollableHeaderCellSx,
                 }}
               >
-                Source Column
+                <MappingHeaderSearchLabel
+                  title="Source Column"
+                  value={columnFilters.sourceColumn}
+                  onChange={(value) => updateColumnFilter('sourceColumn', value)}
+                />
               </MappingResizableHeaderCell>
               {showConfidenceColumn ? (
                 <MappingResizableHeaderCell
@@ -1041,7 +942,11 @@ const SourceTargetAttributeMapping = () => {
                   whiteSpace: 'nowrap',
                 }}
               >
-                Type (Preview)
+                <MappingHeaderSearchLabel
+                  title="Type (Preview)"
+                  value={columnFilters.typePreview}
+                  onChange={(value) => updateColumnFilter('typePreview', value)}
+                />
               </MappingResizableHeaderCell>
               <MappingResizableHeaderCell
                 width={columnWidths.nlRule}
@@ -1053,7 +958,11 @@ const SourceTargetAttributeMapping = () => {
                   ...scrollableHeaderCellSx,
                 }}
               >
-                NL Rule
+                <MappingHeaderSearchLabel
+                  title="NL Rule"
+                  value={columnFilters.nlRule}
+                  onChange={(value) => updateColumnFilter('nlRule', value)}
+                />
               </MappingResizableHeaderCell>
               <MappingResizableHeaderCell
                 width={columnWidths.order}
@@ -1065,7 +974,11 @@ const SourceTargetAttributeMapping = () => {
                   ...scrollableHeaderCellSx,
                 }}
               >
-                Order
+                <MappingHeaderSearchLabel
+                  title="Order"
+                  value={columnFilters.order}
+                  onChange={(value) => updateColumnFilter('order', value)}
+                />
               </MappingResizableHeaderCell>
               <MappingResizableHeaderCell
                 data-tour={TOUR_TARGETS.sttmDescriptionAi}
@@ -1078,10 +991,26 @@ const SourceTargetAttributeMapping = () => {
                   ...scrollableHeaderCellSx,
                 }}
               >
-                <AiaBox sx={{ display: 'flex', alignItems: 'center', gap: 0.75 }}>
-                  Description
-                  <AiaChip label="AI" size="small" color="primary" sx={{ height: 18, fontSize: '0.6rem', fontWeight: 800 }} />
-                </AiaBox>
+                <MappingHeaderSearchLabel
+                  title={(
+                    <AiaBox sx={{ display: 'flex', alignItems: 'center', gap: 0.75, minWidth: 0 }}>
+                      <AiaText
+                        component="span"
+                        sx={{
+                          fontSize: 'inherit',
+                          fontWeight: 'inherit',
+                          color: 'inherit',
+                          whiteSpace: 'nowrap',
+                        }}
+                      >
+                        Description
+                      </AiaText>
+                      <AiaChip label="AI" size="small" color="primary" sx={{ height: 18, fontSize: '0.6rem', fontWeight: 800 }} />
+                    </AiaBox>
+                  )}
+                  value={columnFilters.description}
+                  onChange={(value) => updateColumnFilter('description', value)}
+                />
               </MappingResizableHeaderCell>
               <MappingResizableHeaderCell
                 data-tour={TOUR_TARGETS.sttmMappedStatus}
@@ -1094,7 +1023,14 @@ const SourceTargetAttributeMapping = () => {
                   ...scrollableHeaderCellSx,
                 }}
               >
-                Status
+                <MappingHeaderSearchLabel
+                  title="Status"
+                  value={columnFilters.status}
+                  mode="select"
+                  options={STATUS_FILTER_OPTIONS}
+                  placeholder="All"
+                  onChange={(value) => updateColumnFilter('status', value)}
+                />
               </MappingResizableHeaderCell>
               <MappingResizableHeaderCell
                 width={columnWidths.dataPreview}
@@ -1109,162 +1045,6 @@ const SourceTargetAttributeMapping = () => {
               >
                 Data Preview
               </MappingResizableHeaderCell>
-            </AiaTableRowPrimitive>
-            <AiaTableRowPrimitive>
-              <AiaTableCellPrimitive
-                padding="none"
-                sx={{
-                  ...searchRowCellSx,
-                  ...mappingColumnDividerSx,
-                  ...mappingFrozenCellSx(FROZEN_CHECKBOX_LEFT, { searchRow: true }),
-                  width: columnWidths.checkbox,
-                  minWidth: MAPPING_COLUMN_MIN_WIDTH.checkbox,
-                  px: 0.5,
-                }}
-              />
-              <AiaTableCellPrimitive
-                sx={{
-                  ...searchRowCellSx,
-                  ...mappingColumnDividerSx,
-                  ...mappingFrozenCellSx(frozenTargetColumnLeft, {
-                    searchRow: true,
-                    lastFrozen: true,
-                  }),
-                  minWidth: MAPPING_COLUMN_MIN_WIDTH.targetColumn,
-                  width: columnWidths.targetColumn,
-                }}
-              >
-                <ColumnFilterInput
-                  value={columnFilters.targetColumn}
-                  placeholder="Search..."
-                  onChange={(value) => updateColumnFilter('targetColumn', value)}
-                />
-              </AiaTableCellPrimitive>
-              <AiaTableCellPrimitive
-                sx={{
-                  ...searchRowCellSx,
-                  ...mappingColumnDividerSx,
-                  ...scrollableSearchHeaderCellSx,
-                  minWidth: MAPPING_COLUMN_MIN_WIDTH.preProcessRule,
-                  width: columnWidths.preProcessRule,
-                }}
-              >
-                <PreProcessRuleColumnFilter
-                  value={columnFilters.preProcessRule}
-                  options={RULE_FILTER_OPTIONS}
-                  onChange={(value) => updateColumnFilter('preProcessRule', value)}
-                />
-              </AiaTableCellPrimitive>
-              <AiaTableCellPrimitive
-                sx={{
-                  ...searchRowCellSx,
-                  ...mappingColumnDividerSx,
-                  ...scrollableSearchHeaderCellSx,
-                  minWidth: MAPPING_COLUMN_MIN_WIDTH.sourceColumn,
-                  width: columnWidths.sourceColumn,
-                }}
-              >
-                <ColumnFilterInput
-                  value={columnFilters.sourceColumn}
-                  placeholder="Search..."
-                  onChange={(value) => updateColumnFilter('sourceColumn', value)}
-                />
-              </AiaTableCellPrimitive>
-              {showConfidenceColumn ? (
-                <AiaTableCellPrimitive
-                  sx={{
-                    ...searchRowCellSx,
-                    ...mappingColumnDividerSx,
-                    ...scrollableSearchHeaderCellSx,
-                    minWidth: MAPPING_COLUMN_MIN_WIDTH.confidence,
-                    width: columnWidths.confidence,
-                  }}
-                />
-              ) : null}
-              <AiaTableCellPrimitive
-                sx={{
-                  ...searchRowCellSx,
-                  ...mappingColumnDividerSx,
-                  ...scrollableSearchHeaderCellSx,
-                  minWidth: MAPPING_COLUMN_MIN_WIDTH.typePreview,
-                  width: columnWidths.typePreview,
-                }}
-              >
-                <ColumnFilterInput
-                  value={columnFilters.typePreview}
-                  placeholder="Search..."
-                  onChange={(value) => updateColumnFilter('typePreview', value)}
-                />
-              </AiaTableCellPrimitive>
-              <AiaTableCellPrimitive
-                sx={{
-                  ...searchRowCellSx,
-                  ...mappingColumnDividerSx,
-                  ...scrollableSearchHeaderCellSx,
-                  minWidth: MAPPING_COLUMN_MIN_WIDTH.nlRule,
-                  width: columnWidths.nlRule,
-                }}
-              >
-                <ColumnFilterInput
-                  value={columnFilters.nlRule}
-                  placeholder="Search..."
-                  onChange={(value) => updateColumnFilter('nlRule', value)}
-                />
-              </AiaTableCellPrimitive>
-              <AiaTableCellPrimitive
-                sx={{
-                  ...searchRowCellSx,
-                  ...mappingColumnDividerSx,
-                  ...scrollableSearchHeaderCellSx,
-                  minWidth: MAPPING_COLUMN_MIN_WIDTH.order,
-                  width: columnWidths.order,
-                }}
-              >
-                <ColumnFilterInput
-                  value={columnFilters.order}
-                  placeholder="Search..."
-                  onChange={(value) => updateColumnFilter('order', value)}
-                />
-              </AiaTableCellPrimitive>
-              <AiaTableCellPrimitive
-                sx={{
-                  ...searchRowCellSx,
-                  ...mappingColumnDividerSx,
-                  ...scrollableSearchHeaderCellSx,
-                  minWidth: MAPPING_COLUMN_MIN_WIDTH.description,
-                  width: columnWidths.description,
-                }}
-              >
-                <ColumnFilterInput
-                  value={columnFilters.description}
-                  placeholder="Search..."
-                  onChange={(value) => updateColumnFilter('description', value)}
-                />
-              </AiaTableCellPrimitive>
-              <AiaTableCellPrimitive
-                sx={{
-                  ...searchRowCellSx,
-                  ...mappingColumnDividerSx,
-                  ...scrollableSearchHeaderCellSx,
-                  minWidth: MAPPING_COLUMN_MIN_WIDTH.status,
-                  width: columnWidths.status,
-                }}
-              >
-                <ColumnFilterSelect
-                  value={columnFilters.status}
-                  options={STATUS_FILTER_OPTIONS}
-                  onChange={(value) => updateColumnFilter('status', value)}
-                />
-              </AiaTableCellPrimitive>
-              <AiaTableCellPrimitive
-                sx={{
-                  ...searchRowCellSx,
-                  ...mappingColumnDividerSx,
-                  ...scrollableSearchHeaderCellSx,
-                  minWidth: MAPPING_COLUMN_MIN_WIDTH.dataPreview,
-                  width: columnWidths.dataPreview,
-                }}
-              />
             </AiaTableRowPrimitive>
           </AiaTableHead>
           <AiaTableBody>
@@ -1326,89 +1106,26 @@ const SourceTargetAttributeMapping = () => {
                   />
 
                   <MappingRuleCell
-                    value={resolveMappingRuleSelectValue(row.rule)}
-                    options={RULE_OPTIONS}
-                    configureValue={PREPROCESS_CONFIGURE_VALUE}
-                    placeholder="Select rule..."
+                    value={resolveMappingTypeSelectValue(row)}
+                    options={MAPPING_TYPE_OPTIONS}
+                    placeholder="Select transform rule..."
                     width={columnWidths.preProcessRule}
                     minWidth={MAPPING_COLUMN_MIN_WIDTH.preProcessRule}
-                    preProcessDisabled={resolveMappingRuleSelectValue(row.rule) !== 'Custom'}
-                    onRuleChange={(value) => handleRuleChange(row.id, value)}
-                    onPreProcess={() => setPreProcessModalOpen(true, row.id)}
+                    onRuleChange={(value) => handleMappingTypeChange(row.id, value || MAPPING_TYPE_DIRECT)}
                     sx={scrollableBodyCellSx}
                   />
 
                   <MappingSourceColumnsCell
+                    mappingType={
+                      resolveMappingTypeSelectValue(row) as 'direct' | 'attribute' | 'custom'
+                    }
                     value={row.sourceColumn}
+                    sourceColumns={row.sourceColumns}
                     options={sourceColumnOptions}
-                    disabled={!resolvedRule && row.mappingMode !== "constant" && row.mappingMode !== "attribute"}
-                    displayAsPlainText={resolvedRule === 'Custom'}
-                    mappingMode={row.mappingMode ?? "source"}
-                    constantValue={row.constantValue}
                     attributeName={row.attributeName}
                     attributeOptions={attributeOptions}
-                    onMappingModeChange={(mode: MappingMode) => {
-                      // Mode buttons are only for non-Custom rules; Custom sources come from preprocess.
-                      if (resolveMappingRuleSelectValue(row.rule) === 'Custom') {
-                        return;
-                      }
-                      const isConstant = mode === "constant";
-                      const isAttribute = mode === "attribute";
-                      updateMapping(row.id, {
-                        mappingMode: mode,
-                        constantValue: isConstant ? row.constantValue ?? "" : null,
-                        attributeName: isAttribute ? row.attributeName ?? null : null,
-                        sourceColumn: isConstant || isAttribute ? null : row.sourceColumn,
-                        sourceColumns: isConstant || isAttribute ? [] : row.sourceColumns,
-                        sourceType: isConstant || isAttribute ? null : row.sourceType,
-                        expression: isConstant || isAttribute ? null : row.expression,
-                        rule: isConstant || isAttribute ? "Direct" : row.rule,
-                        status:
-                          isConstant && (row.constantValue ?? "").trim()
-                            ? "MAPPED"
-                            : isAttribute && (row.attributeName ?? "").trim()
-                              ? "MAPPED"
-                              : !isConstant && !isAttribute && (row.sourceColumns?.length || row.sourceColumn)
-                                ? "MAPPED"
-                                : "UNMAPPED",
-                        confidenceScore: null,
-                        confidenceReason: isConstant
-                          ? "A hard-coded value was assigned manually."
-                          : isAttribute
-                            ? "A project value was assigned manually."
-                            : null,
-                        usedInferenceIds: [],
-                        usedRecommendationIds: [],
-                        usedLearningIds: [],
-                        description: row.descriptionEdited
-                          ? row.description
-                          : isConstant
-                            ? `Assign a hard-coded value to ${row.targetColumn}.`
-                            : isAttribute
-                              ? `Assign a project value to ${row.targetColumn}.`
-                              : null,
-                      });
-                    }}
-                    onConstantValueChange={(constantValue) => {
-                      updateMapping(row.id, {
-                        mappingMode: "constant",
-                        constantValue,
-                        attributeName: null,
-                        status: constantValue.trim() ? "MAPPED" : "UNMAPPED",
-                        confidenceScore: null,
-                        confidenceReason: constantValue.trim()
-                          ? "A hard-coded value was assigned manually."
-                          : null,
-                        usedInferenceIds: [],
-                        usedRecommendationIds: [],
-                        usedLearningIds: [],
-                        description: row.descriptionEdited
-                          ? row.description
-                          : constantValue.trim()
-                            ? `Assign the hard-coded value ${constantValue.trim()} to ${row.targetColumn}.`
-                            : null,
-                      });
-                    }}
+                    onPreProcess={() => setPreProcessModalOpen(true, row.id)}
+                    onDirectSourcePick={() => setDirectPickerMappingId(row.id)}
                     onAttributeChange={(nextAttributeName) => {
                       const selectedAttribute = projectAttributes.find(
                         (attribute) => attribute.attribute_name === nextAttributeName,
@@ -1639,7 +1356,7 @@ const SourceTargetAttributeMapping = () => {
 
                   <MappingStatusCell
                     status={isProcessing ? 'PROCESSING' : row.status}
-                    align="center"
+                    align="left"
                     width={columnWidths.status}
                     minWidth={MAPPING_COLUMN_MIN_WIDTH.status}
                     sx={scrollableBodyCellSx}
@@ -1735,6 +1452,47 @@ const SourceTargetAttributeMapping = () => {
           </AiaText>
         </AiaBox>
       )}
+
+      <DirectSourcePickerModal
+        open={Boolean(directPickerMapping)}
+        onClose={() => setDirectPickerMappingId(null)}
+        targetColumn={directPickerMapping?.targetColumn ?? ''}
+        targetType={directPickerMapping?.targetType}
+        initialSourceColumn={directPickerMapping?.sourceColumn}
+        sourceDatabases={sourceDatabases?.length ? sourceDatabases : (fullData?.sources ?? [])}
+        sourceAttributeGroups={sourceAttributeGroups}
+        derivedSources={derivedSources}
+        onApply={({ sourceColumn, sourceType }) => {
+          if (!directPickerMapping) return;
+          const nextColumns = parseSourceColumns(sourceColumn);
+          updateMapping(directPickerMapping.id, {
+            sourceColumn: sourceColumn.trim() || null,
+            sourceColumns: nextColumns,
+            mappingMode: 'source',
+            constantValue: null,
+            attributeName: null,
+            expression: null,
+            rule: 'Direct',
+            status: nextColumns.length > 0 ? 'MAPPED' : 'UNMAPPED',
+            confidenceScore: null,
+            confidenceReason: nextColumns.length
+              ? 'Source column was selected via Direct pick.'
+              : null,
+            usedInferenceIds: [],
+            usedRecommendationIds: [],
+            usedLearningIds: [],
+            sourceType: sourceType ?? directPickerMapping.sourceType ?? null,
+            description: directPickerMapping.descriptionEdited
+              ? directPickerMapping.description
+              : generateMappingDescription({
+                  rule: 'Direct',
+                  sourceColumns: nextColumns,
+                  targetColumn: directPickerMapping.targetColumn,
+                  expression: null,
+                }) || null,
+          });
+        }}
+      />
     </AiaBox>
   );
 };
