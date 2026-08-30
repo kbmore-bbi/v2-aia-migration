@@ -22,6 +22,8 @@ __pycache__/
 node_modules/
 frontend/node_modules/
 frontend/.next/
+# Locally retained Next.js rebuilds are generated output, not source.
+frontend/.next-*/
 frontend/out/
 dist/
 coverage/
@@ -30,3 +32,8 @@ release/
 
 # Snowflake deploy envs
 infra/snowflake/env/*.env
+infra/snowflake/env/*.backup*
+
+# Local release archives can contain client-specific configuration and are too
+# large for source control. Build them from the tracked release scripts.
+release-packages/
