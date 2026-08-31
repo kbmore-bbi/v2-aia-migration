@@ -6,6 +6,7 @@ import {
   postEnvelopeData,
   putEnvelopeData,
 } from "@/api/axiosInstance";
+import { normalizeProjectAttributeRecords } from "@/features/sttm/mapping/project-attribute-utils";
 import { getProjectColorById, PROJECT_COLOR_OPTIONS } from "@/features/projects/project-color-options";
 import type { ProjectItem, ProjectPerson } from "@/features/projects/projects-data";
 
@@ -343,10 +344,11 @@ export async function listProjectSttms(projectId: string): Promise<STTMRecord[]>
 }
 
 export async function listProjectAttributes(projectId: string): Promise<ProjectAttributeRecord[]> {
-  return getApiData<ProjectAttributeRecord[]>(API_ROUTES.projects.attributes(projectId), {
+  const payload = await getApiData<unknown>(API_ROUTES.projects.attributes(projectId), {
     skipGlobalError: true,
     timeout: 30000,
   });
+  return normalizeProjectAttributeRecords(payload, projectId);
 }
 
 export async function createProjectAttribute(

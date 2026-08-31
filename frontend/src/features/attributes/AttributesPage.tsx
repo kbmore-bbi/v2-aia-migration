@@ -22,6 +22,7 @@ import {
   updateProjectAttribute,
   type ProjectAttributeRecord,
 } from "@/services/projectService";
+import { notifyProjectAttributesChanged } from "@/features/sttm/mapping/project-attribute-utils";
 
 function toHardcodedAttribute(record: ProjectAttributeRecord): HardcodedAttribute {
   return {
@@ -117,6 +118,7 @@ function AttributesPageContent() {
         setAttributes((current) => current.map((item) =>
           item.id === editingAttribute.id ? toHardcodedAttribute(record) : item,
         ));
+        notifyProjectAttributesChanged(projectId);
       }).catch((error) => {
         setLoadError(error instanceof Error ? error.message : "Unable to update project value.");
       });
@@ -128,6 +130,7 @@ function AttributesPageContent() {
       attribute_value: values.attributeValue,
     }).then((record) => {
       setAttributes((current) => [toHardcodedAttribute(record), ...current]);
+      notifyProjectAttributesChanged(projectId);
     }).catch((error) => {
       setLoadError(error instanceof Error ? error.message : "Unable to create project value.");
     });
@@ -146,7 +149,10 @@ function AttributesPageContent() {
         }),
       ),
     ).then(() => listProjectAttributes(projectId))
-      .then((records) => setAttributes(records.map(toHardcodedAttribute)))
+      .then((records) => {
+        setAttributes(records.map(toHardcodedAttribute));
+        notifyProjectAttributesChanged(projectId);
+      })
       .catch((error) => {
         setLoadError(error instanceof Error ? error.message : "Unable to import project values.");
       });
@@ -159,7 +165,10 @@ function AttributesPageContent() {
     const attributeId = deletingAttribute.id;
     setDeletingAttribute(null);
     void deleteProjectAttribute(projectId, attributeId)
-      .then(() => setAttributes((current) => current.filter((item) => item.id !== attributeId)))
+      .then(() => {
+        setAttributes((current) => current.filter((item) => item.id !== attributeId));
+        notifyProjectAttributesChanged(projectId);
+      })
       .catch((error) => {
         setLoadError(error instanceof Error ? error.message : "Unable to delete project value.");
       });

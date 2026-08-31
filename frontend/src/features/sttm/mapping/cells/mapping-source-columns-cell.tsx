@@ -36,6 +36,8 @@ type MappingSourceColumnsCellProps = {
   attributeName?: string | null;
   attributeOptions?: Array<{ label: string; value: string }>;
   onAttributeChange?: (value: string) => void;
+  onAttributeMenuOpen?: () => void;
+  isLoadingAttributeOptions?: boolean;
   onPreProcess?: () => void;
   onDirectSourcePick?: () => void;
   disabled?: boolean;
@@ -146,6 +148,8 @@ export const MappingSourceColumnsCell = ({
   attributeName,
   attributeOptions = [],
   onAttributeChange,
+  onAttributeMenuOpen,
+  isLoadingAttributeOptions = false,
   onPreProcess,
   onDirectSourcePick,
   disabled = false,
@@ -282,7 +286,14 @@ export const MappingSourceColumnsCell = ({
             size="small"
             value={attributeName ?? ''}
             options={attributeOptions}
-            placeholder="Select project value..."
+            placeholder={
+              isLoadingAttributeOptions
+                ? 'Loading project values...'
+                : attributeOptions.length === 0
+                  ? 'No project values found'
+                  : 'Select project value...'
+            }
+            onOpen={onAttributeMenuOpen}
             onChange={(next) => onAttributeChange?.(
               Array.isArray(next) ? next[0] ?? '' : next,
             )}

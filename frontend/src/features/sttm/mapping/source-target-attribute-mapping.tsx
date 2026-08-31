@@ -2,23 +2,20 @@
 import { AiaBox, AiaButton, AiaIconButton, AiaChip, AiaPaper, AiaTableBody, AiaTableCellPrimitive, AiaTableContainer, AiaTableHead, AiaTablePagination, AiaTablePrimitive, AiaTableRowPrimitive } from '@/components/ui';
 import { AiaText } from '@/components/ui/aia-text';
 import { useEffect, useMemo, useState } from 'react';
-import { ArrowForwardRoundedIcon, CheckRoundedIcon, CloseRoundedIcon, FileUploadOutlinedIcon } from '@/utils/icons';
+import { ArrowForwardRoundedIcon, CheckRoundedIcon, CloseRoundedIcon, FileUploadOutlinedIcon, UndoRoundedIcon } from '@/utils/icons';
 import { TOUR_TARGETS } from '@/features/tour/constants/tour-targets';
 import { useTour } from '@/features/tour/engine/tour-context';
 
 import { useSttmBuilderContext } from '@/features/sttm/context/sttm-builder-context';
 import type { MappingMode } from '@/features/sttm/types/sttm.types';
 import {
-  listProjectAttributes,
-  type ProjectAttributeRecord,
-} from '@/services/projectService';
-import DirectSourcePickerModal from './direct-source-picker-modal';
-import {
   buildSourceColumnOptions,
   formatSqlType,
   generateMappingDescription,
   parseSourceColumns,
 } from './mapping-utils';
+import { toProjectAttributeSelectOptions, filterAttributesForProject } from './project-attribute-utils';
+import { useProjectAttributes } from './use-project-attributes';
 import { AiaCheckbox } from '@/components/ui/aia-checkbox';
 import { AiaInput } from '@/components/ui/aia-input';
 import { AiaCheckboxCell, AiaInputCell } from '@/components/ui/aia-table';
@@ -65,6 +62,28 @@ import {
   type ConfidenceGroupId,
 } from './mapping-confidence-groups';
 import { MappingConfidenceGroupHeaderRow } from './mapping-confidence-group-header';
+import { MappingChangeConfirmDialog } from './mapping-change-confirm-dialog';
+import {
+  MAPPED_ROW_CHANGE_MESSAGES,
+  useConfirmMappedRowChange,
+} from './use-confirm-mapped-row-change';
+import { useMappingUndo } from './use-mapping-undo';
+import DirectSourcePickerModal from './direct-source-picker-modal';
+
+const MAPPING_ACTION_OUTLINED_BUTTON_SX = {
+  color: '#0f172a',
+  textTransform: 'none',
+  fontSize: '0.78rem',
+  fontWeight: 600,
+  px: 1.25,
+  borderColor: '#cbd5e1',
+  borderRadius: '8px',
+  bgcolor: 'transparent',
+  '&:hover': {
+    bgcolor: 'rgba(15, 23, 42, 0.06)',
+    borderColor: '#94a3b8',
+  },
+} as const;
 
 const DEFAULT_EXPANDED_CONFIDENCE_GROUPS: Record<ConfidenceGroupId, boolean> = {
   high: true,
@@ -307,8 +326,25 @@ const SourceTargetAttributeMapping = () => {
     usedRecommendationIds: string[];
   }>>({});
   const [recommendationActionErrors, setRecommendationActionErrors] = useState<Record<string, string>>({});
-  const [projectAttributes, setProjectAttributes] = useState<ProjectAttributeRecord[]>([]);
   const [directPickerMappingId, setDirectPickerMappingId] = useState<string | null>(null);
+  const {
+    projectAttributes,
+    isLoadingProjectAttributes,
+    reloadProjectAttributes,
+  } = useProjectAttributes(activeProjectId);
+  const {
+    pendingChange: pendingMappedRowChange,
+    confirmIfMappedRowChange,
+    closeConfirm: closeMappedRowChangeConfirm,
+    confirmChange: confirmMappedRowChange,
+  } = useConfirmMappedRowChange();
+  const {
+    undoCount,
+    canUndo,
+    updateMappingWithUndo,
+    undoLastChange,
+    clearUndoStack,
+  } = useMappingUndo(mappings, updateMapping);
   const directPickerMapping = useMemo(
     () => mappings.find((mapping) => mapping.id === directPickerMappingId) ?? null,
     [directPickerMappingId, mappings],
@@ -333,30 +369,18 @@ const SourceTargetAttributeMapping = () => {
 
   const sortedMappings = mappings;
   const sourceColumnOptions = buildSourceColumnOptions(sourceAttributeGroups, derivedSources);
-  useEffect(() => {
-    if (!activeProjectId) {
-      setProjectAttributes([]);
-      return;
-    }
-    let cancelled = false;
-    listProjectAttributes(activeProjectId)
-      .then((records) => {
-        if (!cancelled) setProjectAttributes(records);
-      })
-      .catch(() => {
-        if (!cancelled) setProjectAttributes([]);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [activeProjectId, activeProjectName]);
-  const attributeOptions = useMemo(
-    () => projectAttributes.map((attribute) => ({
-      label: attribute.attribute_name,
-      value: attribute.attribute_name,
-    })),
-    [projectAttributes],
+  const projectAttributesForActiveProject = useMemo(
+    () => filterAttributesForProject(projectAttributes, activeProjectId),
+    [projectAttributes, activeProjectId],
   );
+  const attributeOptions = useMemo(
+    () => toProjectAttributeSelectOptions(projectAttributesForActiveProject),
+    [projectAttributesForActiveProject],
+  );
+
+  useEffect(() => {
+    clearUndoStack();
+  }, [activeSttmId, clearUndoStack]);
 
   const allSelected = mappings.length > 0 && selectedMappingIds.length === mappings.length;
   const someSelected = selectedMappingIds.length > 0 && selectedMappingIds.length < mappings.length;
@@ -424,7 +448,7 @@ const SourceTargetAttributeMapping = () => {
         }) || null;
     }
 
-    updateMapping(id, updates);
+    updateMappingWithUndo(id, updates);
   };
 
   const filteredMappings = useMemo(() => {
@@ -715,40 +739,43 @@ const SourceTargetAttributeMapping = () => {
         overflow: 'hidden',
       }}
     >
-      {selectedMappingIds.length > 0 && (
-        <AiaBox data-tour={TOUR_TARGETS.sttmRowSelectionBar} sx={MAPPING_SELECTION_BAR_SX}>
-          <AiaBox sx={{ display: 'flex', alignItems: 'center', gap: 1.25, minWidth: 0 }}>
-            <AiaText sx={{ fontSize: '0.85rem', fontWeight: 700, color: '#0f172a', whiteSpace: 'nowrap' }}>
-              {selectedMappingIds.length} row{selectedMappingIds.length === 1 ? '' : 's'} selected
-            </AiaText>
-            <AiaText
-              sx={{ fontSize: '0.78rem', fontWeight: 500, color: '#64748b', whiteSpace: 'nowrap' }}
-            >
-              ({selectedMappedCount} mapped)
-            </AiaText>
-          </AiaBox>
+      {(selectedMappingIds.length > 0 || canUndo) && (
+      <AiaBox data-tour={TOUR_TARGETS.sttmRowSelectionBar} sx={MAPPING_SELECTION_BAR_SX}>
+        <AiaBox sx={{ display: 'flex', alignItems: 'center', gap: 1.25, minWidth: 0 }}>
+          {selectedMappingIds.length > 0 ? (
+            <>
+              <AiaText sx={{ fontSize: '0.85rem', fontWeight: 700, color: '#0f172a', whiteSpace: 'nowrap' }}>
+                {selectedMappingIds.length} row{selectedMappingIds.length === 1 ? '' : 's'} selected
+              </AiaText>
+              <AiaText
+                sx={{ fontSize: '0.78rem', fontWeight: 500, color: '#64748b', whiteSpace: 'nowrap' }}
+              >
+                ({selectedMappedCount} mapped)
+              </AiaText>
+            </>
+          ) : null}
+        </AiaBox>
 
-          <AiaBox sx={{ display: 'flex', alignItems: 'center', gap: 0.75 }}>
+        <AiaBox sx={{ display: 'flex', alignItems: 'center', gap: 0.75 }}>
+          <AiaButton
+            variant="outlined"
+            size="small"
+            disabled={!canUndo}
+            startIcon={<UndoRoundedIcon sx={{ fontSize: 16 }} />}
+            onClick={undoLastChange}
+            sx={MAPPING_ACTION_OUTLINED_BUTTON_SX}
+          >
+            Undo{undoCount > 0 ? ` (${undoCount})` : ''}
+          </AiaButton>
+          {selectedMappingIds.length > 0 ? (
+            <>
             <AiaButton
               data-tour={TOUR_TARGETS.sttmMarkMapped}
               variant="outlined"
               size="small"
               startIcon={<CheckRoundedIcon sx={{ fontSize: 16 }} />}
               onClick={() => bulkMarkMapped(selectedMappingIds)}
-              sx={{
-                color: '#0f172a',
-                textTransform: 'none',
-                fontSize: '0.78rem',
-                fontWeight: 600,
-                px: 1.25,
-                borderColor: '#cbd5e1',
-                borderRadius: '8px',
-                bgcolor: 'transparent',
-                '&:hover': {
-                  bgcolor: 'rgba(15, 23, 42, 0.06)',
-                  borderColor: '#94a3b8',
-                },
-              }}
+              sx={MAPPING_ACTION_OUTLINED_BUTTON_SX}
             >
               Mark Mapped
             </AiaButton>
@@ -758,20 +785,7 @@ const SourceTargetAttributeMapping = () => {
               size="small"
               startIcon={<ArrowForwardRoundedIcon sx={{ fontSize: 16 }} />}
               onClick={() => bulkSetDirect(selectedMappingIds)}
-              sx={{
-                color: '#0f172a',
-                textTransform: 'none',
-                fontSize: '0.78rem',
-                fontWeight: 600,
-                px: 1.25,
-                borderColor: '#cbd5e1',
-                borderRadius: '8px',
-                bgcolor: 'transparent',
-                '&:hover': {
-                  bgcolor: 'rgba(15, 23, 42, 0.06)',
-                  borderColor: '#94a3b8',
-                },
-              }}
+              sx={MAPPING_ACTION_OUTLINED_BUTTON_SX}
             >
               Set Direct
             </AiaButton>
@@ -804,8 +818,10 @@ const SourceTargetAttributeMapping = () => {
             >
               <CloseRoundedIcon sx={{ fontSize: 18 }} />
             </AiaIconButton>
-          </AiaBox>
+            </>
+          ) : null}
         </AiaBox>
+      </AiaBox>
       )}
 
       <AiaTableContainer
@@ -1111,7 +1127,17 @@ const SourceTargetAttributeMapping = () => {
                     placeholder="Select transform rule..."
                     width={columnWidths.preProcessRule}
                     minWidth={MAPPING_COLUMN_MIN_WIDTH.preProcessRule}
-                    onRuleChange={(value) => handleMappingTypeChange(row.id, value || MAPPING_TYPE_DIRECT)}
+                    onRuleChange={(value) => {
+                      const nextType = value || MAPPING_TYPE_DIRECT;
+                      if (nextType === resolveMappingTypeSelectValue(row)) {
+                        return;
+                      }
+                      confirmIfMappedRowChange(
+                        row,
+                        MAPPED_ROW_CHANGE_MESSAGES.transformRule,
+                        () => handleMappingTypeChange(row.id, nextType),
+                      );
+                    }}
                     sx={scrollableBodyCellSx}
                   />
 
@@ -1124,13 +1150,27 @@ const SourceTargetAttributeMapping = () => {
                     options={sourceColumnOptions}
                     attributeName={row.attributeName}
                     attributeOptions={attributeOptions}
-                    onPreProcess={() => setPreProcessModalOpen(true, row.id)}
+                    isLoadingAttributeOptions={isLoadingProjectAttributes}
+                    onAttributeMenuOpen={() => {
+                      void reloadProjectAttributes();
+                    }}
+                    onPreProcess={() => {
+                      confirmIfMappedRowChange(
+                        row,
+                        MAPPED_ROW_CHANGE_MESSAGES.preProcess,
+                        () => setPreProcessModalOpen(true, row.id),
+                      );
+                    }}
                     onDirectSourcePick={() => setDirectPickerMappingId(row.id)}
                     onAttributeChange={(nextAttributeName) => {
-                      const selectedAttribute = projectAttributes.find(
+                      if ((row.attributeName ?? '') === (nextAttributeName ?? '')) {
+                        return;
+                      }
+                      const applyAttributeChange = () => {
+                      const selectedAttribute = projectAttributesForActiveProject.find(
                         (attribute) => attribute.attribute_name === nextAttributeName,
                       );
-                      updateMapping(row.id, {
+                      updateMappingWithUndo(row.id, {
                         mappingMode: "attribute",
                         attributeName: nextAttributeName || null,
                         constantValue: selectedAttribute?.attribute_value ?? null,
@@ -1153,8 +1193,18 @@ const SourceTargetAttributeMapping = () => {
                             ? `Assign the project value ${nextAttributeName.trim()} to ${row.targetColumn}.`
                             : null,
                       });
+                      };
+                      confirmIfMappedRowChange(
+                        row,
+                        MAPPED_ROW_CHANGE_MESSAGES.projectAttribute,
+                        applyAttributeChange,
+                      );
                     }}
                     onChange={(nextValue) => {
+                      if ((row.sourceColumn ?? '').trim() === nextValue.trim()) {
+                        return;
+                      }
+                      const applySourceChange = () => {
                       const nextColumns = parseSourceColumns(nextValue);
                       const rule = resolveMappingRuleSelectValue(row.rule);
                       const updates: Partial<typeof row> = {
@@ -1187,11 +1237,18 @@ const SourceTargetAttributeMapping = () => {
                           }) || null;
                       }
 
-                      updateMapping(row.id, updates);
+                      updateMappingWithUndo(row.id, updates);
+                      };
+                      confirmIfMappedRowChange(
+                        row,
+                        MAPPED_ROW_CHANGE_MESSAGES.sourceColumn,
+                        applySourceChange,
+                      );
                     }}
                     firCandidates={firCandidatesByTarget.get(row.targetColumn.toUpperCase()) ?? []}
                     onApplyFirCandidate={(candidate) => {
                       if (!candidate.sourceColumn) return;
+                      const applyRecommendation = () => {
                       void (async () => {
                         try {
                           await flushWorkspace();
@@ -1239,7 +1296,7 @@ const SourceTargetAttributeMapping = () => {
                             },
                           }));
                           const nextColumns = parseSourceColumns(candidate.sourceColumn!);
-                          updateMapping(row.id, {
+                          updateMappingWithUndo(row.id, {
                             sourceColumn: candidate.sourceColumn,
                             sourceColumns: nextColumns,
                             mappingMode: "source",
@@ -1269,6 +1326,12 @@ const SourceTargetAttributeMapping = () => {
                           }));
                         }
                       })();
+                      };
+                      confirmIfMappedRowChange(
+                        row,
+                        MAPPED_ROW_CHANGE_MESSAGES.recommendation,
+                        applyRecommendation,
+                      );
                     }}
                     onPrepareSource={(candidate) => {
                       window.dispatchEvent(new CustomEvent('sttm:prepare-source', {
@@ -1322,7 +1385,7 @@ const SourceTargetAttributeMapping = () => {
                   <MappingExpandableTextCell
                     placeholder="Add NL rule..."
                     value={row.nlRule ?? ''}
-                    onChange={(value) => updateMapping(row.id, { nlRule: value })}
+                    onChange={(value) => updateMappingWithUndo(row.id, { nlRule: value })}
                     width={columnWidths.nlRule}
                     minWidth={MAPPING_COLUMN_MIN_WIDTH.nlRule}
                     inputSx={multilineCellInputSx}
@@ -1332,7 +1395,7 @@ const SourceTargetAttributeMapping = () => {
                   <AiaInputCell
                     placeholder="Order..."
                     value={row.loadOrder ?? ''}
-                    onChange={(value) => updateMapping(row.id, { loadOrder: value })}
+                    onChange={(value) => updateMappingWithUndo(row.id, { loadOrder: value })}
                     width={columnWidths.order}
                     minWidth={MAPPING_COLUMN_MIN_WIDTH.order}
                     inputSx={mappingBodyInputSx}
@@ -1343,7 +1406,7 @@ const SourceTargetAttributeMapping = () => {
                     placeholder={descriptionPlaceholder}
                     value={descriptionValue}
                     onChange={(value) =>
-                      updateMapping(row.id, {
+                      updateMappingWithUndo(row.id, {
                         description: value,
                         descriptionEdited: value.trim().length > 0,
                       })
@@ -1464,34 +1527,58 @@ const SourceTargetAttributeMapping = () => {
         derivedSources={derivedSources}
         onApply={({ sourceColumn, sourceType }) => {
           if (!directPickerMapping) return;
-          const nextColumns = parseSourceColumns(sourceColumn);
-          updateMapping(directPickerMapping.id, {
-            sourceColumn: sourceColumn.trim() || null,
-            sourceColumns: nextColumns,
-            mappingMode: 'source',
-            constantValue: null,
-            attributeName: null,
-            expression: null,
-            rule: 'Direct',
-            status: nextColumns.length > 0 ? 'MAPPED' : 'UNMAPPED',
-            confidenceScore: null,
-            confidenceReason: nextColumns.length
-              ? 'Source column was selected via Direct pick.'
-              : null,
-            usedInferenceIds: [],
-            usedRecommendationIds: [],
-            usedLearningIds: [],
-            sourceType: sourceType ?? directPickerMapping.sourceType ?? null,
-            description: directPickerMapping.descriptionEdited
-              ? directPickerMapping.description
-              : generateMappingDescription({
-                  rule: 'Direct',
-                  sourceColumns: nextColumns,
-                  targetColumn: directPickerMapping.targetColumn,
-                  expression: null,
-                }) || null,
-          });
+          const applyDirectPick = () => {
+            const nextColumns = parseSourceColumns(sourceColumn);
+            updateMappingWithUndo(directPickerMapping.id, {
+              sourceColumn: sourceColumn.trim() || null,
+              sourceColumns: nextColumns,
+              mappingMode: 'source',
+              constantValue: null,
+              attributeName: null,
+              expression: null,
+              rule: 'Direct',
+              status: nextColumns.length > 0 ? 'MAPPED' : 'UNMAPPED',
+              confidenceScore: null,
+              confidenceReason: nextColumns.length
+                ? 'Source column was selected via Direct pick.'
+                : null,
+              usedInferenceIds: [],
+              usedRecommendationIds: [],
+              usedLearningIds: [],
+              sourceType: sourceType ?? directPickerMapping.sourceType ?? null,
+              description: directPickerMapping.descriptionEdited
+                ? directPickerMapping.description
+                : generateMappingDescription({
+                    rule: 'Direct',
+                    sourceColumns: nextColumns,
+                    targetColumn: directPickerMapping.targetColumn,
+                    expression: null,
+                  }) || null,
+            });
+            setDirectPickerMappingId(null);
+          };
+
+          const currentSource = (directPickerMapping.sourceColumn ?? '').trim();
+          const nextSource = sourceColumn.trim();
+          if (currentSource === nextSource) {
+            applyDirectPick();
+            return;
+          }
+
+          confirmIfMappedRowChange(
+            directPickerMapping,
+            MAPPED_ROW_CHANGE_MESSAGES.directPick,
+            applyDirectPick,
+          );
         }}
+      />
+
+      <MappingChangeConfirmDialog
+        open={Boolean(pendingMappedRowChange)}
+        targetColumn={pendingMappedRowChange?.targetColumn ?? ''}
+        actionDescription={pendingMappedRowChange?.actionDescription ?? ''}
+        onClose={closeMappedRowChangeConfirm}
+        onConfirm={confirmMappedRowChange}
       />
     </AiaBox>
   );

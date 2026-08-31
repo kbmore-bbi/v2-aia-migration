@@ -23,6 +23,7 @@ export interface AiaSelectProps {
   value?: string | string[];
   options?: AiaSelectOption[];
   onChange?: (value: string | string[]) => void;
+  onOpen?: () => void;
   placeholder?: string;
   multiple?: boolean;
   disabled?: boolean;
@@ -55,6 +56,7 @@ const AiaSelect = ({
   value,
   options = [],
   onChange,
+  onOpen,
   placeholder = 'Select…',
   multiple = false,
   disabled = false,
@@ -80,6 +82,7 @@ const AiaSelect = ({
       value={value}
       label={label || undefined}
       onChange={handleChange}
+      onOpen={onOpen}
       disabled={disabled}
       IconComponent={iconComponent}
       input={label ? <OutlinedInput label={label} size={size} /> : <OutlinedInput size={size} />}
