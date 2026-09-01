@@ -20,7 +20,7 @@ export default function AppShell({
   children,
 }: AppShellProps) {
   const workspaceRef = useRef<HTMLDivElement | null>(null);
-  const { isOpen, setLayoutMetrics } = useAiChatLayout();
+  const { isOpen, isFullscreen, setLayoutMetrics } = useAiChatLayout();
 
   useEffect(() => {
     const node = workspaceRef.current;
@@ -58,23 +58,29 @@ export default function AppShell({
           overflow: "hidden",
         }}
       >
-        <AiaBox
-          component="main"
-          sx={{
-            flex: 1,
-            minWidth: 0,
-            minHeight: 0,
-            display: "flex",
-            flexDirection: "column",
-            overflow: "hidden",
-            position: "relative",
-          }}
-        >
-          <AiChatMainOverlay />
-          {children}
-        </AiaBox>
+        {isOpen && isFullscreen ? (
+          <AiChatSidebarPanel />
+        ) : (
+          <>
+            <AiaBox
+              component="main"
+              sx={{
+                flex: 1,
+                minWidth: 0,
+                minHeight: 0,
+                display: "flex",
+                flexDirection: "column",
+                overflow: "hidden",
+                position: "relative",
+              }}
+            >
+              <AiChatMainOverlay />
+              {children}
+            </AiaBox>
 
-        {isOpen ? <AiChatSidebarPanel /> : <AiChatRailTab />}
+            {isOpen ? <AiChatSidebarPanel /> : <AiChatRailTab />}
+          </>
+        )}
       </AiaBox>
     </AiaBox>
   );

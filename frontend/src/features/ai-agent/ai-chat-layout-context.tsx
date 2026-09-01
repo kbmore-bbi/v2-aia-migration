@@ -36,6 +36,7 @@ type PanelView = 'chat' | 'history' | 'notifications';
 
 type AiChatLayoutContextValue = {
     isOpen: boolean;
+    isFullscreen: boolean;
     panelView: PanelView;
     historySearch: string;
     sessions: StoredChatSession[];
@@ -54,6 +55,8 @@ type AiChatLayoutContextValue = {
     setPanelView: (view: PanelView) => void;
     openChat: () => void;
     closeChat: () => void;
+    toggleFullscreen: () => void;
+    exitFullscreen: () => void;
     handleNewChat: () => void;
     handleShowHistory: () => void;
     handleShowNotifications: () => void;
@@ -73,6 +76,7 @@ function hasUserMessages(messages: { role: string }[]) {
 
 export function AiChatLayoutProvider({ children }: { children: ReactNode }) {
     const [isOpen, setIsOpen] = useState(false);
+    const [isFullscreen, setIsFullscreen] = useState(false);
     const [panelView, setPanelView] = useState<PanelView>('chat');
     const [sidebarWidth, setSidebarWidth] = useState(AI_CHAT_DEFAULT_SIDEBAR_WIDTH);
     const [isResizing, setIsResizing] = useState(false);
@@ -104,6 +108,9 @@ export function AiChatLayoutProvider({ children }: { children: ReactNode }) {
         layoutWidth >= AI_CHAT_MOBILE_BREAKPOINT && layoutWidth < AI_CHAT_TABLET_BREAKPOINT;
 
     const effectiveSidebarWidth = useMemo(() => {
+        if (isFullscreen) {
+            return Math.max(AI_CHAT_MIN_SIDEBAR_WIDTH, layoutWidth);
+        }
         if (isMobile) {
             return Math.max(AI_CHAT_MIN_SIDEBAR_WIDTH, layoutWidth);
         }
@@ -117,7 +124,7 @@ export function AiChatLayoutProvider({ children }: { children: ReactNode }) {
                 Math.min(sidebarWidth, layoutWidth - 16),
             ),
         );
-    }, [isMobile, isTablet, layoutWidth, sidebarWidth]);
+    }, [isFullscreen, isMobile, isTablet, layoutWidth, sidebarWidth]);
 
     const setLayoutMetrics = useCallback((width: number, height: number) => {
         setLayoutWidth(width);
@@ -194,8 +201,17 @@ export function AiChatLayoutProvider({ children }: { children: ReactNode }) {
 
     const closeChat = useCallback(() => {
         setIsOpen(false);
+        setIsFullscreen(false);
         setPanelView('chat');
         setHistorySearch('');
+    }, []);
+
+    const toggleFullscreen = useCallback(() => {
+        setIsFullscreen((current) => !current);
+    }, []);
+
+    const exitFullscreen = useCallback(() => {
+        setIsFullscreen(false);
     }, []);
 
     const handleNewChat = useCallback(() => {
@@ -335,6 +351,7 @@ export function AiChatLayoutProvider({ children }: { children: ReactNode }) {
     const value = useMemo(
         () => ({
             isOpen,
+            isFullscreen,
             panelView,
             historySearch,
             sessions,
@@ -353,6 +370,8 @@ export function AiChatLayoutProvider({ children }: { children: ReactNode }) {
             setPanelView,
             openChat,
             closeChat,
+            toggleFullscreen,
+            exitFullscreen,
             handleNewChat,
             handleShowHistory,
             handleShowNotifications,
@@ -365,6 +384,7 @@ export function AiChatLayoutProvider({ children }: { children: ReactNode }) {
         }),
         [
             isOpen,
+            isFullscreen,
             panelView,
             historySearch,
             sessions,
@@ -380,6 +400,8 @@ export function AiChatLayoutProvider({ children }: { children: ReactNode }) {
             setLayoutMetrics,
             openChat,
             closeChat,
+            toggleFullscreen,
+            exitFullscreen,
             handleNewChat,
             handleShowHistory,
             handleShowNotifications,

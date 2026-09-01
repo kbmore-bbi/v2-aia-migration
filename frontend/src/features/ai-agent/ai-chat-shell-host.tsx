@@ -173,6 +173,7 @@ export function AiChatSidebarPanel() {
         recentSessions,
         resolvedRecommendationIds,
         effectiveSidebarWidth,
+        isFullscreen,
         isResizing,
         isMobile,
         isTablet,
@@ -184,6 +185,7 @@ export function AiChatSidebarPanel() {
         handleShowNotifications,
         handleSelectRecommendation,
         handleSelectSession,
+        toggleFullscreen,
         beginSidebarResize,
     } = useAiChatLayout();
     const { firRecommendations, firPrimaryQuestion } = useSttmBuilderContext();
@@ -215,7 +217,8 @@ export function AiChatSidebarPanel() {
                 width: effectiveSidebarWidth,
                 minWidth: effectiveSidebarWidth,
                 maxWidth: '100%',
-                flexShrink: 0,
+                flex: isFullscreen ? 1 : undefined,
+                flexShrink: isFullscreen ? 1 : 0,
                 height: '100%',
                 minHeight: 0,
                 display: 'flex',
@@ -224,11 +227,11 @@ export function AiChatSidebarPanel() {
                 zIndex: AI_CHAT_SHELL_Z_INDEX,
                 transition: isResizing ? 'none' : 'width 220ms ease',
                 backgroundColor: '#ffffff',
-                borderLeft: '1px solid #e2e8f0',
+                borderLeft: isFullscreen ? 'none' : '1px solid #e2e8f0',
                 overflow: 'hidden',
             }}
         >
-            {!isMobile && !isTablet ? (
+            {!isFullscreen && !isMobile && !isTablet ? (
                 <AiaResizeHandle
                     direction="horizontal"
                     onMouseDown={beginSidebarResize}
@@ -246,6 +249,8 @@ export function AiChatSidebarPanel() {
             >
                 <AiChatSidebarHeader
                     mode={panelView}
+                    isFullscreen={isFullscreen}
+                    onToggleFullscreen={toggleFullscreen}
                     onNewChat={handleNewChat}
                     onShowHistory={handleShowHistory}
                     onShowNotifications={handleShowNotifications}
@@ -268,7 +273,7 @@ export function AiChatSidebarPanel() {
                         onSelectRecommendation={handleSelectRecommendation}
                     />
                 ) : (
-                    <AIAgentPanel variant="sidebar" />
+                    <AIAgentPanel variant="sidebar" expanded={isFullscreen} />
                 )}
             </AiaBox>
         </AiaBox>

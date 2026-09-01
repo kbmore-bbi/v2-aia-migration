@@ -6,15 +6,19 @@ import { AiaText } from "@/components/ui/aia-text";
 import {
   ArrowBackRoundedIcon,
   AutoAwesomeRoundedIcon,
+  CloseFullscreenIcon,
   EditNoteRoundedIcon,
   HistoryRoundedIcon,
   KeyboardDoubleArrowRightRoundedIcon,
   NotificationsNoneRoundedIcon,
+  OpenInFullIcon,
   SearchRoundedIcon,
 } from "@/utils/icons";
 
 type AiChatSidebarHeaderProps = {
   mode: "chat" | "history" | "notifications";
+  isFullscreen: boolean;
+  onToggleFullscreen: () => void;
   onNewChat: () => void;
   onShowHistory: () => void;
   onShowNotifications: () => void;
@@ -61,6 +65,8 @@ function HeaderIconButton({
 
 export function AiChatSidebarHeader({
   mode,
+  isFullscreen,
+  onToggleFullscreen,
   onNewChat,
   onShowHistory,
   onShowNotifications,
@@ -109,6 +115,16 @@ export function AiChatSidebarHeader({
           <HeaderIconButton label="New chat" onClick={onNewChat}>
             <EditNoteRoundedIcon sx={{ fontSize: 20 }} />
           </HeaderIconButton>
+          <HeaderIconButton
+            label={isFullscreen ? "Exit full screen" : "Full screen"}
+            onClick={onToggleFullscreen}
+          >
+            {isFullscreen ? (
+              <CloseFullscreenIcon sx={{ fontSize: 20 }} />
+            ) : (
+              <OpenInFullIcon sx={{ fontSize: 20 }} />
+            )}
+          </HeaderIconButton>
           <CloseHeaderButton onClick={onClose} />
         </AiaStack>
       </AiaBox>
@@ -149,6 +165,16 @@ export function AiChatSidebarHeader({
               <NotificationsNoneRoundedIcon sx={{ fontSize: 20 }} />
             </HeaderIconButton>
           </AiaBadge>
+          <HeaderIconButton
+            label={isFullscreen ? "Exit full screen" : "Full screen"}
+            onClick={onToggleFullscreen}
+          >
+            {isFullscreen ? (
+              <CloseFullscreenIcon sx={{ fontSize: 20 }} />
+            ) : (
+              <OpenInFullIcon sx={{ fontSize: 20 }} />
+            )}
+          </HeaderIconButton>
           <CloseHeaderButton onClick={onClose} />
         </AiaStack>
       </AiaStack>

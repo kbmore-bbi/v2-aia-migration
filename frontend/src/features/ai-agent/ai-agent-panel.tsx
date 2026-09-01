@@ -728,6 +728,13 @@ export default function AIAgentPanel({
       ) ?? null,
     [assistantSignals, relationships.length],
   );
+  const showWelcomeHero =
+    !hasStartedStandardConversation
+    && !cocoState.isActive
+    && !selectedRecommendationId
+    && !activeSignal
+    && !activeReview
+    && (variant === "sidebar" || panelMode === "assistant");
   const visibleFirRecommendations = useMemo(
     () =>
       firRecommendations.filter(
@@ -1922,6 +1929,12 @@ export default function AIAgentPanel({
           gap: 2,
           overflowY: "auto",
           backgroundColor: "#ffffff",
+          ...(showWelcomeHero
+            ? {
+                justifyContent: "center",
+                alignItems: "center",
+              }
+            : {}),
         }}
       >
         {variant !== "sidebar" && panelMode === "recommendations" ? (
@@ -2479,8 +2492,7 @@ export default function AIAgentPanel({
                   ...(isWelcome
                     ? {
                         width: "100%",
-                        flex: 1,
-                        minHeight: "calc(100vh - 340px)",
+                        maxWidth: 520,
                         alignItems: "center",
                         justifyContent: "center",
                       }
@@ -2491,7 +2503,7 @@ export default function AIAgentPanel({
                   direction="row"
                   spacing={1.5}
                   sx={{
-                    justifyContent: isAssistant ? "flex-start" : "flex-end",
+                    justifyContent: isWelcome ? "center" : isAssistant ? "flex-start" : "flex-end",
                     width: "100%",
                   }}
                 >
@@ -2517,7 +2529,7 @@ export default function AIAgentPanel({
                           maxWidth: "100%",
                           display: "flex",
                           flexDirection: "column",
-                          alignItems: "stretch",
+                          alignItems: "center",
                           justifyContent: "center",
                           border: "none",
                           borderRadius: 0,
@@ -2530,7 +2542,7 @@ export default function AIAgentPanel({
                 >
                   <AiaBox sx={{ minWidth: 0, maxWidth: "100%", fontSize: 14, overflowX: "hidden" }}>
                     {isWelcome ? (
-                      <AiaBox sx={{ width: "100%", maxWidth: 520, mb: 2.5 }}>
+                      <AiaBox sx={{ width: "100%", maxWidth: 520, mb: 2.5, textAlign: "center" }}>
                         <AiaText
                           sx={{
                             fontSize: expanded ? 58 : 50,
@@ -2598,6 +2610,7 @@ export default function AIAgentPanel({
                         flexWrap: isWelcome ? "nowrap" : "wrap",
                         width: "100%",
                         maxWidth: isWelcome ? 460 : "100%",
+                        alignItems: isWelcome ? "center" : undefined,
                         mx: 0,
                         minWidth: 0,
                         overflow: "hidden",
