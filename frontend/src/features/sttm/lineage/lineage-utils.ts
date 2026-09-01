@@ -714,14 +714,17 @@ export type LineageCardTheme = {
   pillFg: string;
 };
 
-export function getLineageCardTheme(
-  node: LineageGraphNode,
-  sourceAccent?: string,
-): LineageCardTheme {
-  const accent =
-    node.kind === "source" ? (sourceAccent ?? node.accentColor) : node.accentColor;
+/** Accent colours cycled across source cards, matching the lineage legend. */
+export const LINEAGE_SOURCE_ACCENTS = ["#8b5cf6", "#1d4ed8", "#2563eb", "#0891b2"];
 
-  if (node.kind === "target") {
+export type TableCardKind = "source" | "target" | "derived";
+
+/**
+ * Card palette shared by the Data Lineage graph and the Table Relationships
+ * canvas so both read as the same visual system.
+ */
+export function getTableCardTheme(kind: TableCardKind, accent: string): LineageCardTheme {
+  if (kind === "target") {
     return {
       accentColor: "#2563eb",
       headerBg: "#eef6ff",
@@ -735,7 +738,7 @@ export function getLineageCardTheme(
     };
   }
 
-  if (node.kind === "derived") {
+  if (kind === "derived") {
     return {
       accentColor: accent,
       headerBg: "#fff7ed",
@@ -760,6 +763,15 @@ export function getLineageCardTheme(
     pillBorder: "#ddd6fe",
     pillFg: accent,
   };
+}
+
+export function getLineageCardTheme(
+  node: LineageGraphNode,
+  sourceAccent?: string,
+): LineageCardTheme {
+  const accent =
+    node.kind === "source" ? (sourceAccent ?? node.accentColor) : node.accentColor;
+  return getTableCardTheme(node.kind as TableCardKind, accent);
 }
 
 export function summarizeNode(node: LineageGraphNode, edges: LineageGraphEdge[]) {

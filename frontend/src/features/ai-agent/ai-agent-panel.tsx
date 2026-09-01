@@ -2592,7 +2592,10 @@ export default function AIAgentPanel({
                       useFlexGap
                       sx={{
                         mt: 1.25,
-                        flexWrap: "wrap",
+                        // Column layout must not wrap: wrapping a column flex
+                        // container pushes the extra options into off-screen
+                        // columns instead of stacking them.
+                        flexWrap: isWelcome ? "nowrap" : "wrap",
                         width: "100%",
                         maxWidth: isWelcome ? 460 : "100%",
                         mx: 0,
@@ -2617,7 +2620,10 @@ export default function AIAgentPanel({
                             minWidth: 0,
                             maxWidth: "100%",
                             height: "auto",
-                            flex: isWelcome ? "1 1 100%" : "0 1 auto",
+                            // In a column stack `flex-basis: 100%` resolves
+                            // against the container height, so keep the pills
+                            // sized by their content and full-width via `width`.
+                            flex: isWelcome ? "0 0 auto" : "0 1 auto",
                             width: isWelcome ? "100%" : "auto",
                             whiteSpace: "normal",
                             overflowWrap: "anywhere",

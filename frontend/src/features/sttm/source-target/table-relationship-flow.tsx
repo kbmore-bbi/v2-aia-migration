@@ -1,7 +1,13 @@
 "use client";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { AllInclusiveIcon, KeyIcon, LinkIcon } from '@/utils/icons';
-import { AiaResizeHandle } from '@/components/ui';
+import {
+  AllInclusiveIcon,
+  KeyboardArrowDownRoundedIcon,
+  KeyboardArrowRightRoundedIcon,
+  KeyIcon,
+  LinkIcon,
+} from '@/utils/icons';
+import { AiaIconButton, AiaResizeHandle } from '@/components/ui';
 import { AIA_RESIZE_HANDLE_THICKNESS } from '@/components/ui/aia-resize-handle';
 import { AiaButton } from '@/components/ui/aia-button';
 import { AiaChip } from '@/components/ui/aia-chip';
@@ -19,6 +25,10 @@ import {
 
 
 import { useSttmBuilderContext } from "@/features/sttm/context/sttm-builder-context";
+import {
+  getTableCardTheme,
+  LINEAGE_SOURCE_ACCENTS,
+} from "@/features/sttm/lineage/lineage-utils";
 import { resolveSelectedSourceTables } from "@/features/sttm/shared/sttm-selection-utils";
 import type { Column, DerivedSource, JoinConfig, TableMeta } from "@/features/sttm/types/sttm.types";
 import { TOUR_TARGETS } from "@/features/tour/constants/tour-targets";
@@ -27,6 +37,7 @@ import { FilterConditions } from "./filter-conditions";
 import { JoinDefinitionsModal } from "./join-definitions-modal";
 import { JoinModal } from "./join-modal";
 import { TableNode, type TableNodeData } from "./table-node";
+import { WorkspaceRemoveConfirmDialog } from "./workspace-remove-confirm-dialog";
 import { AddDerivedModal } from "./add-derived-modal";
 import { RelationshipFlowView } from "./relationship-flow-view";
 import {
@@ -164,6 +175,14 @@ function normalizeColumns(
   return [...uniqueColumns.values()];
 }
 
+/** All joins between one pair of tables, collapsed into a single canvas edge. */
+type JoinPairGroup = {
+  key: string;
+  leftTableId: string;
+  rightTableId: string;
+  joins: JoinConfig[];
+};
+
 type TableRelationshipFlowProps = {
   tables?: TableMeta[];
   joins?: JoinConfig[];
@@ -214,7 +233,11 @@ export default function SttmTableRelationshipFlow({
   const [isDerivedModalOpen, setIsDerivedModalOpen] = useState(false);
   const [isJoinDefinitionsOpen, setIsJoinDefinitionsOpen] = useState(false);
   const [isJoinModalOpen, setIsJoinModalOpen] = useState(false);
+  const [inspectedTableId, setInspectedTableId] = useState<string | null>(null);
+  const [joinFilterPair, setJoinFilterPair] = useState<JoinPairGroup | null>(null);
+  const [pendingPairDelete, setPendingPairDelete] = useState<JoinPairGroup | null>(null);
   const [flowHostHeight, setFlowHostHeight] = useState(CANVAS_FLOW_HOST_DEFAULT_HEIGHT);
+  const [isRelationshipsExpanded, setIsRelationshipsExpanded] = useState(true);
   const headerRef = useRef<HTMLDivElement>(null);
   const legendRef = useRef<HTMLDivElement>(null);
 
@@ -378,6 +401,61 @@ export default function SttmTableRelationshipFlow({
     }
   }, [activeTables, currentJoins, onJoinsChange, setRelationships]);
 
+  const inspectedTable = useMemo(
+    () => activeTables.find((table) => table.id === inspectedTableId) ?? null,
+    [activeTables, inspectedTableId],
+  );
+  // Derived rather than stored: if the inspected table is deselected, inspect
+  // mode falls away on its own instead of leaving every card dimmed.
+  const activeInspectedId = (inspectedTable?.id as string | undefined) ?? null;
+
+  const inspectorJoinChips = useMemo(() => {
+    if (!inspectedTableId) return [];
+    const nameById = new Map(
+      activeTables.map((table) => [table.id as string, table.name ?? "—"]),
+    );
+    // A table pair can carry many joins (one per condition set), so collapse
+    // them into a single chip per counterpart + join type with a count.
+    const grouped = new Map<string, { id: string; label: string; count: number }>();
+
+    for (const join of currentJoins) {
+      const isLeft = join.leftTableId === inspectedTableId;
+      const isRight = join.rightTableId === inspectedTableId;
+      if (!isLeft && !isRight) continue;
+
+      const otherId = isLeft ? join.rightTableId : join.leftTableId;
+      const joinType = join.joinType ?? "INNER";
+      const key = `${joinType}:${otherId ?? ""}`;
+      const existing = grouped.get(key);
+      if (existing) {
+        existing.count += 1;
+        continue;
+      }
+      grouped.set(key, {
+        id: key,
+        label: `${joinType} → ${nameById.get(otherId as string) ?? otherId ?? "—"}`,
+        count: 1,
+      });
+    }
+
+    return [...grouped.values()];
+  }, [activeTables, currentJoins, inspectedTableId]);
+
+  const inspectorJoinConditionColumns = useMemo(() => {
+    if (!inspectedTableId) return [];
+    const columns = new Set<string>();
+    for (const join of currentJoins) {
+      const isLeft = join.leftTableId === inspectedTableId;
+      const isRight = join.rightTableId === inspectedTableId;
+      if (!isLeft && !isRight) continue;
+      for (const condition of join.conditions ?? []) {
+        const column = isLeft ? condition.leftColumn : condition.rightColumn;
+        if (column) columns.add(column);
+      }
+    }
+    return [...columns];
+  }, [currentJoins, inspectedTableId]);
+
   const layoutPositions = useMemo(
     () =>
       buildRelationshipLayout(
@@ -390,9 +468,20 @@ export default function SttmTableRelationshipFlow({
   );
 
   const initialNodes = useMemo(() => {
-    return activeTables.map((table) => {
+    return activeTables.map((table, tableIndex) => {
       const isDriving = table.id === effectiveDrivingTableId;
       const chip = tagChipPalette(table.tag ?? "Source");
+      // Same palette the Data Lineage cards use: driving reads as the focal
+      // (blue) card, derived sources amber, the rest cycle the source accents.
+      const cardKind = isDriving
+        ? "target"
+        : table.schema === "DERIVED"
+          ? "derived"
+          : "source";
+      const cardTheme = getTableCardTheme(
+        cardKind,
+        LINEAGE_SOURCE_ACCENTS[tableIndex % LINEAGE_SOURCE_ACCENTS.length],
+      );
 
       return {
       id: table.id as string,
@@ -425,14 +514,43 @@ export default function SttmTableRelationshipFlow({
                 }
               }
             : undefined,
+        variant: "lineage" as const,
+        metaLabel: `${table.schema ?? "—"} · ${table.database ?? "—"}`,
+        hideBadge: true,
+        showTagChip: true,
+        accentColor: cardTheme.accentColor,
+        surfaceTint: "#ffffff",
+        headerBg: cardTheme.headerBg,
+        iconBg: cardTheme.iconBg,
+        iconColor: cardTheme.iconColor,
+        badgeBg: cardTheme.badgeBg,
+        badgeFg: cardTheme.badgeFg,
+        pillBg: cardTheme.pillBg,
+        pillBorder: cardTheme.pillBorder,
+        pillFg: cardTheme.pillFg,
+        // Clicking the open card again collapses it back to the summary pill.
+        onInspect: () =>
+          setInspectedTableId((previous) =>
+            previous === (table.id as string) ? null : (table.id as string),
+          ),
+        inspected: activeInspectedId === table.id,
+        dimmed: activeInspectedId !== null && activeInspectedId !== table.id,
+        // The column browser opens inside the card instead of a side panel.
+        inlineInspector: true,
+        joinChips: activeInspectedId === table.id ? inspectorJoinChips : undefined,
+        joinConditionColumns:
+          activeInspectedId === table.id ? inspectorJoinConditionColumns : undefined,
       } satisfies TableNodeData,
     };
     });
   }, [
+    activeInspectedId,
     activeTables,
     allowDerivedEditing,
     derivedSources,
     effectiveDrivingTableId,
+    inspectorJoinChips,
+    inspectorJoinConditionColumns,
     layoutPositions,
     onToggleColumn,
     selectableColumns,
@@ -456,39 +574,103 @@ export default function SttmTableRelationshipFlow({
     );
   }, [currentJoins, effectiveDrivingTableId, initialNodes, layoutPositions, setNodes]);
 
-  const derivedEdges: Edge[] = useMemo(() => {
-    const joinEdges = currentJoins
-      .map((join) => {
-        const first = join.conditions?.[0];
-        if (!join.id || !join.leftTableId || !join.rightTableId || !first) return null;
-        if (!first.leftColumn || !first.rightColumn) return null;
+  /**
+   * One canvas line per table pair. A dense mapping can carry hundreds of joins
+   * between a handful of tables, and drawing each one turns the graph into a
+   * hairball — the count lives on the edge instead.
+   */
+  const joinPairGroups = useMemo(() => {
+    const groups = new Map<string, JoinPairGroup>();
 
-        const leftTable = activeTables.find((table) => table.id === join.leftTableId);
-        const rightTable = activeTables.find((table) => table.id === join.rightTableId);
-        const sourceHandle = resolveTableHeaderHandleId(leftTable, "source");
-        const targetHandle = resolveTableHeaderHandleId(rightTable, "target");
+    for (const join of currentJoins) {
+      const first = join.conditions?.[0];
+      if (!join.id || !join.leftTableId || !join.rightTableId || !first) continue;
+      if (!first.leftColumn || !first.rightColumn) continue;
+
+      const key = [join.leftTableId, join.rightTableId].sort().join("|");
+      const existing = groups.get(key);
+      if (existing) {
+        existing.joins.push(join);
+        continue;
+      }
+      groups.set(key, {
+        key,
+        leftTableId: join.leftTableId,
+        rightTableId: join.rightTableId,
+        joins: [join],
+      });
+    }
+
+    return [...groups.values()];
+  }, [currentJoins]);
+
+  const joinPairLabel = useCallback(
+    (group: JoinPairGroup) => {
+      const nameOf = (tableId: string) =>
+        activeTables.find((table) => table.id === tableId)?.name ?? tableId;
+      return `${nameOf(group.leftTableId)} ↔ ${nameOf(group.rightTableId)}`;
+    },
+    [activeTables],
+  );
+
+  const derivedEdges: Edge[] = useMemo(() => {
+    const nodeXById = new Map(nodes.map((node) => [node.id, node.position.x]));
+    const touchesInspected = (...tableIds: Array<string | undefined>) =>
+      activeInspectedId === null || tableIds.includes(activeInspectedId);
+
+    const joinEdges = joinPairGroups
+      .map((group) => {
+        const leftTable = activeTables.find((table) => table.id === group.leftTableId);
+        const rightTable = activeTables.find((table) => table.id === group.rightTableId);
+
+        // Attach on the near side so a right-to-left join stops looping around.
+        const forward =
+          (nodeXById.get(group.rightTableId) ?? 0) >= (nodeXById.get(group.leftTableId) ?? 0);
+        const sourceHandle = resolveTableHeaderHandleId(
+          leftTable,
+          "source",
+          forward ? "right" : "left",
+        );
+        const targetHandle = resolveTableHeaderHandleId(
+          rightTable,
+          "target",
+          forward ? "left" : "right",
+        );
         if (!sourceHandle || !targetHandle) return null;
 
+        const joinTypes = new Set(group.joins.map((join) => join.joinType ?? "INNER"));
+        const joinType = joinTypes.size === 1 ? [...joinTypes][0] : "MIXED";
+        const joinCount = group.joins.length;
+        const leftName = leftTable?.name ?? group.leftTableId;
+        const rightName = rightTable?.name ?? group.rightTableId;
+
         return {
-          id: join.id,
-          source: join.leftTableId,
-          target: join.rightTableId,
+          id: `pair:${group.key}`,
+          source: group.leftTableId,
+          target: group.rightTableId,
           sourceHandle,
           targetHandle,
           type: "tableEdge",
           data: {
-            joinType: join.joinType ?? "INNER",
-            conditionCount: join.conditions?.length ?? 0,
-            locked: join.locked ?? false,
-            source: join.source ?? "USER_DEFINED",
-            onDelete: (id: string) =>
-              setJoinState((prev) => prev.filter((item) => item.id !== id)),
-            onEdit: (id: string) => {
-              const joinToEdit = currentJoins.find((item) => item.id === id);
-              if (joinToEdit) {
-                setEditingJoin(joinToEdit);
+            joinType,
+            joinCount,
+            conditionCount: group.joins.reduce(
+              (total, join) => total + (join.conditions?.length ?? 0),
+              0,
+            ),
+            muted: !touchesInspected(group.leftTableId, group.rightTableId),
+            label: `${leftName} → ${rightName} · ${joinCount} ${joinType} join${
+              joinCount === 1 ? "" : "s"
+            }`,
+            onDelete: () => setPendingPairDelete(group),
+            onEdit: () => {
+              if (joinCount === 1) {
+                setEditingJoin(group.joins[0]);
                 setIsJoinModalOpen(true);
+                return;
               }
+              setJoinFilterPair(group);
+              setIsJoinDefinitionsOpen(true);
             },
           },
           markerEnd: { type: MarkerType.ArrowClosed, color: "#cbd5e1" },
@@ -508,18 +690,19 @@ export default function SttmTableRelationshipFlow({
             target: source.id,
             type: "tableEdge",
             data: {
-              joinType: "INNER",
+              joinType: "DERIVED",
               label: tableId === source.drivingTableId ? "DRIVING → DERIVED" : "SOURCE → DERIVED",
               readOnly: true,
-              dashed: true,
+              muted: !touchesInspected(tableId, source.id),
               conditionCount: 1,
             },
-            markerEnd: { type: MarkerType.ArrowClosed, color: "#166534" },
+            markerEnd: { type: MarkerType.ArrowClosed, color: "#16a34a" },
           }));
       });
 
-    return [...joinEdges, ...lineageEdges];
-  }, [activeTables, currentJoins, derivedSources, setJoinState]);
+    // Lineage first so real joins paint on top of the dashed hints.
+    return [...lineageEdges, ...joinEdges];
+  }, [activeInspectedId, activeTables, derivedSources, joinPairGroups, nodes]);
 
   const [edges, setEdges, onEdgesChange] = useEdgesState<Edge>([]);
 
@@ -566,6 +749,7 @@ export default function SttmTableRelationshipFlow({
     { label: "LEFT JOIN", bg: "#1e40af" },
     { label: "RIGHT JOIN", bg: "#0d9488" },
     { label: "FULL JOIN", bg: "#9333ea" },
+    { label: "DERIVED", bg: "#16a34a" },
   ];
 
   const joinCount = currentJoins.length;
@@ -675,7 +859,10 @@ export default function SttmTableRelationshipFlow({
           </div>
         </section>
       ) : null}
-      <div className="canvas-area">
+      <div
+        className="canvas-area"
+        style={isRelationshipsExpanded ? undefined : { minHeight: 0 }}
+      >
         <div ref={headerRef} className="canvas-area__header">
           <div className="canvas-area__title">
             <AllInclusiveIcon
@@ -697,73 +884,95 @@ export default function SttmTableRelationshipFlow({
             </AiaText>
             <AiaChip size="small" color="primary" label={joinBadgeLabel} />
           </div>
-          <AiaButton
-            data-tour={TOUR_TARGETS.sttmAddJoin}
-            size="small"
-            variant="outlined"
-            startIcon={<AllInclusiveIcon sx={{ fontSize: 18 }} />}
-            onClick={() => {
-              setEditingJoin(null);
-              setIsJoinDefinitionsOpen(true);
-            }}
-            disabled={activeTables.length === 0}
-            sx={{ minWidth: 0, boxShadow: "none" }}
-            customBorderColor="var(--aia-state-success-color)"
-            customColor="var(--aia-state-success-color)"
-            customHoverBackgroundColor="var(--aia-state-success-hover-bg)"
-          >
-            Join Definition
-          </AiaButton>
-        </div>
-
-        <div className="canvas-area__flow-host" style={{ height: flowHostHeight }}>
-          {nodes.length === 0 ? (
-            <div className="canvas-area__empty" aria-hidden>
-              <div className="canvas-area__empty-inner">{emptyStateText}</div>
-            </div>
-          ) : null}
-          <RelationshipFlowView
-            nodes={nodes}
-            edges={edges}
-            onNodesChange={onNodesChange}
-            onEdgesChange={onEdgesChange}
-            onConnect={onConnect}
-          />
-        </div>
-
-        <AiaResizeHandle
-          className="canvas-area__resize-handle"
-          direction="vertical"
-          onMouseDown={handleCanvasResizeMouseDown}
-        />
-
-        <div ref={legendRef} className="canvas-legend">
-          <div className="canvas-legend__row">
-            <span className="canvas-legend__label">LEGEND:</span>
-            {joinLegend.map((item) => (
-              <AiaChip
-                key={item.label}
-                label={item.label}
-                size="small"
-                customColor={item.bg}
-                customBackgroundColor={`color-mix(in srgb, ${item.bg} 12%, #ffffff)`}
-                customBorderColor={`color-mix(in srgb, ${item.bg} 30%, #ffffff)`}
-              />
-            ))}
-            <span className="canvas-legend__hint">
-              <span className="canvas-legend__dash" />
-              No join — click Join Definition or connect column handles
-            </span>
-            <span className="canvas-legend__key">
-              <KeyIcon sx={{ fontSize: 18, color: "#ca8a04" }} />
-              Primary Key
-            </span>
-            <span className="canvas-legend__key">
-              <LinkIcon sx={{ fontSize: 18, color: "#9ca3af" }} />
-              Foreign Key
-            </span>
+          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            <AiaButton
+              data-tour={TOUR_TARGETS.sttmAddJoin}
+              size="small"
+              variant="outlined"
+              startIcon={<AllInclusiveIcon sx={{ fontSize: 18 }} />}
+              onClick={() => {
+                setEditingJoin(null);
+                setIsJoinDefinitionsOpen(true);
+              }}
+              disabled={activeTables.length === 0}
+              sx={{ minWidth: 0, boxShadow: "none" }}
+              customBorderColor="var(--aia-state-success-color)"
+              customColor="var(--aia-state-success-color)"
+              customHoverBackgroundColor="var(--aia-state-success-hover-bg)"
+            >
+              Join Definition
+            </AiaButton>
+            <AiaIconButton
+              size="small"
+              onClick={() => setIsRelationshipsExpanded((expanded) => !expanded)}
+              aria-expanded={isRelationshipsExpanded}
+              aria-label={
+                isRelationshipsExpanded
+                  ? "Collapse table relationships"
+                  : "Expand table relationships"
+              }
+            >
+              {isRelationshipsExpanded ? (
+                <KeyboardArrowDownRoundedIcon sx={{ fontSize: 20, color: "#6b7280" }} />
+              ) : (
+                <KeyboardArrowRightRoundedIcon sx={{ fontSize: 20, color: "#6b7280" }} />
+              )}
+            </AiaIconButton>
           </div>
         </div>
+
+        {isRelationshipsExpanded ? (
+          <>
+            <div className="canvas-area__flow-host" style={{ height: flowHostHeight }}>
+              {nodes.length === 0 ? (
+                <div className="canvas-area__empty" aria-hidden>
+                  <div className="canvas-area__empty-inner">{emptyStateText}</div>
+                </div>
+              ) : null}
+              <RelationshipFlowView
+                nodes={nodes}
+                edges={edges}
+                onNodesChange={onNodesChange}
+                onEdgesChange={onEdgesChange}
+                onConnect={onConnect}
+              />
+            </div>
+
+            <AiaResizeHandle
+              className="canvas-area__resize-handle"
+              direction="vertical"
+              onMouseDown={handleCanvasResizeMouseDown}
+            />
+
+            <div ref={legendRef} className="canvas-legend">
+              <div className="canvas-legend__row">
+                <span className="canvas-legend__label">LEGEND:</span>
+                {joinLegend.map((item) => (
+                  <AiaChip
+                    key={item.label}
+                    label={item.label}
+                    size="small"
+                    customColor={item.bg}
+                    customBackgroundColor={`color-mix(in srgb, ${item.bg} 12%, #ffffff)`}
+                    customBorderColor={`color-mix(in srgb, ${item.bg} 30%, #ffffff)`}
+                  />
+                ))}
+                <span className="canvas-legend__hint">
+                  <span className="canvas-legend__dash" />
+                  No join — click Join Definition or connect column handles
+                </span>
+                <span className="canvas-legend__key">
+                  <KeyIcon sx={{ fontSize: 18, color: "#ca8a04" }} />
+                  Primary Key
+                </span>
+                <span className="canvas-legend__key">
+                  <LinkIcon sx={{ fontSize: 18, color: "#9ca3af" }} />
+                  Foreign Key
+                </span>
+              </div>
+            </div>
+          </>
+        ) : null}
       </div>
 
       {showFilters ? (
@@ -796,8 +1005,13 @@ export default function SttmTableRelationshipFlow({
 
       <JoinDefinitionsModal
         isOpen={isJoinDefinitionsOpen}
-        onClose={() => setIsJoinDefinitionsOpen(false)}
-        joins={currentJoins}
+        onClose={() => {
+          setIsJoinDefinitionsOpen(false);
+          setJoinFilterPair(null);
+        }}
+        joins={joinFilterPair ? joinFilterPair.joins : currentJoins}
+        filterLabel={joinFilterPair ? joinPairLabel(joinFilterPair) : undefined}
+        onClearFilter={joinFilterPair ? () => setJoinFilterPair(null) : undefined}
         tables={activeTables}
         recommendations={relationshipCandidates}
         onCreateJoin={() => {
@@ -860,6 +1074,21 @@ export default function SttmTableRelationshipFlow({
             window.setTimeout(() => refreshAssistantSignals("join_completed"), 0);
           }}
         />
+
+      <WorkspaceRemoveConfirmDialog
+        open={pendingPairDelete !== null}
+        kind="join"
+        mode="selected"
+        count={pendingPairDelete?.joins.length ?? 0}
+        onClose={() => setPendingPairDelete(null)}
+        onConfirm={() => {
+          const removedIds = new Set(
+            (pendingPairDelete?.joins ?? []).map((join) => join.id),
+          );
+          setJoinState((prev) => prev.filter((item) => !removedIds.has(item.id)));
+          setPendingPairDelete(null);
+        }}
+      />
 
       {allowDerivedEditing ? (
         <AddDerivedModal

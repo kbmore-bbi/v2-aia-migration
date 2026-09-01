@@ -2,7 +2,7 @@
 import { AiaBox } from '@/components/ui';
 import { AiaText } from '@/components/ui/aia-text';
 
-import React, { useMemo, useState } from "react";
+import React, { useCallback, useMemo, useState } from "react";
 
 import type { SxProps, Theme } from "@mui/material/styles";
 import type {
@@ -16,7 +16,13 @@ import type {
 import { AiaButton } from "@/components/ui/aia-button";
 import { AiaChip } from "@/components/ui/aia-chip";
 import { textStyleCssVars } from "@/config/typography-tokens";
-import { AddIcon, FilterListRoundedIcon } from "@/utils/icons";
+import {
+  AddIcon,
+  FilterListRoundedIcon,
+  KeyboardArrowDownRoundedIcon,
+  KeyboardArrowRightRoundedIcon,
+} from "@/utils/icons";
+import { AiaIconButton, AiaResizeHandle } from "@/components/ui";
 import { AiaSelect } from "@/components/ui/aia-select";
 import { AiaAutocomplete } from "@/components/ui/aia-auto-complete";
 import { AiaInput } from "@/components/ui/aia-input";
@@ -81,7 +87,13 @@ const DEFAULT_CONTROL_SIZES: Required<FilterControlSizes> = {
   valueMaxPx: 152,
   groupLogicWidthPx: 88,
 };
-const SOURCE_QUERY_PREVIEW_HEIGHT = 420;
+// The query preview grows with the generated SQL instead of sitting at a fixed
+// height, and the user can drag it to any size from the handle above it.
+const SOURCE_QUERY_PREVIEW_MIN_HEIGHT = 140;
+const SOURCE_QUERY_PREVIEW_MAX_AUTO_HEIGHT = 420;
+const SOURCE_QUERY_PREVIEW_LINE_HEIGHT = 20;
+/** Toolbar + padding that sit around the SQL text inside the editor panel. */
+const SOURCE_QUERY_PREVIEW_CHROME_HEIGHT = 76;
 
 function serializeRuleNode(node: RuleNode): string {
   if (node.type === "condition") {
@@ -236,6 +248,9 @@ export function FilterConditions({
 
   const [rootGroups, _setRootGroups] = useState<RuleGroup[]>(cloneRuleGroups(initialGroups));
   const [previewMode, setPreviewMode] = useState<"runtime" | "expanded">("runtime");
+  // Stored as an offset, not an absolute height, so a manual resize does not
+  // stop the panel from tracking clauses as they are added and removed.
+  const [previewHeightDelta, setPreviewHeightDelta] = useState(0);
   const [previewOverrides, setPreviewOverrides] = useState<Partial<Record<"runtime" | "expanded", string>>>({});
   const [isValidatingPreview, setIsValidatingPreview] = useState(false);
   const [previewValidation, setPreviewValidation] = useState<{
@@ -247,6 +262,7 @@ export function FilterConditions({
     rows: Array<Record<string, unknown>>;
   } | null>(null);
   const [activeTab, setActiveTab] = useState<"filters" | "grouping" | "sorting">("filters");
+  const [isFiltersExpanded, setIsFiltersExpanded] = useState(true);
   const [groupByItems, setGroupByItems] = useState<GroupByItem[]>(
     (initialGroupBy ?? []).map((field) => ({
       id: Math.random().toString(36).slice(2, 9),
@@ -949,6 +965,49 @@ export function FilterConditions({
   const editablePreviewSql = previewOverrides[previewMode] ?? resolvedPreviewSql;
   const hasPreviewOverride = previewOverrides[previewMode] !== undefined;
 
+  // Grows as clauses are added to the generated SQL and shrinks as they are
+  // removed, capped so a long query cannot push the rest of the page away.
+  const autoPreviewHeight = useMemo(() => {
+    const lineCount = editablePreviewSql ? editablePreviewSql.split("\n").length : 1;
+    const contentHeight =
+      lineCount * SOURCE_QUERY_PREVIEW_LINE_HEIGHT + SOURCE_QUERY_PREVIEW_CHROME_HEIGHT;
+    return Math.min(
+      SOURCE_QUERY_PREVIEW_MAX_AUTO_HEIGHT,
+      Math.max(SOURCE_QUERY_PREVIEW_MIN_HEIGHT, contentHeight),
+    );
+  }, [editablePreviewSql]);
+
+  const previewHeight = Math.max(
+    SOURCE_QUERY_PREVIEW_MIN_HEIGHT,
+    autoPreviewHeight + previewHeightDelta,
+  );
+
+  const handlePreviewResizeMouseDown = useCallback(
+    (event: React.MouseEvent<HTMLDivElement>) => {
+      event.preventDefault();
+      const startY = event.clientY;
+      const startDelta = previewHeightDelta;
+
+      // Handle sits above the panel, so dragging up must grow it.
+      const handleMouseMove = (moveEvent: MouseEvent) => {
+        setPreviewHeightDelta(startDelta - (moveEvent.clientY - startY));
+      };
+
+      const handleMouseUp = () => {
+        document.removeEventListener("mousemove", handleMouseMove);
+        document.removeEventListener("mouseup", handleMouseUp);
+        document.body.style.removeProperty("cursor");
+        document.body.style.removeProperty("user-select");
+      };
+
+      document.body.style.cursor = "row-resize";
+      document.body.style.userSelect = "none";
+      document.addEventListener("mousemove", handleMouseMove);
+      document.addEventListener("mouseup", handleMouseUp);
+    },
+    [previewHeightDelta],
+  );
+
   const handlePreviewSqlChange = (nextSql: string) => {
     setPreviewOverrides((current) => ({ ...current, [previewMode]: nextSql }));
     setPreviewValidation(null);
@@ -1083,7 +1142,6 @@ export function FilterConditions({
       className="filter-section"
       sx={{
         backgroundColor: "#ffffff",
-        minHeight: 420,
         display: "flex",
         flexDirection: "column",
         pb: 0,
@@ -1166,40 +1224,55 @@ export function FilterConditions({
             </button>
           </AiaBox>
         </AiaBox>
-        <AiaButton
-          data-tour={TOUR_TARGETS.sttmAddGroup}
-          size="small"
-          variant="outlined"
-          startIcon={<AddIcon sx={{ fontSize: 18 }} />}
-          onClick={
-            activeTab === "filters"
-              ? handleAddRootGroup
+        <AiaBox sx={{ display: "flex", alignItems: "center", gap: 1, flexShrink: 0 }}>
+          <AiaButton
+            data-tour={TOUR_TARGETS.sttmAddGroup}
+            size="small"
+            variant="outlined"
+            startIcon={<AddIcon sx={{ fontSize: 18 }} />}
+            onClick={
+              activeTab === "filters"
+                ? handleAddRootGroup
+                : activeTab === "grouping"
+                  ? handleAddGroupBy
+                  : handleAddOrderBy
+            }
+            disabled={tables.length === 0}
+            sx={{ minWidth: 0, boxShadow: "none", flexShrink: 0 }}
+            customBorderColor="var(--aia-state-success-color)"
+            customColor="var(--aia-state-success-color)"
+            customHoverBackgroundColor="var(--aia-state-success-hover-bg)"
+          >
+            {activeTab === "filters"
+              ? "Add Group"
               : activeTab === "grouping"
-                ? handleAddGroupBy
-                : handleAddOrderBy
-          }
-          disabled={tables.length === 0}
-          sx={{ minWidth: 0, boxShadow: "none", flexShrink: 0 }}
-          customBorderColor="var(--aia-state-success-color)"
-          customColor="var(--aia-state-success-color)"
-          customHoverBackgroundColor="var(--aia-state-success-hover-bg)"
-        >
-          {activeTab === "filters"
-            ? "Add Group"
-            : activeTab === "grouping"
-              ? "Add Grouping"
-              : "Add Sort"}
-        </AiaButton>
+                ? "Add Grouping"
+                : "Add Sort"}
+          </AiaButton>
+          <AiaIconButton
+            size="small"
+            onClick={() => setIsFiltersExpanded((expanded) => !expanded)}
+            aria-expanded={isFiltersExpanded}
+            aria-label={
+              isFiltersExpanded ? "Collapse filter conditions" : "Expand filter conditions"
+            }
+          >
+            {isFiltersExpanded ? (
+              <KeyboardArrowDownRoundedIcon sx={{ fontSize: 20, color: "#6b7280" }} />
+            ) : (
+              <KeyboardArrowRightRoundedIcon sx={{ fontSize: 20, color: "#6b7280" }} />
+            )}
+          </AiaIconButton>
+        </AiaBox>
       </AiaBox>
 
       <AiaBox
         className="filter-body"
         sx={{
+          display: isFiltersExpanded ? "flex" : "none",
           px: 3,
           pb: showPreview && tables.length > 0 ? 0 : 3,
           flex: 1,
-          minHeight: 320,
-          display: "flex",
           flexDirection: "column",
         }}
       >
@@ -1362,8 +1435,13 @@ export function FilterConditions({
         )}
       </AiaBox>
 
-      {showPreview && tables.length > 0 && (
+      {isFiltersExpanded && showPreview && tables.length > 0 && (
         <AiaBox className="filter-preview">
+          <AiaResizeHandle
+            direction="vertical"
+            onMouseDown={handlePreviewResizeMouseDown}
+            aria-label="Resize query preview"
+          />
           <SqlEditor
             className="filter-preview__sql-editor"
             value={editablePreviewSql}
@@ -1414,8 +1492,8 @@ export function FilterConditions({
             )}
             emptyText="-- No query clauses defined"
             showCopy
-            minHeight={SOURCE_QUERY_PREVIEW_HEIGHT}
-            maxHeight={SOURCE_QUERY_PREVIEW_HEIGHT}
+            minHeight={previewHeight}
+            maxHeight={previewHeight}
             showLineNumbers={false}
             sx={{
               width: "100%",

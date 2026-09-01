@@ -10,7 +10,6 @@ export function useWorkspaceListSelection() {
 
   const handleSelect = useCallback(
     (id: string, event: React.MouseEvent, orderedIds: string[] = []) => {
-      const isMulti = event.metaKey || event.ctrlKey;
       const isRange = event.shiftKey;
 
       if (isRange && orderedIds.length > 0 && anchorIdRef.current) {
@@ -23,25 +22,17 @@ export function useWorkspaceListSelection() {
         }
       }
 
-      if (isMulti) {
-        setSelectedIds((previous) => {
-          const next = new Set(previous);
-          if (next.has(id)) {
-            next.delete(id);
-          } else {
-            next.add(id);
-          }
-          return next;
-        });
-      } else {
-        setSelectedIds((previous) => {
-          // Plain click toggles off when it's the only selected item.
-          if (previous.size === 1 && previous.has(id)) {
-            return new Set();
-          }
-          return new Set([id]);
-        });
-      }
+      // A plain click accumulates, so several cards can be picked in a row and
+      // acted on together. Clicking a picked card again drops just that one.
+      setSelectedIds((previous) => {
+        const next = new Set(previous);
+        if (next.has(id)) {
+          next.delete(id);
+        } else {
+          next.add(id);
+        }
+        return next;
+      });
 
       anchorIdRef.current = id;
     },

@@ -8,10 +8,18 @@ import { WorkspaceEmptyMessage } from './workspace-empty-message';
 type SourceTargetListProps = {
   type: 'source' | 'target';
   searchTerm?: string;
+  /** Highlight state for the card, separate from whether the table is in the workspace. */
+  isSelected?: (id: string) => boolean;
+  onSelect?: (id: string, event: React.MouseEvent, orderedIds: string[]) => void;
 };
 
-export default function SourceTargetList({ type, searchTerm = '' }: SourceTargetListProps) {
-  const { sources, targets, selectTarget, toggleSource } = useSttmBuilderContext();
+export default function SourceTargetList({
+  type,
+  searchTerm = '',
+  isSelected,
+  onSelect,
+}: SourceTargetListProps) {
+  const { sources, targets } = useSttmBuilderContext();
   const items = type === 'source' ? sources : targets;
 
   const filteredItems = useMemo(() => {
@@ -40,12 +48,15 @@ export default function SourceTargetList({ type, searchTerm = '' }: SourceTarget
     });
   }, [items, searchTerm, type]);
 
-  const selectHandler = (id: string) => {
-    if (type === 'source') {
-      toggleSource(id);
-    } else {
-      selectTarget(id);
-    }
+  const orderedIds = useMemo(
+    () => filteredItems.map((item) => item.tableId),
+    [filteredItems],
+  );
+
+  // Clicking a card highlights it in place. Removing a table from the workspace
+  // is done from the selection tree or Clear All, so a stray click cannot drop it.
+  const selectHandler = (id: string, event: React.MouseEvent) => {
+    onSelect?.(id, event, orderedIds);
   };
 
   if (filteredItems.length === 0) {
@@ -65,6 +76,7 @@ export default function SourceTargetList({ type, searchTerm = '' }: SourceTarget
           type={type}
           key={item.tableId}
           item={item}
+          isSelected={isSelected?.(item.tableId) ?? false}
           selectHandler={selectHandler}
         />
       ))}

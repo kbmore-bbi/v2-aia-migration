@@ -1,3 +1,8 @@
+/** Background of a selected workspace card; text flips to white on top of it. */
+export const WORKSPACE_CARD_SELECTED_BG = "#2d2d2d";
+export const WORKSPACE_CARD_SELECTED_TEXT = "#ffffff";
+
+/** Shared by source, target, and CTE cards so all three read as one control. */
 export function workspaceCardSx(isSelected: boolean) {
   return {
     display: "flex",
@@ -7,26 +12,24 @@ export function workspaceCardSx(isSelected: boolean) {
     maxWidth: "100%",
     boxSizing: "border-box",
     px: 1.25,
-    py: 0.9,
-    mb: 0.9,
+    py: 0.6,
+    mb: 0.5,
     gap: 1,
     cursor: "pointer",
     borderRadius: "10px",
-    borderColor: isSelected ? "var(--color-primary-save, #0073a0)" : "#e5e7eb",
-    backgroundColor: isSelected ? "var(--aia-selection-bg)" : "#ffffff",
-    color: "#111827",
+    borderColor: isSelected ? WORKSPACE_CARD_SELECTED_BG : "#e5e7eb",
+    backgroundColor: isSelected
+      ? WORKSPACE_CARD_SELECTED_BG
+      : "var(--color-surface, #ffffff)",
+    color: isSelected ? WORKSPACE_CARD_SELECTED_TEXT : "#111827",
     transition: "120ms ease",
     boxShadow: "none",
     "&:last-child": {
       mb: 0,
     },
     "&:hover": {
-      borderColor: isSelected
-        ? "var(--color-primary-save, #0073a0)"
-        : "#d1d5db",
-      backgroundColor: isSelected
-        ? "var(--aia-selection-bg)"
-        : "color-mix(in srgb, var(--aia-selection-bg) 45%, #ffffff)",
+      borderColor: isSelected ? WORKSPACE_CARD_SELECTED_BG : "#d1d5db",
+      backgroundColor: isSelected ? WORKSPACE_CARD_SELECTED_BG : "#f1f5f9",
       boxShadow: "none",
     },
   } as const;
