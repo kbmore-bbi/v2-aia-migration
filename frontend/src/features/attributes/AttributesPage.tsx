@@ -67,7 +67,7 @@ function AttributesPageContent() {
       setLoadError(
         error instanceof Error
           ? error.message
-          : "Unable to load Project Values from the metadata service.",
+          : "Unable to load firm values from the metadata service.",
       );
     } finally {
       setIsLoading(false);
@@ -120,7 +120,7 @@ function AttributesPageContent() {
         ));
         notifyProjectAttributesChanged(projectId);
       }).catch((error) => {
-        setLoadError(error instanceof Error ? error.message : "Unable to update project value.");
+        setLoadError(error instanceof Error ? error.message : "Unable to update firm value.");
       });
       return;
     }
@@ -132,7 +132,7 @@ function AttributesPageContent() {
       setAttributes((current) => [toHardcodedAttribute(record), ...current]);
       notifyProjectAttributesChanged(projectId);
     }).catch((error) => {
-      setLoadError(error instanceof Error ? error.message : "Unable to create project value.");
+      setLoadError(error instanceof Error ? error.message : "Unable to create firm value.");
     });
   };
 
@@ -154,7 +154,7 @@ function AttributesPageContent() {
         notifyProjectAttributesChanged(projectId);
       })
       .catch((error) => {
-        setLoadError(error instanceof Error ? error.message : "Unable to import project values.");
+        setLoadError(error instanceof Error ? error.message : "Unable to import firm values.");
       });
   };
 
@@ -170,7 +170,7 @@ function AttributesPageContent() {
         notifyProjectAttributesChanged(projectId);
       })
       .catch((error) => {
-        setLoadError(error instanceof Error ? error.message : "Unable to delete project value.");
+        setLoadError(error instanceof Error ? error.message : "Unable to delete firm value.");
       });
   };
 
@@ -194,7 +194,7 @@ function AttributesPageContent() {
           Project context required
         </AiaBox>
         <AiaBox sx={{ fontSize: 13, color: "#64748B", maxWidth: 420 }}>
-          Open Hardcoded Values from a project card so project ID and name are passed in the route.
+          Open Firm Values from a project card so project ID and name are passed in the route.
         </AiaBox>
         <AiaBox
           component="button"

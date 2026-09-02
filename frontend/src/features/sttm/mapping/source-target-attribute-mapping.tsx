@@ -423,7 +423,7 @@ const SourceTargetAttributeMapping = () => {
       updates.status = (row.attributeName ?? '').trim() ? 'MAPPED' : 'UNMAPPED';
       updates.confidenceScore = null;
       updates.confidenceReason = (row.attributeName ?? '').trim()
-        ? 'A project value was assigned manually.'
+        ? 'A firm value was assigned manually.'
         : null;
     } else {
       updates.rule = 'Direct';
@@ -1182,7 +1182,7 @@ const SourceTargetAttributeMapping = () => {
                         status: nextAttributeName.trim() ? "MAPPED" : "UNMAPPED",
                         confidenceScore: null,
                         confidenceReason: nextAttributeName.trim()
-                          ? "A project value was assigned manually."
+                          ? "A firm value was assigned manually."
                           : null,
                         usedInferenceIds: [],
                         usedRecommendationIds: [],
@@ -1190,7 +1190,7 @@ const SourceTargetAttributeMapping = () => {
                         description: row.descriptionEdited
                           ? row.description
                           : nextAttributeName.trim()
-                            ? `Assign the project value ${nextAttributeName.trim()} to ${row.targetColumn}.`
+                            ? `Assign the firm value ${nextAttributeName.trim()} to ${row.targetColumn}.`
                             : null,
                       });
                       };

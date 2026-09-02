@@ -181,7 +181,7 @@ export type AttributesTableProps = {
 export default function AttributesTable({
   rows,
   variant = "landing",
-  emptyMessage = "No hardcoded attributes yet. Create one to get started.",
+  emptyMessage = "No firm attributes yet. Create one to get started.",
   maxHeight = "calc(100vh - 240px)",
   selectedIds = [],
   onToggleRow,

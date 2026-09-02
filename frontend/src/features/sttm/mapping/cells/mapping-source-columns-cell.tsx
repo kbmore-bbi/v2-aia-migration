@@ -288,10 +288,10 @@ export const MappingSourceColumnsCell = ({
             options={attributeOptions}
             placeholder={
               isLoadingAttributeOptions
-                ? 'Loading project values...'
+                ? 'Loading firm values...'
                 : attributeOptions.length === 0
-                  ? 'No project values found'
-                  : 'Select project value...'
+                  ? 'No firm values found'
+                  : 'Select firm value...'
             }
             onOpen={onAttributeMenuOpen}
             onChange={(next) => onAttributeChange?.(
