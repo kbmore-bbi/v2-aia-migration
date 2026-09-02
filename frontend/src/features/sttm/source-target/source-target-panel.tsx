@@ -19,6 +19,10 @@ import {
 } from "./source-workspace-dnd";
 import { useWorkspaceListSelection } from "./use-workspace-list-selection";
 import {
+  WorkspaceRemoveConfirmDialog,
+  type WorkspaceRemoveMode,
+} from "./workspace-remove-confirm-dialog";
+import {
   resolveSelectedSourceTables,
   resolveSelectedTargetTable,
 } from "@/features/sttm/shared/sttm-selection-utils";
@@ -42,7 +46,6 @@ const HEADER_TEXT_BUTTON_SX = {
 
 export default function SourceTargetPanel({ type }: { type: "source" | "target" | "derived" }) {
   const {
-    selectAllSources,
     clearSources,
     clearTargets,
     clearDerivedSources,
@@ -122,22 +125,68 @@ export default function SourceTargetPanel({ type }: { type: "source" | "target" 
     return { dbName, schemaName, tableName: table.tableName };
   }, [fullData, drivingTableId, sources, type]);
 
-  const showClearAll = selectedCount > 0;
-  const clearAllTourTarget =
+  const showRemove = selectedCount > 0;
+  const removeTourTarget =
     type === "source"
       ? TOUR_TARGETS.sttmClearAllSource
       : type === "target"
         ? TOUR_TARGETS.sttmClearAllTarget
         : TOUR_TARGETS.sttmClearAllDerived;
 
-  const onSelectAll = () => {
-    if (type === "source") selectAllSources();
+  // One Remove button covers both scopes: picked cards when the user has
+  // highlighted some, the whole panel when they have not.
+  const [pendingRemoveMode, setPendingRemoveMode] = React.useState<WorkspaceRemoveMode | null>(
+    null,
+  );
+
+  // Highlights are never pruned, so a card dropped from the selection tree can
+  // linger in the set — toggling such an id would add it back instead.
+  const removableHighlightedIds = React.useMemo(() => {
+    const inWorkspace =
+      type === "derived"
+        ? new Set(derivedSources.filter((s) => s.isSelected).map((s) => s.id))
+        : new Set(
+            (type === "source" ? sources : targets)
+              .filter((item) => item.isSelected)
+              .map((item) => item.tableId),
+          );
+    return [...workspaceSelection.selectedIds].filter((id) => inWorkspace.has(id));
+  }, [derivedSources, sources, targets, type, workspaceSelection.selectedIds]);
+
+  const removeMode: WorkspaceRemoveMode =
+    removableHighlightedIds.length > 0 ? "selected" : "all";
+
+  // The target panel always holds a single table, so a count there says nothing
+  // the plain label does not.
+  const removeLabel =
+    removeMode === "selected" && type !== "target"
+      ? `Remove ${removableHighlightedIds.length} ${type === "derived" ? "CTE" : "source"}`
+      : "Remove";
+
+  const onRemoveSelected = () => {
+    if (type === "source") {
+      removableHighlightedIds.forEach((tableId) => toggleSource(tableId));
+    } else if (type === "derived") {
+      removableHighlightedIds.forEach((id) => toggleDerivedSource(id));
+    } else if (removableHighlightedIds.length > 0) {
+      // The target panel holds a single table, so dropping the highlighted
+      // card is the same as clearing the panel.
+      clearTargets();
+    }
+    workspaceSelection.clearSelected();
   };
 
-  const onClear = () => {
+  const onRemoveAll = () => {
     if (type === "source") clearSources();
     else if (type === "target") clearTargets();
     else clearDerivedSources();
+    workspaceSelection.clearSelected();
+  };
+
+  const onConfirmRemove = () => {
+    if (pendingRemoveMode === "selected") onRemoveSelected();
+    else onRemoveAll();
+    setPendingRemoveMode(null);
   };
 
   const resolveDraggedTableIds = React.useCallback(
@@ -283,25 +332,20 @@ export default function SourceTargetPanel({ type }: { type: "source" | "target" 
           >
             {title}
           </AiaText>
-        </AiaBox>
-        <AiaBox sx={{ display: "flex", alignItems: "center", gap: 1.25, flexShrink: 0 }}>
-          <AiaText sx={CAPTION_SX}>
+          <AiaText sx={{ ...CAPTION_SX, flexShrink: 0 }}>
             {selectedCount} selected
           </AiaText>
-          {type === "source" ? (
-            <AiaButton variant="text" size="small" onClick={onSelectAll} sx={HEADER_TEXT_BUTTON_SX}>
-              Select all
-            </AiaButton>
-          ) : null}
-          {showClearAll ? (
+        </AiaBox>
+        <AiaBox sx={{ display: "flex", alignItems: "center", gap: 1.25, flexShrink: 0 }}>
+          {showRemove ? (
             <AiaButton
-              data-tour={clearAllTourTarget}
+              data-tour={removeTourTarget}
               variant="text"
               size="small"
-              onClick={onClear}
+              onClick={() => setPendingRemoveMode(removeMode)}
               sx={HEADER_TEXT_BUTTON_SX}
             >
-              Clear All
+              {removeLabel}
             </AiaButton>
           ) : null}
           {type === "derived" ? (
@@ -403,10 +447,26 @@ export default function SourceTargetPanel({ type }: { type: "source" | "target" 
               onSelect={workspaceSelection.handleSelect}
             />
           ) : (
-            <SourceTargetList type={type} searchTerm={searchTerm} />
+            <SourceTargetList
+              type={type}
+              searchTerm={searchTerm}
+              isSelected={workspaceSelection.isSelected}
+              onSelect={workspaceSelection.handleSelect}
+            />
           )}
         </AiaStack>
       </AiaBox>
+
+      <WorkspaceRemoveConfirmDialog
+        open={pendingRemoveMode !== null}
+        kind={type}
+        mode={pendingRemoveMode ?? "all"}
+        count={
+          pendingRemoveMode === "selected" ? removableHighlightedIds.length : selectedCount
+        }
+        onClose={() => setPendingRemoveMode(null)}
+        onConfirm={onConfirmRemove}
+      />
 
       {type === "derived" && (
         <AddDerivedModal

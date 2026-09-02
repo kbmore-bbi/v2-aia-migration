@@ -5,7 +5,7 @@ import { AiaText } from '@/components/ui/aia-text';
 import { CloseOutlinedIcon } from '@/utils/icons';
 import { textStyleCssVars } from '@/config/typography-tokens';
 
-export type WorkspaceRemoveKind = 'source' | 'target' | 'derived';
+export type WorkspaceRemoveKind = 'source' | 'target' | 'derived' | 'join';
 export type WorkspaceRemoveMode = 'selected' | 'all';
 
 type WorkspaceRemoveConfirmDialogProps = {
@@ -21,15 +21,18 @@ const KIND_LABELS = {
   source: { singular: 'source table', plural: 'source tables' },
   target: { singular: 'target table', plural: 'target tables' },
   derived: { singular: 'derived table', plural: 'derived tables' },
+  join: { singular: 'join', plural: 'joins' },
 } as const;
 
 function getCopy(kind: WorkspaceRemoveKind, mode: WorkspaceRemoveMode, count: number) {
   const labels = KIND_LABELS[kind];
+  // A bundled canvas edge can stand for dozens of joins, so name the number.
+  const scope = kind === 'join' ? 'this relationship' : 'the workspace';
 
   if (mode === 'all') {
     return {
       title: `Remove all ${labels.plural}?`,
-      message: `Are you sure you want to remove all ${labels.plural} from the workspace? This action cannot be undone.`,
+      message: `Are you sure you want to remove all ${labels.plural} from ${scope}?`,
       confirmLabel: 'Remove all',
     };
   }
@@ -37,7 +40,7 @@ function getCopy(kind: WorkspaceRemoveKind, mode: WorkspaceRemoveMode, count: nu
   const label = count === 1 ? labels.singular : labels.plural;
   return {
     title: `Remove ${count} ${label}?`,
-    message: `Are you sure you want to remove ${count} ${label} from the workspace? This action cannot be undone.`,
+    message: `Are you sure you want to remove ${count} ${label} from ${scope}?`,
     confirmLabel: 'Remove',
   };
 }

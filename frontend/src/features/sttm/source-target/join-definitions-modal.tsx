@@ -3,6 +3,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { AiaBox } from "@/components/ui";
 import { AiaButton } from "@/components/ui/aia-button";
+import { AiaChip } from "@/components/ui/aia-chip";
 import { AiaText } from "@/components/ui/aia-text";
 import { textStyleCssVars } from "@/config/typography-tokens";
 import type { JoinConfig, TableMeta } from "@/features/sttm/types/sttm.types";
@@ -28,6 +29,9 @@ type JoinDefinitionsModalProps = {
   onDeleteJoin: (joinId: string) => void;
   /** Add a recommended join into the Joins tab immediately. */
   onAcceptRecommendation?: (join: JoinConfig) => void;
+  /** Names the table pair when opened from a bundled canvas edge. */
+  filterLabel?: string;
+  onClearFilter?: () => void;
 };
 
 const JOIN_TYPE_COLORS: Record<JoinType, { bg: string; fg: string }> = {
@@ -502,6 +506,8 @@ export function JoinDefinitionsModal({
   onEditJoin,
   onDeleteJoin,
   onAcceptRecommendation,
+  filterLabel,
+  onClearFilter,
 }: JoinDefinitionsModalProps) {
   const [activeTab, setActiveTab] = useState<JoinDefinitionsTab>("joins");
   const [selectedJoinType, setSelectedJoinType] = useState<JoinType | "ALL">("ALL");
@@ -679,6 +685,15 @@ export function JoinDefinitionsModal({
         >
           {activeTab === "joins" ? (
             <>
+              {filterLabel ? (
+                <AiaChip
+                  label={`Showing ${filterLabel}`}
+                  size="small"
+                  color="primary"
+                  onDelete={onClearFilter}
+                  sx={{ mr: 0.5 }}
+                />
+              ) : null}
               <AiaText
                 sx={{
                   ...textStyleCssVars("caption"),

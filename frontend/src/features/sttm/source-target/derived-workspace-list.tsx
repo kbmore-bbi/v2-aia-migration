@@ -5,7 +5,10 @@ import { AiaText } from '@/components/ui/aia-text';
 import { BODY_SX, SECONDARY_TEXT_SX, TYPOGRAPHY_TOKENS } from '@/config/typography-tokens';
 import { useSttmBuilderContext } from '@/features/sttm/context/sttm-builder-context';
 import { WorkspaceEmptyMessage } from './workspace-empty-message';
-import { workspaceCardSx } from '@/features/sttm/source-target/workspace-card-styles';
+import {
+  WORKSPACE_CARD_SELECTED_TEXT,
+  workspaceCardSx,
+} from '@/features/sttm/source-target/workspace-card-styles';
 import type { DerivedSource } from '@/features/sttm/types/sttm.types';
 
 function getDerivedSourceCounts(source: DerivedSource) {
@@ -75,7 +78,8 @@ export default function DerivedWorkspaceList({
               <AiaText
                 sx={{
                   ...BODY_SX,
-                  color: TYPOGRAPHY_TOKENS.body.color,
+                  color: selected ? WORKSPACE_CARD_SELECTED_TEXT : TYPOGRAPHY_TOKENS.body.color,
+                  fontWeight: 700,
                   whiteSpace: 'normal',
                   overflowWrap: 'anywhere',
                   wordBreak: 'break-word',
@@ -86,7 +90,10 @@ export default function DerivedWorkspaceList({
               <AiaText
                 sx={{
                   ...SECONDARY_TEXT_SX,
-                  color: TYPOGRAPHY_TOKENS.secondaryText.color,
+                  fontSize: 12,
+                  color: selected
+                    ? 'color-mix(in srgb, #ffffff 78%, transparent)'
+                    : TYPOGRAPHY_TOKENS.secondaryText.color,
                 }}
               >
                 {sourceTableCount} source table{sourceTableCount === 1 ? '' : 's'} ·{' '}

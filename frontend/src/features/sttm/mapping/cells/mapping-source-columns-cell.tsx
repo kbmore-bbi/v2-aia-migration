@@ -1,32 +1,46 @@
-import { AiaBox, AiaButton, AiaInput, AiaSelect, AiaTableCellPrimitive, AiaTooltip } from '@/components/ui';
-import { AiaText } from '@/components/ui/aia-text';
-import { useState } from 'react';
+'use client';
 
+import { useState } from 'react';
 import type { SxProps, Theme } from '@mui/material/styles';
 
-import { aiaTableCellSx } from '@/components/ui/aia-table';
-import { AiaAutocomplete } from '@/components/ui/aia-auto-complete';
-import type { AiaAutocompleteOption } from '@/components/ui/aia-auto-complete';
-import type { MappingMode } from '@/features/sttm/types/sttm.types';
 import {
+  AiaBox,
+  AiaButton,
+  AiaIconButton,
+  AiaSelect,
+  AiaTableCellPrimitive,
+  AiaTooltip,
+} from '@/components/ui';
+import { AiaText } from '@/components/ui/aia-text';
+import { aiaTableCellSx } from '@/components/ui/aia-table';
+import type { AiaAutocompleteOption } from '@/components/ui/aia-auto-complete';
+import { TOUR_TARGETS } from '@/features/tour/constants/tour-targets';
+import { AutoFixHighRoundedIcon, ViewColumnOutlinedIcon } from '@/utils/icons';
+import {
+  MAPPING_PREPROCESS_RULE_ICON_BUTTON_SX,
+  MAPPING_SOURCE_COLUMN_DEFAULT_HEIGHT_PX,
+  MAPPING_SOURCE_COLUMN_INPUT_MIN_HEIGHT,
   MAPPING_TABLE_BODY_TEXT_SX,
   MAPPING_TABLE_SECONDARY_INPUT_SX,
   MAPPING_TABLE_SECONDARY_INPUT_TYPOGRAPHY,
 } from '../mapping-table-styles';
 
+export type SourceMappingType = 'direct' | 'attribute' | 'custom';
+
 type MappingSourceColumnsCellProps = {
+  mappingType: SourceMappingType;
   value: string | null;
+  sourceColumns?: string[] | null;
   options: AiaAutocompleteOption[];
   onChange: (value: string) => void;
-  mappingMode?: MappingMode;
-  constantValue?: string | null;
   attributeName?: string | null;
   attributeOptions?: Array<{ label: string; value: string }>;
-  onMappingModeChange?: (mode: MappingMode) => void;
-  onConstantValueChange?: (value: string) => void;
   onAttributeChange?: (value: string) => void;
+  onAttributeMenuOpen?: () => void;
+  isLoadingAttributeOptions?: boolean;
+  onPreProcess?: () => void;
+  onDirectSourcePick?: () => void;
   disabled?: boolean;
-  displayAsPlainText?: boolean;
   width?: number | string;
   minWidth?: number | string;
   confidenceReason?: string | null;
@@ -59,6 +73,13 @@ export type FIRMappingCandidate = {
 
 const DISABLED_SOURCE_FIELD_BG = '#f8fafc';
 
+const SOURCE_FIELD_ROOT_SX = {
+  ...MAPPING_TABLE_SECONDARY_INPUT_TYPOGRAPHY,
+  height: MAPPING_SOURCE_COLUMN_INPUT_MIN_HEIGHT,
+  minHeight: MAPPING_SOURCE_COLUMN_INPUT_MIN_HEIGHT,
+  borderRadius: '6px',
+};
+
 function compactCandidateLabels(candidates: string[]): Map<string, string> {
   const leafCounts = new Map<string, number>();
   candidates.forEach((candidate) => {
@@ -76,19 +97,62 @@ function compactCandidateLabels(candidates: string[]): Map<string, string> {
   }));
 }
 
+function columnLeafName(ref: string): string {
+  return ref.split('.').filter(Boolean).at(-1) ?? ref;
+}
+
+function resolveCustomSourceColumns(
+  value: string | null | undefined,
+  sourceColumns?: string[] | null,
+): string[] {
+  if (sourceColumns?.length) {
+    return sourceColumns.map((column) => column.trim()).filter(Boolean);
+  }
+  if (!value?.trim()) return [];
+  return value
+    .split(',')
+    .map((part) => part.trim())
+    .filter(Boolean);
+}
+
+/** One column → leaf name; multiple → first leaf + others count. */
+export function formatCustomSourceColumnsParts(
+  value: string | null | undefined,
+  sourceColumns?: string[] | null,
+): { firstName: string; othersCount: number } | null {
+  const columns = resolveCustomSourceColumns(value, sourceColumns);
+  if (!columns.length) return null;
+  return {
+    firstName: columnLeafName(columns[0]),
+    othersCount: Math.max(0, columns.length - 1),
+  };
+}
+
+/** One column → leaf name; multiple → "FirstCol +n others". */
+export function formatCustomSourceColumnsLabel(
+  value: string | null | undefined,
+  sourceColumns?: string[] | null,
+): string {
+  const parts = formatCustomSourceColumnsParts(value, sourceColumns);
+  if (!parts) return '';
+  if (parts.othersCount === 0) return parts.firstName;
+  return `${parts.firstName} +${parts.othersCount} others`;
+}
+
 export const MappingSourceColumnsCell = ({
+  mappingType,
   value,
+  sourceColumns,
   options,
   onChange,
-  mappingMode = "source",
-  constantValue,
   attributeName,
   attributeOptions = [],
-  onMappingModeChange,
-  onConstantValueChange,
   onAttributeChange,
+  onAttributeMenuOpen,
+  isLoadingAttributeOptions = false,
+  onPreProcess,
+  onDirectSourcePick,
   disabled = false,
-  displayAsPlainText = false,
   width,
   minWidth,
   confidenceReason,
@@ -109,181 +173,200 @@ export const MappingSourceColumnsCell = ({
     .slice(0, 3);
   const candidateLabels = compactCandidateLabels(visibleCandidates);
   const visibleFirCandidates = firCandidates.slice(0, 3);
+  const customSourceColumns = resolveCustomSourceColumns(value, sourceColumns);
+  const customSourceParts = formatCustomSourceColumnsParts(value, sourceColumns);
+  const plainTextValue = formatCustomSourceColumnsLabel(value, sourceColumns);
+  const customSourceTooltip = customSourceColumns.map(columnLeafName).join(', ');
+  const showCustomPlaceholder = !customSourceParts;
+  const directColumnName = value?.trim() ? columnLeafName(value.trim()) : '';
+  const showDirectPlaceholder = !directColumnName;
 
-  if (displayAsPlainText) {
-    const displayValue =
-      mappingMode === "constant"
-        ? constantValue?.trim() ?? ""
-        : mappingMode === "attribute"
-          ? attributeName?.trim() ?? ""
-        : value?.trim() ?? '';
-
+  if (mappingType === 'custom') {
     return (
-      <AiaTableCellPrimitive sx={aiaTableCellSx({ width, minWidth, sx })}>
-        <AiaText
-          component="div"
+      <AiaTableCellPrimitive sx={aiaTableCellSx({ width, minWidth, sx }, { overflow: 'visible' })}>
+        <AiaBox
           sx={{
+            display: 'flex',
+            alignItems: showCustomPlaceholder ? 'flex-start' : 'center',
+            gap: 0.75,
+            height: showCustomPlaceholder ? 'auto' : MAPPING_SOURCE_COLUMN_DEFAULT_HEIGHT_PX,
+            minHeight: MAPPING_SOURCE_COLUMN_DEFAULT_HEIGHT_PX,
+            width: '100%',
             minWidth: 0,
-            ...MAPPING_TABLE_BODY_TEXT_SX,
-            color: displayValue ? undefined : '#94a3b8',
-            whiteSpace: 'normal',
-            wordBreak: 'break-word',
-            overflowWrap: 'anywhere',
-            lineHeight: 1.45,
           }}
         >
-          {displayValue || (
-            mappingMode === "constant"
-              ? "Enter a hard-coded value..."
-              : mappingMode === "attribute"
-                ? "Select a project value..."
-                : "Use Pre-process to add source columns..."
-          )}
-        </AiaText>
+          <AiaTooltip
+            title={customSourceTooltip || 'Use Pre-process to add source columns...'}
+            arrow
+            placement="top"
+            disableHoverListener={!plainTextValue}
+          >
+            <AiaText
+              component="div"
+              sx={{
+                flex: 1,
+                minWidth: 0,
+                ...MAPPING_TABLE_BODY_TEXT_SX,
+                color: plainTextValue ? undefined : '#94a3b8',
+                lineHeight: 1.45,
+                textAlign: 'left',
+                ...(showCustomPlaceholder
+                  ? {
+                      whiteSpace: 'normal',
+                      overflowWrap: 'anywhere',
+                      wordBreak: 'break-word',
+                    }
+                  : {
+                      maxHeight: '100%',
+                      overflow: 'hidden',
+                      whiteSpace: 'nowrap',
+                      textOverflow: 'ellipsis',
+                    }),
+              }}
+            >
+              {customSourceParts ? (
+                <>
+                  {customSourceParts.firstName}
+                  {customSourceParts.othersCount > 0 ? (
+                    <AiaText
+                      component="span"
+                      sx={{
+                        ml: 0.5,
+                        color: '#94a3b8',
+                        fontStyle: 'italic',
+                        fontSize: 'inherit',
+                        fontWeight: 400,
+                      }}
+                    >
+                      {`+${customSourceParts.othersCount} others`}
+                    </AiaText>
+                  ) : null}
+                </>
+              ) : (
+                'Use Pre-process to add source columns...'
+              )}
+            </AiaText>
+          </AiaTooltip>
+          <AiaTooltip title="Pre-process" arrow placement="top">
+            <span>
+              <AiaIconButton
+                data-tour={TOUR_TARGETS.sttmPreprocessButton}
+                size="small"
+                aria-label="Pre-process"
+                onClick={onPreProcess}
+                sx={{
+                  ...MAPPING_PREPROCESS_RULE_ICON_BUTTON_SX,
+                  ...(showCustomPlaceholder ? { mt: '1px' } : null),
+                }}
+              >
+                <AutoFixHighRoundedIcon sx={{ fontSize: 18 }} />
+              </AiaIconButton>
+            </span>
+          </AiaTooltip>
+        </AiaBox>
+      </AiaTableCellPrimitive>
+    );
+  }
+
+  if (mappingType === 'attribute') {
+    return (
+      <AiaTableCellPrimitive sx={aiaTableCellSx({ width, minWidth, sx }, { overflow: 'hidden' })}>
+        <AiaBox
+          sx={{
+            display: 'flex',
+            alignItems: 'center',
+            height: MAPPING_SOURCE_COLUMN_DEFAULT_HEIGHT_PX,
+            minHeight: MAPPING_SOURCE_COLUMN_DEFAULT_HEIGHT_PX,
+            width: '100%',
+          }}
+        >
+          <AiaSelect
+            label=""
+            fullWidth
+            size="small"
+            value={attributeName ?? ''}
+            options={attributeOptions}
+            placeholder={
+              isLoadingAttributeOptions
+                ? 'Loading project values...'
+                : attributeOptions.length === 0
+                  ? 'No project values found'
+                  : 'Select project value...'
+            }
+            onOpen={onAttributeMenuOpen}
+            onChange={(next) => onAttributeChange?.(
+              Array.isArray(next) ? next[0] ?? '' : next,
+            )}
+            sx={{
+              ...MAPPING_TABLE_SECONDARY_INPUT_SX,
+              '& .MuiOutlinedInput-root': {
+                ...SOURCE_FIELD_ROOT_SX,
+                bgcolor: attributeOptions.length === 0 ? DISABLED_SOURCE_FIELD_BG : '#fff',
+              },
+            }}
+          />
+        </AiaBox>
       </AiaTableCellPrimitive>
     );
   }
 
   return (
-    <AiaTableCellPrimitive sx={aiaTableCellSx({ width, minWidth, sx }, { overflow: 'hidden' })}>
-      <AiaBox sx={{ display: 'grid', gap: 0.55 }}>
-        <AiaBox sx={{ display: "flex", alignItems: "center", gap: 0.5 }}>
-          <AiaButton
-            size="small"
-            variant={mappingMode === "source" ? "contained" : "text"}
-            onClick={() => onMappingModeChange?.("source")}
+    <AiaTableCellPrimitive sx={aiaTableCellSx({ width, minWidth, sx }, { overflow: 'visible' })}>
+      <AiaBox sx={{ display: 'grid', gap: 0.5 }}>
+        <AiaBox
+          sx={{
+            display: 'flex',
+            alignItems: showDirectPlaceholder ? 'flex-start' : 'center',
+            gap: 0.75,
+            height: showDirectPlaceholder ? 'auto' : MAPPING_SOURCE_COLUMN_DEFAULT_HEIGHT_PX,
+            minHeight: MAPPING_SOURCE_COLUMN_DEFAULT_HEIGHT_PX,
+            width: '100%',
+            minWidth: 0,
+          }}
+        >
+          <AiaText
+            component="div"
             sx={{
-              minHeight: 26,
-              px: 1,
-              borderRadius: "6px",
-              textTransform: "none",
-              fontSize: "0.7rem",
-              boxShadow: "none",
+              flex: 1,
+              minWidth: 0,
+              ...MAPPING_TABLE_BODY_TEXT_SX,
+              color: directColumnName ? undefined : '#94a3b8',
+              lineHeight: 1.45,
+              textAlign: 'left',
+              ...(showDirectPlaceholder
+                ? {
+                    whiteSpace: 'normal',
+                    overflowWrap: 'anywhere',
+                    wordBreak: 'break-word',
+                  }
+                : {
+                    maxHeight: '100%',
+                    overflow: 'hidden',
+                    whiteSpace: 'nowrap',
+                    textOverflow: 'ellipsis',
+                  }),
             }}
           >
-            Column
-          </AiaButton>
-          <AiaButton
-            size="small"
-            variant={mappingMode === "constant" ? "contained" : "text"}
-            onClick={() => onMappingModeChange?.("constant")}
-            sx={{
-              minHeight: 26,
-              px: 1,
-              borderRadius: "6px",
-              textTransform: "none",
-              fontSize: "0.7rem",
-              boxShadow: "none",
-            }}
-          >
-            Value
-          </AiaButton>
-          <AiaButton
-            size="small"
-            variant={mappingMode === "attribute" ? "contained" : "text"}
-            onClick={() => onMappingModeChange?.("attribute")}
-            sx={{
-              minHeight: 26,
-              px: 1,
-              borderRadius: "6px",
-              textTransform: "none",
-              fontSize: "0.7rem",
-              boxShadow: "none",
-            }}
-          >
-            Project Value
-          </AiaButton>
+            {directColumnName || 'Use Direct pick to add source column...'}
+          </AiaText>
+          <AiaTooltip title="Direct source pick" arrow placement="top">
+            <span>
+              <AiaIconButton
+                size="small"
+                aria-label="Direct source pick"
+                disabled={disabled}
+                onClick={onDirectSourcePick}
+                sx={{
+                  ...MAPPING_PREPROCESS_RULE_ICON_BUTTON_SX,
+                  ...(showDirectPlaceholder ? { mt: '1px' } : null),
+                }}
+              >
+                <ViewColumnOutlinedIcon sx={{ fontSize: 18 }} />
+              </AiaIconButton>
+            </span>
+          </AiaTooltip>
         </AiaBox>
-        <AiaBox sx={{ minWidth: 0, width: '100%' }}>
-            {mappingMode === "constant" ? (
-              <AiaInput
-                fullWidth
-                size="small"
-                value={constantValue ?? ""}
-                onChange={(next) => onConstantValueChange?.(next)}
-                placeholder="Enter value, or NULL"
-                sx={{
-                  ...MAPPING_TABLE_SECONDARY_INPUT_SX,
-                  "& .MuiOutlinedInput-root": {
-                    ...MAPPING_TABLE_SECONDARY_INPUT_TYPOGRAPHY,
-                    minHeight: 38,
-                    borderRadius: "6px",
-                    backgroundColor: "#fff",
-                  },
-                }}
-              />
-            ) : mappingMode === "attribute" ? (
-              <AiaSelect
-                label=""
-                fullWidth
-                size="small"
-                value={attributeName ?? ""}
-                options={attributeOptions}
-                placeholder="Select project value..."
-                onChange={(next) => onAttributeChange?.(
-                  Array.isArray(next) ? next[0] ?? "" : next,
-                )}
-                sx={{
-                  ...MAPPING_TABLE_SECONDARY_INPUT_SX,
-                  "& .MuiOutlinedInput-root": {
-                    ...MAPPING_TABLE_SECONDARY_INPUT_TYPOGRAPHY,
-                    minHeight: 38,
-                    borderRadius: "6px",
-                    bgcolor: attributeOptions.length === 0 ? DISABLED_SOURCE_FIELD_BG : "#fff",
-                  },
-                }}
-              />
-            ) : (
-              <AiaAutocomplete
-              hideLabel
-              freeSolo
-              fullWidth
-              size="small"
-              disabled={disabled}
-              value={value ?? ''}
-              options={options}
-              placeholder={
-                disabled
-                  ? 'Select a pre-processing rule first...'
-                  : 'Type to map source columns...'
-              }
-              groupBy={(option) => option.group ?? ''}
-              onChange={(next) => onChange(Array.isArray(next) ? next[0] ?? '' : next)}
-              sx={{
-                ...MAPPING_TABLE_SECONDARY_INPUT_SX,
-                '& .MuiOutlinedInput-root': {
-                  ...MAPPING_TABLE_SECONDARY_INPUT_TYPOGRAPHY,
-                  minHeight: 38,
-                  borderRadius: '6px',
-                  bgcolor: disabled ? DISABLED_SOURCE_FIELD_BG : '#fff',
-                  ...(disabled
-                    ? {
-                        opacity: 1,
-                        '& .MuiOutlinedInput-notchedOutline': {
-                          borderColor: DISABLED_SOURCE_FIELD_BG,
-                        },
-                        '&.Mui-disabled .MuiOutlinedInput-notchedOutline': {
-                          borderColor: `${DISABLED_SOURCE_FIELD_BG} !important`,
-                        },
-                        '& .MuiInputBase-input.Mui-disabled': {
-                          WebkitTextFillColor: '#94a3b8',
-                        },
-                      }
-                    : {
-                        '& .MuiOutlinedInput-notchedOutline': {
-                          borderColor: '#e5e7eb',
-                        },
-                      }),
-                },
-                '& .MuiInputBase-input, & .MuiAutocomplete-input': {
-                  ...MAPPING_TABLE_SECONDARY_INPUT_TYPOGRAPHY,
-                  paddingY: '7px !important',
-                },
-              }}
-              />
-            )}
-          </AiaBox>
-        {mappingMode === "source" && (visibleFirCandidates.length || visibleCandidates.length) ? (
+        {(visibleFirCandidates.length || visibleCandidates.length) ? (
           <AiaBox sx={{ display: 'grid', gap: 0.5 }}>
             <AiaButton
               size="small"
@@ -333,27 +416,6 @@ export const MappingSourceColumnsCell = ({
                       <AiaText sx={{ mt: 0.2, fontSize: '0.66rem', color: '#475569', lineHeight: 1.4 }}>
                         {candidate.businessRationale || candidate.evidenceSummary || candidate.title}
                       </AiaText>
-                      <AiaText sx={{ mt: 0.2, fontSize: '0.64rem', color: '#64748b', lineHeight: 1.35 }}>
-                        {candidate.compatibilityTier === 1
-                          ? 'Exact validated precedent'
-                          : candidate.compatibilityTier === 3
-                            ? 'Cross-CRM semantic adaptation'
-                            : 'Compatible semantic match'}
-                        {candidate.confidence != null
-                          ? ` · ${Math.round(candidate.confidence * 100)}% confidence`
-                          : ''}
-                      </AiaText>
-                      <AiaText sx={{ mt: 0.2, fontSize: '0.64rem', color: '#64748b', lineHeight: 1.35 }}>
-                        Type, grain, relationship, and derived-output compatibility are checked during preview.
-                        {candidate.missingDependencies.length
-                          ? ` Missing: ${candidate.missingDependencies.join(', ')}.`
-                          : ' No missing dependencies reported.'}
-                      </AiaText>
-                      {candidate.blockedReasons.length ? (
-                        <AiaText sx={{ mt: 0.2, fontSize: '0.64rem', color: '#b45309', lineHeight: 1.35 }}>
-                          {candidate.blockedReasons.join(' ')}
-                        </AiaText>
-                      ) : null}
                     </AiaBox>
                     <AiaBox sx={{ display: 'flex', gap: 0.5, flexWrap: 'wrap' }}>
                       {candidate.sourceColumn && candidate.canApply ? (
@@ -406,23 +468,10 @@ export const MappingSourceColumnsCell = ({
                   >
                     <AiaTooltip title={candidate} placement="top" arrow>
                       <AiaBox sx={{ minWidth: 0 }}>
-                        <AiaText
-                          sx={{
-                            fontSize: '0.72rem',
-                            fontWeight: 800,
-                            overflowWrap: 'anywhere',
-                          }}
-                        >
+                        <AiaText sx={{ fontSize: '0.72rem', fontWeight: 800, overflowWrap: 'anywhere' }}>
                           {candidateLabels.get(candidate)}
                         </AiaText>
-                        <AiaText
-                          sx={{
-                            mt: 0.15,
-                            fontSize: '0.66rem',
-                            color: '#64748b',
-                            lineHeight: 1.35,
-                          }}
-                        >
+                        <AiaText sx={{ mt: 0.15, fontSize: '0.66rem', color: '#64748b', lineHeight: 1.35 }}>
                           {index === 0
                             ? confidenceReason || businessMeaning || 'Best compatible source candidate.'
                             : 'Alternative compatible source candidate.'}
@@ -434,12 +483,7 @@ export const MappingSourceColumnsCell = ({
                       variant="outlined"
                       disabled={disabled}
                       onClick={() => onChange(candidate)}
-                      sx={{
-                        minHeight: 26,
-                        px: 0.9,
-                        textTransform: 'none',
-                        fontSize: '0.68rem',
-                      }}
+                      sx={{ minHeight: 26, px: 0.9, textTransform: 'none', fontSize: '0.68rem' }}
                     >
                       Apply
                     </AiaButton>

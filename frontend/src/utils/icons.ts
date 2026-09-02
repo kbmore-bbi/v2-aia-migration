@@ -103,6 +103,7 @@ import TableRowsRoundedIcon from '@mui/icons-material/TableRowsRounded';
 import TaskAltRoundedIcon from '@mui/icons-material/TaskAltRounded';
 import TerminalRoundedIcon from '@mui/icons-material/TerminalRounded';
 import TrendingFlatRoundedIcon from '@mui/icons-material/TrendingFlatRounded';
+import UndoRoundedIcon from '@mui/icons-material/UndoRounded';
 import UploadFileRoundedIcon from '@mui/icons-material/UploadFileRounded';
 import VerifiedRoundedIcon from '@mui/icons-material/VerifiedRounded';
 import VerifiedUserOutlinedIcon from '@mui/icons-material/VerifiedUserOutlined';
@@ -217,6 +218,7 @@ export {
   TaskAltRoundedIcon,
   TerminalRoundedIcon,
   TrendingFlatRoundedIcon,
+  UndoRoundedIcon,
   UploadFileRoundedIcon,
   VerifiedRoundedIcon,
   VerifiedUserOutlinedIcon,

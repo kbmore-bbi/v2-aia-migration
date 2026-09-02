@@ -41,6 +41,7 @@ import {
   readableOperationLabel,
   getLineageCardTheme,
   getNodeMappingProgress,
+  LINEAGE_SOURCE_ACCENTS,
   summarizeNode,
   type LineageEdgeOperation,
   type LineageGraphEdge,
@@ -50,7 +51,7 @@ import {
 
 const nodeTypes = { tableNode: TableNode };
 
-const SOURCE_LEGEND_COLORS = ["#8b5cf6", "#1d4ed8", "#2563eb", "#0891b2"];
+const SOURCE_LEGEND_COLORS = LINEAGE_SOURCE_ACCENTS;
 
 type LineageFocus =
   | { kind: "overview" }
@@ -444,6 +445,7 @@ export default function LineageTab() {
   const [selectedTargetColumn, setSelectedTargetColumn] = useState<string | null>(null);
   const [isDetailsOpen, setIsDetailsOpen] = useState(false);
   const [expandAllToken, setExpandAllToken] = useState(0);
+  const [inspectedNodeId, setInspectedNodeId] = useState<string | null>(null);
 
   const graph = useMemo(
     () =>
@@ -494,6 +496,12 @@ export default function LineageTab() {
     [graph.targetNodeId],
   );
 
+  const handleInspectNode = useCallback((nodeId: string) => {
+    setFocus({ kind: "node", id: nodeId });
+    setIsDetailsOpen(true);
+    setInspectedNodeId(nodeId);
+  }, []);
+
   const positionedNodes = useMemo<Node<TableNodeData>[]>(() => {
     const positions = buildNodePositionMap(orderedGroups, graph.nodes);
     let sourceIndex = 0;
@@ -532,6 +540,9 @@ export default function LineageTab() {
           highlightedColumns: node.highlightedColumns,
           activeColumnName: node.id === graph.targetNodeId ? selectedTargetColumn : null,
           onColumnSelect: node.id === graph.targetNodeId ? handleTargetColumnSelect : undefined,
+          onInspect: () => handleInspectNode(node.id),
+          inspected: inspectedNodeId === node.id,
+          dimmed: inspectedNodeId !== null && inspectedNodeId !== node.id,
           accentColor: cardTheme.accentColor,
           surfaceTint: "#ffffff",
           headerBg: cardTheme.headerBg,
@@ -553,9 +564,11 @@ export default function LineageTab() {
     graph.nodes,
     graph.targetNodeId,
     handleTargetColumnSelect,
+    handleInspectNode,
     orderedGroups,
     selectedTargetColumn,
     expandAllToken,
+    inspectedNodeId,
   ]);
 
   const [nodes, setNodes, onNodesChange] = useNodesState(positionedNodes);
@@ -586,12 +599,8 @@ export default function LineageTab() {
     previousLayoutSignature.current = layoutSignature;
   }, [layoutSignature, positionedNodes, setNodes]);
 
-  const handleInspectNode = useCallback((nodeId: string) => {
-    setFocus({ kind: "node", id: nodeId });
-    setIsDetailsOpen(true);
-  }, []);
-
   const handleInspectEdge = useCallback((edgeId: string) => {
+    setInspectedNodeId(null);
     setFocus({ kind: "edge", id: edgeId });
     setIsDetailsOpen(true);
   }, []);
@@ -760,7 +769,10 @@ export default function LineageTab() {
               onEdgesChange={onEdgesChange}
               onInspectNode={handleInspectNode}
               onInspectEdge={handleInspectEdge}
-              onPaneClick={() => setFocus({ kind: "overview" })}
+              onPaneClick={() => {
+                setInspectedNodeId(null);
+                setFocus({ kind: "overview" });
+              }}
             />
           ) : null}
         </AiaBox>
