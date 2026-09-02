@@ -28,7 +28,7 @@ export default function AttributesHeader({
     >
       <AiaBox>
         <AiaText sx={{ ...SECTION_TITLE_SX, letterSpacing: "-0.02em" }}>
-          Hardcode Value
+          Firm Value
         </AiaText>
         <AiaText sx={{ ...SECONDARY_TEXT_SX, mt: 0.75 }}>
           {projectName || "Unknown project"}
