@@ -4,6 +4,7 @@ import type { SxProps, Theme } from '@mui/material/styles';
 
 import { aiaTableCellSx } from '@/components/ui/aia-table';
 import {
+  MAPPING_PREPROCESS_RULE_SELECT_SX,
   MAPPING_TABLE_SECONDARY_INPUT_SX,
   MAPPING_TYPE_SELECT_SX,
   MAPPING_TYPE_SELECT_WRAPPER_SX,

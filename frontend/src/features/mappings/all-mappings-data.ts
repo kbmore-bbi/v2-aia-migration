@@ -28,11 +28,6 @@ export const MAPPING_STATUS_SUMMARY = {
   draft: 0,
 };
 
-MAPPING_STATUS_SUMMARY.total = MOCK_ALL_MAPPINGS.length;
-MAPPING_STATUS_SUMMARY.complete = MOCK_ALL_MAPPINGS.filter((item) => item.status === "Complete").length;
-MAPPING_STATUS_SUMMARY.partial = MOCK_ALL_MAPPINGS.filter((item) => item.status === "Partial").length;
-MAPPING_STATUS_SUMMARY.draft = MOCK_ALL_MAPPINGS.filter((item) => item.status === "Draft").length;
-
 export const SORT_OPTIONS: { value: MappingSortOption; label: string }[] = [
   { value: "latest-first", label: "Sort: Latest first" },
   { value: "name-asc", label: "Sort: Name A-Z" },
