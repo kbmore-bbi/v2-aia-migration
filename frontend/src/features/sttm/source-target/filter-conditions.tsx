@@ -65,6 +65,8 @@ export type FilterControlSizes = {
 
 interface FilterConditionsProps {
   tables: TableMeta[];
+  /** Full SQL catalog, including currently unselected tables, used for validation and autocomplete. */
+  sqlCatalogTables?: TableMeta[];
   /** Optional pixel widths; defaults are compact to match UX (narrower than full flex). */
   controlSizes?: FilterControlSizes;
   onChange?: (groups: RuleGroup[], sql: string) => void;
@@ -79,6 +81,8 @@ interface FilterConditionsProps {
   drivingTableId?: string | null;
   previewLabel?: string;
   showPreview?: boolean;
+  /** Validate and hydrate edited preview SQL back into the visual builder. */
+  onApplySql?: (sql: string) => void | { message?: string } | Promise<void | { message?: string }>;
 }
 
 const DEFAULT_CONTROL_SIZES: Required<FilterControlSizes> = {
@@ -136,6 +140,7 @@ function cloneRuleGroups(groups: RuleGroup[] | undefined) {
 
 export function FilterConditions({
   tables,
+  sqlCatalogTables,
   controlSizes,
   onChange,
   onQueryChange,
@@ -149,6 +154,7 @@ export function FilterConditions({
   drivingTableId,
   previewLabel = "QUERY PREVIEW",
   showPreview = true,
+  onApplySql,
 }: FilterConditionsProps) {
   const cw = { ...DEFAULT_CONTROL_SIZES, ...controlSizes };
 
@@ -253,6 +259,7 @@ export function FilterConditions({
   const [previewHeightDelta, setPreviewHeightDelta] = useState(0);
   const [previewOverrides, setPreviewOverrides] = useState<Partial<Record<"runtime" | "expanded", string>>>({});
   const [isValidatingPreview, setIsValidatingPreview] = useState(false);
+  const [isSyncingPreview, setIsSyncingPreview] = useState(false);
   const [previewValidation, setPreviewValidation] = useState<{
     type: "success" | "error";
     message: string;
@@ -261,6 +268,33 @@ export function FilterConditions({
     columns: Array<{ name: string; dataType: string }>;
     rows: Array<Record<string, unknown>>;
   } | null>(null);
+  const effectiveSqlCatalog = sqlCatalogTables?.length ? sqlCatalogTables : tables;
+  const sqlCompletionCandidates = useMemo(() => {
+    const keywords = [
+      "SELECT", "FROM", "WHERE", "WITH", "AS", "INNER JOIN", "LEFT JOIN",
+      "RIGHT JOIN", "FULL JOIN", "ON", "AND", "OR", "GROUP BY", "HAVING",
+      "ORDER BY", "ASC", "DESC", "CASE", "WHEN", "THEN", "ELSE", "END",
+    ];
+    const identifiers = effectiveSqlCatalog.flatMap((table) => {
+      const database = String(table.database ?? "").trim();
+      const schema = String(table.schema ?? "").trim();
+      const tableName = String(table.name ?? "").trim();
+      const qualifiedTable = [database, schema, tableName].filter(Boolean).join(".");
+      const schemaTable = [schema, tableName].filter(Boolean).join(".");
+      const columns = (table.columns ?? []).flatMap((column) => {
+        const name = String(column.name ?? "").trim();
+        if (!name) return [];
+        return [
+          name,
+          tableName ? `${tableName}.${name}` : "",
+          schemaTable ? `${schemaTable}.${name}` : "",
+          qualifiedTable ? `${qualifiedTable}.${name}` : "",
+        ].filter(Boolean);
+      });
+      return [database, schema, tableName, schemaTable, qualifiedTable, ...columns].filter(Boolean);
+    });
+    return Array.from(new Set([...keywords, ...identifiers]));
+  }, [effectiveSqlCatalog]);
   const [activeTab, setActiveTab] = useState<"filters" | "grouping" | "sorting">("filters");
   const [isFiltersExpanded, setIsFiltersExpanded] = useState(true);
   const [groupByItems, setGroupByItems] = useState<GroupByItem[]>(
@@ -1024,13 +1058,13 @@ export function FilterConditions({
     setValidatedPreview(null);
   };
 
-  const handleValidatePreviewSql = async () => {
+  const handleValidatePreviewSql = async (): Promise<boolean> => {
     if (!editablePreviewSql.trim()) {
       setPreviewValidation({ type: "error", message: "Enter SQL before validating the query." });
-      return;
+      return false;
     }
 
-    const tableById = new Map(tables.map((table) => [table.id, table]));
+    const tableById = new Map(effectiveSqlCatalog.map((table) => [table.id, table]));
     const toTableRef = (table: TableMeta | undefined) => ({
       database: table?.database ?? "",
       schema: table?.schema ?? "",
@@ -1041,7 +1075,7 @@ export function FilterConditions({
     const isSyntheticDerived = (table: TableMeta) =>
       table.tag === "Derived" ||
       (table.database ?? "").toUpperCase() === "DERIVED";
-    const sourceTables = tables
+    const sourceTables = effectiveSqlCatalog
       .filter((table) => !isSyntheticDerived(table))
       .map((table) => toTableRef(table))
       .filter((table) => table.database && table.schema && table.table);
@@ -1094,7 +1128,7 @@ export function FilterConditions({
           type: "error",
           message: result.message || "Snowflake did not accept the query.",
         });
-        return;
+        return false;
       }
       const rowCount = result.preview_rows?.length ?? 0;
       setValidatedPreview({
@@ -1108,13 +1142,36 @@ export function FilterConditions({
         type: "success",
         message: result.message || `SQL is valid. The preview query returned ${rowCount} sample row${rowCount === 1 ? "" : "s"}.`,
       });
+      return true;
     } catch (error) {
       setPreviewValidation({
         type: "error",
         message: getApiErrorMessage(error, "Unable to validate the query in Snowflake."),
       });
+      return false;
     } finally {
       setIsValidatingPreview(false);
+    }
+  };
+
+  const handleSyncPreviewSql = async () => {
+    if (!onApplySql) return;
+    const isValid = await handleValidatePreviewSql();
+    if (!isValid) return;
+    try {
+      setIsSyncingPreview(true);
+      const result = await onApplySql(editablePreviewSql);
+      setPreviewValidation({
+        type: "success",
+        message: result?.message ?? "SQL is valid and the visual builder is now synchronized.",
+      });
+    } catch (error) {
+      setPreviewValidation({
+        type: "error",
+        message: getApiErrorMessage(error, "The SQL is valid, but it could not be mapped to the visual builder."),
+      });
+    } finally {
+      setIsSyncingPreview(false);
     }
   };
 
@@ -1446,6 +1503,7 @@ export function FilterConditions({
             className="filter-preview__sql-editor"
             value={editablePreviewSql}
             onChange={handlePreviewSqlChange}
+            completionCandidates={sqlCompletionCandidates}
             title={previewMode === "expanded" ? `${previewLabel} · DERIVED SOURCES EXPANDED` : previewLabel}
             toolbarActions={(
               <>
@@ -1488,6 +1546,17 @@ export function FilterConditions({
                 >
                   {isValidatingPreview ? "Validating…" : "Validate & Run"}
                 </AiaButton>
+                {onApplySql ? (
+                  <AiaButton
+                    size="small"
+                    variant="contained"
+                    disabled={isValidatingPreview || isSyncingPreview}
+                    onClick={() => void handleSyncPreviewSql()}
+                    sx={{ minHeight: 28, py: 0.25, whiteSpace: "nowrap" }}
+                  >
+                    {isSyncingPreview ? "Syncing…" : "Sync to UI"}
+                  </AiaButton>
+                ) : null}
               </>
             )}
             emptyText="-- No query clauses defined"

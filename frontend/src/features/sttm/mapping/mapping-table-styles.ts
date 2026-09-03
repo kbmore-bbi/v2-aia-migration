@@ -179,9 +179,9 @@ export const MAPPING_PREPROCESS_RULE_ROW_SX = {
 export const MAPPING_PREPROCESS_RULE_SELECT_SX = MAPPING_TYPE_SELECT_SX;
 
 export const MAPPING_PREPROCESS_RULE_FILTER_SX = {
+  ...MAPPING_TYPE_SELECT_SX,
   width: '100%',
   minWidth: 0,
-  ...MAPPING_TYPE_SELECT_SX,
   '& .MuiOutlinedInput-notchedOutline': {
     borderColor: '#e5e7eb',
   },

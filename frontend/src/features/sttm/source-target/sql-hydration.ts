@@ -1,5 +1,5 @@
 import type { JoinConfig, TableMeta } from "@/features/sttm/types/sttm.types";
-import type { RuleCondition, RuleGroup, RuleLogic } from "./filter-conditions";
+import type { RuleCondition, RuleGroup } from "./filter-conditions";
 
 export type DetectedFunction = {
   name: string;
@@ -18,15 +18,35 @@ export type QueryClauseSummary = {
   orderBy: string[];
 };
 
+export type SqlHydratedCte = {
+  id: string;
+  name: string;
+  sqlText: string;
+  tableIds: string[];
+  drivingTableId: string | null;
+  selectedColumnsByTable: Record<string, string[]>;
+  joins: JoinConfig[];
+  filterGroups: RuleGroup[];
+  columns: string[];
+};
+
+export type SqlHydrationDiagnostics = {
+  unresolvedTables: string[];
+  unparsedJoinConditions: string[];
+};
+
 export type SqlHydrationResult = {
   selectedTableIds: string[];
   drivingTableId: string | null;
   selectedColumnsByTable: Record<string, string[]>;
   joins: JoinConfig[];
   filterGroups: RuleGroup[];
+  whereSql: string;
   detectedFunctions: DetectedFunction[];
   computedColumns: ComputedColumn[];
   clauses: QueryClauseSummary;
+  ctes: SqlHydratedCte[];
+  diagnostics: SqlHydrationDiagnostics;
 };
 
 type SegmentMap = {
@@ -43,15 +63,6 @@ type AliasBinding = {
   alias: string;
   tableId: string | null;
 };
-
-const KEYWORDS = [
-  "select",
-  "from",
-  "where",
-  "group by",
-  "having",
-  "order by",
-] as const;
 
 const FUNCTION_CATEGORY_LOOKUP: Record<string, DetectedFunction["category"]> = {
   count: "aggregate",
@@ -224,7 +235,7 @@ function findTopLevelKeyword(value: string, keyword: string, startIndex = 0) {
 
 function parseSegments(sqlText: string): SegmentMap | null {
   const sql = stripSqlComments(sqlText);
-  if (!sql) return null;
+  if (!sql || !isBalanced(sql)) return null;
 
   const selectIndex = findTopLevelKeyword(sql, "select");
   const fromIndex = findTopLevelKeyword(sql, "from", selectIndex + 6);
@@ -262,7 +273,61 @@ function parseSegments(sqlText: string): SegmentMap | null {
     ? sql.slice(0, selectIndex).trim()
     : null;
 
+  if (!select || !from) return null;
   return { select, from, where, groupBy, having, orderBy, cteSection };
+}
+
+type ParsedCte = {
+  id: string;
+  name: string;
+  sqlText: string;
+  declaredColumns: string[];
+};
+
+function cteId(name: string) {
+  const normalized = name
+    .replace(/[^A-Za-z0-9_]+/g, "_")
+    .replace(/^_+|_+$/g, "")
+    .toLowerCase();
+  return `sql_cte_${normalized || "derived"}`;
+}
+
+function parseCteDefinitions(cteSection: string | null): ParsedCte[] {
+  if (!cteSection) return [];
+  const body = cteSection.replace(/^with\s+(?:recursive\s+)?/i, "").trim();
+  return splitTopLevel(body, ",").flatMap((entry) => {
+    const match = entry.match(
+      /^("?[\w$]+"?)(?:\s*\(([^)]*)\))?\s+as\s*\(([\s\S]*)\)$/i,
+    );
+    if (!match) return [];
+    const name = match[1].replace(/^"+|"+$/g, "");
+    return [{
+      id: cteId(name),
+      name,
+      sqlText: match[3].trim().replace(/;+\s*$/g, ""),
+      declaredColumns: (match[2] ? splitTopLevel(match[2], ",") : [])
+        .map((column) => column.trim().replace(/^"+|"+$/g, ""))
+        .filter(Boolean),
+    }];
+  });
+}
+
+function inferCteColumns(cte: ParsedCte): string[] {
+  if (cte.declaredColumns.length) return cte.declaredColumns;
+  const segments = parseSegments(cte.sqlText);
+  if (!segments) return [];
+  return splitSelectExpressions(segments.select).flatMap((expression, index) => {
+    const normalized = normalizeWhitespace(expression);
+    if (normalized === "*" || /\.\*$/.test(normalized)) return [];
+    const aliasMatch = normalized.match(/\bas\s+("?[\w$]+"?)$/i);
+    if (aliasMatch) return [aliasMatch[1].replace(/^"+|"+$/g, "")];
+    const implicitAlias = normalized.match(/\s+("?[A-Za-z_$][\w$]*"?)$/);
+    if (implicitAlias && !/[)]$/.test(normalized)) {
+      return [implicitAlias[1].replace(/^"+|"+$/g, "")];
+    }
+    const simpleColumn = normalized.match(/(?:^|\.)("?[A-Za-z_$][\w$]*"?)$/);
+    return [simpleColumn?.[1]?.replace(/^"+|"+$/g, "") ?? `EXPR_${index + 1}`];
+  });
 }
 
 function resolveTableId(
@@ -318,22 +383,8 @@ function canonicalizeColumnName(
   return String(matched?.name ?? cleaned);
 }
 
-function buildCteMap(cteSection: string | null, availableTables: TableMeta[]) {
-  const map = new Map<string, string>();
-  if (!cteSection) return map;
-  const body = cteSection.replace(/^with\s+/i, "").trim();
-  const entries = splitTopLevel(body, ",");
-  for (const entry of entries) {
-    const match = entry.match(/^("?[\w$]+"?)\s+as\s*\(([\s\S]*)\)$/i);
-    if (!match) continue;
-    const [, rawName, rawBody] = match;
-    const name = rawName.replace(/^"+|"+$/g, "").toLowerCase();
-    const fromMatch = rawBody.match(/\bfrom\s+([A-Za-z0-9_."$]+)\b/i);
-    if (!fromMatch) continue;
-    const resolved = resolveTableId(fromMatch[1], availableTables, new Map());
-    if (resolved) map.set(name, resolved);
-  }
-  return map;
+function buildCteMap(ctes: ParsedCte[]) {
+  return new Map(ctes.map((cte) => [cte.name.toLowerCase(), cte.id]));
 }
 
 function parseFromAndJoins(
@@ -351,17 +402,26 @@ function parseFromAndJoins(
       selectedTableIds: [] as string[],
       joins: [] as JoinConfig[],
       aliasBindings: [] as AliasBinding[],
+      unresolvedTableTokens: [] as string[],
+      unparsedJoinConditions: [] as string[],
     };
   }
 
   const selectedTableIds: string[] = [];
   const aliasBindings: AliasBinding[] = [];
+  const unresolvedTableTokens: string[] = [];
+  const unparsedJoinConditions: string[] = [];
   const rootTableId = resolveTableId(rootMatch[1], availableTables, cteMap);
-  const rootAlias = (rootMatch[2] ?? rootMatch[1]).replace(/^"+|"+$/g, "");
+  const rootAliasToken = rootMatch[2] && !/^(?:inner|left|right|full|cross|join)$/i.test(rootMatch[2])
+    ? rootMatch[2]
+    : rootMatch[1];
+  const rootAlias = rootAliasToken.replace(/^"+|"+$/g, "");
   if (rootTableId) {
     selectedTableIds.push(rootTableId);
-    aliasBindings.push({ alias: rootAlias.toLowerCase(), tableId: rootTableId });
+  } else {
+    unresolvedTableTokens.push(rootMatch[1]);
   }
+  aliasBindings.push({ alias: rootAlias.toLowerCase(), tableId: rootTableId });
 
   const joins: JoinConfig[] = [];
   let match: RegExpExecArray | null;
@@ -370,7 +430,8 @@ function parseFromAndJoins(
     const tableId = resolveTableId(match[2], availableTables, cteMap);
     const alias = (match[3] ?? match[2]).replace(/^"+|"+$/g, "").toLowerCase();
     if (tableId && !selectedTableIds.includes(tableId)) selectedTableIds.push(tableId);
-    if (tableId) aliasBindings.push({ alias, tableId });
+    if (!tableId) unresolvedTableTokens.push(match[2]);
+    aliasBindings.push({ alias, tableId });
 
     const onConditions = splitTopLevel(match[4], "and")
       .map((item) => item.trim())
@@ -403,7 +464,10 @@ function parseFromAndJoins(
       rightColumn: string;
     }>;
 
-    if (!onConditions.length) continue;
+    if (!onConditions.length) {
+      unparsedJoinConditions.push(normalizeWhitespace(match[4]));
+      continue;
+    }
     const first = onConditions[0];
     joins.push({
       id: generateId("join"),
@@ -425,6 +489,8 @@ function parseFromAndJoins(
     selectedTableIds,
     joins,
     aliasBindings,
+    unresolvedTableTokens: Array.from(new Set(unresolvedTableTokens)),
+    unparsedJoinConditions: Array.from(new Set(unparsedJoinConditions)),
   };
 }
 
@@ -816,10 +882,31 @@ export function hydrateBuilderFromSql(
   const segments = parseSegments(sqlText);
   if (!segments) return null;
 
-  const cteMap = buildCteMap(segments.cteSection, availableTables);
-  const { drivingTableId, selectedTableIds, joins, aliasBindings } = parseFromAndJoins(
+  const parsedCtes = parseCteDefinitions(segments.cteSection);
+  const virtualCteTables: TableMeta[] = parsedCtes.map((cte) => ({
+    id: cte.id,
+    name: cte.name,
+    database: "DERIVED",
+    schema: "DERIVED",
+    tag: "Derived",
+    columns: inferCteColumns(cte).map((name) => ({
+      name,
+      tableId: cte.id,
+      tableName: cte.name,
+    })),
+  }));
+  const hydrationTables = [...availableTables, ...virtualCteTables];
+  const cteMap = buildCteMap(parsedCtes);
+  const {
+    drivingTableId,
+    selectedTableIds,
+    joins,
+    aliasBindings,
+    unresolvedTableTokens,
+    unparsedJoinConditions,
+  } = parseFromAndJoins(
     segments.from,
-    availableTables,
+    hydrationTables,
     cteMap,
   );
   const aliasToTableId = new Map(
@@ -828,13 +915,37 @@ export function hydrateBuilderFromSql(
   const { selectedColumnsByTable, computedColumns, detectedFunctions } = parseSelectClause(
     segments.select,
     aliasBindings,
-    availableTables,
+    hydrationTables,
   );
-  const filterGroups = toRootGroups(segments.where, aliasToTableId, availableTables);
+  const filterGroups = toRootGroups(segments.where, aliasToTableId, hydrationTables);
   const selectedFromAliases = Array.from(new Set(aliasBindings.map((binding) => binding.tableId).filter(Boolean))) as string[];
   const normalizedSelectedTableIds = Array.from(
     new Set([...selectedTableIds, ...selectedFromAliases, ...Object.keys(selectedColumnsByTable)]),
   );
+
+  const hydratedCteResults = parsedCtes.map((cte) => ({
+    cte,
+    hydrated: hydrateBuilderFromSql(cte.sqlText, hydrationTables),
+  }));
+  const ctes: SqlHydratedCte[] = hydratedCteResults.map(({ cte, hydrated }) => {
+    let columns = inferCteColumns(cte);
+    if (!columns.length && hydrated?.drivingTableId) {
+      columns = (hydrationTables.find((table) => table.id === hydrated.drivingTableId)?.columns ?? [])
+        .map((column) => String(column.name ?? ""))
+        .filter(Boolean);
+    }
+    return {
+      id: cte.id,
+      name: cte.name,
+      sqlText: cte.sqlText,
+      tableIds: hydrated?.selectedTableIds ?? [],
+      drivingTableId: hydrated?.drivingTableId ?? null,
+      selectedColumnsByTable: hydrated?.selectedColumnsByTable ?? {},
+      joins: hydrated?.joins ?? [],
+      filterGroups: hydrated?.filterGroups ?? [],
+      columns,
+    };
+  });
 
   return {
     selectedTableIds: normalizedSelectedTableIds,
@@ -842,12 +953,28 @@ export function hydrateBuilderFromSql(
     selectedColumnsByTable,
     joins,
     filterGroups,
+    whereSql: segments.where ? normalizeWhitespace(segments.where) : "",
     detectedFunctions,
     computedColumns,
     clauses: {
-      groupBy: parseGroupBy(segments.groupBy, aliasToTableId, availableTables),
+      groupBy: parseGroupBy(segments.groupBy, aliasToTableId, hydrationTables),
       having: segments.having ? normalizeWhitespace(segments.having) : null,
-      orderBy: parseOrderBy(segments.orderBy, aliasToTableId, availableTables),
+      orderBy: parseOrderBy(segments.orderBy, aliasToTableId, hydrationTables),
+    },
+    ctes,
+    diagnostics: {
+      unresolvedTables: Array.from(new Set([
+        ...unresolvedTableTokens,
+        ...hydratedCteResults.flatMap(
+          ({ hydrated }) => hydrated?.diagnostics.unresolvedTables ?? [],
+        ),
+      ])),
+      unparsedJoinConditions: Array.from(new Set([
+        ...unparsedJoinConditions,
+        ...hydratedCteResults.flatMap(
+          ({ hydrated }) => hydrated?.diagnostics.unparsedJoinConditions ?? [],
+        ),
+      ])),
     },
   };
 }

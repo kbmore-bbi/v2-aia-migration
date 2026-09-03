@@ -144,7 +144,7 @@ export default function DirectSourcePickerModal({
     if (!open) return;
 
     const parsed = parseSourceColumnParts(initialSourceColumn);
-    let nextDb = hierarchy.find(
+    let nextDb: SourceHierarchyDatabase | null = hierarchy.find(
       (db) =>
         db.dbId === parsed.database
         || db.dbName.toLowerCase() === parsed.database.toLowerCase(),
@@ -235,10 +235,12 @@ export default function DirectSourcePickerModal({
       onClose={onClose}
       maxWidth="sm"
       fullWidth
-      PaperProps={{
-        sx: {
-          borderRadius: 2,
-          overflow: 'hidden',
+      slotProps={{
+        paper: {
+          sx: {
+            borderRadius: 2,
+            overflow: 'hidden',
+          },
         },
       }}
     >

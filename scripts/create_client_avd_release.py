@@ -188,6 +188,9 @@ def main() -> int:
                     ROOT / "README.md",
                     ROOT / "package-lock.json",
                     ROOT / "start-ai-workbench-dev.sh",
+                    ROOT / "start-ai-workbench-dev.ps1",
+                    ROOT / "start-ai-workbench.ps1",
+                    ROOT / "stop-ai-workbench-dev.ps1",
                     ROOT / "deploy_bbi_workbench_v2.sh",
                 ]
             ),

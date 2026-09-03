@@ -4745,8 +4745,20 @@ export const sttmBuilderSlice = createSlice({
               .flatMap((source) => [source.id, `DERIVED.${source.sourceName}`]),
           ].map((relationId) => relationId.toUpperCase()),
         );
-        const activePayload = action.payload.filter((item) => !item.reviewRequired);
-        const reviewPayload = action.payload.filter((item) => item.reviewRequired);
+        // Relationship discovery can return an explicitly high-confidence
+        // recommendation with review_required=true. High confidence is safe to
+        // materialize on the relationship canvas immediately; medium and low
+        // confidence candidates must continue through the review UI.
+        const isAutoJoin = (item: JoinConfig) =>
+          !item.reviewRequired || (item.confidence ?? 0) >= 0.8;
+        const activePayload = action.payload
+          .filter(isAutoJoin)
+          .map((item) => ({
+            ...item,
+            reviewRequired: false,
+            locked: true,
+          }));
+        const reviewPayload = action.payload.filter((item) => !isAutoJoin(item));
         const merged = new Map<string, JoinConfig>();
         for (const relationship of [...state.relationships, ...activePayload].filter(
           (item) =>

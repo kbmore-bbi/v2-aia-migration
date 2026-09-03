@@ -46,6 +46,7 @@ export function SqlEditor({
   defaultFunctionCategory = 'string',
   functionLibraryTourTargets,
   showLineNumbers = true,
+  completionCandidates,
   fillHeight = false,
   minHeight = SQL_EDITOR_DEFAULT_HEIGHT,
   maxHeight,
@@ -145,6 +146,7 @@ export function SqlEditor({
         showLineNumbers={showLineNumbers}
         editorRef={editorRef}
         onSelectionChange={handleSelectionChange}
+        completionCandidates={completionCandidates}
       />
     </>
   );

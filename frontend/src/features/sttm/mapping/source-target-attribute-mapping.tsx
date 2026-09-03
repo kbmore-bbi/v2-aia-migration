@@ -300,7 +300,6 @@ const SourceTargetAttributeMapping = () => {
     autoMapGroupingEnabled,
     sourceAttributeGroups,
     derivedSources,
-    sourceDatabases,
     fullData,
     activeProjectId,
     activeProjectName,
@@ -1522,7 +1521,7 @@ const SourceTargetAttributeMapping = () => {
         targetColumn={directPickerMapping?.targetColumn ?? ''}
         targetType={directPickerMapping?.targetType}
         initialSourceColumn={directPickerMapping?.sourceColumn}
-        sourceDatabases={sourceDatabases?.length ? sourceDatabases : (fullData?.sources ?? [])}
+        sourceDatabases={fullData?.sources ?? []}
         sourceAttributeGroups={sourceAttributeGroups}
         derivedSources={derivedSources}
         onApply={({ sourceColumn, sourceType }) => {

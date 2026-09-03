@@ -4,7 +4,7 @@ import { AiaText } from '@/components/ui/aia-text';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import AddCircleIcon from '@mui/icons-material/AddCircle';
 import { AIA_RESIZE_HANDLE_THICKNESS } from '@/components/ui/aia-resize-handle';
-import { AddIcon, AllInclusiveIcon, CheckIcon, KeyIcon, LinkIcon, MoreVertIcon } from '@/utils/icons';
+import { AllInclusiveIcon, CheckIcon, KeyIcon, LinkIcon, MoreVertIcon } from '@/utils/icons';
 import { BODY_SX, CAPTION_SX, SECONDARY_TEXT_SX, TYPOGRAPHY_TOKENS, textStyleCssVars } from '@/config/typography-tokens';
 import {
   MarkerType,
@@ -31,7 +31,7 @@ import {
   type ComputedColumn,
   type DetectedFunction,
 } from "./sql-hydration";
-import { TableNode, type TableNodeData } from "./table-node";
+import type { TableNodeData } from "./table-node";
 import { RelationshipFlowView } from "./relationship-flow-view";
 import { useTour } from "@/features/tour/engine/tour-context";
 import { TOUR_TARGETS } from "@/features/tour/constants/tour-targets";
@@ -558,12 +558,58 @@ export function AddDerivedModal({
       return;
     }
 
+    if (hydrated.diagnostics.unresolvedTables.length) {
+      setValidationState({
+        type: "error",
+        message: `These tables are not available in the selected source catalog: ${hydrated.diagnostics.unresolvedTables.join(", ")}.`,
+      });
+      return;
+    }
+
+    // A WITH query is saved as one derived source in this modal. Collapse its
+    // visual CTE nodes onto their underlying physical/derived inputs so the
+    // existing relationship builder remains editable while SQL_TEXT preserves
+    // the complete CTE query verbatim.
+    const cteById = new Map(hydrated.ctes.map((cte) => [cte.id, cte]));
+    const resolveCteInput = (tableId: string | null, visited = new Set<string>()): string | null => {
+      if (!tableId || visited.has(tableId)) return null;
+      const cte = cteById.get(tableId);
+      if (!cte) return tableId;
+      visited.add(tableId);
+      return resolveCteInput(cte.drivingTableId ?? cte.tableIds[0] ?? null, visited);
+    };
+    const flattenedTableIds = Array.from(new Set([
+      ...hydrated.selectedTableIds.map((id) => resolveCteInput(id)),
+      ...hydrated.ctes.flatMap((cte) => cte.tableIds.map((id) => resolveCteInput(id))),
+    ].filter(Boolean))) as string[];
+    const flattenedDriving = resolveCteInput(hydrated.drivingTableId);
+    const flattenedJoins = hydrated.joins.flatMap((join) => {
+      const leftTableId = resolveCteInput(join.leftTableId ?? null);
+      const rightTableId = resolveCteInput(join.rightTableId ?? null);
+      if (!leftTableId || !rightTableId || leftTableId === rightTableId) return [];
+      return [{ ...join, leftTableId, rightTableId }];
+    });
+    const flattenedSelectedColumns = [
+      hydrated.selectedColumnsByTable,
+      ...hydrated.ctes.map((cte) => cte.selectedColumnsByTable),
+    ].reduce<Record<string, string[]>>((accumulator, columnsByTable) => {
+      for (const [tableId, columns] of Object.entries(columnsByTable)) {
+        const resolvedTableId = resolveCteInput(tableId);
+        if (!resolvedTableId) continue;
+        accumulator[resolvedTableId] = Array.from(new Set([
+          ...(accumulator[resolvedTableId] ?? []),
+          ...columns,
+        ]));
+      }
+      return accumulator;
+    }, {});
+
     const nextTableIds =
-      hydrated.selectedTableIds.length > 0
-        ? hydrated.selectedTableIds
+      flattenedTableIds.length > 0
+        ? flattenedTableIds
         : options?.fallbackTableIds ?? selectedTableIds;
     const nextDriving =
-      hydrated.drivingTableId ??
+      flattenedDriving ??
       options?.fallbackDriving ??
       nextTableIds[0] ??
       null;
@@ -571,11 +617,11 @@ export function AddDerivedModal({
     setSelectedTableIds(nextTableIds);
     setDrivingTable(nextDriving);
     setSelectedColumnsByTable((prev) =>
-      Object.keys(hydrated.selectedColumnsByTable).length > 0
-        ? hydrated.selectedColumnsByTable
+      Object.keys(flattenedSelectedColumns).length > 0
+        ? flattenedSelectedColumns
         : prev
     );
-    setJoins(hydrated.joins.length > 0 ? hydrated.joins.map((join) => orientJoinAroundDrivingTable(join, nextDriving)) : []);
+    setJoins(flattenedJoins.length > 0 ? flattenedJoins.map((join) => orientJoinAroundDrivingTable(join, nextDriving)) : []);
     setFilterGroups(hydrated.filterGroups);
     setDetectedFunctions(hydrated.detectedFunctions);
     setComputedColumns(hydrated.computedColumns);

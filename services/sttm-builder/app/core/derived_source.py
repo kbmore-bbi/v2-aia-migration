@@ -139,7 +139,9 @@ class DerivedSourceService:
             rows = dataframe.collect()
             fields = list(dataframe.schema.fields)
         except Exception as exc:
-            raise SnowflakeQueryError(f"Failed to validate derived SQL: {exc}") from exc
+            raise SnowflakeQueryError(
+                f"SQL semantic or execution validation failed: {exc}"
+            ) from exc
 
         preview_column_names = self._build_preview_column_names(fields)
         primary_key_names = self._resolve_primary_key_names(body)
@@ -241,7 +243,7 @@ class DerivedSourceService:
         try:
             statements = sqlglot.parse(sql_text, read="snowflake")
         except Exception as exc:
-            raise AppValidationError(f"Derived SQL could not be parsed: {exc}") from exc
+            raise AppValidationError(f"SQL syntax validation failed: {exc}") from exc
         if len(statements) != 1 or not isinstance(statements[0], exp.Query):
             raise AppValidationError("Derived sources must contain one SELECT or CTE query.")
         forbidden = (
