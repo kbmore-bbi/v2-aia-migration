@@ -146,7 +146,7 @@ export default function ProjectCard({
               },
             }}
           >
-            Hardcoded Values
+            Firm Values
           </AiaButton>
         </AiaBox>
       </AiaBox>

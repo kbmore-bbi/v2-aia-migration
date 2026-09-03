@@ -16,7 +16,7 @@ export const MAPPED_ROW_CHANGE_MESSAGES = {
   sourceColumn:
     'Changing the source will replace the current mapping and clear the confidence score.',
   projectAttribute:
-    'Changing the project value will replace the current mapping and clear the confidence score.',
+    'Changing the firm value will replace the current mapping and clear the confidence score.',
   directPick:
     'Selecting a new source column will replace the current mapping and clear the confidence score.',
   preProcess:

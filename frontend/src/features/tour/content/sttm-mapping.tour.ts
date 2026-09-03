@@ -82,7 +82,7 @@ export const sttmMappingTour: TourDefinition = {
       id: "sttm-preprocessing-rule",
       screen: "Screen 7",
       title: "Transform Rule",
-      body: "Choose Attribute, Custom, or Direct (default). Direct shows a source column select, Attribute shows a project value select, and Custom shows the Pre-process button in the Source column.",
+      body: "Choose Attribute, Custom, or Direct (default). Direct shows a source column select, Attribute shows a firm value select, and Custom shows the Pre-process button in the Source column.",
       target: tourSelector(TOUR_TARGETS.sttmPreprocessButton),
       placement: "left",
       route: "/sttm/builder/new/mapping",

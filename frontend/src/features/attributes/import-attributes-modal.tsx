@@ -135,7 +135,7 @@ export default function ImportAttributesModal({
       .catch((error) => {
         if (!cancelled) {
           setTableRows([]);
-          setProjectsError(error instanceof Error ? error.message : "Unable to load project values.");
+          setProjectsError(error instanceof Error ? error.message : "Unable to load firm values.");
         }
       })
       .finally(() => {
@@ -341,7 +341,7 @@ export default function ImportAttributesModal({
             maxHeight={360}
             emptyMessage={
               isLoadingAttributes
-                ? "Loading project values..."
+                ? "Loading firm values..."
                 : selectedProjectIds.length === 0
                 ? "Select a project to view its attributes."
                 : "No attributes found for the selected project(s)."

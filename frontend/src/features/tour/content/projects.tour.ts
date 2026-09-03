@@ -7,7 +7,7 @@ export const projectsTour: TourDefinition = {
   id: "projects",
   label: "Projects",
   description:
-    "The Projects screen: project folders, mapping coverage, hardcoded values, and creating a project.",
+    "The Projects screen: project folders, mapping coverage, firm values, and creating a project.",
   routes: [ROUTE],
   steps: [
     {
@@ -75,8 +75,8 @@ export const projectsTour: TourDefinition = {
     {
       id: "projects-card-hardcoded-values",
       screen: "Projects",
-      title: "Hardcoded Values",
-      body: "Opens the project's hardcoded values the fixed constants and default values its mappings rely on so you can review and maintain them in one place. This opens directly, without entering the project.",
+      title: "Firm Values",
+      body: "Opens the project's firm values the fixed constants and default values its mappings rely on so you can review and maintain them in one place. This opens directly, without entering the project.",
       target: tourSelector(TOUR_TARGETS.projectsCardHardcodedValues),
       placement: "right",
       route: ROUTE,

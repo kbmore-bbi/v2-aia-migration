@@ -61,7 +61,7 @@ export type SqlProjectValueCandidate = {
 type ReviewSection =
   | "Tables"
   | "Columns"
-  | "Hardcoded Values"
+  | "Firm Values"
   | "Relationships"
   | "Derived Sources"
   | "Knowledge Graph";
@@ -87,7 +87,7 @@ type UploadExplanations = {
 const SECTIONS: ReviewSection[] = [
   "Tables",
   "Columns",
-  "Hardcoded Values",
+  "Firm Values",
   "Relationships",
   "Derived Sources",
   "Knowledge Graph",
@@ -317,7 +317,7 @@ export function SqlBundleReviewPanel({
           ["Target columns", coverage.target_columns ?? mappings.length],
           ["Physical lineage", coverage.physical_lineage_resolved ?? 0],
           ["CTEs", coverage.ctes ?? result.parsed_summary?.ctes?.length ?? 0],
-          ["Hardcoded values", coverage.project_value_candidates ?? variableBindings.filter((item) => item.project_value_candidate).length],
+          ["Firm values", coverage.project_value_candidates ?? variableBindings.filter((item) => item.project_value_candidate).length],
           ["Warnings", result.import_preview?.diagnostics?.length ?? 0],
         ].map(([name, value]) => (
           <AiaBox key={String(name)} sx={{ p: 1.1, bgcolor: "#f8fafc", borderRadius: 2 }}>
@@ -385,12 +385,12 @@ export function SqlBundleReviewPanel({
             </AiaBox>
           ))}
 
-        {section === "Hardcoded Values" && (
+        {section === "Firm Values" && (
           <AiaStack spacing={1}>
             <AiaBox sx={{ p: 1, bgcolor: "#eff6ff", border: "1px solid #bfdbfe", borderRadius: 2 }}>
               <AiaText sx={{ fontSize: 11.5, color: "#1e3a8a", lineHeight: 1.45 }}>
                 SET variables are parsed deterministically. Selected mapping values become project-scoped
-                Hardcoded Values when you continue; environment identifiers remain SQL evidence only.
+                Firm Values when you continue; environment identifiers remain SQL evidence only.
               </AiaText>
             </AiaBox>
             {variableBindings.length ? variableBindings.map((item) => {
@@ -410,7 +410,7 @@ export function SqlBundleReviewPanel({
                     checked={selected}
                     disabled={!eligible || !onProjectValueSelectionChange}
                     onChange={() => toggleProjectValue(item.name)}
-                    aria-label={`Use ${item.name} as a project value`}
+                    aria-label={`Use ${item.name} as a firm value`}
                     sx={{ mt: 0.3, width: 16, height: 16, cursor: eligible ? "pointer" : "not-allowed" }}
                   />
                   <AiaBox sx={{ minWidth: 0 }}>

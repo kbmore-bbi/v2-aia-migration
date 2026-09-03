@@ -386,7 +386,7 @@ export default function NewMappingDialog({
         if (existing) {
           if (existing.attribute_value !== String(binding.resolved_value)) {
             throw new Error(
-              `Project Value ${binding.name} already exists with a different value. Review it in Hardcoded Values before applying this SQL preview.`,
+              `Firm Value ${binding.name} already exists with a different value. Review it in Firm Values before applying this SQL preview.`,
             );
           }
           continue;
