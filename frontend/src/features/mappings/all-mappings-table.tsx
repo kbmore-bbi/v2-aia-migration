@@ -11,6 +11,7 @@ import {
   AiaTableRowPrimitive,
 } from '@/components/ui';
 import { AiaText } from '@/components/ui/aia-text';
+import CircularProgress from '@mui/material/CircularProgress';
 
 import {
   AutoAwesomeRoundedIcon,
@@ -20,6 +21,7 @@ import {
 
 import type { AllMappingListItem } from "./all-mappings-data";
 import MappingStatusBadge from "./mapping-status-badge";
+import { TOUR_TARGETS } from "@/features/tour/constants/tour-targets";
 import {
   MAPPINGS_BORDER_RADIUS,
   mappingsBodyCellSx,
@@ -32,9 +34,9 @@ import {
 
 const TABLE_COLUMNS = [
   { key: "index", label: "#", align: "left" as const },
-  { key: "mapping", label: "MAPPING", align: "left" as const },
-  { key: "aiSummary", label: "AI SUMMARY", align: "left" as const },
-  { key: "createdBy", label: "CREATED BY", align: "left" as const },
+  { key: "mapping", label: "MAPPING", align: "left" as const, tourTarget: TOUR_TARGETS.mappingsColumnMapping },
+  { key: "aiSummary", label: "AI SUMMARY", align: "left" as const, tourTarget: TOUR_TARGETS.mappingsColumnAiSummary },
+  { key: "createdBy", label: "CREATED BY", align: "left" as const, tourTarget: TOUR_TARGETS.mappingsColumnCreatedBy },
   { key: "dateTime", label: "DATE & TIME", align: "left" as const },
   { key: "open", label: "OPEN", align: "right" as const },
 ];
@@ -66,23 +68,57 @@ const mappingsTableContainerSx = {
 type AllMappingsTableProps = {
   rows: AllMappingListItem[];
   onOpen: (item: AllMappingListItem) => void;
+  isLoading?: boolean;
 };
 
-export default function AllMappingsTable({ rows, onOpen }: AllMappingsTableProps) {
+export default function AllMappingsTable({ rows, onOpen, isLoading = false }: AllMappingsTableProps) {
   return (
     <AiaTableContainer sx={mappingsTableContainerSx}>
       <AiaTablePrimitive size="small" stickyHeader>
         <AiaTableHead>
           <AiaTableRowPrimitive>
             {TABLE_COLUMNS.map((column) => (
-              <AiaTableCellPrimitive key={column.key} align={column.align}>
+              <AiaTableCellPrimitive
+                key={column.key}
+                align={column.align}
+                data-tour={column.tourTarget}
+              >
                 {column.label}
               </AiaTableCellPrimitive>
             ))}
           </AiaTableRowPrimitive>
         </AiaTableHead>
         <AiaTableBody>
-          {rows.map((item) => (
+          {isLoading ? (
+            <AiaTableRowPrimitive>
+              <AiaTableCellPrimitive colSpan={TABLE_COLUMNS.length}>
+                <AiaBox
+                  role="status"
+                  aria-label="Loading mappings"
+                  sx={{ minHeight: 176, display: "flex", alignItems: "center", justifyContent: "center", gap: 1.25 }}
+                >
+                  <CircularProgress size={20} thickness={4.5} />
+                  <AiaText sx={{ color: "#64748B", fontSize: 13, fontWeight: 600 }}>
+                    Loading mappings...
+                  </AiaText>
+                </AiaBox>
+              </AiaTableCellPrimitive>
+            </AiaTableRowPrimitive>
+          ) : rows.length === 0 ? (
+            <AiaTableRowPrimitive>
+              <AiaTableCellPrimitive colSpan={TABLE_COLUMNS.length}>
+                <AiaBox sx={{ py: 6, textAlign: "center" }}>
+                  <AiaText sx={{ color: "#6B7280", fontSize: 14, fontWeight: 600 }}>
+                    No saved mappings found.
+                  </AiaText>
+                  <AiaText sx={{ color: "#9CA3AF", fontSize: 13, mt: 0.75 }}>
+                    Create or publish an STTM to see it here.
+                  </AiaText>
+                </AiaBox>
+              </AiaTableCellPrimitive>
+            </AiaTableRowPrimitive>
+          ) : (
+            rows.map((item, rowIndex) => (
             <AiaTableRowPrimitive key={item.id} hover>
               <AiaTableCellPrimitive sx={{ width: 40, ...mappingsMutedTextSx }}>
                 {item.index}
@@ -157,6 +193,7 @@ export default function AllMappingsTable({ rows, onOpen }: AllMappingsTableProps
                   variant="outlined"
                   size="small"
                   color="primary"
+                  data-tour={rowIndex === 0 ? TOUR_TARGETS.mappingsOpenButton : undefined}
                   customColor="var(--aia-button-color)"
                   customBorderColor="var(--aia-button-color)"
                   endIcon={<EastRoundedIcon />}
@@ -166,7 +203,8 @@ export default function AllMappingsTable({ rows, onOpen }: AllMappingsTableProps
                 </AiaButton>
               </AiaTableCellPrimitive>
             </AiaTableRowPrimitive>
-          ))}
+            ))
+          )}
         </AiaTableBody>
       </AiaTablePrimitive>
     </AiaTableContainer>

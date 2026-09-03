@@ -4,6 +4,7 @@ import type {
   AssistantInferenceRecord,
   AssistantPreferenceState,
   AssistantSignal,
+  FIRRecommendation,
   MappingIntent,
   SemanticContextBundleResponse,
   SemanticContextItem,
@@ -51,8 +52,13 @@ export interface JoinConfig {
   leftTableId?: string;
   rightTableId?: string;
   constraintName?: string;
-  source?: "FOREIGN_KEY" | "USER_DEFINED";
+  source?: "FOREIGN_KEY" | "USER_DEFINED" | "SEMANTIC_VIEW";
   locked?: boolean;
+  /** Candidate semantic join. It must not participate in SQL until approved. */
+  reviewRequired?: boolean;
+  confidence?: number | null;
+  reviewReason?: string | null;
+  evidence?: Record<string, unknown> | null;
   conditions?: {
     leftColumn?: string;
     operator?: string;
@@ -97,6 +103,17 @@ export interface DerivedSource {
   semanticViewName?: string | null;
   semanticLevel?: string | null;
   upstreamHash?: string | null;
+  sourceDependencyHash?: string | null;
+  physicalViewName?: string | null;
+  generatedByRequestId?: string | null;
+  purpose?: string | null;
+  businessDescription?: string | null;
+  grain?: string | null;
+  keys?: string[];
+  outputColumns?: Array<Record<string, unknown>>;
+  columnSemantics?: Array<Record<string, unknown>>;
+  semanticProjection?: Record<string, unknown>;
+  semanticQuality?: string | null;
   lineageDepth?: number;
   alias?: string;
   drivingTableId?: string;
@@ -193,7 +210,12 @@ export type MappingSuggestion = {
   preprocessingNlRule?: string | null;
   processingOrder?: number | null;
   description?: string | null;
+  usedInferenceIds?: string[];
+  usedRecommendationIds?: string[];
+  usedLearningIds?: string[];
 };
+
+export type MappingMode = "source" | "constant" | "attribute";
 
 export type PendingAiMappingReview = {
   mappingId: string;
@@ -208,12 +230,33 @@ export type PendingAiMappingReview = {
   preprocessingNlRule?: string | null;
   processingOrder?: number | null;
   description?: string | null;
+  usedInferenceIds?: string[];
+  usedRecommendationIds?: string[];
+  usedLearningIds?: string[];
+  mappingMode?: MappingMode;
+  constantValue?: string | null;
+  attributeName?: string | null;
+  sourceDependencies?: string[];
+  valueBindingIds?: string[];
+  transformationClassification?: string | null;
+  precedentDecision?: string | null;
+  precedentMappingId?: string | null;
+  overrideEvidence?: string[];
 };
+
+export type StreamingStatusPhase =
+  | "preparing"
+  | "semantic"
+  | "learning"
+  | "invoking"
+  | "processing"
+  | "finalizing";
 
 export type ChatMessage = {
   id?: string;
   role: "user" | "assistant";
   content: string;
+  streamingSql?: string;
   status?: "completed" | "needs_input" | "failed";
   requestId?: string | null;
   conversationId?: string | null;
@@ -222,6 +265,9 @@ export type ChatMessage = {
   options?: string[];
   isStreaming?: boolean;
   traceSteps?: string[];
+  statusPhase?: StreamingStatusPhase | null;
+  statusMessage?: string | null;
+  elapsedSeconds?: number | null;
 };
 
 export type PendingDerivedSourceDraft = {
@@ -234,6 +280,13 @@ export type PendingDerivedSourceDraft = {
   selectedTableIds: string[];
   drivingTableId?: string | null;
   requestSummary?: string | null;
+  purpose?: string | null;
+  businessDescription?: string | null;
+  grain?: string | null;
+  keys?: string[];
+  outputColumns?: Array<Record<string, unknown>>;
+  columnSemantics?: Array<Record<string, unknown>>;
+  generatedByRequestId?: string | null;
 };
 
 export type LoadStatus = "idle" | "loading" | "success" | "error";
@@ -282,6 +335,7 @@ export type SttmBuilderContextValue = {
   mappingLoading: boolean;
   autoMapStatusMessage: string | null;
   autoMapProcessingIds: string[];
+  autoMapGroupingEnabled: boolean;
 
   // Chat
   chatMessages: ChatMessage[];
@@ -290,8 +344,21 @@ export type SttmBuilderContextValue = {
   assistantInferences: AssistantInferenceRecord[];
   assistantPreferences: AssistantPreferenceState;
   assistantUnreadCount: number;
+  firRecommendations: FIRRecommendation[];
+  firPrimaryQuestion: FIRRecommendation | null;
+  firRecommendationLoading: boolean;
+  firRecommendationCheckpoint: string | null;
+  firRecommendationContextKey: string | null;
   mappingIntent: MappingIntent | null;
   semanticBundleId: string | null;
+  semanticBundleHash: string | null;
+  learningContextId: string | null;
+  learningContextHash: string | null;
+  workspaceContextId: string | null;
+  workspaceContextHash: string | null;
+  workspaceContextStatus: "idle" | "updating" | "ready" | "partial" | "failed";
+  workspaceContextCacheStatus: string | null;
+  workspaceContextError: string | null;
   semanticBundleLabel: string | null;
   semanticLevel: string | null;
   semanticStatus: string | null;
@@ -306,6 +373,20 @@ export type SttmBuilderContextValue = {
 
   // Session
   session: UserSession | null;
+
+  // Project/Mapping identity
+  activeProjectId: string | null;
+  activeSttmId: string | null;
+  activeProjectName: string | null;
+  activeSttmName: string | null;
+  activeSnapshotId: string | null;
+
+  // Saved-workspace hydration lifecycle. Navigation and autosave stay disabled
+  // until the backend snapshot and its attributes have finished loading.
+  sessionHydrated: boolean;
+  openSttmStatus: 'idle' | 'loading' | 'success' | 'error';
+  openSttmTargetPage: string | null;
+  openSttmErrorMessage: string | null;
 
   // Loading / error
   loadState: BuilderLoadState;
@@ -322,17 +403,23 @@ export type SttmBuilderContextValue = {
   selectAllSources: () => void;
   clearSources: () => void;
   clearTargets: () => void;
+  clearDerivedSources: () => void;
 
   // Actions — AI
   runAutoMap: () => void;
   sendChatMessage: (message: string) => void;
+  resetChatSession: () => void;
+  restoreChatSession: (payload: { messages: ChatMessage[] }) => void;
   submitChatFeedback: (payload: {
     messageId: string;
     rating: number;
     comment?: string | null;
   }) => void;
-  refreshAssistantSignals: () => void;
+  refreshAssistantSignals: (activityType?: string) => void;
   requestSemanticRefresh: () => Promise<void>;
+  refreshPreparedWorkspaceContext: () => Promise<void>;
+  flushWorkspace: () => Promise<void>;
+  getWorkspaceSnapshot: () => Record<string, unknown>;
   respondToAssistantSignal: (payload: {
     signalId: string;
     status?: "acknowledged" | "responded" | "dismissed";
@@ -357,6 +444,9 @@ export type SttmBuilderContextValue = {
   setDrivingTable: (tableId: string | null) => void;
   relationships: JoinConfig[];
   setRelationships: (joins: JoinConfig[]) => void;
+  relationshipCandidates: JoinConfig[];
+  approveRelationshipCandidate: (id: string) => void;
+  rejectRelationshipCandidate: (id: string) => void;
   derivedSources: DerivedSource[];
   addDerivedSource: (source: DerivedSource) => void;
   updateDerivedSource: (source: DerivedSource) => void;
@@ -384,6 +474,9 @@ export type SttmBuilderContextValue = {
   mappingSql: string;
   mappingPreviewSql: string;
   mappingSqlVariant: "original" | "optimized" | null;
+  compiledMappingSql: string;
+  compiledMappingPreviewSql: string;
+  compiledMappingContextHash: string | null;
   isPreProcessModalOpen: boolean;
   activeMappingId: string | null;
   pendingAiMappingReviews: PendingAiMappingReview[];
@@ -399,6 +492,29 @@ export type SttmBuilderContextValue = {
   setMappingSql: (sql: string) => void;
   setMappingPreviewSql: (sql: string) => void;
   setMappingSqlVariant: (variant: "original" | "optimized" | null) => void;
+  setCompiledMappingResult: (payload: {
+    generatedSql: string;
+    previewSql: string;
+    contextHash: string;
+  }) => void;
+  applyParsedSqlWorkspace: (payload: ParsedSqlWorkspaceApplyPayload) => void;
+};
+
+export type ParsedSqlWorkspaceApplyPayload = {
+  sourceTableFqns: string[];
+  targetTableFqn?: string | null;
+  relationships: JoinConfig[];
+  mappings: MappingState[];
+  derivedSources: Array<{
+    name: string;
+    sqlText?: string | null;
+    inputTables?: string[];
+    outputColumns?: Array<Record<string, unknown>>;
+    purpose?: string | null;
+    candidateReasons?: string[];
+  }>;
+  filterSql: string;
+  sql: string;
 };
 
 export type MappingStatus = "MAPPED" | "UNMAPPED" | "PROCESSING";
@@ -411,6 +527,9 @@ export interface MappingState {
   sourceColumn: string | null;
   sourceType: string | null;
   sourceColumns?: string[];
+  mappingMode?: MappingMode;
+  constantValue?: string | null;
+  attributeName?: string | null;
   expression: string | null;
   rule: MappingRuleType;
   status: MappingStatus;
@@ -422,6 +541,15 @@ export interface MappingState {
   confidenceReason?: string | null;
   candidateSourceColumns?: string[];
   unmatchedReason?: string | null;
+  usedInferenceIds?: string[];
+  usedRecommendationIds?: string[];
+  usedLearningIds?: string[];
   aiSuggestedRule?: string | null;
   aiSuggestedRuleType?: string | null;
+  sourceDependencies?: string[];
+  valueBindingIds?: string[];
+  transformationClassification?: string | null;
+  precedentDecision?: string | null;
+  precedentMappingId?: string | null;
+  overrideEvidence?: string[];
 }

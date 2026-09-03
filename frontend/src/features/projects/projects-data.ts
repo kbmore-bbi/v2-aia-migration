@@ -1,13 +1,29 @@
-export type {
-  ProjectItem,
-  ProjectMappingStatus,
-  ProjectPerson,
-} from "@/data/mock/projects";
+export type ProjectMappingStatus = "complete" | "partial" | "draft";
 
-export {
-  MOCK_PROJECT_ITEMS as INITIAL_PROJECT_ITEMS,
-  MOCK_PROJECTS_SUMMARY as PROJECTS_SUMMARY,
-} from "@/data/mock/projects";
+export type ProjectPerson = {
+  initials: string;
+  name: string;
+  timestamp: string;
+};
 
-/** @deprecated Use INITIAL_PROJECT_ITEMS with page state instead */
-export { MOCK_PROJECT_ITEMS as PROJECT_ITEMS } from "@/data/mock/projects";
+export type ProjectItem = {
+  id: string;
+  name: string;
+  description: string;
+  themeColor: string;
+  themeBg: string;
+  themeBorder: string;
+  coveragePercent: number;
+  coverageBarColor: string;
+  totalMappings: number;
+  completeCount: number;
+  partialCount: number;
+  draftCount: number;
+  createdBy: ProjectPerson;
+  lastModifiedBy: ProjectPerson;
+  domain?: string;
+  intendedOutcome?: string;
+  businessProcess?: string;
+  owner?: string;
+  linkedProjectIds?: string[];
+};

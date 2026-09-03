@@ -9,14 +9,13 @@ import {
 import { useSttmBuilderContext } from '@/features/sttm/context/sttm-builder-context';
 import { useAppDispatch } from '@/store/hooks';
 import {
-  collectSelectedSourceQualifiedNames,
   fetchAttributes,
 } from '@/features/sttm/store/sttm-builder-slice';
 import { SelectedSourceHierarchyTree } from '@/features/sttm/shared/selected-source-hierarchy-tree';
 import {
   getDerivedDisplayColumns,
 } from '@/features/sttm/mapping/mapping-utils';
-import type { Column } from '@/features/sttm/types/sttm.types';
+import type { Column, ColumnGroup } from '@/features/sttm/types/sttm.types';
 
 import { useSidebarSlot } from '@/features/sttm/layout/sidebar-slot-context';
 import { ResizableSidebarSections } from '@/features/sttm/layout/resizable-sidebar-sections';
@@ -44,6 +43,18 @@ const primaryActionButtonSx = {
     borderColor: '#64748b',
     opacity: 0.7,
   },
+} as const;
+
+const stickyColumnControlsSx = {
+  position: 'sticky',
+  top: 0,
+  zIndex: 2,
+  px: 1.5,
+  pt: 1,
+  pb: 1,
+  flexShrink: 0,
+  backgroundColor: 'var(--color-surface)',
+  borderBottom: '1px solid #eef2f7',
 } as const;
 
 type SourceTargetAttributeListProps = {
@@ -74,13 +85,48 @@ const SourceTargetAttributeList = ({ embedded = false }: SourceTargetAttributeLi
   const selectedSources = sources.filter((t) => t.isSelected);
   const selectedTarget = targets.find((t) => t.isSelected);
 
+  const sourceSidebarGroups = useMemo<ColumnGroup[]>(() => {
+    const groups = new Map(
+      sourceAttributeGroups.map((group) => [group.qualifiedName.toUpperCase(), group]),
+    );
+    for (const source of selectedSources) {
+      if (!groups.has(source.qualifiedName.toUpperCase())) {
+        groups.set(source.qualifiedName.toUpperCase(), {
+          table: source.tableName,
+          qualifiedName: source.qualifiedName,
+          columns: source.columnItems ?? [],
+        });
+      }
+    }
+    for (const source of derivedSources.filter((item) => item.isSelected)) {
+      const qualifiedName =
+        source.physicalViewName || `DERIVED.DERIVED.${source.sourceName.replace(/\s+/g, '_')}`;
+      groups.set(qualifiedName.toUpperCase(), {
+        table: source.sourceName,
+        qualifiedName,
+        columns: getDerivedDisplayColumns(source),
+      });
+    }
+    return Array.from(groups.values());
+  }, [derivedSources, selectedSources, sourceAttributeGroups]);
+
+  const targetSidebarGroups = useMemo<ColumnGroup[]>(() => {
+    if (targetAttributeGroup) return [targetAttributeGroup];
+    if (!selectedTarget) return [];
+    return [{
+      table: selectedTarget.tableName,
+      qualifiedName: selectedTarget.qualifiedName,
+      columns: selectedTarget.columnItems ?? [],
+    }];
+  }, [selectedTarget, targetAttributeGroup]);
+
   const hasSelectedSourceTables = selectedSources.length > 0;
 
   const hasAnySourceColumns = useMemo(
     () =>
-      sourceAttributeGroups.some((group) => group.columns.length > 0) ||
+      sourceSidebarGroups.some((group) => group.columns.length > 0) ||
       selectedSources.some((source) => (source.columnItems?.length ?? 0) > 0),
-    [sourceAttributeGroups, selectedSources],
+    [selectedSources, sourceSidebarGroups],
   );
 
   const suggestionByTarget = useMemo(() => {
@@ -92,7 +138,7 @@ const SourceTargetAttributeList = ({ embedded = false }: SourceTargetAttributeLi
   }, [mappingSuggestions]);
 
   const retryLoadAttributes = () => {
-    const sourceNames = collectSelectedSourceQualifiedNames(fullData?.sources ?? []);
+    const sourceNames = selectedSources.map((table) => table.qualifiedName);
     if (sourceNames.length) {
       dispatch(fetchAttributes({ qualifiedNames: sourceNames, side: 'source' }));
     }
@@ -146,7 +192,7 @@ const SourceTargetAttributeList = ({ embedded = false }: SourceTargetAttributeLi
 
   const sourceColumnsContent = (
     <>
-      <AiaBox sx={{ px: 1.5, pb: 1, flexShrink: 0 }}>
+      <AiaBox sx={stickyColumnControlsSx}>
         <AiaBox sx={{ mb: 1 }}>{autoMapButton}</AiaBox>
         <AiaSearchbox
           value={searchTerm}
@@ -157,7 +203,7 @@ const SourceTargetAttributeList = ({ embedded = false }: SourceTargetAttributeLi
         />
       </AiaBox>
 
-      {attributesLoading && !hasSelectedSourceTables ? (
+      {attributesLoading && !hasAnySourceColumns ? (
         <AiaBox sx={{ display: 'flex', justifyContent: 'center', py: 4 }}>
           <AiaCircularProgress size={22} />
         </AiaBox>
@@ -194,7 +240,7 @@ const SourceTargetAttributeList = ({ embedded = false }: SourceTargetAttributeLi
 
       <SelectedSourceHierarchyTree
         databases={fullData?.sources ?? []}
-        attributeGroups={sourceAttributeGroups}
+        attributeGroups={sourceSidebarGroups}
         searchText={searchTerm}
       />
     </>
@@ -202,7 +248,7 @@ const SourceTargetAttributeList = ({ embedded = false }: SourceTargetAttributeLi
 
   const targetColumnsContent = (
     <>
-      <AiaBox sx={{ px: 1.5, pb: 1, flexShrink: 0 }}>
+      <AiaBox sx={stickyColumnControlsSx}>
         <AiaSearchbox
           value={targetSearchTerm}
           onChange={setTargetSearchTerm}
@@ -249,7 +295,7 @@ const SourceTargetAttributeList = ({ embedded = false }: SourceTargetAttributeLi
 
       <SelectedSourceHierarchyTree
         databases={fullData?.targets ?? []}
-        attributeGroups={targetAttributeGroup ? [targetAttributeGroup] : []}
+        attributeGroups={targetSidebarGroups}
         searchText={targetSearchTerm}
         isColumnHighlighted={isTargetColumnMapped}
         showColumnMeta={false}

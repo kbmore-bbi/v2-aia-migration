@@ -218,7 +218,7 @@ type RelationshipItem = {
   right_table: TableRef;
   join_type?: "INNER" | "LEFT" | "RIGHT" | "FULL";
   constraint_name?: string | null;
-  source?: "FOREIGN_KEY" | "USER_DEFINED" | null;
+  source?: "FOREIGN_KEY" | "USER_DEFINED" | "SEMANTIC_VIEW" | null;
   locked?: boolean;
   conditions?: Array<{
     left_column: string;
@@ -228,6 +228,7 @@ type RelationshipItem = {
 };
 
 type SemanticLevel =
+  | "FULL_REGISTRY"  // Recommended default
   | "L0_RELATIONSHIP"
   | "L1_CONTEXT"
   | "L2_ANALYST_READY"
@@ -376,7 +377,7 @@ type SemanticContextRefreshPayload = {
 };
 
 export function buildMockSemanticContextRefresh(payload: SemanticContextRefreshPayload) {
-  const requestedLevel: SemanticLevel = payload.requested_level ?? "L1_CONTEXT";
+  const requestedLevel: SemanticLevel = payload.requested_level ?? "FULL_REGISTRY";
   return {
     bundle_id: "mock-bundle-001",
     bundle_hash: "mock-bundle-hash",

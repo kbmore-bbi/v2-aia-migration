@@ -63,6 +63,11 @@ function AttributeColumnRow({
           <AiaText
             sx={{
               ...sttmSidebarColumnNameSx,
+              whiteSpace: 'normal',
+              overflow: 'visible',
+              textOverflow: 'clip',
+              overflowWrap: 'anywhere',
+              wordBreak: 'break-word',
               ...(highlighted ? { fontWeight: 600 } : {}),
             }}
           >
@@ -171,9 +176,10 @@ export function SelectedSourceHierarchyTree({
                   ...sttmSidebarBodyTextSx,
                   flex: 1,
                   fontWeight: 400,
-                  whiteSpace: 'nowrap',
-                  overflow: 'hidden',
-                  textOverflow: 'ellipsis',
+                  minWidth: 0,
+                  whiteSpace: 'normal',
+                  overflowWrap: 'anywhere',
+                  wordBreak: 'break-word',
                 }}
               >
                 {db.dbName}
@@ -208,9 +214,10 @@ export function SelectedSourceHierarchyTree({
                             ...sttmSidebarBodyTextSx,
                             flex: 1,
                             fontWeight: 400,
-                            whiteSpace: 'nowrap',
-                            overflow: 'hidden',
-                            textOverflow: 'ellipsis',
+                            minWidth: 0,
+                            whiteSpace: 'normal',
+                            overflowWrap: 'anywhere',
+                            wordBreak: 'break-word',
                           }}
                         >
                           {schema.schemaName}
@@ -249,9 +256,10 @@ export function SelectedSourceHierarchyTree({
                                     sx={{
                                       ...sttmSidebarBodyTextSx,
                                       flex: 1,
-                                      whiteSpace: 'nowrap',
-                                      overflow: 'hidden',
-                                      textOverflow: 'ellipsis',
+                                      minWidth: 0,
+                                      whiteSpace: 'normal',
+                                      overflowWrap: 'anywhere',
+                                      wordBreak: 'break-word',
                                     }}
                                   >
                                     {table.tableName}

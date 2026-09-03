@@ -3,6 +3,7 @@ import { AiaBox, AiaButton, AiaStack } from '@/components/ui';
 import { AiaText } from '@/components/ui/aia-text';
 import React from "react";
 import SourceTargetList from "./source-target-list";
+import DerivedWorkspaceList from "./derived-workspace-list";
 
 import { AddIcon } from '@/utils/icons';
 import { SttmSidebarSectionIcon } from '@/features/sttm/layout/sttm-sidebar-icons';
@@ -12,11 +13,43 @@ import { useSttmBuilderContext } from "@/features/sttm/context/sttm-builder-cont
 import { AiaSearchbox } from "@/components/ui/aia-searchbox";
 import { AddDerivedModal } from "./add-derived-modal";
 import { TOUR_TARGETS } from "@/features/tour/constants/tour-targets";
+import {
+  parseDerivedWorkspaceDragPayload,
+  parseWorkspaceDragPayload,
+} from "./source-workspace-dnd";
+import { useWorkspaceListSelection } from "./use-workspace-list-selection";
+import {
+  WorkspaceRemoveConfirmDialog,
+  type WorkspaceRemoveMode,
+} from "./workspace-remove-confirm-dialog";
+import {
+  resolveSelectedSourceTables,
+  resolveSelectedTargetTable,
+} from "@/features/sttm/shared/sttm-selection-utils";
 
-export default function SourceTargetPanel({ type }: { type: "source" | "target" }) {
+const HEADER_TEXT_BUTTON_SX = {
+  minWidth: 0,
+  px: 0.75,
+  py: 0.25,
+  fontSize: "var(--aia-caption-font-size)",
+  fontWeight: 600,
+  textTransform: "none",
+  color: "var(--aia-button-color)",
+  backgroundColor: "transparent",
+  boxShadow: "none",
+  "&:hover": {
+    backgroundColor: "color-mix(in srgb, var(--aia-button-color) 6%, transparent)",
+    color: "var(--aia-button-color)",
+    boxShadow: "none",
+  },
+} as const;
+
+export default function SourceTargetPanel({ type }: { type: "source" | "target" | "derived" }) {
   const {
     selectAllSources,
     clearSources,
+    clearTargets,
+    clearDerivedSources,
     fullData,
     drivingTableId,
     addDerivedSource,
@@ -24,12 +57,20 @@ export default function SourceTargetPanel({ type }: { type: "source" | "target" 
     derivedSourceDraftRequested,
     acknowledgePendingDerivedSourceDraft,
     dismissPendingDerivedSourceDraft,
+    sources,
+    targets,
+    derivedSources,
+    toggleSource,
+    selectTarget,
+    toggleDerivedSource,
   } = useSttmBuilderContext();
   const [isDerivedModalOpen, setIsDerivedModalOpen] = React.useState(false);
   const [searchTerm, setSearchTerm] = React.useState("");
+  const [isDropActive, setIsDropActive] = React.useState(false);
+  const workspaceSelection = useWorkspaceListSelection();
 
   React.useEffect(() => {
-    if (type === "source" && derivedSourceDraftRequested && pendingDerivedSourceDraft) {
+    if (type === "derived" && derivedSourceDraftRequested && pendingDerivedSourceDraft) {
       setIsDerivedModalOpen(true);
       acknowledgePendingDerivedSourceDraft();
     }
@@ -40,9 +81,29 @@ export default function SourceTargetPanel({ type }: { type: "source" | "target" 
     type,
   ]);
 
-  const title = type === "source" ? "Source tables" : "Target tables";
+  const title =
+    type === "source"
+      ? "Source tables"
+      : type === "target"
+        ? "Target tables"
+        : "CTE Sources";
   const selectedCount = React.useMemo(() => {
+    if (type === "derived") {
+      return derivedSources.filter((source) => source.isSelected).length;
+    }
     const branch = type === "source" ? fullData?.sources : fullData?.targets;
+    if (type === "source") {
+      return resolveSelectedSourceTables({
+        sourceDatabases: branch ?? [],
+        sources,
+      }).length;
+    }
+    if (type === "target") {
+      return resolveSelectedTargetTable({
+        targetDatabases: branch ?? [],
+        targets,
+      }) ? 1 : 0;
+    }
     let count = 0;
     for (const db of branch ?? []) {
       for (const sch of db.schemas ?? []) {
@@ -52,28 +113,144 @@ export default function SourceTargetPanel({ type }: { type: "source" | "target" 
       }
     }
     return count;
-  }, [fullData, type]);
+  }, [derivedSources, fullData, sources, targets, type]);
 
   const drivingTableDetails = React.useMemo(() => {
-    if (type !== 'source' || !fullData?.sources || !drivingTableId) return null;
-    for (const db of fullData.sources) {
-      for (const sch of db.schemas ?? []) {
-        for (const tbl of sch.tables ?? []) {
-          if (tbl.tableId === drivingTableId) {
-            return { dbName: db.dbName, schemaName: sch.schemaName, tableName: tbl.tableName };
-          }
-        }
-      }
-    }
-    return null;
-  }, [fullData, drivingTableId, type]);
+    if (type !== 'source' || !drivingTableId) return null;
+    const table = resolveSelectedSourceTables({
+      sourceDatabases: fullData?.sources ?? [],
+      sources,
+    }).find((candidate) => candidate.tableId === drivingTableId);
+    if (!table) return null;
+    const [dbName = "", schemaName = ""] = table.qualifiedName.split(".");
+    return { dbName, schemaName, tableName: table.tableName };
+  }, [fullData, drivingTableId, sources, type]);
 
-  const onSelectAll = () => {
-    if (type === "source") selectAllSources();
+  const showRemove = selectedCount > 0;
+  const removeTourTarget =
+    type === "source"
+      ? TOUR_TARGETS.sttmClearAllSource
+      : type === "target"
+        ? TOUR_TARGETS.sttmClearAllTarget
+        : TOUR_TARGETS.sttmClearAllDerived;
+
+  // One Remove button covers both scopes: picked cards when the user has
+  // highlighted some, the whole panel when they have not.
+  const [pendingRemoveMode, setPendingRemoveMode] = React.useState<WorkspaceRemoveMode | null>(
+    null,
+  );
+
+  // Highlights are never pruned, so a card dropped from the selection tree can
+  // linger in the set — toggling such an id would add it back instead.
+  const removableHighlightedIds = React.useMemo(() => {
+    const inWorkspace =
+      type === "derived"
+        ? new Set(derivedSources.filter((s) => s.isSelected).map((s) => s.id))
+        : new Set(
+            (type === "source" ? sources : targets)
+              .filter((item) => item.isSelected)
+              .map((item) => item.tableId),
+          );
+    return [...workspaceSelection.selectedIds].filter((id) => inWorkspace.has(id));
+  }, [derivedSources, sources, targets, type, workspaceSelection.selectedIds]);
+
+  const removeMode: WorkspaceRemoveMode =
+    removableHighlightedIds.length > 0 ? "selected" : "all";
+
+  // The target panel always holds a single table, so a count there says nothing
+  // the plain label does not.
+  const removeLabel =
+    removeMode === "selected" && type !== "target"
+      ? `Remove ${removableHighlightedIds.length} ${type === "derived" ? "CTE" : "source"}`
+      : "Remove";
+
+  const onRemoveSelected = () => {
+    if (type === "source") {
+      removableHighlightedIds.forEach((tableId) => toggleSource(tableId));
+    } else if (type === "derived") {
+      removableHighlightedIds.forEach((id) => toggleDerivedSource(id));
+    } else if (removableHighlightedIds.length > 0) {
+      // The target panel holds a single table, so dropping the highlighted
+      // card is the same as clearing the panel.
+      clearTargets();
+    }
+    workspaceSelection.clearSelected();
   };
 
-  const onClear = () => {
+  const onRemoveAll = () => {
     if (type === "source") clearSources();
+    else if (type === "target") clearTargets();
+    else clearDerivedSources();
+    workspaceSelection.clearSelected();
+  };
+
+  const onConfirmRemove = () => {
+    if (pendingRemoveMode === "selected") onRemoveSelected();
+    else onRemoveAll();
+    setPendingRemoveMode(null);
+  };
+
+  const resolveDraggedTableIds = React.useCallback(
+    (items: NonNullable<ReturnType<typeof parseWorkspaceDragPayload>>["items"]) => {
+      const branch = type === "target" ? fullData?.targets : fullData?.sources;
+      const ids: string[] = [];
+      for (const item of items) {
+        if (item.kind === "table") {
+          ids.push(item.tableId);
+          continue;
+        }
+        if (item.kind === "database") {
+          const database = branch?.find((entry) => entry.dbId === item.dbId);
+          ids.push(
+            ...(database?.schemas.flatMap((schema) =>
+              schema.tables.map((table) => table.tableId),
+            ) ?? []),
+          );
+          continue;
+        }
+        const database = branch?.find((entry) => entry.dbId === item.dbId);
+        const schema = database?.schemas.find((entry) => entry.schemaId === item.schemaId);
+        ids.push(...(schema?.tables.map((table) => table.tableId) ?? []));
+      }
+      return Array.from(new Set(ids));
+    },
+    [fullData, type],
+  );
+
+  const handleDrop = (event: React.DragEvent) => {
+    event.preventDefault();
+    setIsDropActive(false);
+
+    if (type === "derived") {
+      const payload = parseDerivedWorkspaceDragPayload(event.dataTransfer);
+      for (const id of payload?.derivedSourceIds ?? []) {
+        const source = derivedSources.find((item) => item.id === id);
+        if (source && !source.isSelected) {
+          toggleDerivedSource(id);
+        }
+      }
+      return;
+    }
+
+    const payload = parseWorkspaceDragPayload(event.dataTransfer);
+    if (!payload) return;
+    const tableIds = resolveDraggedTableIds(payload.items);
+    if (type === "target") {
+      const firstTarget = tableIds[0];
+      if (firstTarget) selectTarget(firstTarget);
+      return;
+    }
+    const selectedIds = new Set(
+      resolveSelectedSourceTables({
+        sourceDatabases: fullData?.sources ?? [],
+        sources,
+      }).map((table) => table.tableId),
+    );
+    for (const tableId of tableIds) {
+      if (!selectedIds.has(tableId)) {
+        toggleSource(tableId);
+      }
+    }
   };
 
   return (
@@ -86,7 +263,20 @@ export default function SourceTargetPanel({ type }: { type: "source" | "target" 
         flexDirection: "column",
         backgroundColor: "transparent",
         p: 2,
+        outline: isDropActive ? "2px dashed var(--color-primary-save)" : "none",
+        outlineOffset: -4,
       }}
+      onDragOver={(event) => {
+        event.preventDefault();
+        event.dataTransfer.dropEffect = "copy";
+        setIsDropActive(true);
+      }}
+      onDragLeave={(event) => {
+        if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
+          setIsDropActive(false);
+        }
+      }}
+      onDrop={handleDrop}
     >
       <AiaBox
         sx={{
@@ -143,65 +333,41 @@ export default function SourceTargetPanel({ type }: { type: "source" | "target" 
           >
             {title}
           </AiaText>
-        </AiaBox>
-        <AiaBox sx={{ display: "flex", alignItems: "center", gap: 1.25, flexShrink: 0 }}>
-          <AiaText sx={CAPTION_SX}>
+          <AiaText sx={{ ...CAPTION_SX, flexShrink: 0 }}>
             {selectedCount} selected
           </AiaText>
-          {type === "source" ? (
-            <>
-              <AiaButton
-                variant="text"
-                size="small"
-                onClick={onSelectAll}
-                sx={{
-                  minWidth: 0,
-                  px: 0.75,
-                  py: 0.25,
-                  fontSize: "var(--aia-caption-font-size)",
-                  fontWeight: 600,
-                  textTransform: "none",
-                  color: "var(--aia-button-color)",
-                  backgroundColor: "transparent",
-                  boxShadow: "none",
-                  "&:hover": {
-                    backgroundColor: "color-mix(in srgb, var(--aia-button-color) 6%, transparent)",
-                    color: "var(--aia-button-color)",
-                    boxShadow: "none",
-                  },
-                }}
-              >
-                Select all
-              </AiaButton>
-              <AiaButton
-                variant="text"
-                size="small"
-                onClick={onClear}
-                sx={{
-                  minWidth: 0,
-                  px: 0.75,
-                  py: 0.25,
-                  fontSize: "var(--aia-caption-font-size)",
-                  fontWeight: 600,
-                  textTransform: "none",
-                  color: "var(--aia-button-color)",
-                  backgroundColor: "transparent",
-                  boxShadow: "none",
-                  "&:hover": {
-                    backgroundColor: "color-mix(in srgb, var(--aia-button-color) 6%, transparent)",
-                    color: "var(--aia-button-color)",
-                    boxShadow: "none",
-                  },
-                }}
-              >
-                Clear all
-              </AiaButton>
-            </>
+        </AiaBox>
+        <AiaBox sx={{ display: "flex", alignItems: "center", gap: 1.25, flexShrink: 0 }}>
+          {showRemove ? (
+            <AiaButton
+              data-tour={removeTourTarget}
+              variant="text"
+              size="small"
+              onClick={() => setPendingRemoveMode(removeMode)}
+              sx={HEADER_TEXT_BUTTON_SX}
+            >
+              {removeLabel}
+            </AiaButton>
+          ) : null}
+          {type === "derived" ? (
+            <AiaButton
+              data-tour={TOUR_TARGETS.sttmAddDerived}
+              size="small"
+              variant="outlined"
+              startIcon={<AddIcon sx={{ fontSize: 18 }} />}
+              onClick={() => setIsDerivedModalOpen(true)}
+              sx={{ minWidth: 0, boxShadow: "none" }}
+              customBorderColor="var(--aia-state-success-color)"
+              customColor="var(--aia-state-success-color)"
+              customHoverBackgroundColor="var(--aia-state-success-hover-bg)"
+            >
+              Create CTE
+            </AiaButton>
           ) : null}
         </AiaBox>
       </AiaBox>
 
-      <AiaBox
+      {type !== "derived" ? <AiaBox
         sx={{
           display: "flex",
           alignItems: "stretch",
@@ -224,7 +390,7 @@ export default function SourceTargetPanel({ type }: { type: "source" | "target" 
         >
           Filters
         </AiaButton> */}
-      </AiaBox>
+      </AiaBox> : null}
 
       {type === "source" && (
         <AiaBox sx={{ mx: -2, borderBottom: "1px solid #eef2f7", mb: 1.5 }}>
@@ -269,30 +435,41 @@ export default function SourceTargetPanel({ type }: { type: "source" | "target" 
             ) : (
               <AiaBox />
             )}
-            <AiaButton
-              data-tour={TOUR_TARGETS.sttmAddDerived}
-              size="small"
-              variant="outlined"
-              startIcon={<AddIcon sx={{ fontSize: 18 }} />}
-              onClick={() => setIsDerivedModalOpen(true)}
-              sx={{ minWidth: 0, boxShadow: "none" }}
-              customBorderColor="var(--aia-state-success-color)"
-              customColor="var(--aia-state-success-color)"
-              customHoverBackgroundColor="var(--aia-state-success-hover-bg)"
-            >
-              Add Derived
-            </AiaButton>
           </AiaBox>
         </AiaBox>
       )}
 
-      <AiaBox sx={{ pr: 0.5 }}>
+      <AiaBox sx={{ pr: 0.5, minHeight: type === "derived" ? 130 : undefined }}>
         <AiaStack spacing={0.5}>
-          <SourceTargetList type={type} searchTerm={searchTerm} />
+          {type === "derived" ? (
+            <DerivedWorkspaceList
+              orderedIds={derivedSources.filter((source) => source.isSelected).map((source) => source.id)}
+              isSelected={workspaceSelection.isSelected}
+              onSelect={workspaceSelection.handleSelect}
+            />
+          ) : (
+            <SourceTargetList
+              type={type}
+              searchTerm={searchTerm}
+              isSelected={workspaceSelection.isSelected}
+              onSelect={workspaceSelection.handleSelect}
+            />
+          )}
         </AiaStack>
       </AiaBox>
 
-      {type === "source" && (
+      <WorkspaceRemoveConfirmDialog
+        open={pendingRemoveMode !== null}
+        kind={type}
+        mode={pendingRemoveMode ?? "all"}
+        count={
+          pendingRemoveMode === "selected" ? removableHighlightedIds.length : selectedCount
+        }
+        onClose={() => setPendingRemoveMode(null)}
+        onConfirm={onConfirmRemove}
+      />
+
+      {type === "derived" && (
         <AddDerivedModal
           isOpen={isDerivedModalOpen}
           onClose={() => setIsDerivedModalOpen(false)}

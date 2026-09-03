@@ -23,6 +23,7 @@ export interface AiaSelectProps {
   value?: string | string[];
   options?: AiaSelectOption[];
   onChange?: (value: string | string[]) => void;
+  onOpen?: () => void;
   placeholder?: string;
   multiple?: boolean;
   disabled?: boolean;
@@ -36,6 +37,11 @@ const ITEM_HEIGHT = 48;
 const ITEM_PADDING_TOP = 8;
 
 const MenuProps = {
+  sx: {
+    // AiaSelect is used inside custom dialogs whose overlay sits above MUI's
+    // default menu z-index. Keep the portal menu above those dialogs.
+    zIndex: 1600,
+  },
   slotProps: {
     paper: {
       sx: {
@@ -50,6 +56,7 @@ const AiaSelect = ({
   value,
   options = [],
   onChange,
+  onOpen,
   placeholder = 'Select…',
   multiple = false,
   disabled = false,
@@ -75,6 +82,7 @@ const AiaSelect = ({
       value={value}
       label={label || undefined}
       onChange={handleChange}
+      onOpen={onOpen}
       disabled={disabled}
       IconComponent={iconComponent}
       input={label ? <OutlinedInput label={label} size={size} /> : <OutlinedInput size={size} />}

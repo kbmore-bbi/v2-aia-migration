@@ -10,6 +10,7 @@ import {
 } from '@/components/sql';
 import { AiaSearchbox } from '@/components/ui/aia-searchbox';
 import { useSttmBuilderContext } from '@/features/sttm/context/sttm-builder-context';
+import { useAiChatLayout } from '@/features/ai-agent/ai-chat-layout-context';
 import { useTour } from '@/features/tour/engine/tour-context';
 import { TOUR_TARGETS } from '@/features/tour/constants/tour-targets';
 import type { ColumnGroup } from '@/features/sttm/types/sttm.types';
@@ -99,7 +100,14 @@ export default function PreProcessModal() {
     updateMapping,
     sourceAttributeGroups,
     relationships,
+    refreshAssistantSignals,
   } = useSttmBuilderContext();
+  const {
+    isOpen: isAssistantOpen,
+    effectiveSidebarWidth,
+    isMobile,
+    isTablet,
+  } = useAiChatLayout();
   const { registerModalTour, startTour } = useTour();
 
   const [expression, setExpression] = useState('');
@@ -180,6 +188,7 @@ export default function PreProcessModal() {
       status: hasContent ? 'MAPPED' : 'UNMAPPED',
       ...(activeMapping?.descriptionEdited ? {} : { description }),
     });
+    window.setTimeout(() => refreshAssistantSignals('on_transformation_review'), 0);
     handleClose();
   };
 
@@ -245,6 +254,8 @@ export default function PreProcessModal() {
 
   const joinSubtitle =
     joinCount > 0 ? `${joinCount} join${joinCount === 1 ? '' : 's'} from Step 1` : undefined;
+  const assistantDockWidth =
+    isAssistantOpen && !isMobile && !isTablet ? effectiveSidebarWidth : 0;
 
   return (
     <AiaDialog
@@ -253,8 +264,13 @@ export default function PreProcessModal() {
       maxWidth="xl"
       fullWidth
       sx={{
+        right: `${assistantDockWidth}px`,
+        transition: 'right 220ms ease',
         '& .MuiDialog-paper': {
           height: '90vh',
+          maxWidth: assistantDockWidth
+            ? `min(1536px, calc(100vw - ${assistantDockWidth + 48}px))`
+            : undefined,
           borderRadius: '16px',
           overflow: 'hidden',
           display: 'flex',

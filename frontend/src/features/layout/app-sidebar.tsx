@@ -7,15 +7,12 @@ import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import {
   AccountTreeRoundedIcon,
-  AddRoundedIcon,
   AdminPanelSettingsRoundedIcon,
   DashboardRoundedIcon,
   FolderRoundedIcon,
   KeyboardDoubleArrowLeftRoundedIcon,
   KeyboardDoubleArrowRightRoundedIcon,
 } from "@/utils/icons";
-
-import { AiaButton } from "@/components/ui/aia-button";
 import NewMappingDialog from "@/features/dashboard/NewMappingDialog";
 import type { AppNavItem } from "./app-sidebar-types";
 import { APP_NAV_ROUTES, resolveAppNavItem } from "./app-sidebar-types";
@@ -52,6 +49,13 @@ const navItems: Array<{
     icon: AccountTreeRoundedIcon,
   },
 ];
+
+const SIDEBAR_NAV_TOUR_TARGETS: Record<AppNavItem, string> = {
+  Dashboard: TOUR_TARGETS.sidebarDashboard,
+  Administration: TOUR_TARGETS.sidebarAdministration,
+  Projects: TOUR_TARGETS.sidebarProjects,
+  Mappings: TOUR_TARGETS.sidebarMappings,
+};
 
 type AppSidebarProps = {
   activeNav?: AppNavItem;
@@ -124,12 +128,7 @@ function SidebarNavItem({ href, label, icon: Icon, isActive, collapsed }: Sideba
     </AiaBox>
   );
 
-  const dataTour =
-    label === "Dashboard"
-      ? TOUR_TARGETS.sidebarDashboard
-      : label === "Projects"
-        ? TOUR_TARGETS.sidebarProjects
-        : TOUR_TARGETS.sidebarMappings;
+  const dataTour = SIDEBAR_NAV_TOUR_TARGETS[label];
 
   const link = (
     <Link
@@ -170,7 +169,8 @@ export default function AppSidebar({
   const [isNewMappingOpen, setIsNewMappingOpen] = useState(initialNewMappingOpen);
 
   const currentNav = activeNav ?? resolveAppNavItem(pathname);
-  const sidebarWidth = collapsed ? COLLAPSED_APP_SIDEBAR_WIDTH : EXPANDED_APP_SIDEBAR_WIDTH;
+  const displayCollapsed = hydrated && collapsed;
+  const sidebarWidth = displayCollapsed ? COLLAPSED_APP_SIDEBAR_WIDTH : EXPANDED_APP_SIDEBAR_WIDTH;
 
   return (
     <>
@@ -178,8 +178,8 @@ export default function AppSidebar({
         data-tour={TOUR_TARGETS.sidebar}
         sx={{
           display: "flex",
-          width: hydrated ? sidebarWidth : EXPANDED_APP_SIDEBAR_WIDTH,
-          minWidth: hydrated ? sidebarWidth : EXPANDED_APP_SIDEBAR_WIDTH,
+          width: sidebarWidth,
+          minWidth: sidebarWidth,
           flexShrink: 0,
           flexDirection: "column",
           height: "100%",
@@ -196,9 +196,9 @@ export default function AppSidebar({
             minHeight: 0,
             display: "flex",
             flexDirection: "column",
-            alignItems: collapsed ? "center" : "stretch",
-            px: collapsed ? 0 : 2.5,
-            py: collapsed ? 2 : 3,
+            alignItems: displayCollapsed ? "center" : "stretch",
+            px: displayCollapsed ? 0 : 2.5,
+            py: displayCollapsed ? 2 : 3,
             overflow: "hidden",
             width: "100%",
           }}
@@ -211,62 +211,19 @@ export default function AppSidebar({
                 label={item.label}
                 icon={item.icon}
                 isActive={currentNav === item.label}
-                collapsed={collapsed}
+                collapsed={displayCollapsed}
               />
             ))}
           </AiaBox>
 
-          <AiaBox
-            sx={{
-              mt: 2,
-              display: "flex",
-              justifyContent: collapsed ? "center" : "stretch",
-              width: collapsed ? "100%" : "auto",
-            }}
-          >
-            {collapsed ? (
-              <AiaTooltip title="New Mapping" placement="right" arrow>
-                <AiaBox component="span" sx={{ display: "inline-flex" }}>
-                  <AiaButton
-                    data-tour={TOUR_TARGETS.newMappingButton}
-                    variant="outlined"
-                    color="primary"
-                    rounded="sm"
-                    size="medium"
-                    customColor="var(--aia-button-color)"
-                    customBorderColor="var(--aia-button-color)"
-                    aria-label="New Mapping"
-                    onClick={() => setIsNewMappingOpen(true)}
-                  >
-                    <AddRoundedIcon sx={{ fontSize: 18 }} />
-                  </AiaButton>
-                </AiaBox>
-              </AiaTooltip>
-            ) : (
-              <AiaButton
-                data-tour={TOUR_TARGETS.newMappingButton}
-                variant="outlined"
-                color="primary"
-                fullWidth
-                rounded="sm"
-                size="medium"
-                customColor="var(--aia-button-color)"
-                customBorderColor="var(--aia-button-color)"
-                startIcon={<AddRoundedIcon sx={{ fontSize: 18 }} />}
-                onClick={() => setIsNewMappingOpen(true)}
-              >
-                New Mapping
-              </AiaButton>
-            )}
-          </AiaBox>
         </AiaBox>
 
         <AiaBox
           sx={{
-            px: collapsed ? 0 : 1.5,
+            px: displayCollapsed ? 0 : 1.5,
             py: 1,
             display: "flex",
-            justifyContent: collapsed ? "center" : "flex-start",
+            justifyContent: displayCollapsed ? "center" : "flex-start",
             width: "100%",
             alignItems: "center",
             flexShrink: 0,
@@ -274,7 +231,7 @@ export default function AppSidebar({
             backgroundColor: "#FFFFFF",
           }}
         >
-          {collapsed ? (
+          {displayCollapsed ? (
             <AiaTooltip title="Expand sidebar" placement="right" arrow>
               <AiaIconButton
                 aria-label="Expand sidebar"
@@ -303,10 +260,6 @@ export default function AppSidebar({
           if (initialNewMappingOpen) {
             router.replace(APP_NAV_ROUTES.Dashboard);
           }
-        }}
-        onBuildManually={() => {
-          setIsNewMappingOpen(false);
-          router.push("/sttm/builder/new");
         }}
       />
     </>

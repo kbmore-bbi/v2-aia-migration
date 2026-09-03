@@ -202,7 +202,7 @@ function buildDerivedNode(source: DerivedSource): LineageGraphNode {
 
 function buildTargetNode(target: TableNode, columns: Column[]): LineageGraphNode {
   return {
-    id: target.tableId,
+    id: `target:${target.tableId}`,
     kind: "target",
     label: target.tableName,
     database: target.qualifiedName.split(".")[0] ?? "TARGET",
@@ -438,7 +438,7 @@ export function buildLineageGraph(params: {
   }
 
   if (selectedTarget) {
-    const targetNode = nodeById.get(selectedTarget.tableId) ?? null;
+    const targetNode = nodeById.get(`target:${selectedTarget.tableId}`) ?? null;
     const edgeMap = new Map<string, LineageGraphEdge>();
 
     for (const mapping of mappings.filter(
@@ -526,7 +526,7 @@ export function buildLineageGraph(params: {
     visibleNodeIds.add(edge.target);
   });
   if (selectedTarget?.tableId) {
-    visibleNodeIds.add(selectedTarget.tableId);
+    visibleNodeIds.add(`target:${selectedTarget.tableId}`);
   }
   const visibleNodes =
     selectedTargetColumn && visibleNodeIds.size > 0
@@ -536,7 +536,7 @@ export function buildLineageGraph(params: {
   return {
     nodes: visibleNodes,
     edges: visibleEdges,
-    targetNodeId: selectedTarget?.tableId ?? null,
+    targetNodeId: selectedTarget ? `target:${selectedTarget.tableId}` : null,
     mappedCount: mappings.filter(
       (mapping) =>
         mapping.status === "MAPPED" &&
@@ -714,14 +714,17 @@ export type LineageCardTheme = {
   pillFg: string;
 };
 
-export function getLineageCardTheme(
-  node: LineageGraphNode,
-  sourceAccent?: string,
-): LineageCardTheme {
-  const accent =
-    node.kind === "source" ? (sourceAccent ?? node.accentColor) : node.accentColor;
+/** Accent colours cycled across source cards, matching the lineage legend. */
+export const LINEAGE_SOURCE_ACCENTS = ["#8b5cf6", "#1d4ed8", "#2563eb", "#0891b2"];
 
-  if (node.kind === "target") {
+export type TableCardKind = "source" | "target" | "derived";
+
+/**
+ * Card palette shared by the Data Lineage graph and the Table Relationships
+ * canvas so both read as the same visual system.
+ */
+export function getTableCardTheme(kind: TableCardKind, accent: string): LineageCardTheme {
+  if (kind === "target") {
     return {
       accentColor: "#2563eb",
       headerBg: "#eef6ff",
@@ -735,7 +738,7 @@ export function getLineageCardTheme(
     };
   }
 
-  if (node.kind === "derived") {
+  if (kind === "derived") {
     return {
       accentColor: accent,
       headerBg: "#fff7ed",
@@ -760,6 +763,15 @@ export function getLineageCardTheme(
     pillBorder: "#ddd6fe",
     pillFg: accent,
   };
+}
+
+export function getLineageCardTheme(
+  node: LineageGraphNode,
+  sourceAccent?: string,
+): LineageCardTheme {
+  const accent =
+    node.kind === "source" ? (sourceAccent ?? node.accentColor) : node.accentColor;
+  return getTableCardTheme(node.kind as TableCardKind, accent);
 }
 
 export function summarizeNode(node: LineageGraphNode, edges: LineageGraphEdge[]) {

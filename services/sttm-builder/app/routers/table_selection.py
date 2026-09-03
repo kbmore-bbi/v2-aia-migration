@@ -2,7 +2,9 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends, Query, Request
 
-from app.api.deps import get_table_selection_service
+from app.api.deps import get_conversation_memory_service, get_table_selection_service
+from app.auth.dependencies import get_current_principal
+from app.core.conversation_memory import ConversationMemoryService
 from app.core.table_selection import TableSelectionService
 from app.schema.contracts import ApiRequestEnvelope, ApiResponseEnvelope, build_response_envelope
 from app.schema.table_selection import (
@@ -12,7 +14,9 @@ from app.schema.table_selection import (
     ListSchemasRequestData,
     ListTablesRequestData,
     RelationshipItem,
+    RelationshipDiscoveryResponse,
     RelationshipRequest,
+    RelationshipReviewRequest,
     SchemaItem,
     TableAttributes,
     TableItem,
@@ -185,4 +189,86 @@ def get_relationships(
         warnings=warnings,
         meta=meta,
         data=svc.list_relationships_for_tables(tables),
+    )
+
+
+@router.post(
+    "/relationships/recommendations",
+    response_model=ApiResponseEnvelope[RelationshipDiscoveryResponse],
+)
+def get_relationship_recommendations(
+    body: ApiRequestEnvelope[RelationshipRequest] | RelationshipRequest,
+    request: Request,
+    svc: TableSelectionService = Depends(get_table_selection_service),
+):
+    """Return active joins plus every semantic candidate for the review UI."""
+    if isinstance(body, RelationshipRequest):
+        tables = body.tables
+        request_id = None
+        actor = None
+        context: dict[str, object] = {}
+        warnings = []
+        meta: dict[str, object] = {}
+    else:
+        tables = body.data.tables
+        request_id = body.request_id
+        actor = body.actor
+        context = body.context
+        warnings = body.warnings
+        meta = body.meta
+    active, recommendations = svc.list_relationship_discovery_for_tables(tables)
+    return build_response_envelope(
+        operation="table_selection.relationship_recommendations",
+        request=request,
+        request_id=request_id,
+        actor=actor,
+        context=context,
+        warnings=warnings,
+        meta=meta,
+        data=RelationshipDiscoveryResponse(
+            active=active,
+            recommendations=recommendations,
+        ),
+    )
+
+
+@router.post("/relationships/review", response_model=ApiResponseEnvelope[dict[str, bool | str]])
+def review_relationship(
+    body: ApiRequestEnvelope[RelationshipReviewRequest] | RelationshipReviewRequest,
+    request: Request,
+    memory: ConversationMemoryService = Depends(get_conversation_memory_service),
+):
+    payload = body if isinstance(body, RelationshipReviewRequest) else body.data
+    principal = get_current_principal(request)
+    relationship = payload.relationship
+    request_id = None if isinstance(body, RelationshipReviewRequest) else body.request_id
+    entity_ids = [
+        relationship.left_table.qualified_name,
+        relationship.right_table.qualified_name,
+    ]
+    event_id = memory.record_fir_event(
+        event_type=f"semantic_relationship.{payload.outcome}",
+        user_id=str(principal.user_id),
+        session_id=None,
+        request_id=request_id,
+        page="builder",
+        surface="SOURCE_SELECTION",
+        entity_type="relationship",
+        entity_ids=entity_ids,
+        event_payload={
+            "project_id": payload.project_id,
+            "sttm_id": payload.sttm_id,
+            "context_hash": payload.context_hash,
+            "relationship": relationship.model_dump(mode="json"),
+            "review_outcome": payload.outcome,
+        },
+        context_key=payload.context_hash,
+        milestone="relationship_reviewed",
+    )
+    return build_response_envelope(
+        operation="table_selection.relationship_review",
+        request=request,
+        request_id=request_id,
+        context={"project_id": payload.project_id, "sttm_id": payload.sttm_id},
+        data={"recorded": True, "event_id": event_id},
     )

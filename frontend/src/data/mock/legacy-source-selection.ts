@@ -158,4 +158,3 @@ export const DB_SCHEMA_TABLE_SELECTION: any = {
     }
   ]
 };
-

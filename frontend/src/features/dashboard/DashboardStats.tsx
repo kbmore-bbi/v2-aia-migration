@@ -1,6 +1,5 @@
 "use client";
 import { AiaBox } from '@/components/ui';
-
 import StatCard from "./StatCard";
 import {
   AccountTreeOutlinedIcon,
@@ -9,7 +8,7 @@ import {
   FolderOutlinedIcon,
 } from "@/utils/icons";
 
-import { MOCK_DASHBOARD_STATS } from "@/data/mock/dashboard";
+import type { ProjectRecord, STTMRecord } from "@/services/projectService";
 
 const statIcons = [
   <FolderOutlinedIcon key="projects" sx={{ fontSize: 42 }} />,
@@ -18,12 +17,35 @@ const statIcons = [
   <CheckCircleOutlinedIcon key="published" sx={{ fontSize: 42 }} />,
 ];
 
-const stats = MOCK_DASHBOARD_STATS.map((item, index) => ({
+const emptyStats = [
+  { label: "Total Projects", value: 0 },
+  { label: "Total Mappings", value: 0 },
+  { label: "In-progress Mappings", value: 0 },
+  { label: "Published Mappings", value: 0 },
+].map((item, index) => ({
   ...item,
   icon: statIcons[index],
 }));
 
-export default function DashboardStats() {
+type DashboardStatsProps = {
+  projects: ProjectRecord[];
+  sttms: STTMRecord[];
+};
+
+export default function DashboardStats({ projects, sttms }: DashboardStatsProps) {
+  const published = sttms.filter((row) =>
+    ["COMPLETE", "COMPLETED", "PUBLISHED"].includes(row.status?.toUpperCase()),
+  ).length;
+  const inProgress = sttms.length - published;
+  const stats = projects.length || sttms.length
+    ? [
+        { label: "Total Projects", value: projects.length },
+        { label: "Total Mappings", value: sttms.length },
+        { label: "In-progress Mappings", value: inProgress },
+        { label: "Published Mappings", value: published },
+      ].map((item, index) => ({ ...item, icon: statIcons[index] }))
+    : emptyStats;
+
   return (
     <AiaBox className="grid grid-cols-1 gap-5 md:grid-cols-2 xl:grid-cols-4">
       {stats.map((item) => (

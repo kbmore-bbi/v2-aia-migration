@@ -5,10 +5,12 @@ import { AiaText } from '@/components/ui/aia-text';
 import { FiberManualRecordIcon } from '@/utils/icons';
 import { SqlEditorActions } from './sql-editor-actions';
 import type { SqlEditorActionsProps } from './sql-editor-actions';
+import type { ReactNode } from 'react';
 
 type SqlEditorToolbarProps = {
   title?: string;
   subtitle?: string;
+  toolbarActions?: ReactNode;
   value: string;
   readOnly?: boolean;
   showCopy?: boolean;
@@ -25,6 +27,7 @@ type SqlEditorToolbarProps = {
 export function SqlEditorToolbar({
   title = 'SQL Preview',
   subtitle,
+  toolbarActions,
   value,
   readOnly = false,
   showCopy = false,
@@ -60,19 +63,22 @@ export function SqlEditorToolbar({
         ) : null}
       </AiaBox>
 
-      <SqlEditorActions
-        value={value}
-        readOnly={readOnly}
-        showCopy={showCopy}
-        showUpload={showUpload}
-        copyFeedback={copyFeedback}
-        onCopy={onCopy}
-        onUpload={onUpload}
-        onUploadError={onUploadError}
-        onCopySuccess={onCopySuccess}
-        onCopyError={onCopyError}
-        onCopyFeedback={onCopyFeedback}
-      />
+      <AiaBox sx={{ display: 'flex', alignItems: 'center', gap: 0.75, minWidth: 0 }}>
+        {toolbarActions}
+        <SqlEditorActions
+          value={value}
+          readOnly={readOnly}
+          showCopy={showCopy}
+          showUpload={showUpload}
+          copyFeedback={copyFeedback}
+          onCopy={onCopy}
+          onUpload={onUpload}
+          onUploadError={onUploadError}
+          onCopySuccess={onCopySuccess}
+          onCopyError={onCopyError}
+          onCopyFeedback={onCopyFeedback}
+        />
+      </AiaBox>
     </AiaBox>
   );
 }

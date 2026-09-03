@@ -49,8 +49,8 @@ export const sttmTablesSelectedTour: TourDefinition = {
     {
       id: "sttm-clear-all-source",
       screen: "Screen 5",
-      title: "Clear All (Source)",
-      body: "Removes all selected source tables and resets the source panel. This also clears all defined joins. Use with caution.",
+      title: "Remove (Source)",
+      body: "Removes the source tables you have highlighted, or the whole panel when nothing is highlighted. Removing everything also clears all defined joins. You are asked to confirm first.",
       target: tourSelector(TOUR_TARGETS.sttmClearAllSource),
       placement: "top",
       route: "/sttm/builder/new",
@@ -59,8 +59,8 @@ export const sttmTablesSelectedTour: TourDefinition = {
     {
       id: "sttm-clear-all-target",
       screen: "Screen 5",
-      title: "Clear All (Target)",
-      body: "Removes the currently selected target table and resets the target panel.",
+      title: "Remove (Target)",
+      body: "Removes the currently selected target table and resets the target panel. You are asked to confirm first.",
       target: tourSelector(TOUR_TARGETS.sttmClearAllTarget),
       placement: "top",
       route: "/sttm/builder/new",

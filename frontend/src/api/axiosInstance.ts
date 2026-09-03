@@ -34,15 +34,10 @@ const api = axios.create({
 api.interceptors.response.use(
   (response) => response,
   (error) => {
-    const requestUrl = String(error?.config?.url ?? "");
-    const isAssistantSignalEvaluate = requestUrl.includes("/conversation/signals/evaluate");
     if (axios.isCancel(error) || error?.code === "ERR_CANCELED" || error?.name === "CanceledError") {
       return Promise.reject(error);
     }
-    if (isAssistantSignalEvaluate) {
-      return Promise.reject(error);
-    }
-    if (process.env.NODE_ENV === 'development') {
+    if (process.env.NODE_ENV === 'development' && !error.config?.skipGlobalError) {
       console.error('Global API Error:', error.response?.data || error.message);
     }
 
@@ -120,6 +115,23 @@ export async function postEnvelopeData<TResponse>(
   config?: AxiosRequestConfig,
 ): Promise<TResponse> {
   const response = await api.post<TResponse | ApiEnvelope<unknown, TResponse>>(url, body, config);
+  return unwrapApiResponse(response.data);
+}
+
+export async function putEnvelopeData<TResponse>(
+  url: string,
+  body: ApiEnvelope<unknown, unknown>,
+  config?: AxiosRequestConfig,
+): Promise<TResponse> {
+  const response = await api.put<TResponse | ApiEnvelope<unknown, TResponse>>(url, body, config);
+  return unwrapApiResponse(response.data);
+}
+
+export async function deleteApiData<TResponse>(
+  url: string,
+  config?: AxiosRequestConfig,
+): Promise<TResponse> {
+  const response = await api.delete<TResponse | ApiEnvelope<unknown, TResponse>>(url, config);
   return unwrapApiResponse(response.data);
 }
 

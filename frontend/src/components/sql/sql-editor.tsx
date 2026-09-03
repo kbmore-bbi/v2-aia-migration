@@ -29,6 +29,7 @@ export function SqlEditor({
   readOnly = false,
   title = 'SQL Preview',
   subtitle,
+  toolbarActions,
   placeholder = '-- Write SQL here',
   emptyText = '-- No SQL to display',
   showCopy = false,
@@ -45,6 +46,7 @@ export function SqlEditor({
   defaultFunctionCategory = 'string',
   functionLibraryTourTargets,
   showLineNumbers = true,
+  completionCandidates,
   fillHeight = false,
   minHeight = SQL_EDITOR_DEFAULT_HEIGHT,
   maxHeight,
@@ -121,6 +123,7 @@ export function SqlEditor({
       <SqlEditorToolbar
         title={title}
         subtitle={subtitle}
+        toolbarActions={toolbarActions}
         value={value}
         readOnly={readOnly}
         showCopy={showCopy}
@@ -143,6 +146,7 @@ export function SqlEditor({
         showLineNumbers={showLineNumbers}
         editorRef={editorRef}
         onSelectionChange={handleSelectionChange}
+        completionCandidates={completionCandidates}
       />
     </>
   );

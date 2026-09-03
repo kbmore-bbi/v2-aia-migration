@@ -1,24 +1,39 @@
 "use client";
-import { AiaBox, AiaPaper } from '@/components/ui';
+import { AiaBox, AiaButton, AiaPaper } from '@/components/ui';
 import { AiaText } from '@/components/ui/aia-text';
 
-import { FolderOutlinedIcon, KeyboardArrowRightRoundedIcon } from '@/utils/icons';
+import {
+  FolderOutlinedIcon,
+  KeyboardArrowRightRoundedIcon,
+  LockOutlinedIcon,
+} from '@/utils/icons';
 
 import type { ProjectItem } from "./projects-data";
 import ProjectCardMeta from "./project-card-meta";
 import ProjectProgressBar from "./project-progress-bar";
 import ProjectStatusBadge from "./project-status-badge";
+import { TOUR_TARGETS } from "@/features/tour/constants/tour-targets";
 
 type ProjectCardProps = {
   project: ProjectItem;
   onClick: () => void;
+  onHardcodedValues: () => void;
+  isTourAnchor?: boolean;
 };
 
-export default function ProjectCard({ project, onClick }: ProjectCardProps) {
+export default function ProjectCard({
+  project,
+  onClick,
+  onHardcodedValues,
+  isTourAnchor = false,
+}: ProjectCardProps) {
+  const tourTarget = (target: string) => (isTourAnchor ? target : undefined);
+
   return (
     <AiaPaper
       elevation={0}
       onClick={onClick}
+      data-tour={tourTarget(TOUR_TARGETS.projectsCard)}
       sx={{
         cursor: "pointer",
         width: "100%",
@@ -76,11 +91,14 @@ export default function ProjectCard({ project, onClick }: ProjectCardProps) {
           <KeyboardArrowRightRoundedIcon sx={{ fontSize: 18, color: "#94A3B8", mt: 0.25, flexShrink: 0 }} />
         </AiaBox>
 
-        <AiaBox sx={{ mt: 1.75 }}>
+        <AiaBox sx={{ mt: 1.75 }} data-tour={tourTarget(TOUR_TARGETS.projectsCardCoverage)}>
           <ProjectProgressBar percent={project.coveragePercent} barColor={project.coverageBarColor} />
         </AiaBox>
 
-        <AiaBox sx={{ mt: 1.5, display: "flex", flexWrap: "wrap", gap: 0.75 }}>
+        <AiaBox
+          data-tour={tourTarget(TOUR_TARGETS.projectsCardStatus)}
+          sx={{ mt: 1.5, display: "flex", flexWrap: "wrap", gap: 0.75 }}
+        >
           <ProjectStatusBadge
             variant="mappings"
             label={`${project.totalMappings} mapping${project.totalMappings === 1 ? "" : "s"}`}
@@ -101,9 +119,40 @@ export default function ProjectCard({ project, onClick }: ProjectCardProps) {
             <ProjectStatusBadge variant="draft" label={`${project.draftCount} draft`} />
           ) : null}
         </AiaBox>
+
+        <AiaBox sx={{ mt: 1.75 }}>
+          <AiaButton
+            variant="outlined"
+            size="small"
+            data-tour={tourTarget(TOUR_TARGETS.projectsCardHardcodedValues)}
+            startIcon={<LockOutlinedIcon sx={{ fontSize: 16 }} />}
+            onClick={(event) => {
+              event.stopPropagation();
+              onHardcodedValues();
+            }}
+            sx={{
+              width: "100%",
+              height: 36,
+              borderRadius: "10px",
+              borderColor: "#E5E7EB",
+              color: "#374151",
+              fontSize: 13,
+              fontWeight: 600,
+              textTransform: "none",
+              bgcolor: "#FFFFFF",
+              "&:hover": {
+                borderColor: "#D1D5DB",
+                bgcolor: "#F8FAFC",
+              },
+            }}
+          >
+            Firm Values
+          </AiaButton>
+        </AiaBox>
       </AiaBox>
 
       <AiaBox
+        data-tour={tourTarget(TOUR_TARGETS.projectsCardMeta)}
         sx={{
           display: "flex",
           gap: 2,

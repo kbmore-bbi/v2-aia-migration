@@ -46,6 +46,7 @@ export {
   AiaLinearProgress,
   AiaCircularProgress,
 } from './aia-feedback';
+export { AiaLoadingOverlay } from './aia-loading-overlay';
 
 export {
   AiaAvatar,

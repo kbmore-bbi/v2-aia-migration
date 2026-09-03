@@ -1,76 +1,127 @@
 'use client';
 import { AiaBox, AiaButton, AiaIconButton, AiaChip, AiaPaper, AiaTableBody, AiaTableCellPrimitive, AiaTableContainer, AiaTableHead, AiaTablePagination, AiaTablePrimitive, AiaTableRowPrimitive } from '@/components/ui';
 import { AiaText } from '@/components/ui/aia-text';
-import React, { useEffect, useMemo, useState } from 'react';
-import { ArrowForwardRoundedIcon, CheckRoundedIcon, CloseRoundedIcon, FileUploadOutlinedIcon } from '@/utils/icons';
+import { useEffect, useMemo, useState } from 'react';
+import { ArrowForwardRoundedIcon, CheckRoundedIcon, CloseRoundedIcon, FileUploadOutlinedIcon, UndoRoundedIcon } from '@/utils/icons';
 import { TOUR_TARGETS } from '@/features/tour/constants/tour-targets';
 import { useTour } from '@/features/tour/engine/tour-context';
 
 import { useSttmBuilderContext } from '@/features/sttm/context/sttm-builder-context';
-import type { MappingRuleType } from '@/features/sttm/types/sttm.types';
+import type { MappingMode } from '@/features/sttm/types/sttm.types';
 import {
   buildSourceColumnOptions,
   formatSqlType,
   generateMappingDescription,
   parseSourceColumns,
 } from './mapping-utils';
+import { toProjectAttributeSelectOptions, filterAttributesForProject } from './project-attribute-utils';
+import { useProjectAttributes } from './use-project-attributes';
 import { AiaCheckbox } from '@/components/ui/aia-checkbox';
 import { AiaInput } from '@/components/ui/aia-input';
-import { AiaSelect } from '@/components/ui/aia-select';
-import { AiaAutocomplete } from '@/components/ui/aia-auto-complete';
 import { AiaCheckboxCell, AiaInputCell } from '@/components/ui/aia-table';
 import {
+  MappingConfidenceCell,
+  MappingExpandableTextCell,
   MappingRuleCell,
   MappingSourceColumnsCell,
   MappingStatusCell,
   MappingTargetColumnCell,
   MappingTypePreviewCell,
 } from './cells';
+import type { FIRMappingCandidate } from './cells/mapping-source-columns-cell';
+import {
+  recommendationService,
+  type ApplicableRecommendation,
+} from '@/services/recommendationService';
 import { MappingDataPreviewCell } from './data-preview';
 import {
   MAPPING_TABLE_CHECKBOX_SX,
   MAPPING_TABLE_CONTAINER_SX,
   MAPPING_SELECTION_BAR_SX,
-  MAPPING_TABLE_FILTER_CONTROL_ROOT_SX,
-  MAPPING_TABLE_FILTER_INPUT_SX,
-  MAPPING_TABLE_FILTER_SELECT_SX,
   MAPPING_TABLE_HEADER_CELL_SX,
   MAPPING_TABLE_HEADER_ROW_HEIGHT,
   MAPPING_TABLE_PAGINATION_SX,
   MAPPING_TABLE_ROW_SX,
-  MAPPING_TABLE_SEARCH_ROW_CELL_SX,
   MAPPING_TABLE_SECONDARY_INPUT_SX,
   MAPPING_TABLE_SECONDARY_INPUT_TYPOGRAPHY,
-  MAPPING_PREPROCESS_RULE_BUTTON_SPACER_SX,
-  MAPPING_PREPROCESS_RULE_FILTER_SX,
-  MAPPING_PREPROCESS_RULE_ROW_SX,
-  MAPPING_PREPROCESS_RULE_SELECT_WRAPPER_SX,
   mappingTableSx,
 } from './mapping-table-styles';
+import { MappingResizableHeaderCell } from './mapping-resizable-header-cell';
+import { MappingHeaderSearchLabel } from './mapping-header-search-label';
+import { mappingColumnDividerSx } from './mapping-column-divider';
+import {
+  getVisibleMappingColumnKeys,
+  useMappingColumnWidths,
+} from './use-mapping-column-widths';
+import {
+  CONFIDENCE_GROUP_ORDER,
+  countMappingsByConfidenceGroup,
+  getConfidenceGroup,
+  hasConfidenceScore,
+  sortMappingsByConfidenceGroups,
+  type ConfidenceGroupId,
+} from './mapping-confidence-groups';
+import { MappingConfidenceGroupHeaderRow } from './mapping-confidence-group-header';
+import { MappingChangeConfirmDialog } from './mapping-change-confirm-dialog';
+import {
+  MAPPED_ROW_CHANGE_MESSAGES,
+  useConfirmMappedRowChange,
+} from './use-confirm-mapped-row-change';
+import { useMappingUndo } from './use-mapping-undo';
+import DirectSourcePickerModal from './direct-source-picker-modal';
 
-const BUILT_IN_RULES = [
-  'Direct',
-  'Custom',
-  'Concatenate',
-  'UPPER',
-  'LOWER',
-  'TRIM',
-  'CAST',
-  'COALESCE',
-  'DATE_FORMAT',
-  'SUBSTRING',
-  'REPLACE',
-  'NULLIF',
+const MAPPING_ACTION_OUTLINED_BUTTON_SX = {
+  color: '#0f172a',
+  textTransform: 'none',
+  fontSize: '0.78rem',
+  fontWeight: 600,
+  px: 1.25,
+  borderColor: '#cbd5e1',
+  borderRadius: '8px',
+  bgcolor: 'transparent',
+  '&:hover': {
+    bgcolor: 'rgba(15, 23, 42, 0.06)',
+    borderColor: '#94a3b8',
+  },
+} as const;
+
+const DEFAULT_EXPANDED_CONFIDENCE_GROUPS: Record<ConfidenceGroupId, boolean> = {
+  high: true,
+  medium: true,
+  low: true,
+};
+
+const MAPPING_TYPE_DIRECT = 'direct';
+const MAPPING_TYPE_ATTRIBUTE = 'attribute';
+const MAPPING_TYPE_CUSTOM = 'custom';
+
+const MAPPING_TYPE_OPTIONS = [
+  { label: 'Attribute', value: MAPPING_TYPE_ATTRIBUTE },
+  { label: 'Custom', value: MAPPING_TYPE_CUSTOM },
+  { label: 'Direct', value: MAPPING_TYPE_DIRECT },
 ];
 
-const PREPROCESS_CONFIGURE_VALUE = 'Configure Pre-processing Rule...';
-
-const RULE_OPTIONS = BUILT_IN_RULES.map((rule) => ({ label: rule, value: rule }));
-
-const RULE_FILTER_OPTIONS = [{ label: 'All', value: '' }, ...RULE_OPTIONS];
+const MAPPING_TYPE_FILTER_OPTIONS = [
+  { label: 'All', value: '' },
+  ...MAPPING_TYPE_OPTIONS,
+];
 
 function resolveMappingRuleSelectValue(rule: string | null | undefined): string {
   return rule && rule !== 'Select...' ? rule : '';
+}
+
+function resolveMappingTypeSelectValue(row: {
+  rule?: string | null;
+  mappingMode?: MappingMode | null;
+}): string {
+  const resolvedRule = resolveMappingRuleSelectValue(row.rule);
+  if (resolvedRule === 'Custom') {
+    return MAPPING_TYPE_CUSTOM;
+  }
+  if (row.mappingMode === 'attribute') {
+    return MAPPING_TYPE_ATTRIBUTE;
+  }
+  return MAPPING_TYPE_DIRECT;
 }
 
 function resolveMappingDescription(
@@ -127,97 +178,46 @@ const STATUS_FILTER_OPTIONS = [
 ];
 
 const headerCellSx = MAPPING_TABLE_HEADER_CELL_SX;
-const searchRowCellSx = MAPPING_TABLE_SEARCH_ROW_CELL_SX;
 
-const columnFilterAutocompleteSx = {
-  '& .MuiOutlinedInput-root': {
-    ...MAPPING_TABLE_FILTER_CONTROL_ROOT_SX,
-    display: 'flex',
-    alignItems: 'center',
-    py: '0 !important',
-    pr: '4px !important',
-  },
-  '& .MuiInputBase-input, & .MuiAutocomplete-input': {
-    py: '4px !important',
-    pl: '2px !important',
-    fontSize: '0.72rem',
-    lineHeight: 1.3,
-  },
-  '& .MuiOutlinedInput-notchedOutline': {
-    borderColor: '#e5e7eb',
-  },
+/** Default column widths on first render. */
+const MAPPING_COLUMN_DEFAULT_WIDTH = {
+  checkbox: 52,
+  targetColumn: 320,
+  sourceColumn: 320,
+  preProcessRule: 200,
+  confidence: 140,
+  typePreview: 190,
+  nlRule: 240,
+  order: 150,
+  description: 280,
+  status: 170,
+  dataPreview: 180,
 } as const;
 
-const columnFilterAutocompleteFitContentSx = {
-  ...columnFilterAutocompleteSx,
-  width: 'max-content',
-  minWidth: 'max-content',
-  '& .MuiOutlinedInput-root': {
-    ...columnFilterAutocompleteSx['& .MuiOutlinedInput-root'],
-    width: 'max-content',
-    minWidth: 'max-content',
-  },
-  '& .MuiInputBase-input, & .MuiAutocomplete-input': {
-    ...columnFilterAutocompleteSx['& .MuiInputBase-input, & .MuiAutocomplete-input'],
-    width: 'auto !important',
-    minWidth: '12ch',
-    whiteSpace: 'nowrap',
-  },
-} as const;
-
-function PreProcessRuleColumnFilter({
-  value,
-  options,
-  onChange,
-}: {
-  value: string;
-  options: Array<{ label: string; value: string }>;
-  onChange: (value: string) => void;
-}) {
-  return (
-    <AiaBox sx={MAPPING_PREPROCESS_RULE_ROW_SX}>
-      <AiaBox sx={MAPPING_PREPROCESS_RULE_SELECT_WRAPPER_SX}>
-        <AiaAutocomplete
-          hideLabel
-          value={value}
-          options={options}
-          onChange={(next) => onChange(Array.isArray(next) ? next[0] ?? '' : next)}
-          placeholder="All"
-          size="small"
-          fullWidth
-          sx={MAPPING_PREPROCESS_RULE_FILTER_SX}
-        />
-      </AiaBox>
-      <AiaBox sx={MAPPING_PREPROCESS_RULE_BUTTON_SPACER_SX} aria-hidden />
-    </AiaBox>
-  );
-}
-
-/** Minimum column widths — table scrolls horizontally when viewport is narrower. */
+/** Resize floor — columns can shrink below the default down to these values. */
 const MAPPING_COLUMN_MIN_WIDTH = {
-  checkbox: 64,
-  targetColumn: 168,
-  preProcessRule: 400,
-  sourceColumn: 300,
-  typePreview: 112,
-  nlRule: 220,
-  order: 96,
-  description: 240,
-  status: 136,
-  dataPreview: 168,
+  checkbox: 48,
+  targetColumn: 220,
+  sourceColumn: 200,
+  preProcessRule: 180,
+  confidence: 120,
+  typePreview: 160,
+  nlRule: 140,
+  order: 120,
+  description: 200,
+  status: 150,
+  dataPreview: 150,
 } as const;
 
-const MAPPING_TABLE_MIN_WIDTH = Object.values(MAPPING_COLUMN_MIN_WIDTH).reduce(
-  (total, width) => total + width,
-  0,
-);
+const FROZEN_CHECKBOX_LEFT = 0;
 
 const multilineCellInputSx = {
   ...MAPPING_TABLE_SECONDARY_INPUT_SX,
   '& .MuiOutlinedInput-root': {
     ...MAPPING_TABLE_SECONDARY_INPUT_TYPOGRAPHY,
     alignItems: 'flex-start',
-    minHeight: 44,
+    minHeight: 0,
+    height: 'auto',
   },
   '& .MuiInputBase-input, & .MuiInputBase-inputMultiline': {
     ...MAPPING_TABLE_SECONDARY_INPUT_TYPOGRAPHY,
@@ -239,11 +239,6 @@ const mappingBodyInputSx = {
     ...MAPPING_TABLE_SECONDARY_INPUT_TYPOGRAPHY,
     paddingY: '8px !important',
   },
-} as const;
-
-const FROZEN_COLUMN_LEFT = {
-  checkbox: 0,
-  targetColumn: MAPPING_COLUMN_MIN_WIDTH.checkbox,
 } as const;
 
 function mappingFrozenCellSx(
@@ -278,6 +273,7 @@ const scrollableBodyCellSx = {
   zIndex: 1,
   bgcolor: '#fff',
   backgroundColor: '#fff',
+  ...mappingColumnDividerSx,
 } as const;
 
 const scrollableHeaderCellSx = {
@@ -287,77 +283,6 @@ const scrollableHeaderCellSx = {
   bgcolor: '#fafafa',
   backgroundColor: '#fafafa',
 } as const;
-
-const scrollableSearchHeaderCellSx = {
-  position: 'sticky' as const,
-  top: MAPPING_TABLE_HEADER_ROW_HEIGHT,
-  zIndex: 2,
-  bgcolor: '#fafafa',
-  backgroundColor: '#fafafa',
-} as const;
-
-function ColumnFilterInput({
-  value,
-  placeholder,
-  onChange,
-}: {
-  value: string;
-  placeholder: string;
-  onChange: (value: string) => void;
-}) {
-  return (
-    <AiaInput
-      value={value}
-      onChange={onChange}
-      placeholder={placeholder}
-      size="small"
-      fullWidth
-      inputProps={{ 'aria-label': placeholder }}
-      sx={MAPPING_TABLE_FILTER_INPUT_SX}
-    />
-  );
-}
-
-function ColumnFilterSelect({
-  value,
-  options,
-  onChange,
-  searchable = false,
-  fitContent = false,
-}: {
-  value: string;
-  options: Array<{ label: string; value: string }>;
-  onChange: (value: string) => void;
-  searchable?: boolean;
-  fitContent?: boolean;
-}) {
-  if (searchable) {
-    return (
-      <AiaAutocomplete
-        hideLabel
-        value={value}
-        options={options}
-        onChange={(next) => onChange(Array.isArray(next) ? next[0] ?? '' : next)}
-        placeholder="All"
-        size="small"
-        fullWidth={!fitContent}
-        sx={fitContent ? columnFilterAutocompleteFitContentSx : columnFilterAutocompleteSx}
-      />
-    );
-  }
-
-  return (
-    <AiaSelect
-      value={value}
-      options={options}
-      onChange={(next) => onChange(Array.isArray(next) ? next[0] ?? '' : next)}
-      placeholder="All"
-      size="small"
-      fullWidth
-      sx={MAPPING_TABLE_FILTER_SELECT_SX}
-    />
-  );
-}
 
 const SourceTargetAttributeMapping = () => {
   const {
@@ -372,17 +297,89 @@ const SourceTargetAttributeMapping = () => {
     mappingLoading,
     autoMapStatusMessage,
     autoMapProcessingIds,
+    autoMapGroupingEnabled,
     sourceAttributeGroups,
     derivedSources,
+    fullData,
+    activeProjectId,
+    activeProjectName,
+    activeSttmId,
+    flushWorkspace,
+    getWorkspaceSnapshot,
   } = useSttmBuilderContext();
   const { notifyTourContextChanged } = useTour();
 
   const [columnFilters, setColumnFilters] = useState<MappingColumnFilters>(EMPTY_COLUMN_FILTERS);
   const [page, setPage] = useState(0);
   const [rowsPerPage, setRowsPerPage] = useState(DEFAULT_ROWS_PER_PAGE);
+  const [expandedConfidenceGroups, setExpandedConfidenceGroups] = useState<
+    Record<ConfidenceGroupId, boolean>
+  >(DEFAULT_EXPANDED_CONFIDENCE_GROUPS);
+  const [applicableRecommendations, setApplicableRecommendations] = useState<ApplicableRecommendation[]>([]);
+  const [recommendationUndoByRow, setRecommendationUndoByRow] = useState<Record<string, {
+    sourceColumn: string | null;
+    sourceColumns: string[];
+    status: "MAPPED" | "UNMAPPED" | "PROCESSING";
+    confidenceScore: number | null;
+    confidenceReason: string | null;
+    usedRecommendationIds: string[];
+  }>>({});
+  const [recommendationActionErrors, setRecommendationActionErrors] = useState<Record<string, string>>({});
+  const [directPickerMappingId, setDirectPickerMappingId] = useState<string | null>(null);
+  const {
+    projectAttributes,
+    isLoadingProjectAttributes,
+    reloadProjectAttributes,
+  } = useProjectAttributes(activeProjectId);
+  const {
+    pendingChange: pendingMappedRowChange,
+    confirmIfMappedRowChange,
+    closeConfirm: closeMappedRowChangeConfirm,
+    confirmChange: confirmMappedRowChange,
+  } = useConfirmMappedRowChange();
+  const {
+    undoCount,
+    canUndo,
+    updateMappingWithUndo,
+    undoLastChange,
+    clearUndoStack,
+  } = useMappingUndo(mappings, updateMapping);
+  const directPickerMapping = useMemo(
+    () => mappings.find((mapping) => mapping.id === directPickerMappingId) ?? null,
+    [directPickerMappingId, mappings],
+  );
+  const showConfidenceColumn = useMemo(
+    () =>
+      autoMapGroupingEnabled
+      || mappings.some((row) => hasConfidenceScore(row.confidenceScore)),
+    [autoMapGroupingEnabled, mappings],
+  );
+  const confidenceGroupingActive = showConfidenceColumn;
+  const visibleColumnKeys = useMemo(
+    () => getVisibleMappingColumnKeys(showConfidenceColumn),
+    [showConfidenceColumn],
+  );
+  const { columnWidths, onResizeStart, tableMinWidth, frozenTargetColumnLeft } =
+    useMappingColumnWidths(
+      MAPPING_COLUMN_DEFAULT_WIDTH,
+      MAPPING_COLUMN_MIN_WIDTH,
+      visibleColumnKeys,
+    );
 
   const sortedMappings = mappings;
   const sourceColumnOptions = buildSourceColumnOptions(sourceAttributeGroups, derivedSources);
+  const projectAttributesForActiveProject = useMemo(
+    () => filterAttributesForProject(projectAttributes, activeProjectId),
+    [projectAttributes, activeProjectId],
+  );
+  const attributeOptions = useMemo(
+    () => toProjectAttributeSelectOptions(projectAttributesForActiveProject),
+    [projectAttributesForActiveProject],
+  );
+
+  useEffect(() => {
+    clearUndoStack();
+  }, [activeSttmId, clearUndoStack]);
 
   const allSelected = mappings.length > 0 && selectedMappingIds.length === mappings.length;
   const someSelected = selectedMappingIds.length > 0 && selectedMappingIds.length < mappings.length;
@@ -395,30 +392,62 @@ const SourceTargetAttributeMapping = () => {
       false,
     );
 
-  const handleRuleChange = (id: string, newRule: string) => {
-    if (newRule === PREPROCESS_CONFIGURE_VALUE) {
-      setPreProcessModalOpen(true, id);
-      return;
-    }
-
+  const handleMappingTypeChange = (id: string, mappingType: string) => {
     const row = mappings.find((mapping) => mapping.id === id);
     if (!row) return;
+
     const sourceColumns =
       row.sourceColumns && row.sourceColumns.length
         ? row.sourceColumns
         : parseSourceColumns(row.sourceColumn);
 
-    const updates: Partial<typeof row> = { rule: newRule as MappingRuleType };
+    const updates: Partial<typeof row> = {};
+
+    if (mappingType === MAPPING_TYPE_CUSTOM) {
+      updates.rule = 'Custom';
+      updates.mappingMode = 'source';
+      updates.constantValue = null;
+      updates.attributeName = null;
+    } else if (mappingType === MAPPING_TYPE_ATTRIBUTE) {
+      updates.rule = 'Direct';
+      updates.mappingMode = 'attribute';
+      updates.sourceColumn = null;
+      updates.sourceColumns = [];
+      updates.sourceType = null;
+      updates.expression = null;
+      updates.constantValue = row.attributeName
+        ? row.constantValue
+        : null;
+      updates.attributeName = row.attributeName ?? null;
+      updates.status = (row.attributeName ?? '').trim() ? 'MAPPED' : 'UNMAPPED';
+      updates.confidenceScore = null;
+      updates.confidenceReason = (row.attributeName ?? '').trim()
+        ? 'A firm value was assigned manually.'
+        : null;
+    } else {
+      updates.rule = 'Direct';
+      updates.mappingMode = 'source';
+      updates.constantValue = null;
+      updates.attributeName = null;
+      updates.status =
+        row.sourceColumns?.length || row.sourceColumn ? 'MAPPED' : 'UNMAPPED';
+      updates.confidenceScore = null;
+      updates.confidenceReason = null;
+    }
+
+    const nextRule = (updates.rule ?? row.rule) as string;
     if (!row.descriptionEdited) {
       updates.description =
         generateMappingDescription({
-          rule: newRule,
-          sourceColumns,
+          rule: nextRule,
+          sourceColumns:
+            mappingType === MAPPING_TYPE_ATTRIBUTE ? [] : sourceColumns,
           targetColumn: row.targetColumn,
-          expression: row.expression,
+          expression: mappingType === MAPPING_TYPE_CUSTOM ? row.expression : null,
         }) || null;
     }
-    updateMapping(id, updates);
+
+    updateMappingWithUndo(id, updates);
   };
 
   const filteredMappings = useMemo(() => {
@@ -437,15 +466,24 @@ const SourceTargetAttributeMapping = () => {
       if (columnFilters.targetColumn && !includes(row.targetColumn, columnFilters.targetColumn)) {
         return false;
       }
-      if (columnFilters.sourceColumn && !includes(row.sourceColumn, columnFilters.sourceColumn)) {
+      if (
+        columnFilters.sourceColumn
+        && !includes(
+          row.mappingMode === "constant"
+            ? row.constantValue
+            : row.mappingMode === "attribute"
+              ? row.attributeName
+              : row.sourceColumn,
+          columnFilters.sourceColumn,
+        )
+      ) {
         return false;
       }
       if (columnFilters.typePreview && !includes(previewType, columnFilters.typePreview)) {
         return false;
       }
       if (columnFilters.preProcessRule) {
-        const rowRule = resolveMappingRuleSelectValue(row.rule);
-        if (rowRule !== columnFilters.preProcessRule) {
+        if (resolveMappingTypeSelectValue(row) !== columnFilters.preProcessRule) {
           return false;
         }
       }
@@ -466,28 +504,221 @@ const SourceTargetAttributeMapping = () => {
   }, [columnFilters, sortedMappings]);
 
   useEffect(() => {
-    setPage(0);
-  }, [columnFilters, rowsPerPage]);
-
-  useEffect(() => {
     if (selectedMappingIds.length > 0) {
       notifyTourContextChanged();
     }
   }, [notifyTourContextChanged, selectedMappingIds.length]);
 
-  useEffect(() => {
-    const maxPage = Math.max(0, Math.ceil(filteredMappings.length / rowsPerPage) - 1);
-    if (page > maxPage) {
-      setPage(maxPage);
+  const sortedForDisplay = useMemo(() => {
+    if (!confidenceGroupingActive) {
+      return filteredMappings;
     }
-  }, [filteredMappings.length, page, rowsPerPage]);
+    return sortMappingsByConfidenceGroups(filteredMappings);
+  }, [confidenceGroupingActive, filteredMappings]);
 
-  const paginatedMappings = useMemo(() => {
-    const start = page * rowsPerPage;
-    return filteredMappings.slice(start, start + rowsPerPage);
-  }, [filteredMappings, page, rowsPerPage]);
+  const confidenceGroupCounts = useMemo(
+    () => countMappingsByConfidenceGroup(filteredMappings),
+    [filteredMappings],
+  );
+
+  const toggleConfidenceGroup = (groupId: ConfidenceGroupId) => {
+    setExpandedConfidenceGroups((prev) => ({
+      ...prev,
+      [groupId]: !prev[groupId],
+    }));
+    setPage(0);
+  };
+
+  /** Rows that remain visible after collapsing confidence groups (pagination counts these). */
+  const expandableRowsForDisplay = useMemo(() => {
+    if (!confidenceGroupingActive) {
+      return sortedForDisplay;
+    }
+    return sortedForDisplay.filter((row) => {
+      const groupId = getConfidenceGroup(row.confidenceScore, row.status);
+      return expandedConfidenceGroups[groupId] !== false;
+    });
+  }, [confidenceGroupingActive, sortedForDisplay, expandedConfidenceGroups]);
+
+  type MappingTableBodyItem =
+    | { kind: 'header'; groupId: ConfidenceGroupId }
+    | { kind: 'row'; row: (typeof sortedForDisplay)[number] };
+
+  const mappingTableBodyItems = useMemo((): MappingTableBodyItem[] => {
+    if (!confidenceGroupingActive) {
+      return expandableRowsForDisplay.map((row) => ({ kind: 'row' as const, row }));
+    }
+
+    const items: MappingTableBodyItem[] = [];
+    for (const groupId of CONFIDENCE_GROUP_ORDER) {
+      const groupRows = sortedForDisplay.filter(
+        (row) => getConfidenceGroup(row.confidenceScore, row.status) === groupId,
+      );
+      if (!groupRows.length) {
+        continue;
+      }
+      items.push({ kind: 'header', groupId });
+      if (expandedConfidenceGroups[groupId] !== false) {
+        for (const row of groupRows) {
+          items.push({ kind: 'row', row });
+        }
+      }
+    }
+    return items;
+  }, [
+    confidenceGroupingActive,
+    expandableRowsForDisplay,
+    sortedForDisplay,
+    expandedConfidenceGroups,
+  ]);
+
+  useEffect(() => {
+    if (confidenceGroupingActive) {
+      setPage(0);
+    }
+  }, [confidenceGroupingActive]);
+
+  const maxPage = Math.max(0, Math.ceil(expandableRowsForDisplay.length / rowsPerPage) - 1);
+  const safePage = Math.min(page, maxPage);
+
+  const paginatedBodyItems = useMemo((): MappingTableBodyItem[] => {
+    if (!confidenceGroupingActive) {
+      const start = safePage * rowsPerPage;
+      return mappingTableBodyItems.slice(start, start + rowsPerPage);
+    }
+
+    const start = safePage * rowsPerPage;
+    const end = start + rowsPerPage;
+    const pageItems: MappingTableBodyItem[] = [];
+    let rowIndex = 0;
+    let pendingHeader: MappingTableBodyItem | null = null;
+
+    for (const item of mappingTableBodyItems) {
+      if (item.kind === 'header') {
+        const isExpanded = expandedConfidenceGroups[item.groupId] !== false;
+        if (!isExpanded) {
+          // Collapsed groups still show their header in the correct order without using a row slot.
+          const isOnPage =
+            (rowIndex >= start && rowIndex < end)
+            || (
+              rowIndex === end
+              && end === expandableRowsForDisplay.length
+              && end > start
+              && safePage === maxPage
+            );
+          if (isOnPage) {
+            pageItems.push(item);
+          }
+          pendingHeader = null;
+          continue;
+        }
+        pendingHeader = item;
+        continue;
+      }
+
+      if (rowIndex >= start && rowIndex < end) {
+        if (pendingHeader) {
+          pageItems.push(pendingHeader);
+          pendingHeader = null;
+        }
+        pageItems.push(item);
+      } else {
+        pendingHeader = null;
+      }
+      rowIndex += 1;
+    }
+
+    return pageItems;
+  }, [
+    confidenceGroupingActive,
+    mappingTableBodyItems,
+    safePage,
+    rowsPerPage,
+    expandedConfidenceGroups,
+    expandableRowsForDisplay.length,
+    maxPage,
+  ]);
+
+  const paginatedMappings = useMemo(
+    () =>
+      paginatedBodyItems
+        .filter((item): item is Extract<MappingTableBodyItem, { kind: 'row' }> => item.kind === 'row')
+        .map((item) => item.row),
+    [paginatedBodyItems],
+  );
+
+  useEffect(() => {
+    if (!activeProjectId || !activeSttmId || !paginatedMappings.length) {
+      return;
+    }
+    const controller = new AbortController();
+    void recommendationService.listApplicable({
+      projectId: activeProjectId,
+      sttmId: activeSttmId,
+      workflowStage: 'mapping',
+      targetColumns: paginatedMappings.map((row) => row.targetColumn),
+      limit: Math.min(200, paginatedMappings.length * 3),
+      signal: controller.signal,
+    }).then(setApplicableRecommendations).catch((error: unknown) => {
+      if (!(error instanceof DOMException && error.name === 'AbortError')) {
+        setApplicableRecommendations([]);
+      }
+    });
+    return () => controller.abort();
+  }, [activeProjectId, activeSttmId, paginatedMappings]);
+
+  const firCandidatesByTarget = useMemo(() => {
+    const result = new Map<string, FIRMappingCandidate[]>();
+    if (!activeProjectId || !activeSttmId) return result;
+    for (const recommendation of applicableRecommendations) {
+      const target = String(
+        recommendation.target_entity.target_column
+        ?? recommendation.target_entity.column
+        ?? '',
+      ).toUpperCase();
+      if (!target) continue;
+      const payload = recommendation.action_payload;
+      const rawSources = payload.source_columns
+        ?? payload.candidate_source_columns
+        ?? (payload.source_column
+          ? [payload.source_column]
+          : recommendation.candidate_sources);
+      const sources = Array.isArray(rawSources) ? rawSources : [rawSources];
+      const sourceColumn = sources
+        .map((item) => (
+          typeof item === 'string'
+            ? item
+            : item && typeof item === 'object'
+              ? String(
+                  (item as Record<string, unknown>).source_column
+                  ?? (item as Record<string, unknown>).column
+                  ?? (item as Record<string, unknown>).fqn
+                  ?? '',
+                )
+              : ''
+        ))
+        .find(Boolean);
+      const candidate: FIRMappingCandidate = {
+        recommendationId: recommendation.recommendation_id,
+        sourceColumn: sourceColumn ?? null,
+        title: recommendation.title,
+        businessRationale: recommendation.business_rationale,
+        evidenceSummary: recommendation.evidence_summary,
+        confidence: recommendation.confidence,
+        compatibilityTier: recommendation.compatibility_tier,
+        missingDependencies: recommendation.missing_dependencies,
+        canApply: recommendation.can_apply,
+        blockedReasons: recommendation.blocked_reasons,
+        actionKind: recommendation.action_kind,
+        expectedWorkspaceHash: recommendation.expected_workspace_hash,
+      };
+      result.set(target, [...(result.get(target) ?? []), candidate].slice(0, 3));
+    }
+    return result;
+  }, [activeProjectId, activeSttmId, applicableRecommendations]);
 
   const updateColumnFilter = (key: keyof MappingColumnFilters, value: string) => {
+    setPage(0);
     setColumnFilters((current) => ({
       ...current,
       [key]: value,
@@ -507,76 +738,53 @@ const SourceTargetAttributeMapping = () => {
         overflow: 'hidden',
       }}
     >
-      {selectedMappingIds.length > 0 && (
-        <AiaBox data-tour={TOUR_TARGETS.sttmRowSelectionBar} sx={MAPPING_SELECTION_BAR_SX}>
-          <AiaBox sx={{ display: 'flex', alignItems: 'center', gap: 1.25, minWidth: 0 }}>
-            <AiaBox
-              sx={{
-                width: 20,
-                height: 20,
-                borderRadius: '4px',
-                bgcolor: '#fff',
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-                flexShrink: 0,
-              }}
-            >
-              <CheckRoundedIcon sx={{ fontSize: 15, color: 'var(--color-primary)' }} />
-            </AiaBox>
-            <AiaText sx={{ fontSize: '0.85rem', fontWeight: 700, whiteSpace: 'nowrap' }}>
-              {selectedMappingIds.length} row{selectedMappingIds.length === 1 ? '' : 's'} selected
-            </AiaText>
-            <AiaText
-              sx={{ fontSize: '0.78rem', fontWeight: 500, color: '#94a3b8', whiteSpace: 'nowrap' }}
-            >
-              ({selectedMappedCount} mapped)
-            </AiaText>
-            {selectedMappedCount > 0 && (
-              <AiaChip
-                size="small"
-                color="success"
-                label={`${selectedMappedCount} Mapped`}
-              />
-            )}
-          </AiaBox>
+      {(selectedMappingIds.length > 0 || canUndo) && (
+      <AiaBox data-tour={TOUR_TARGETS.sttmRowSelectionBar} sx={MAPPING_SELECTION_BAR_SX}>
+        <AiaBox sx={{ display: 'flex', alignItems: 'center', gap: 1.25, minWidth: 0 }}>
+          {selectedMappingIds.length > 0 ? (
+            <>
+              <AiaText sx={{ fontSize: '0.85rem', fontWeight: 700, color: '#0f172a', whiteSpace: 'nowrap' }}>
+                {selectedMappingIds.length} row{selectedMappingIds.length === 1 ? '' : 's'} selected
+              </AiaText>
+              <AiaText
+                sx={{ fontSize: '0.78rem', fontWeight: 500, color: '#64748b', whiteSpace: 'nowrap' }}
+              >
+                ({selectedMappedCount} mapped)
+              </AiaText>
+            </>
+          ) : null}
+        </AiaBox>
 
-          <AiaBox sx={{ display: 'flex', alignItems: 'center', gap: 0.75 }}>
+        <AiaBox sx={{ display: 'flex', alignItems: 'center', gap: 0.75 }}>
+          <AiaButton
+            variant="outlined"
+            size="small"
+            disabled={!canUndo}
+            startIcon={<UndoRoundedIcon sx={{ fontSize: 16 }} />}
+            onClick={undoLastChange}
+            sx={MAPPING_ACTION_OUTLINED_BUTTON_SX}
+          >
+            Undo{undoCount > 0 ? ` (${undoCount})` : ''}
+          </AiaButton>
+          {selectedMappingIds.length > 0 ? (
+            <>
             <AiaButton
               data-tour={TOUR_TARGETS.sttmMarkMapped}
+              variant="outlined"
               size="small"
               startIcon={<CheckRoundedIcon sx={{ fontSize: 16 }} />}
               onClick={() => bulkMarkMapped(selectedMappingIds)}
-              sx={{
-                color: '#e2e8f0',
-                textTransform: 'none',
-                fontSize: '0.78rem',
-                fontWeight: 600,
-                px: 1.25,
-                border: '1px solid #334155',
-                borderRadius: '8px',
-                bgcolor: 'transparent',
-                '&:hover': { bgcolor: '#1e293b', borderColor: '#475569' },
-              }}
+              sx={MAPPING_ACTION_OUTLINED_BUTTON_SX}
             >
               Mark Mapped
             </AiaButton>
             <AiaButton
               data-tour={TOUR_TARGETS.sttmSetDirect}
+              variant="outlined"
               size="small"
               startIcon={<ArrowForwardRoundedIcon sx={{ fontSize: 16 }} />}
               onClick={() => bulkSetDirect(selectedMappingIds)}
-              sx={{
-                color: '#e2e8f0',
-                textTransform: 'none',
-                fontSize: '0.78rem',
-                fontWeight: 600,
-                px: 1.25,
-                border: '1px solid #334155',
-                borderRadius: '8px',
-                bgcolor: 'transparent',
-                '&:hover': { bgcolor: '#1e293b', borderColor: '#475569' },
-              }}
+              sx={MAPPING_ACTION_OUTLINED_BUTTON_SX}
             >
               Set Direct
             </AiaButton>
@@ -585,8 +793,8 @@ const SourceTargetAttributeMapping = () => {
               size="small"
               startIcon={<FileUploadOutlinedIcon sx={{ fontSize: 16 }} />}
               sx={{
-                color: '#0f172a',
-                bgcolor: '#fff',
+                color: 'var(--aia-primary-bg-text-color)',
+                bgcolor: 'var(--aia-primary-bg-color)',
                 textTransform: 'none',
                 fontSize: '0.78rem',
                 fontWeight: 700,
@@ -594,7 +802,10 @@ const SourceTargetAttributeMapping = () => {
                 ml: 0.5,
                 borderRadius: '8px',
                 boxShadow: 'none',
-                '&:hover': { bgcolor: '#e2e8f0', boxShadow: 'none' },
+                '&:hover': {
+                  bgcolor: 'var(--aia-primary-bg-hover-color)',
+                  boxShadow: 'none',
+                },
               }}
             >
               Publish {selectedMappingIds.length} Mapping{selectedMappingIds.length === 1 ? '' : 's'}
@@ -602,12 +813,14 @@ const SourceTargetAttributeMapping = () => {
             <AiaIconButton
               size="small"
               onClick={clearSelection}
-              sx={{ color: '#94a3b8', ml: 0.25, '&:hover': { color: '#fff' } }}
+              sx={{ color: '#64748b', ml: 0.25, '&:hover': { color: '#0f172a', bgcolor: 'rgba(15, 23, 42, 0.06)' } }}
             >
               <CloseRoundedIcon sx={{ fontSize: 18 }} />
             </AiaIconButton>
-          </AiaBox>
+            </>
+          ) : null}
         </AiaBox>
+      </AiaBox>
       )}
 
       <AiaTableContainer
@@ -619,23 +832,24 @@ const SourceTargetAttributeMapping = () => {
           <AiaTablePrimitive
             stickyHeader
             size="small"
-            sx={mappingTableSx(MAPPING_TABLE_MIN_WIDTH)}
+            sx={mappingTableSx(tableMinWidth)}
           >
           <colgroup>
-            {Object.values(MAPPING_COLUMN_MIN_WIDTH).map((columnWidth, index) => (
-              <col key={`mapping-col-${index}`} style={{ width: columnWidth }} />
+            {visibleColumnKeys.map((key) => (
+              <col key={key} style={{ width: columnWidths[key] }} />
             ))}
           </colgroup>
           <AiaTableHead>
             <AiaTableRowPrimitive>
-              <AiaTableCellPrimitive
+              <MappingResizableHeaderCell
                 padding="none"
+                width={columnWidths.checkbox}
+                minWidth={MAPPING_COLUMN_MIN_WIDTH.checkbox}
+                resizeKey="checkbox"
+                onResizeStart={onResizeStart}
                 sx={{
                   ...headerCellSx,
-                  ...mappingFrozenCellSx(FROZEN_COLUMN_LEFT.checkbox, { header: true }),
-                  width: MAPPING_COLUMN_MIN_WIDTH.checkbox,
-                  minWidth: MAPPING_COLUMN_MIN_WIDTH.checkbox,
-                  maxWidth: MAPPING_COLUMN_MIN_WIDTH.checkbox,
+                  ...mappingFrozenCellSx(FROZEN_CHECKBOX_LEFT, { header: true }),
                   px: 0,
                   textAlign: 'center',
                   verticalAlign: 'middle',
@@ -662,248 +876,208 @@ const SourceTargetAttributeMapping = () => {
                     sx={MAPPING_TABLE_CHECKBOX_SX}
                   />
                 </AiaBox>
-              </AiaTableCellPrimitive>
-              <AiaTableCellPrimitive
+              </MappingResizableHeaderCell>
+              <MappingResizableHeaderCell
                 data-tour={TOUR_TARGETS.sttmTargetColumn}
+                width={columnWidths.targetColumn}
+                minWidth={MAPPING_COLUMN_MIN_WIDTH.targetColumn}
+                resizeKey="targetColumn"
+                onResizeStart={onResizeStart}
                 sx={{
                   ...headerCellSx,
-                  ...mappingFrozenCellSx(FROZEN_COLUMN_LEFT.targetColumn, {
+                  ...mappingFrozenCellSx(frozenTargetColumnLeft, {
                     header: true,
                     lastFrozen: true,
                   }),
-                  minWidth: MAPPING_COLUMN_MIN_WIDTH.targetColumn,
-                  width: MAPPING_COLUMN_MIN_WIDTH.targetColumn,
                 }}
               >
-                Target Column
-              </AiaTableCellPrimitive>
-              <AiaTableCellPrimitive
+                <MappingHeaderSearchLabel
+                  title="Target Column"
+                  value={columnFilters.targetColumn}
+                  onChange={(value) => updateColumnFilter('targetColumn', value)}
+                />
+              </MappingResizableHeaderCell>
+              <MappingResizableHeaderCell
+                width={columnWidths.preProcessRule}
+                minWidth={MAPPING_COLUMN_MIN_WIDTH.preProcessRule}
+                resizeKey="preProcessRule"
+                onResizeStart={onResizeStart}
                 sx={{
                   ...headerCellSx,
                   ...scrollableHeaderCellSx,
-                  minWidth: MAPPING_COLUMN_MIN_WIDTH.preProcessRule,
-                  width: MAPPING_COLUMN_MIN_WIDTH.preProcessRule,
                 }}
               >
-                Pre-processing Rule
-              </AiaTableCellPrimitive>
-              <AiaTableCellPrimitive
+                <MappingHeaderSearchLabel
+                  title="Transform Rule"
+                  value={columnFilters.preProcessRule}
+                  mode="select"
+                  options={MAPPING_TYPE_FILTER_OPTIONS}
+                  placeholder="All"
+                  onChange={(value) => updateColumnFilter('preProcessRule', value)}
+                />
+              </MappingResizableHeaderCell>
+              <MappingResizableHeaderCell
+                width={columnWidths.sourceColumn}
+                minWidth={MAPPING_COLUMN_MIN_WIDTH.sourceColumn}
+                resizeKey="sourceColumn"
+                onResizeStart={onResizeStart}
                 sx={{
                   ...headerCellSx,
                   ...scrollableHeaderCellSx,
-                  minWidth: MAPPING_COLUMN_MIN_WIDTH.sourceColumn,
-                  width: MAPPING_COLUMN_MIN_WIDTH.sourceColumn,
                 }}
               >
-                Source Column
-              </AiaTableCellPrimitive>
-              <AiaTableCellPrimitive
+                <MappingHeaderSearchLabel
+                  title="Source Column"
+                  value={columnFilters.sourceColumn}
+                  onChange={(value) => updateColumnFilter('sourceColumn', value)}
+                />
+              </MappingResizableHeaderCell>
+              {showConfidenceColumn ? (
+                <MappingResizableHeaderCell
+                  width={columnWidths.confidence}
+                  minWidth={MAPPING_COLUMN_MIN_WIDTH.confidence}
+                  resizeKey="confidence"
+                  onResizeStart={onResizeStart}
+                  sx={{
+                    ...headerCellSx,
+                    ...scrollableHeaderCellSx,
+                  }}
+                >
+                  Confidence
+                </MappingResizableHeaderCell>
+              ) : null}
+              <MappingResizableHeaderCell
+                width={columnWidths.typePreview}
+                minWidth={MAPPING_COLUMN_MIN_WIDTH.typePreview}
+                resizeKey="typePreview"
+                onResizeStart={onResizeStart}
                 sx={{
                   ...headerCellSx,
                   ...scrollableHeaderCellSx,
-                  minWidth: MAPPING_COLUMN_MIN_WIDTH.typePreview,
-                  width: MAPPING_COLUMN_MIN_WIDTH.typePreview,
                   whiteSpace: 'nowrap',
                 }}
               >
-                Type (Preview)
-              </AiaTableCellPrimitive>
-              <AiaTableCellPrimitive
+                <MappingHeaderSearchLabel
+                  title="Type (Preview)"
+                  value={columnFilters.typePreview}
+                  onChange={(value) => updateColumnFilter('typePreview', value)}
+                />
+              </MappingResizableHeaderCell>
+              <MappingResizableHeaderCell
+                width={columnWidths.nlRule}
+                minWidth={MAPPING_COLUMN_MIN_WIDTH.nlRule}
+                resizeKey="nlRule"
+                onResizeStart={onResizeStart}
                 sx={{
                   ...headerCellSx,
                   ...scrollableHeaderCellSx,
-                  minWidth: MAPPING_COLUMN_MIN_WIDTH.nlRule,
-                  width: MAPPING_COLUMN_MIN_WIDTH.nlRule,
                 }}
               >
-                NL Rule
-              </AiaTableCellPrimitive>
-              <AiaTableCellPrimitive
+                <MappingHeaderSearchLabel
+                  title="NL Rule"
+                  value={columnFilters.nlRule}
+                  onChange={(value) => updateColumnFilter('nlRule', value)}
+                />
+              </MappingResizableHeaderCell>
+              <MappingResizableHeaderCell
+                width={columnWidths.order}
+                minWidth={MAPPING_COLUMN_MIN_WIDTH.order}
+                resizeKey="order"
+                onResizeStart={onResizeStart}
                 sx={{
                   ...headerCellSx,
                   ...scrollableHeaderCellSx,
-                  minWidth: MAPPING_COLUMN_MIN_WIDTH.order,
-                  width: MAPPING_COLUMN_MIN_WIDTH.order,
                 }}
               >
-                Order
-              </AiaTableCellPrimitive>
-              <AiaTableCellPrimitive
+                <MappingHeaderSearchLabel
+                  title="Order"
+                  value={columnFilters.order}
+                  onChange={(value) => updateColumnFilter('order', value)}
+                />
+              </MappingResizableHeaderCell>
+              <MappingResizableHeaderCell
                 data-tour={TOUR_TARGETS.sttmDescriptionAi}
+                width={columnWidths.description}
+                minWidth={MAPPING_COLUMN_MIN_WIDTH.description}
+                resizeKey="description"
+                onResizeStart={onResizeStart}
                 sx={{
                   ...headerCellSx,
                   ...scrollableHeaderCellSx,
-                  minWidth: MAPPING_COLUMN_MIN_WIDTH.description,
-                  width: MAPPING_COLUMN_MIN_WIDTH.description,
                 }}
               >
-                <AiaBox sx={{ display: 'flex', alignItems: 'center', gap: 0.75 }}>
-                  Description
-                  <AiaChip label="AI" size="small" color="primary" sx={{ height: 22, fontSize: '0.6rem', fontWeight: 800 }} />
-                </AiaBox>
-              </AiaTableCellPrimitive>
-              <AiaTableCellPrimitive
+                <MappingHeaderSearchLabel
+                  title={(
+                    <AiaBox sx={{ display: 'flex', alignItems: 'center', gap: 0.75, minWidth: 0 }}>
+                      <AiaText
+                        component="span"
+                        sx={{
+                          fontSize: 'inherit',
+                          fontWeight: 'inherit',
+                          color: 'inherit',
+                          whiteSpace: 'nowrap',
+                        }}
+                      >
+                        Description
+                      </AiaText>
+                      <AiaChip label="AI" size="small" color="primary" sx={{ height: 18, fontSize: '0.6rem', fontWeight: 800 }} />
+                    </AiaBox>
+                  )}
+                  value={columnFilters.description}
+                  onChange={(value) => updateColumnFilter('description', value)}
+                />
+              </MappingResizableHeaderCell>
+              <MappingResizableHeaderCell
                 data-tour={TOUR_TARGETS.sttmMappedStatus}
+                width={columnWidths.status}
+                minWidth={MAPPING_COLUMN_MIN_WIDTH.status}
+                resizeKey="status"
+                onResizeStart={onResizeStart}
                 sx={{
                   ...headerCellSx,
                   ...scrollableHeaderCellSx,
-                  minWidth: MAPPING_COLUMN_MIN_WIDTH.status,
-                  width: MAPPING_COLUMN_MIN_WIDTH.status,
                 }}
               >
-                Status
-              </AiaTableCellPrimitive>
-              <AiaTableCellPrimitive
+                <MappingHeaderSearchLabel
+                  title="Status"
+                  value={columnFilters.status}
+                  mode="select"
+                  options={STATUS_FILTER_OPTIONS}
+                  placeholder="All"
+                  onChange={(value) => updateColumnFilter('status', value)}
+                />
+              </MappingResizableHeaderCell>
+              <MappingResizableHeaderCell
+                width={columnWidths.dataPreview}
+                minWidth={MAPPING_COLUMN_MIN_WIDTH.dataPreview}
+                resizeKey="dataPreview"
+                onResizeStart={onResizeStart}
                 sx={{
                   ...headerCellSx,
                   ...scrollableHeaderCellSx,
-                  minWidth: MAPPING_COLUMN_MIN_WIDTH.dataPreview,
-                  width: MAPPING_COLUMN_MIN_WIDTH.dataPreview,
                   whiteSpace: 'nowrap',
                 }}
               >
                 Data Preview
-              </AiaTableCellPrimitive>
-            </AiaTableRowPrimitive>
-            <AiaTableRowPrimitive>
-              <AiaTableCellPrimitive
-                padding="none"
-                sx={{
-                  ...searchRowCellSx,
-                  ...mappingFrozenCellSx(FROZEN_COLUMN_LEFT.checkbox, { searchRow: true }),
-                  width: MAPPING_COLUMN_MIN_WIDTH.checkbox,
-                  minWidth: MAPPING_COLUMN_MIN_WIDTH.checkbox,
-                  maxWidth: MAPPING_COLUMN_MIN_WIDTH.checkbox,
-                  px: 0.5,
-                }}
-              />
-              <AiaTableCellPrimitive
-                sx={{
-                  ...searchRowCellSx,
-                  ...mappingFrozenCellSx(FROZEN_COLUMN_LEFT.targetColumn, {
-                    searchRow: true,
-                    lastFrozen: true,
-                  }),
-                  minWidth: MAPPING_COLUMN_MIN_WIDTH.targetColumn,
-                  width: MAPPING_COLUMN_MIN_WIDTH.targetColumn,
-                }}
-              >
-                <ColumnFilterInput
-                  value={columnFilters.targetColumn}
-                  placeholder="Search..."
-                  onChange={(value) => updateColumnFilter('targetColumn', value)}
-                />
-              </AiaTableCellPrimitive>
-              <AiaTableCellPrimitive
-                sx={{
-                  ...searchRowCellSx,
-                  ...scrollableSearchHeaderCellSx,
-                  minWidth: MAPPING_COLUMN_MIN_WIDTH.preProcessRule,
-                  width: MAPPING_COLUMN_MIN_WIDTH.preProcessRule,
-                }}
-              >
-                <PreProcessRuleColumnFilter
-                  value={columnFilters.preProcessRule}
-                  options={RULE_FILTER_OPTIONS}
-                  onChange={(value) => updateColumnFilter('preProcessRule', value)}
-                />
-              </AiaTableCellPrimitive>
-              <AiaTableCellPrimitive
-                sx={{
-                  ...searchRowCellSx,
-                  ...scrollableSearchHeaderCellSx,
-                  minWidth: MAPPING_COLUMN_MIN_WIDTH.sourceColumn,
-                  width: MAPPING_COLUMN_MIN_WIDTH.sourceColumn,
-                }}
-              >
-                <ColumnFilterInput
-                  value={columnFilters.sourceColumn}
-                  placeholder="Search..."
-                  onChange={(value) => updateColumnFilter('sourceColumn', value)}
-                />
-              </AiaTableCellPrimitive>
-              <AiaTableCellPrimitive
-                sx={{
-                  ...searchRowCellSx,
-                  ...scrollableSearchHeaderCellSx,
-                  minWidth: MAPPING_COLUMN_MIN_WIDTH.typePreview,
-                  width: MAPPING_COLUMN_MIN_WIDTH.typePreview,
-                }}
-              >
-                <ColumnFilterInput
-                  value={columnFilters.typePreview}
-                  placeholder="Search..."
-                  onChange={(value) => updateColumnFilter('typePreview', value)}
-                />
-              </AiaTableCellPrimitive>
-              <AiaTableCellPrimitive
-                sx={{
-                  ...searchRowCellSx,
-                  ...scrollableSearchHeaderCellSx,
-                  minWidth: MAPPING_COLUMN_MIN_WIDTH.nlRule,
-                  width: MAPPING_COLUMN_MIN_WIDTH.nlRule,
-                }}
-              >
-                <ColumnFilterInput
-                  value={columnFilters.nlRule}
-                  placeholder="Search..."
-                  onChange={(value) => updateColumnFilter('nlRule', value)}
-                />
-              </AiaTableCellPrimitive>
-              <AiaTableCellPrimitive
-                sx={{
-                  ...searchRowCellSx,
-                  ...scrollableSearchHeaderCellSx,
-                  minWidth: MAPPING_COLUMN_MIN_WIDTH.order,
-                  width: MAPPING_COLUMN_MIN_WIDTH.order,
-                }}
-              >
-                <ColumnFilterInput
-                  value={columnFilters.order}
-                  placeholder="Search..."
-                  onChange={(value) => updateColumnFilter('order', value)}
-                />
-              </AiaTableCellPrimitive>
-              <AiaTableCellPrimitive
-                sx={{
-                  ...searchRowCellSx,
-                  ...scrollableSearchHeaderCellSx,
-                  minWidth: MAPPING_COLUMN_MIN_WIDTH.description,
-                  width: MAPPING_COLUMN_MIN_WIDTH.description,
-                }}
-              >
-                <ColumnFilterInput
-                  value={columnFilters.description}
-                  placeholder="Search..."
-                  onChange={(value) => updateColumnFilter('description', value)}
-                />
-              </AiaTableCellPrimitive>
-              <AiaTableCellPrimitive
-                sx={{
-                  ...searchRowCellSx,
-                  ...scrollableSearchHeaderCellSx,
-                  minWidth: MAPPING_COLUMN_MIN_WIDTH.status,
-                  width: MAPPING_COLUMN_MIN_WIDTH.status,
-                }}
-              >
-                <ColumnFilterSelect
-                  value={columnFilters.status}
-                  options={STATUS_FILTER_OPTIONS}
-                  onChange={(value) => updateColumnFilter('status', value)}
-                />
-              </AiaTableCellPrimitive>
-              <AiaTableCellPrimitive
-                sx={{
-                  ...searchRowCellSx,
-                  ...scrollableSearchHeaderCellSx,
-                  minWidth: MAPPING_COLUMN_MIN_WIDTH.dataPreview,
-                  width: MAPPING_COLUMN_MIN_WIDTH.dataPreview,
-                }}
-              />
+              </MappingResizableHeaderCell>
             </AiaTableRowPrimitive>
           </AiaTableHead>
           <AiaTableBody>
-            {paginatedMappings.map((row) => {
+            {paginatedBodyItems.map((item) => {
+              if (item.kind === 'header') {
+                return (
+                  <MappingConfidenceGroupHeaderRow
+                    key={`confidence-group-${item.groupId}`}
+                    groupId={item.groupId}
+                    rowCount={confidenceGroupCounts[item.groupId]}
+                    colSpan={visibleColumnKeys.length}
+                    expanded={expandedConfidenceGroups[item.groupId] !== false}
+                    onToggle={() => toggleConfidenceGroup(item.groupId)}
+                  />
+                );
+              }
+
+              const row = item.row;
               const isSelected = selectedMappingIds.includes(row.id);
               const isProcessing =
                 autoMapProcessingIds.includes(row.id) || row.status === 'PROCESSING';
@@ -923,48 +1097,129 @@ const SourceTargetAttributeMapping = () => {
                   <AiaCheckboxCell
                     checked={isSelected}
                     onChange={() => toggleMappingSelection(row.id)}
-                    width={MAPPING_COLUMN_MIN_WIDTH.checkbox}
+                    width={columnWidths.checkbox}
                     minWidth={MAPPING_COLUMN_MIN_WIDTH.checkbox}
                     checkboxSx={MAPPING_TABLE_CHECKBOX_SX}
-                    sx={mappingFrozenCellSx(FROZEN_COLUMN_LEFT.checkbox)}
+                    sx={{
+                      ...mappingFrozenCellSx(FROZEN_CHECKBOX_LEFT),
+                      ...mappingColumnDividerSx,
+                    }}
                   />
 
                   <MappingTargetColumnCell
                     name={row.targetColumn}
                     isMapped={row.status === 'MAPPED'}
                     isProcessing={isProcessing}
-                    width={MAPPING_COLUMN_MIN_WIDTH.targetColumn}
+                    width={columnWidths.targetColumn}
                     minWidth={MAPPING_COLUMN_MIN_WIDTH.targetColumn}
-                    sx={mappingFrozenCellSx(FROZEN_COLUMN_LEFT.targetColumn, {
-                      lastFrozen: true,
-                    })}
+                    sx={{
+                      ...mappingFrozenCellSx(frozenTargetColumnLeft, {
+                        lastFrozen: true,
+                      }),
+                      ...mappingColumnDividerSx,
+                    }}
                   />
 
                   <MappingRuleCell
-                    value={resolveMappingRuleSelectValue(row.rule)}
-                    options={RULE_OPTIONS}
-                    configureValue={PREPROCESS_CONFIGURE_VALUE}
-                    placeholder="Select rule..."
-                    width={MAPPING_COLUMN_MIN_WIDTH.preProcessRule}
+                    value={resolveMappingTypeSelectValue(row)}
+                    options={MAPPING_TYPE_OPTIONS}
+                    placeholder="Select transform rule..."
+                    width={columnWidths.preProcessRule}
                     minWidth={MAPPING_COLUMN_MIN_WIDTH.preProcessRule}
-                    preProcessDisabled={resolveMappingRuleSelectValue(row.rule) !== 'Custom'}
-                    onRuleChange={(value) => handleRuleChange(row.id, value)}
-                    onPreProcess={() => setPreProcessModalOpen(true, row.id)}
+                    onRuleChange={(value) => {
+                      const nextType = value || MAPPING_TYPE_DIRECT;
+                      if (nextType === resolveMappingTypeSelectValue(row)) {
+                        return;
+                      }
+                      confirmIfMappedRowChange(
+                        row,
+                        MAPPED_ROW_CHANGE_MESSAGES.transformRule,
+                        () => handleMappingTypeChange(row.id, nextType),
+                      );
+                    }}
                     sx={scrollableBodyCellSx}
                   />
 
                   <MappingSourceColumnsCell
+                    mappingType={
+                      resolveMappingTypeSelectValue(row) as 'direct' | 'attribute' | 'custom'
+                    }
                     value={row.sourceColumn}
+                    sourceColumns={row.sourceColumns}
                     options={sourceColumnOptions}
-                    disabled={!resolvedRule}
-                    displayAsPlainText={resolvedRule === 'Custom'}
+                    attributeName={row.attributeName}
+                    attributeOptions={attributeOptions}
+                    isLoadingAttributeOptions={isLoadingProjectAttributes}
+                    onAttributeMenuOpen={() => {
+                      void reloadProjectAttributes();
+                    }}
+                    onPreProcess={() => {
+                      confirmIfMappedRowChange(
+                        row,
+                        MAPPED_ROW_CHANGE_MESSAGES.preProcess,
+                        () => setPreProcessModalOpen(true, row.id),
+                      );
+                    }}
+                    onDirectSourcePick={() => setDirectPickerMappingId(row.id)}
+                    onAttributeChange={(nextAttributeName) => {
+                      if ((row.attributeName ?? '') === (nextAttributeName ?? '')) {
+                        return;
+                      }
+                      const applyAttributeChange = () => {
+                      const selectedAttribute = projectAttributesForActiveProject.find(
+                        (attribute) => attribute.attribute_name === nextAttributeName,
+                      );
+                      updateMappingWithUndo(row.id, {
+                        mappingMode: "attribute",
+                        attributeName: nextAttributeName || null,
+                        constantValue: selectedAttribute?.attribute_value ?? null,
+                        sourceColumn: null,
+                        sourceColumns: [],
+                        sourceType: selectedAttribute?.attribute_type ?? null,
+                        expression: null,
+                        rule: "Direct",
+                        status: nextAttributeName.trim() ? "MAPPED" : "UNMAPPED",
+                        confidenceScore: null,
+                        confidenceReason: nextAttributeName.trim()
+                          ? "A firm value was assigned manually."
+                          : null,
+                        usedInferenceIds: [],
+                        usedRecommendationIds: [],
+                        usedLearningIds: [],
+                        description: row.descriptionEdited
+                          ? row.description
+                          : nextAttributeName.trim()
+                            ? `Assign the firm value ${nextAttributeName.trim()} to ${row.targetColumn}.`
+                            : null,
+                      });
+                      };
+                      confirmIfMappedRowChange(
+                        row,
+                        MAPPED_ROW_CHANGE_MESSAGES.projectAttribute,
+                        applyAttributeChange,
+                      );
+                    }}
                     onChange={(nextValue) => {
+                      if ((row.sourceColumn ?? '').trim() === nextValue.trim()) {
+                        return;
+                      }
+                      const applySourceChange = () => {
                       const nextColumns = parseSourceColumns(nextValue);
                       const rule = resolveMappingRuleSelectValue(row.rule);
                       const updates: Partial<typeof row> = {
                         sourceColumn: nextValue.trim() || null,
                         sourceColumns: nextColumns,
+                        mappingMode: "source",
+                        constantValue: null,
+                        attributeName: null,
                         status: nextColumns.length > 0 ? 'MAPPED' : 'UNMAPPED',
+                        confidenceScore: null,
+                        confidenceReason: nextColumns.length
+                          ? 'Source columns were edited manually after the AI suggestion.'
+                          : null,
+                        usedInferenceIds: [],
+                        usedRecommendationIds: [],
+                        usedLearningIds: [],
                         sourceType:
                           sourceColumnOptions.find(
                             (option) => option.value.toLowerCase() === nextColumns[0]?.toLowerCase(),
@@ -981,33 +1236,157 @@ const SourceTargetAttributeMapping = () => {
                           }) || null;
                       }
 
-                      updateMapping(row.id, updates);
+                      updateMappingWithUndo(row.id, updates);
+                      };
+                      confirmIfMappedRowChange(
+                        row,
+                        MAPPED_ROW_CHANGE_MESSAGES.sourceColumn,
+                        applySourceChange,
+                      );
                     }}
-                    width={MAPPING_COLUMN_MIN_WIDTH.sourceColumn}
+                    firCandidates={firCandidatesByTarget.get(row.targetColumn.toUpperCase()) ?? []}
+                    onApplyFirCandidate={(candidate) => {
+                      if (!candidate.sourceColumn) return;
+                      const applyRecommendation = () => {
+                      void (async () => {
+                        try {
+                          await flushWorkspace();
+                          const refreshed = await recommendationService.listApplicable({
+                            projectId: activeProjectId || '',
+                            sttmId: activeSttmId || '',
+                            workflowStage: 'mapping',
+                            targetColumns: [row.targetColumn],
+                            limit: 3,
+                          });
+                          const currentRecommendation = refreshed.find(
+                            (item) => item.recommendation_id === candidate.recommendationId,
+                          );
+                          const expectedWorkspaceHash =
+                            currentRecommendation?.expected_workspace_hash
+                            || candidate.expectedWorkspaceHash
+                            || '';
+                          if (!expectedWorkspaceHash) {
+                            throw new Error('The current workspace hash is unavailable. Refresh the mapping and try again.');
+                          }
+                          const workspaceSnapshot = {
+                            ...getWorkspaceSnapshot(),
+                            context_hash: expectedWorkspaceHash,
+                          };
+                          const preview = await recommendationService.preview(
+                            candidate.recommendationId,
+                            {
+                              sttm_id: activeSttmId || '',
+                              workspace_snapshot: workspaceSnapshot,
+                              expected_workspace_hash: expectedWorkspaceHash,
+                            },
+                          );
+                          if (!preview.can_apply) {
+                            throw new Error(preview.blocked_reasons.join(' '));
+                          }
+                          setRecommendationUndoByRow((current) => ({
+                            ...current,
+                            [row.id]: {
+                              sourceColumn: row.sourceColumn,
+                              sourceColumns: row.sourceColumns ?? [],
+                              status: row.status,
+                              confidenceScore: row.confidenceScore ?? null,
+                              confidenceReason: row.confidenceReason ?? null,
+                              usedRecommendationIds: row.usedRecommendationIds ?? [],
+                            },
+                          }));
+                          const nextColumns = parseSourceColumns(candidate.sourceColumn!);
+                          updateMappingWithUndo(row.id, {
+                            sourceColumn: candidate.sourceColumn,
+                            sourceColumns: nextColumns,
+                            mappingMode: "source",
+                            constantValue: null,
+                            status: nextColumns.length ? "MAPPED" : "UNMAPPED",
+                            confidenceScore: candidate.confidence ?? null,
+                            confidenceReason:
+                              candidate.businessRationale
+                              || candidate.evidenceSummary
+                              || candidate.title,
+                            usedRecommendationIds: Array.from(new Set([
+                              ...(row.usedRecommendationIds ?? []),
+                              candidate.recommendationId,
+                            ])),
+                          });
+                          setRecommendationActionErrors((current) => {
+                            const next = { ...current };
+                            delete next[row.id];
+                            return next;
+                          });
+                        } catch (error) {
+                          setRecommendationActionErrors((current) => ({
+                            ...current,
+                            [row.id]: error instanceof Error
+                              ? error.message
+                              : 'The recommendation could not be previewed against the current workspace.',
+                          }));
+                        }
+                      })();
+                      };
+                      confirmIfMappedRowChange(
+                        row,
+                        MAPPED_ROW_CHANGE_MESSAGES.recommendation,
+                        applyRecommendation,
+                      );
+                    }}
+                    onPrepareSource={(candidate) => {
+                      window.dispatchEvent(new CustomEvent('sttm:prepare-source', {
+                        detail: {
+                          targetColumn: row.targetColumn,
+                          recommendationId: candidate.recommendationId,
+                          missingDependencies: candidate.missingDependencies,
+                        },
+                      }));
+                    }}
+                    onKeepUnresolved={() => undefined}
+                    recommendationUndoAvailable={Boolean(recommendationUndoByRow[row.id])}
+                    recommendationActionError={recommendationActionErrors[row.id] ?? null}
+                    onUndoRecommendation={() => {
+                      const previous = recommendationUndoByRow[row.id];
+                      if (!previous) return;
+                      updateMapping(row.id, previous);
+                      setRecommendationUndoByRow((current) => {
+                        const next = { ...current };
+                        delete next[row.id];
+                        return next;
+                      });
+                    }}
+                    width={columnWidths.sourceColumn}
                     minWidth={MAPPING_COLUMN_MIN_WIDTH.sourceColumn}
-                    confidenceScore={row.confidenceScore}
                     confidenceReason={row.confidenceReason}
+                    businessMeaning={row.description ?? row.nlRule ?? null}
                     candidateSourceColumns={row.candidateSourceColumns}
-                    unmatchedReason={row.unmatchedReason}
                     sx={scrollableBodyCellSx}
                   />
 
+                  {showConfidenceColumn ? (
+                    <MappingConfidenceCell
+                      confidenceScore={row.confidenceScore}
+                      status={row.status}
+                      reason={row.confidenceReason}
+                      businessMeaning={row.description ?? row.nlRule ?? null}
+                      width={columnWidths.confidence}
+                      minWidth={MAPPING_COLUMN_MIN_WIDTH.confidence}
+                      sx={scrollableBodyCellSx}
+                    />
+                  ) : null}
+
                   <MappingTypePreviewCell
                     dataType={previewType}
-                    width={MAPPING_COLUMN_MIN_WIDTH.typePreview}
+                    width={columnWidths.typePreview}
                     minWidth={MAPPING_COLUMN_MIN_WIDTH.typePreview}
                     sx={scrollableBodyCellSx}
                   />
 
-                  <AiaInputCell
+                  <MappingExpandableTextCell
                     placeholder="Add NL rule..."
                     value={row.nlRule ?? ''}
-                    onChange={(value) => updateMapping(row.id, { nlRule: value })}
-                    width={MAPPING_COLUMN_MIN_WIDTH.nlRule}
+                    onChange={(value) => updateMappingWithUndo(row.id, { nlRule: value })}
+                    width={columnWidths.nlRule}
                     minWidth={MAPPING_COLUMN_MIN_WIDTH.nlRule}
-                    multiline
-                    minRows={1}
-                    maxRows={10}
                     inputSx={multilineCellInputSx}
                     sx={scrollableBodyCellSx}
                   />
@@ -1015,50 +1394,48 @@ const SourceTargetAttributeMapping = () => {
                   <AiaInputCell
                     placeholder="Order..."
                     value={row.loadOrder ?? ''}
-                    onChange={(value) => updateMapping(row.id, { loadOrder: value })}
-                    width={MAPPING_COLUMN_MIN_WIDTH.order}
+                    onChange={(value) => updateMappingWithUndo(row.id, { loadOrder: value })}
+                    width={columnWidths.order}
                     minWidth={MAPPING_COLUMN_MIN_WIDTH.order}
                     inputSx={mappingBodyInputSx}
                     sx={scrollableBodyCellSx}
                   />
 
-                  <AiaInputCell
+                  <MappingExpandableTextCell
                     placeholder={descriptionPlaceholder}
                     value={descriptionValue}
                     onChange={(value) =>
-                      updateMapping(row.id, {
+                      updateMappingWithUndo(row.id, {
                         description: value,
                         descriptionEdited: value.trim().length > 0,
                       })
                     }
-                    width={MAPPING_COLUMN_MIN_WIDTH.description}
+                    width={columnWidths.description}
                     minWidth={MAPPING_COLUMN_MIN_WIDTH.description}
-                    multiline
-                    minRows={1}
-                    maxRows={10}
                     inputSx={multilineCellInputSx}
                     sx={scrollableBodyCellSx}
                   />
 
                   <MappingStatusCell
                     status={isProcessing ? 'PROCESSING' : row.status}
-                    width={MAPPING_COLUMN_MIN_WIDTH.status}
+                    align="left"
+                    width={columnWidths.status}
                     minWidth={MAPPING_COLUMN_MIN_WIDTH.status}
                     sx={scrollableBodyCellSx}
                   />
 
                   <MappingDataPreviewCell
                     mapping={row}
-                    width={MAPPING_COLUMN_MIN_WIDTH.dataPreview}
+                    width={columnWidths.dataPreview}
                     minWidth={MAPPING_COLUMN_MIN_WIDTH.dataPreview}
                     sx={scrollableBodyCellSx}
                   />
                 </AiaTableRowPrimitive>
               );
             })}
-            {!paginatedMappings.length ? (
+            {!paginatedBodyItems.length ? (
               <AiaTableRowPrimitive>
-                <AiaTableCellPrimitive colSpan={10} sx={{ py: 4, textAlign: 'center' }}>
+                <AiaTableCellPrimitive colSpan={visibleColumnKeys.length} sx={{ py: 4, textAlign: 'center' }}>
                   <AiaText sx={{ fontSize: '0.82rem', color: '#64748b' }}>
                     No mapping rows match the current column filters.
                   </AiaText>
@@ -1071,8 +1448,8 @@ const SourceTargetAttributeMapping = () => {
 
       <AiaTablePagination
         component="div"
-        count={filteredMappings.length}
-        page={page}
+        count={expandableRowsForDisplay.length}
+        page={safePage}
         onPageChange={(_, nextPage) => setPage(nextPage)}
         rowsPerPage={rowsPerPage}
         onRowsPerPageChange={(event) => {
@@ -1137,6 +1514,71 @@ const SourceTargetAttributeMapping = () => {
           </AiaText>
         </AiaBox>
       )}
+
+      <DirectSourcePickerModal
+        open={Boolean(directPickerMapping)}
+        onClose={() => setDirectPickerMappingId(null)}
+        targetColumn={directPickerMapping?.targetColumn ?? ''}
+        targetType={directPickerMapping?.targetType}
+        initialSourceColumn={directPickerMapping?.sourceColumn}
+        sourceDatabases={fullData?.sources ?? []}
+        sourceAttributeGroups={sourceAttributeGroups}
+        derivedSources={derivedSources}
+        onApply={({ sourceColumn, sourceType }) => {
+          if (!directPickerMapping) return;
+          const applyDirectPick = () => {
+            const nextColumns = parseSourceColumns(sourceColumn);
+            updateMappingWithUndo(directPickerMapping.id, {
+              sourceColumn: sourceColumn.trim() || null,
+              sourceColumns: nextColumns,
+              mappingMode: 'source',
+              constantValue: null,
+              attributeName: null,
+              expression: null,
+              rule: 'Direct',
+              status: nextColumns.length > 0 ? 'MAPPED' : 'UNMAPPED',
+              confidenceScore: null,
+              confidenceReason: nextColumns.length
+                ? 'Source column was selected via Direct pick.'
+                : null,
+              usedInferenceIds: [],
+              usedRecommendationIds: [],
+              usedLearningIds: [],
+              sourceType: sourceType ?? directPickerMapping.sourceType ?? null,
+              description: directPickerMapping.descriptionEdited
+                ? directPickerMapping.description
+                : generateMappingDescription({
+                    rule: 'Direct',
+                    sourceColumns: nextColumns,
+                    targetColumn: directPickerMapping.targetColumn,
+                    expression: null,
+                  }) || null,
+            });
+            setDirectPickerMappingId(null);
+          };
+
+          const currentSource = (directPickerMapping.sourceColumn ?? '').trim();
+          const nextSource = sourceColumn.trim();
+          if (currentSource === nextSource) {
+            applyDirectPick();
+            return;
+          }
+
+          confirmIfMappedRowChange(
+            directPickerMapping,
+            MAPPED_ROW_CHANGE_MESSAGES.directPick,
+            applyDirectPick,
+          );
+        }}
+      />
+
+      <MappingChangeConfirmDialog
+        open={Boolean(pendingMappedRowChange)}
+        targetColumn={pendingMappedRowChange?.targetColumn ?? ''}
+        actionDescription={pendingMappedRowChange?.actionDescription ?? ''}
+        onClose={closeMappedRowChangeConfirm}
+        onConfirm={confirmMappedRowChange}
+      />
     </AiaBox>
   );
 };

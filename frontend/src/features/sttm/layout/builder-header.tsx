@@ -35,7 +35,7 @@ export default function BuilderHeader({
   return (
     <AiaBox className="flex h-[84px] w-full items-center justify-between border-b border-[#a8a8a8] bg-white px-6" sx={{backgroundColor: '#f9f9f9', borderBottomWidth: '1px'}}>
       <AiaBox className="flex items-center gap-3">
-         <AiaBox className="flex h-11 w-11 items-center justify-center overflow-hidden rounded-2xl bg-white"> 
+        <AiaBox className="flex h-11 w-11 items-center justify-center overflow-hidden rounded-2xl bg-white">
           <Image
             src="/images/focus_home_logo.svg"
             alt="STTM Builder Logo"
@@ -43,7 +43,7 @@ export default function BuilderHeader({
             height={44}
             className="object-contain"
           />
-         </AiaBox> 
+        </AiaBox>
 
         <AiaBox>
           <AiaText className="text-[17px] font-bold text-[#111827]">
@@ -136,4 +136,3 @@ export default function BuilderHeader({
     </AiaBox>
   );
 }
- 

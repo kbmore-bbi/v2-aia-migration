@@ -1,6 +1,6 @@
 'use client';
 
-import type { ReactNode } from 'react';
+import { useState, type ReactNode } from 'react';
 import { AiaBox, AiaButton, AiaCircularProgress, AiaPaper } from '@/components/ui';
 
 import { SqlPreviewHeader } from './sql-preview-header';
@@ -10,6 +10,7 @@ import { SqlPreviewSqlBlock } from './sql-preview-sql-block';
 import { SQL_PREVIEW_WORKSPACE_BG } from './sql-preview-styles';
 
 export type MappingSqlPreviewProps = {
+  sqlTitle?: string;
   targetLabel?: string | null;
   mappedCount: number;
   tableCount: number;
@@ -28,9 +29,14 @@ export type MappingSqlPreviewProps = {
   runLabel?: string;
   readOnly?: boolean;
   statusPanel?: ReactNode;
+  editableSql?: string;
+  onEditableSqlChange?: (sql: string) => void;
+  onReviewSqlChanges?: () => void;
+  reviewSqlChangesLoading?: boolean;
 };
 
 export function MappingSqlPreview({
+  sqlTitle = 'Generated SQL',
   targetLabel,
   mappedCount,
   tableCount,
@@ -49,7 +55,12 @@ export function MappingSqlPreview({
   runLabel = 'Run Preview',
   readOnly = false,
   statusPanel,
+  editableSql,
+  onEditableSqlChange,
+  onReviewSqlChanges,
+  reviewSqlChangesLoading = false,
 }: MappingSqlPreviewProps) {
+  const [editing, setEditing] = useState(false);
   return (
     <AiaBox
       sx={{
@@ -77,7 +88,7 @@ export function MappingSqlPreview({
         }}
       >
         <SqlPreviewHeader
-          title="Generated SQL"
+          title={sqlTitle}
           subtitle={targetLabel ?? undefined}
           stats={[
             { id: 'mapped', label: `${mappedCount} MAPPED` },
@@ -89,6 +100,33 @@ export function MappingSqlPreview({
           actions={
             !readOnly ? (
               <>
+                <AiaButton
+                  variant="outlined"
+                  size="small"
+                  onClick={() => {
+                    if (editing) {
+                      onReviewSqlChanges?.();
+                    } else {
+                      // Imported/saved mappings already provide canonical raw
+                      // SQL. Do not replace it with generated preview SQL when
+                      // edit mode starts. A brand-new mapping may explicitly
+                      // use the generated SQL as its initial draft.
+                      if (!(editableSql ?? '').trim()) {
+                        onEditableSqlChange?.(generatedSql);
+                      }
+                      setEditing(true);
+                    }
+                  }}
+                  disabled={editing && (reviewSqlChangesLoading || !(editableSql ?? '').trim())}
+                  customColor="#e2e8f0"
+                  customBorderColor="rgba(148,163,184,0.28)"
+                >
+                  {editing
+                    ? reviewSqlChangesLoading
+                      ? 'Parsing...'
+                      : 'Review Changes'
+                    : 'Edit SQL'}
+                </AiaButton>
                 <AiaButton
                   variant="outlined"
                   size="small"
@@ -139,7 +177,11 @@ export function MappingSqlPreview({
             ]}
           />
 
-          <SqlPreviewSqlBlock sql={generatedSql} />
+          <SqlPreviewSqlBlock
+            sql={editing ? editableSql ?? generatedSql : generatedSql}
+            readOnly={!editing}
+            onChange={onEditableSqlChange}
+          />
         </AiaBox>
       </AiaPaper>
     </AiaBox>

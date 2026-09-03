@@ -24,6 +24,7 @@ import CheckCircleRoundedIcon from '@mui/icons-material/CheckCircleRounded';
 import CheckIcon from '@mui/icons-material/Check';
 import ChecklistRtlRoundedIcon from '@mui/icons-material/ChecklistRtlRounded';
 import CheckRoundedIcon from '@mui/icons-material/CheckRounded';
+import ChatBubbleOutlineRoundedIcon from '@mui/icons-material/ChatBubbleOutlineRounded';
 import CloseOutlinedIcon from '@mui/icons-material/CloseOutlined';
 import CloseFullscreenIcon from '@mui/icons-material/CloseFullscreen';
 import CloseIcon from '@mui/icons-material/Close';
@@ -33,6 +34,7 @@ import ContentCopyRoundedIcon from '@mui/icons-material/ContentCopyRounded';
 import CreateNewFolderOutlinedIcon from '@mui/icons-material/CreateNewFolderOutlined';
 import DarkModeRoundedIcon from '@mui/icons-material/DarkModeRounded';
 import DashboardRoundedIcon from '@mui/icons-material/DashboardRounded';
+import DeleteOutlinedIcon from '@mui/icons-material/DeleteOutlined';
 import SwapHorizRoundedIcon from '@mui/icons-material/SwapHorizRounded';
 import EastRoundedIcon from '@mui/icons-material/EastRounded';
 import EditNoteRoundedIcon from '@mui/icons-material/EditNoteRounded';
@@ -44,6 +46,7 @@ import FiberManualRecordIcon from '@mui/icons-material/FiberManualRecord';
 import FiberManualRecordRoundedIcon from '@mui/icons-material/FiberManualRecordRounded';
 import FunctionsRoundedIcon from '@mui/icons-material/FunctionsRounded';
 import HelpOutlineOutlinedIcon from '@mui/icons-material/HelpOutlineOutlined';
+import HistoryRoundedIcon from '@mui/icons-material/HistoryRounded';
 import FileUploadOutlinedIcon from '@mui/icons-material/FileUploadOutlined';
 import FilterAltOutlinedIcon from '@mui/icons-material/FilterAltOutlined';
 import FilterAltRoundedIcon from '@mui/icons-material/FilterAltRounded';
@@ -73,6 +76,8 @@ import LinkIcon from '@mui/icons-material/Link';
 import MenuRoundedIcon from '@mui/icons-material/MenuRounded';
 import MoreVertIcon from '@mui/icons-material/MoreVert';
 import NorthEastRoundedIcon from '@mui/icons-material/NorthEastRounded';
+import NotificationsNoneRoundedIcon from '@mui/icons-material/NotificationsNoneRounded';
+import NorthIcon from '@mui/icons-material/North';
 import OpenInFullIcon from '@mui/icons-material/OpenInFull';
 import PercentRoundedIcon from '@mui/icons-material/PercentRounded';
 import PeopleOutlineRoundedIcon from '@mui/icons-material/PeopleOutlineRounded';
@@ -98,6 +103,7 @@ import TableRowsRoundedIcon from '@mui/icons-material/TableRowsRounded';
 import TaskAltRoundedIcon from '@mui/icons-material/TaskAltRounded';
 import TerminalRoundedIcon from '@mui/icons-material/TerminalRounded';
 import TrendingFlatRoundedIcon from '@mui/icons-material/TrendingFlatRounded';
+import UndoRoundedIcon from '@mui/icons-material/UndoRounded';
 import UploadFileRoundedIcon from '@mui/icons-material/UploadFileRounded';
 import VerifiedRoundedIcon from '@mui/icons-material/VerifiedRounded';
 import VerifiedUserOutlinedIcon from '@mui/icons-material/VerifiedUserOutlined';
@@ -133,6 +139,7 @@ export {
   CheckIcon,
   ChecklistRtlRoundedIcon,
   CheckRoundedIcon,
+  ChatBubbleOutlineRoundedIcon,
   CloseOutlinedIcon,
   CloseFullscreenIcon,
   CloseIcon,
@@ -142,6 +149,7 @@ export {
   CreateNewFolderOutlinedIcon,
   DarkModeRoundedIcon,
   DashboardRoundedIcon,
+  DeleteOutlinedIcon,
   EastRoundedIcon,
   EditNoteRoundedIcon,
   EditOutlinedIcon,
@@ -162,6 +170,7 @@ export {
   GridOnRoundedIcon,
   GridViewRoundedIcon,
   HelpOutlineOutlinedIcon,
+  HistoryRoundedIcon,
   HubRoundedIcon,
   InfoOutlinedIcon,
   KeyIcon,
@@ -181,6 +190,8 @@ export {
   MenuRoundedIcon,
   MoreVertIcon,
   NorthEastRoundedIcon,
+  NotificationsNoneRoundedIcon,
+  NorthIcon,
   OpenInFullIcon,
   PeopleOutlineRoundedIcon,
   PercentRoundedIcon,
@@ -207,6 +218,7 @@ export {
   TaskAltRoundedIcon,
   TerminalRoundedIcon,
   TrendingFlatRoundedIcon,
+  UndoRoundedIcon,
   UploadFileRoundedIcon,
   VerifiedRoundedIcon,
   VerifiedUserOutlinedIcon,

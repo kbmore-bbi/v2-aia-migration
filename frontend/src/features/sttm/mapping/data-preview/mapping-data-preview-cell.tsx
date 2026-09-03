@@ -1,5 +1,4 @@
 import { AiaBox, AiaTableCellPrimitive } from '@/components/ui';
-import { AiaText } from '@/components/ui/aia-text';
 
 import type { SxProps, Theme } from '@mui/material/styles';
 import { aiaTableCellSx } from '@/components/ui/aia-table';
@@ -25,15 +24,13 @@ export function MappingDataPreviewCell({
 
   if (!preview.displayValue || mapping.status !== 'MAPPED') {
     return (
-      <AiaTableCellPrimitive sx={aiaTableCellSx({ width, minWidth, sx })}>
-        <AiaText sx={{ ...MAPPING_TABLE_BODY_TEXT_SX, color: '#94a3b8' }}>—</AiaText>
-      </AiaTableCellPrimitive>
+      <AiaTableCellPrimitive sx={aiaTableCellSx({ width, minWidth, sx })} />
     );
   }
 
   return (
     <AiaTableCellPrimitive sx={aiaTableCellSx({ width, minWidth, sx })}>
-      <AiaBox sx={{ minWidth: 0 }}>
+      <AiaBox sx={{ minWidth: 0, display: 'flex', justifyContent: 'flex-start' }}>
         {preview.hasTransform ? (
           <MappingDataPreviewValuePill
             value={preview.transformedValue}

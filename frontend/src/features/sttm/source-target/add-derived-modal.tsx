@@ -1,10 +1,10 @@
 "use client";
-import { AiaBox, AiaCheckbox, AiaDialog, AiaIconButton, AiaInput, AiaMenu, AiaMenuItem, AiaResizeHandle } from '@/components/ui';
+import { AiaBox, AiaCheckbox, AiaCircularProgress, AiaDialog, AiaIconButton, AiaInput, AiaMenu, AiaMenuItem, AiaResizeHandle } from '@/components/ui';
 import { AiaText } from '@/components/ui/aia-text';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import AddCircleIcon from '@mui/icons-material/AddCircle';
 import { AIA_RESIZE_HANDLE_THICKNESS } from '@/components/ui/aia-resize-handle';
-import { AddIcon, AllInclusiveIcon, CheckIcon, KeyIcon, LinkIcon, MoreVertIcon } from '@/utils/icons';
+import { AllInclusiveIcon, CheckIcon, KeyIcon, LinkIcon, MoreVertIcon } from '@/utils/icons';
 import { BODY_SX, CAPTION_SX, SECONDARY_TEXT_SX, TYPOGRAPHY_TOKENS, textStyleCssVars } from '@/config/typography-tokens';
 import {
   MarkerType,
@@ -16,11 +16,14 @@ import {
 
 import { dbService } from "@/services/dbService";
 import { useSttmBuilderContext } from "@/features/sttm/context/sttm-builder-context";
+import { resolveSelectedSourceTables } from "@/features/sttm/shared/sttm-selection-utils";
+import { useAiChatLayout } from "@/features/ai-agent/ai-chat-layout-context";
 import { AiaButton } from "@/components/ui/aia-button";
 import { AiaChip } from "@/components/ui/aia-chip";
 import { AiaTable } from "@/components/ui/aia-table/aia-table";
 import { SqlEditor, SQL_EDITOR_DERIVED_HEIGHT } from "@/components/sql";
 import { FilterConditions, type RuleGroup } from "./filter-conditions";
+import { JoinDefinitionsModal } from "./join-definitions-modal";
 import { JoinModal } from "./join-modal";
 import {
   hydrateBuilderFromSql,
@@ -28,7 +31,7 @@ import {
   type ComputedColumn,
   type DetectedFunction,
 } from "./sql-hydration";
-import { TableNode, type TableNodeData } from "./table-node";
+import type { TableNodeData } from "./table-node";
 import { RelationshipFlowView } from "./relationship-flow-view";
 import { useTour } from "@/features/tour/engine/tour-context";
 import { TOUR_TARGETS } from "@/features/tour/constants/tour-targets";
@@ -358,7 +361,13 @@ export function AddDerivedModal({
   draftSource,
   onConfirm,
 }: AddDerivedModalProps) {
-  const { fullData, drivingTableId, relationships, sourceAttributeGroups, derivedSources } = useSttmBuilderContext();
+  const { fullData, sources, drivingTableId, relationships, sourceAttributeGroups, derivedSources, refreshAssistantSignals, relationshipCandidates, rejectRelationshipCandidate } = useSttmBuilderContext();
+  const {
+    isOpen: isAssistantOpen,
+    effectiveSidebarWidth,
+    isMobile,
+    isTablet,
+  } = useAiChatLayout();
   const { registerModalTour, startTour } = useTour();
 
   useEffect(() => {
@@ -376,32 +385,31 @@ export function AddDerivedModal({
     );
     const selectedTables: TableMeta[] = [];
 
-    for (const db of fullData?.sources ?? []) {
-      for (const schema of db.schemas ?? []) {
-        for (const table of schema.tables ?? []) {
-          if (!table.isSelected) continue;
-          const qualifiedName = table.qualifiedName;
-          const columns = normalizeColumns(
-            table.columnItems?.length ? table.columnItems : groupsByQualifiedName.get(qualifiedName),
-            {
-              id: table.tableId,
-              name: table.tableName,
-              schema: schema.schemaName,
-              database: db.dbName,
-            }
-          );
-          selectedTables.push({
-            id: table.tableId,
-            name: table.tableName,
-            schema: schema.schemaName,
-            database: db.dbName,
-            rowCount: table.rows ?? "—",
-            colCount: columns.length || table.columns || 0,
-            columns,
-            tag: "Source",
-          });
+    for (const table of resolveSelectedSourceTables({
+      sourceDatabases: fullData?.sources ?? [],
+      sources,
+    })) {
+      const qualifiedName = table.qualifiedName;
+      const [database = "", schema = ""] = qualifiedName.split(".");
+      const columns = normalizeColumns(
+        table.columnItems?.length ? table.columnItems : groupsByQualifiedName.get(qualifiedName),
+        {
+          id: table.tableId,
+          name: table.tableName,
+          schema,
+          database,
         }
-      }
+      );
+      selectedTables.push({
+        id: table.tableId,
+        name: table.tableName,
+        schema,
+        database,
+        rowCount: table.rows ?? "—",
+        colCount: columns.length || table.columns || 0,
+        columns,
+        tag: "Source",
+      });
     }
 
     const derivedTables: TableMeta[] = (derivedSources ?? [])
@@ -423,7 +431,7 @@ export function AddDerivedModal({
       }));
 
     return [...selectedTables, ...derivedTables];
-  }, [derivedSources, fullData, sourceAttributeGroups]);
+  }, [derivedSources, fullData, sourceAttributeGroups, sources]);
 
   const derivedSourceMap = useMemo(
     () => new Map((derivedSources ?? []).map((source) => [source.id, source])),
@@ -484,6 +492,7 @@ export function AddDerivedModal({
     having: string | null;
     orderBy: string[];
   }>({ groupBy: [], having: null, orderBy: [] });
+  const [isJoinDefinitionsOpen, setIsJoinDefinitionsOpen] = useState(false);
   const [isJoinModalOpen, setIsJoinModalOpen] = useState(false);
   const [editingJoin, setEditingJoin] = useState<JoinConfig | null>(null);
   const [isValidating, setIsValidating] = useState(false);
@@ -549,12 +558,58 @@ export function AddDerivedModal({
       return;
     }
 
+    if (hydrated.diagnostics.unresolvedTables.length) {
+      setValidationState({
+        type: "error",
+        message: `These tables are not available in the selected source catalog: ${hydrated.diagnostics.unresolvedTables.join(", ")}.`,
+      });
+      return;
+    }
+
+    // A WITH query is saved as one derived source in this modal. Collapse its
+    // visual CTE nodes onto their underlying physical/derived inputs so the
+    // existing relationship builder remains editable while SQL_TEXT preserves
+    // the complete CTE query verbatim.
+    const cteById = new Map(hydrated.ctes.map((cte) => [cte.id, cte]));
+    const resolveCteInput = (tableId: string | null, visited = new Set<string>()): string | null => {
+      if (!tableId || visited.has(tableId)) return null;
+      const cte = cteById.get(tableId);
+      if (!cte) return tableId;
+      visited.add(tableId);
+      return resolveCteInput(cte.drivingTableId ?? cte.tableIds[0] ?? null, visited);
+    };
+    const flattenedTableIds = Array.from(new Set([
+      ...hydrated.selectedTableIds.map((id) => resolveCteInput(id)),
+      ...hydrated.ctes.flatMap((cte) => cte.tableIds.map((id) => resolveCteInput(id))),
+    ].filter(Boolean))) as string[];
+    const flattenedDriving = resolveCteInput(hydrated.drivingTableId);
+    const flattenedJoins = hydrated.joins.flatMap((join) => {
+      const leftTableId = resolveCteInput(join.leftTableId ?? null);
+      const rightTableId = resolveCteInput(join.rightTableId ?? null);
+      if (!leftTableId || !rightTableId || leftTableId === rightTableId) return [];
+      return [{ ...join, leftTableId, rightTableId }];
+    });
+    const flattenedSelectedColumns = [
+      hydrated.selectedColumnsByTable,
+      ...hydrated.ctes.map((cte) => cte.selectedColumnsByTable),
+    ].reduce<Record<string, string[]>>((accumulator, columnsByTable) => {
+      for (const [tableId, columns] of Object.entries(columnsByTable)) {
+        const resolvedTableId = resolveCteInput(tableId);
+        if (!resolvedTableId) continue;
+        accumulator[resolvedTableId] = Array.from(new Set([
+          ...(accumulator[resolvedTableId] ?? []),
+          ...columns,
+        ]));
+      }
+      return accumulator;
+    }, {});
+
     const nextTableIds =
-      hydrated.selectedTableIds.length > 0
-        ? hydrated.selectedTableIds
+      flattenedTableIds.length > 0
+        ? flattenedTableIds
         : options?.fallbackTableIds ?? selectedTableIds;
     const nextDriving =
-      hydrated.drivingTableId ??
+      flattenedDriving ??
       options?.fallbackDriving ??
       nextTableIds[0] ??
       null;
@@ -562,11 +617,11 @@ export function AddDerivedModal({
     setSelectedTableIds(nextTableIds);
     setDrivingTable(nextDriving);
     setSelectedColumnsByTable((prev) =>
-      Object.keys(hydrated.selectedColumnsByTable).length > 0
-        ? hydrated.selectedColumnsByTable
+      Object.keys(flattenedSelectedColumns).length > 0
+        ? flattenedSelectedColumns
         : prev
     );
-    setJoins(hydrated.joins.length > 0 ? hydrated.joins.map((join) => orientJoinAroundDrivingTable(join, nextDriving)) : []);
+    setJoins(flattenedJoins.length > 0 ? flattenedJoins.map((join) => orientJoinAroundDrivingTable(join, nextDriving)) : []);
     setFilterGroups(hydrated.filterGroups);
     setDetectedFunctions(hydrated.detectedFunctions);
     setComputedColumns(hydrated.computedColumns);
@@ -635,6 +690,7 @@ export function AddDerivedModal({
     setQueryClauses({ groupBy: [], having: null, orderBy: [] });
     setActiveTab("SQL");
     setEditingJoin(null);
+    setIsJoinDefinitionsOpen(false);
     setIsJoinModalOpen(false);
     setPreviewColumnsState(
       editingSource?.previewColumns?.map((column) => ({
@@ -721,15 +777,18 @@ export function AddDerivedModal({
         );
         if (cancelled) return;
 
-        const autoJoins: JoinConfig[] = relationships.map(
+        const autoJoins: JoinConfig[] = relationships
+          .filter((item) => !item.review_required)
+          .map(
           (item: {
             id?: string;
             left_table: { database: string; schema: string; table: string };
             right_table: { database: string; schema: string; table: string };
             constraint_name?: string | null;
             join_type?: "INNER" | "LEFT" | "RIGHT" | "FULL";
-            source?: "FOREIGN_KEY" | "USER_DEFINED" | null;
+            source?: "FOREIGN_KEY" | "USER_DEFINED" | "SEMANTIC_VIEW" | null;
             locked?: boolean;
+            review_required?: boolean;
             conditions?: Array<{
               left_column?: string;
               right_column?: string;
@@ -1153,6 +1212,26 @@ export function AddDerivedModal({
     relationships: joins.map(toRelationshipPayload),
     filters: filterGroups,
     selected_columns_by_table: selectedColumnsByTable,
+    purpose:
+      draftSource?.purpose ??
+      draftSource?.requestSummary ??
+      `Reusable source relation for ${sourceName.trim()}`,
+    business_description:
+      draftSource?.businessDescription ??
+      draftSource?.requestSummary ??
+      `Derived relation ${sourceName.trim()} generated from the selected source graph.`,
+    grain: draftSource?.grain ?? editingSource?.grain ?? null,
+    keys: draftSource?.keys ?? editingSource?.keys ?? [],
+    output_columns:
+      draftSource?.outputColumns?.length
+        ? draftSource.outputColumns
+        : previewColumnsState.map((column) => ({
+            name: column.name,
+            data_type: column.dataType,
+            is_primary_key: column.isPrimaryKey ?? false,
+          })),
+    column_semantics: draftSource?.columnSemantics ?? editingSource?.columnSemantics ?? [],
+    generated_by_request_id: draftSource?.generatedByRequestId ?? null,
   });
 
   const handleValidateSql = async () => {
@@ -1176,6 +1255,9 @@ export function AddDerivedModal({
     try {
       setIsValidating(true);
       const result = await dbService.validateDerivedSource(buildDerivedPayload());
+      if (result.sql_text?.trim() && result.sql_text.trim() !== effectiveSqlExpression.trim()) {
+        setCustomSql(result.sql_text);
+      }
       setPreviewColumnsState(
         (result.preview_columns ?? []).map((column: { name: string; data_type: string; is_primary_key?: boolean }) => ({
           name: column.name,
@@ -1257,6 +1339,16 @@ export function AddDerivedModal({
         semanticViewName: result.semantic_view_name ?? null,
         semanticLevel: result.semantic_level ?? null,
         upstreamHash: result.upstream_hash ?? null,
+        sourceDependencyHash: result.source_dependency_hash ?? null,
+        physicalViewName: result.physical_view_name ?? null,
+        purpose: result.purpose ?? null,
+        businessDescription: result.business_description ?? null,
+        grain: result.grain ?? null,
+        keys: result.keys ?? [],
+        outputColumns: result.output_columns ?? [],
+        columnSemantics: result.column_semantics ?? [],
+        semanticProjection: result.semantic_projection ?? {},
+        semanticQuality: result.semantic_quality ?? null,
         lineageDepth: result.lineage_depth ?? 0,
         drivingTableId: drivingTable ?? undefined,
         tableIds: selectedTableIds,
@@ -1281,6 +1373,7 @@ export function AddDerivedModal({
         previewRows: previewRowsState,
       };
       onConfirm(finalSource);
+      window.setTimeout(() => refreshAssistantSignals("derived_source_saved"), 0);
       onClose();
     } catch (error) {
       const fallback = "Unable to save the derived source right now.";
@@ -1328,6 +1421,8 @@ export function AddDerivedModal({
     customBorderColor: "var(--aia-primary-bg-color)",
     customHoverBackgroundColor: "var(--aia-primary-bg-hover-color)",
   } as const;
+  const assistantDockWidth =
+    isAssistantOpen && !isMobile && !isTablet ? effectiveSidebarWidth : 0;
 
   return (
     <AiaDialog
@@ -1336,8 +1431,13 @@ export function AddDerivedModal({
       maxWidth="xl"
       fullWidth
       sx={{
+        right: `${assistantDockWidth}px`,
+        transition: "right 220ms ease",
         "& .MuiDialog-paper": {
           height: "90vh",
+          maxWidth: assistantDockWidth
+            ? `min(1536px, calc(100vw - ${assistantDockWidth + 48}px))`
+            : undefined,
           borderRadius: "16px",
           overflow: "hidden",
           display: "flex",
@@ -1364,7 +1464,7 @@ export function AddDerivedModal({
                   letterSpacing: "-0.01em",
                 }}
               >
-                Add Derived Table
+                Create CTE
               </AiaText>
               <AiaText
                 sx={{
@@ -1373,7 +1473,7 @@ export function AddDerivedModal({
                   display: "block",
                 }}
               >
-                Build a derived source from selected tables, joins, and chosen columns.
+                Build a CTE source from selected tables, joins, and chosen columns.
               </AiaText>
             </AiaBox>
             <AiaBox sx={{ display: "flex", gap: 1, ml: 3, flexWrap: "wrap", flexShrink: 0 }}>
@@ -1442,7 +1542,7 @@ export function AddDerivedModal({
             sx={{ p: 2, borderBottom: "1px solid #e2e8f0", flexShrink: 0 }}
             data-tour={TOUR_TARGETS.derivedSourceName}
           >
-            <AiaText sx={{ ...DERIVED_SIDEBAR_SECTION_LABEL_SX, mb: 0.75 }}>Derived Source Name</AiaText>
+            <AiaText sx={{ ...DERIVED_SIDEBAR_SECTION_LABEL_SX, mb: 0.75 }}>CTE Source Name</AiaText>
             <AiaInput
               fullWidth
               value={sourceName}
@@ -1782,10 +1882,10 @@ export function AddDerivedModal({
                 <AiaButton
                   size="small"
                   variant="outlined"
-                  startIcon={<AddIcon sx={{ fontSize: 18 }} />}
+                  startIcon={<AllInclusiveIcon sx={{ fontSize: 18 }} />}
                   onClick={() => {
                     setEditingJoin(null);
-                    setIsJoinModalOpen(true);
+                    setIsJoinDefinitionsOpen(true);
                   }}
                   disabled={selectedTables.length === 0}
                   sx={{ minWidth: 0, boxShadow: "none" }}
@@ -1793,7 +1893,7 @@ export function AddDerivedModal({
                   customColor="var(--aia-state-success-color)"
                   customHoverBackgroundColor="var(--aia-state-success-hover-bg)"
                 >
-                  Add Join
+                  Join Definition
                 </AiaButton>
               </div>
 
@@ -1835,7 +1935,7 @@ export function AddDerivedModal({
                   ))}
                   <span className="canvas-legend__hint">
                     <span className="canvas-legend__dash" />
-                    No join — click + Add Join or connect column handles
+                    No join — click Join Definition or connect column handles
                   </span>
                   <span className="canvas-legend__key">
                     <KeyIcon sx={{ fontSize: 18, color: "#ca8a04" }} />
@@ -1901,6 +2001,7 @@ export function AddDerivedModal({
             color="primary"
             onClick={handleValidateSql}
             disabled={!selectedTableIds.length || isValidating}
+            startIcon={isValidating ? <AiaCircularProgress size={16} color="inherit" /> : undefined}
             data-tour={TOUR_TARGETS.derivedValidateSql}
             {...derivedPrimaryButtonColors}
           >
@@ -1922,16 +2023,57 @@ export function AddDerivedModal({
             }
             {...derivedPrimaryButtonColors}
           >
-            {isSaving ? "Saving..." : "Add Derived Table"}
+            {isSaving ? "Saving..." : "Create CTE"}
           </AiaButton>
         </AiaBox>
       </AiaBox>
+
+      <JoinDefinitionsModal
+        isOpen={isJoinDefinitionsOpen}
+        onClose={() => setIsJoinDefinitionsOpen(false)}
+        joins={joins}
+        tables={selectedTables}
+        recommendations={relationshipCandidates}
+        onCreateJoin={() => {
+          setEditingJoin(null);
+          setIsJoinModalOpen(true);
+        }}
+        onEditJoin={(join) => {
+          setEditingJoin(join);
+          setIsJoinModalOpen(true);
+        }}
+        onDeleteJoin={(joinId) => {
+          setJoins((prev) => prev.filter((item) => item.id !== joinId));
+        }}
+        onAcceptRecommendation={(join) => {
+          setJoins((prev) => {
+            const next = prev.filter((item) => item.id !== join.id);
+            return [
+              ...next,
+              {
+                ...join,
+                source: join.source ?? "SEMANTIC_VIEW",
+                reviewRequired: false,
+                locked: join.locked ?? false,
+              },
+            ];
+          });
+          if (join.id) {
+            rejectRelationshipCandidate(String(join.id));
+          }
+        }}
+      />
 
       <JoinModal
         isOpen={isJoinModalOpen}
         onClose={() => {
           setIsJoinModalOpen(false);
           setEditingJoin(null);
+        }}
+        onBack={() => {
+          setIsJoinModalOpen(false);
+          setEditingJoin(null);
+          setIsJoinDefinitionsOpen(true);
         }}
         tables={selectedTables}
         drivingTableIdOverride={drivingTable}

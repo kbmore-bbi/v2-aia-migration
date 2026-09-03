@@ -2,10 +2,11 @@
 import { AiaBox } from '@/components/ui';
 import { AiaText } from '@/components/ui/aia-text';
 
-import React, { useMemo, useState } from "react";
+import React, { useCallback, useMemo, useState } from "react";
 
 import type { SxProps, Theme } from "@mui/material/styles";
 import type {
+  JoinConfig,
   TableMeta,
   RuleLogic,
   RuleCondition,
@@ -15,12 +16,20 @@ import type {
 import { AiaButton } from "@/components/ui/aia-button";
 import { AiaChip } from "@/components/ui/aia-chip";
 import { textStyleCssVars } from "@/config/typography-tokens";
-import { AddIcon, FilterListRoundedIcon } from "@/utils/icons";
+import {
+  AddIcon,
+  FilterListRoundedIcon,
+  KeyboardArrowDownRoundedIcon,
+  KeyboardArrowRightRoundedIcon,
+} from "@/utils/icons";
+import { AiaIconButton, AiaResizeHandle } from "@/components/ui";
 import { AiaSelect } from "@/components/ui/aia-select";
 import { AiaAutocomplete } from "@/components/ui/aia-auto-complete";
 import { AiaInput } from "@/components/ui/aia-input";
-import { SqlEditor, SQL_EDITOR_PREVIEW_HEIGHT } from "@/components/sql";
+import { SqlEditor } from "@/components/sql";
 import { TOUR_TARGETS } from "@/features/tour/constants/tour-targets";
+import { getApiErrorMessage } from "@/api/axiosInstance";
+import { dbService } from "@/services/dbService";
 
 export type { RuleLogic, RuleCondition, RuleGroup, RuleNode };
 
@@ -56,6 +65,8 @@ export type FilterControlSizes = {
 
 interface FilterConditionsProps {
   tables: TableMeta[];
+  /** Full SQL catalog, including currently unselected tables, used for validation and autocomplete. */
+  sqlCatalogTables?: TableMeta[];
   /** Optional pixel widths; defaults are compact to match UX (narrower than full flex). */
   controlSizes?: FilterControlSizes;
   onChange?: (groups: RuleGroup[], sql: string) => void;
@@ -64,8 +75,14 @@ interface FilterConditionsProps {
   initialGroupBy?: string[];
   initialOrderBy?: string[];
   previewSql?: string;
+  expandedPreviewSql?: string;
+  expandedReferenceReplacements?: Record<string, string>;
+  relationships?: JoinConfig[];
+  drivingTableId?: string | null;
   previewLabel?: string;
   showPreview?: boolean;
+  /** Validate and hydrate edited preview SQL back into the visual builder. */
+  onApplySql?: (sql: string) => void | { message?: string } | Promise<void | { message?: string }>;
 }
 
 const DEFAULT_CONTROL_SIZES: Required<FilterControlSizes> = {
@@ -74,6 +91,13 @@ const DEFAULT_CONTROL_SIZES: Required<FilterControlSizes> = {
   valueMaxPx: 152,
   groupLogicWidthPx: 88,
 };
+// The query preview grows with the generated SQL instead of sitting at a fixed
+// height, and the user can drag it to any size from the handle above it.
+const SOURCE_QUERY_PREVIEW_MIN_HEIGHT = 140;
+const SOURCE_QUERY_PREVIEW_MAX_AUTO_HEIGHT = 420;
+const SOURCE_QUERY_PREVIEW_LINE_HEIGHT = 20;
+/** Toolbar + padding that sit around the SQL text inside the editor panel. */
+const SOURCE_QUERY_PREVIEW_CHROME_HEIGHT = 76;
 
 function serializeRuleNode(node: RuleNode): string {
   if (node.type === "condition") {
@@ -116,6 +140,7 @@ function cloneRuleGroups(groups: RuleGroup[] | undefined) {
 
 export function FilterConditions({
   tables,
+  sqlCatalogTables,
   controlSizes,
   onChange,
   onQueryChange,
@@ -123,8 +148,13 @@ export function FilterConditions({
   initialGroupBy,
   initialOrderBy,
   previewSql,
+  expandedPreviewSql,
+  expandedReferenceReplacements,
+  relationships = [],
+  drivingTableId,
   previewLabel = "QUERY PREVIEW",
   showPreview = true,
+  onApplySql,
 }: FilterConditionsProps) {
   const cw = { ...DEFAULT_CONTROL_SIZES, ...controlSizes };
 
@@ -161,7 +191,11 @@ export function FilterConditions({
       return cols.map((c) => {
         const colName = c.name ?? "";
         const full = `${schema}.${name}.${colName}`.replace(/\.+/g, ".");
-        return { value: full, label: full };
+        return {
+          value: full,
+          label: colName,
+          group: name,
+        };
       });
     });
   }, [tables]);
@@ -219,7 +253,50 @@ export function FilterConditions({
   );
 
   const [rootGroups, _setRootGroups] = useState<RuleGroup[]>(cloneRuleGroups(initialGroups));
+  const [previewMode, setPreviewMode] = useState<"runtime" | "expanded">("runtime");
+  // Stored as an offset, not an absolute height, so a manual resize does not
+  // stop the panel from tracking clauses as they are added and removed.
+  const [previewHeightDelta, setPreviewHeightDelta] = useState(0);
+  const [previewOverrides, setPreviewOverrides] = useState<Partial<Record<"runtime" | "expanded", string>>>({});
+  const [isValidatingPreview, setIsValidatingPreview] = useState(false);
+  const [isSyncingPreview, setIsSyncingPreview] = useState(false);
+  const [previewValidation, setPreviewValidation] = useState<{
+    type: "success" | "error";
+    message: string;
+  } | null>(null);
+  const [validatedPreview, setValidatedPreview] = useState<{
+    columns: Array<{ name: string; dataType: string }>;
+    rows: Array<Record<string, unknown>>;
+  } | null>(null);
+  const effectiveSqlCatalog = sqlCatalogTables?.length ? sqlCatalogTables : tables;
+  const sqlCompletionCandidates = useMemo(() => {
+    const keywords = [
+      "SELECT", "FROM", "WHERE", "WITH", "AS", "INNER JOIN", "LEFT JOIN",
+      "RIGHT JOIN", "FULL JOIN", "ON", "AND", "OR", "GROUP BY", "HAVING",
+      "ORDER BY", "ASC", "DESC", "CASE", "WHEN", "THEN", "ELSE", "END",
+    ];
+    const identifiers = effectiveSqlCatalog.flatMap((table) => {
+      const database = String(table.database ?? "").trim();
+      const schema = String(table.schema ?? "").trim();
+      const tableName = String(table.name ?? "").trim();
+      const qualifiedTable = [database, schema, tableName].filter(Boolean).join(".");
+      const schemaTable = [schema, tableName].filter(Boolean).join(".");
+      const columns = (table.columns ?? []).flatMap((column) => {
+        const name = String(column.name ?? "").trim();
+        if (!name) return [];
+        return [
+          name,
+          tableName ? `${tableName}.${name}` : "",
+          schemaTable ? `${schemaTable}.${name}` : "",
+          qualifiedTable ? `${qualifiedTable}.${name}` : "",
+        ].filter(Boolean);
+      });
+      return [database, schema, tableName, schemaTable, qualifiedTable, ...columns].filter(Boolean);
+    });
+    return Array.from(new Set([...keywords, ...identifiers]));
+  }, [effectiveSqlCatalog]);
   const [activeTab, setActiveTab] = useState<"filters" | "grouping" | "sorting">("filters");
+  const [isFiltersExpanded, setIsFiltersExpanded] = useState(true);
   const [groupByItems, setGroupByItems] = useState<GroupByItem[]>(
     (initialGroupBy ?? []).map((field) => ({
       id: Math.random().toString(36).slice(2, 9),
@@ -716,6 +793,7 @@ export function FilterConditions({
             hideLabel
             freeSolo
             options={allFields}
+            groupBy={(option) => option.group ?? ""}
             value={node.field}
             placeholder="Search field…"
             onChange={(val) => handleUpdateCondition(node.id, { field: toFieldValue(val) })}
@@ -783,6 +861,7 @@ export function FilterConditions({
                   hideLabel
                   freeSolo
                   options={allFields}
+                  groupBy={(option) => option.group ?? ""}
                   value={node.valueField ?? ""}
                   placeholder="Search column…"
                   onChange={(val) =>
@@ -837,6 +916,7 @@ export function FilterConditions({
                       hideLabel
                       freeSolo
                       options={allFields}
+                      groupBy={(option) => option.group ?? ""}
                       value={node.secondaryValueField ?? ""}
                       placeholder="Search column…"
                       onChange={(val) =>
@@ -900,14 +980,200 @@ export function FilterConditions({
   };
 
   const fullSql = rootGroups.map((g) => generateSQL(g, 0)).join("\n\nAND\n\n");
-  const resolvedPreviewSql = [
-    previewSql?.trim() ?? "",
+  const selectedPreviewSql = previewMode === "expanded" && expandedPreviewSql
+    ? expandedPreviewSql
+    : previewSql;
+  let resolvedPreviewSql = [
+    selectedPreviewSql?.trim() ?? "",
     fullSql ? `WHERE\n${fullSql}` : "",
     groupBySql ? `GROUP BY\n  ${groupBySql}` : "",
     orderBySql ? `ORDER BY\n  ${orderBySql}` : "",
   ]
     .filter(Boolean)
     .join("\n\n");
+  if (previewMode === "expanded") {
+    for (const [reference, alias] of Object.entries(expandedReferenceReplacements ?? {})) {
+      resolvedPreviewSql = resolvedPreviewSql.split(reference).join(alias);
+    }
+  }
+  const editablePreviewSql = previewOverrides[previewMode] ?? resolvedPreviewSql;
+  const hasPreviewOverride = previewOverrides[previewMode] !== undefined;
+
+  // Grows as clauses are added to the generated SQL and shrinks as they are
+  // removed, capped so a long query cannot push the rest of the page away.
+  const autoPreviewHeight = useMemo(() => {
+    const lineCount = editablePreviewSql ? editablePreviewSql.split("\n").length : 1;
+    const contentHeight =
+      lineCount * SOURCE_QUERY_PREVIEW_LINE_HEIGHT + SOURCE_QUERY_PREVIEW_CHROME_HEIGHT;
+    return Math.min(
+      SOURCE_QUERY_PREVIEW_MAX_AUTO_HEIGHT,
+      Math.max(SOURCE_QUERY_PREVIEW_MIN_HEIGHT, contentHeight),
+    );
+  }, [editablePreviewSql]);
+
+  const previewHeight = Math.max(
+    SOURCE_QUERY_PREVIEW_MIN_HEIGHT,
+    autoPreviewHeight + previewHeightDelta,
+  );
+
+  const handlePreviewResizeMouseDown = useCallback(
+    (event: React.MouseEvent<HTMLDivElement>) => {
+      event.preventDefault();
+      const startY = event.clientY;
+      const startDelta = previewHeightDelta;
+
+      // Handle sits above the panel, so dragging up must grow it.
+      const handleMouseMove = (moveEvent: MouseEvent) => {
+        setPreviewHeightDelta(startDelta - (moveEvent.clientY - startY));
+      };
+
+      const handleMouseUp = () => {
+        document.removeEventListener("mousemove", handleMouseMove);
+        document.removeEventListener("mouseup", handleMouseUp);
+        document.body.style.removeProperty("cursor");
+        document.body.style.removeProperty("user-select");
+      };
+
+      document.body.style.cursor = "row-resize";
+      document.body.style.userSelect = "none";
+      document.addEventListener("mousemove", handleMouseMove);
+      document.addEventListener("mouseup", handleMouseUp);
+    },
+    [previewHeightDelta],
+  );
+
+  const handlePreviewSqlChange = (nextSql: string) => {
+    setPreviewOverrides((current) => ({ ...current, [previewMode]: nextSql }));
+    setPreviewValidation(null);
+    setValidatedPreview(null);
+  };
+
+  const handleResetPreviewSql = () => {
+    setPreviewOverrides((current) => {
+      const next = { ...current };
+      delete next[previewMode];
+      return next;
+    });
+    setPreviewValidation(null);
+    setValidatedPreview(null);
+  };
+
+  const handleValidatePreviewSql = async (): Promise<boolean> => {
+    if (!editablePreviewSql.trim()) {
+      setPreviewValidation({ type: "error", message: "Enter SQL before validating the query." });
+      return false;
+    }
+
+    const tableById = new Map(effectiveSqlCatalog.map((table) => [table.id, table]));
+    const toTableRef = (table: TableMeta | undefined) => ({
+      database: table?.database ?? "",
+      schema: table?.schema ?? "",
+      table: table?.name ?? "",
+    });
+    // DERIVED.DERIVED is a canvas identity, not a physical Snowflake object.
+    // Derived SQL is already represented by its physical view or inline CTE.
+    const isSyntheticDerived = (table: TableMeta) =>
+      table.tag === "Derived" ||
+      (table.database ?? "").toUpperCase() === "DERIVED";
+    const sourceTables = effectiveSqlCatalog
+      .filter((table) => !isSyntheticDerived(table))
+      .map((table) => toTableRef(table))
+      .filter((table) => table.database && table.schema && table.table);
+    const drivingTableMeta = drivingTableId ? tableById.get(drivingTableId) : undefined;
+    const drivingTable = toTableRef(
+      drivingTableMeta && !isSyntheticDerived(drivingTableMeta) ? drivingTableMeta : undefined,
+    );
+
+    try {
+      setIsValidatingPreview(true);
+      setPreviewValidation(null);
+      setValidatedPreview(null);
+      const result = await dbService.validateDerivedSource({
+        derived_source_name: "__selection_query_validation__",
+        sql_text: editablePreviewSql,
+        source_tables: sourceTables,
+        driving_table: drivingTable.database && drivingTable.schema && drivingTable.table
+          ? drivingTable
+          : null,
+        relationships: relationships
+          .map((relationship) => ({
+            id: relationship.id,
+            left_table: toTableRef(tableById.get(relationship.leftTableId)),
+            right_table: toTableRef(tableById.get(relationship.rightTableId)),
+            join_type: relationship.joinType ?? "INNER",
+            constraint_name: relationship.constraintName ?? null,
+            source: relationship.source ?? "USER_DEFINED",
+            locked: relationship.locked ?? false,
+            conditions: (relationship.conditions ?? [])
+              .filter((condition) => condition.leftColumn && condition.rightColumn)
+              .map((condition) => ({
+                left_column: condition.leftColumn as string,
+                right_column: condition.rightColumn as string,
+                operator: condition.operator ?? "=",
+              })),
+          }))
+          .filter(
+            (relationship) =>
+              relationship.left_table.database &&
+              relationship.left_table.schema &&
+              relationship.left_table.table &&
+              relationship.right_table.database &&
+              relationship.right_table.schema &&
+              relationship.right_table.table,
+          ),
+        filters: rootGroups,
+      });
+      if (!result.valid) {
+        setPreviewValidation({
+          type: "error",
+          message: result.message || "Snowflake did not accept the query.",
+        });
+        return false;
+      }
+      const rowCount = result.preview_rows?.length ?? 0;
+      setValidatedPreview({
+        columns: (result.preview_columns ?? []).map((column) => ({
+          name: column.name,
+          dataType: column.data_type,
+        })),
+        rows: (result.preview_rows ?? []).map((row) => row.values),
+      });
+      setPreviewValidation({
+        type: "success",
+        message: result.message || `SQL is valid. The preview query returned ${rowCount} sample row${rowCount === 1 ? "" : "s"}.`,
+      });
+      return true;
+    } catch (error) {
+      setPreviewValidation({
+        type: "error",
+        message: getApiErrorMessage(error, "Unable to validate the query in Snowflake."),
+      });
+      return false;
+    } finally {
+      setIsValidatingPreview(false);
+    }
+  };
+
+  const handleSyncPreviewSql = async () => {
+    if (!onApplySql) return;
+    const isValid = await handleValidatePreviewSql();
+    if (!isValid) return;
+    try {
+      setIsSyncingPreview(true);
+      const result = await onApplySql(editablePreviewSql);
+      setPreviewValidation({
+        type: "success",
+        message: result?.message ?? "SQL is valid and the visual builder is now synchronized.",
+      });
+    } catch (error) {
+      setPreviewValidation({
+        type: "error",
+        message: getApiErrorMessage(error, "The SQL is valid, but it could not be mapped to the visual builder."),
+      });
+    } finally {
+      setIsSyncingPreview(false);
+    }
+  };
 
   const rootCount = rootGroups.length;
   const rootBadgeLabel =
@@ -933,7 +1199,6 @@ export function FilterConditions({
       className="filter-section"
       sx={{
         backgroundColor: "#ffffff",
-        minHeight: 420,
         display: "flex",
         flexDirection: "column",
         pb: 0,
@@ -1016,40 +1281,55 @@ export function FilterConditions({
             </button>
           </AiaBox>
         </AiaBox>
-        <AiaButton
-          data-tour={TOUR_TARGETS.sttmAddGroup}
-          size="small"
-          variant="outlined"
-          startIcon={<AddIcon sx={{ fontSize: 18 }} />}
-          onClick={
-            activeTab === "filters"
-              ? handleAddRootGroup
+        <AiaBox sx={{ display: "flex", alignItems: "center", gap: 1, flexShrink: 0 }}>
+          <AiaButton
+            data-tour={TOUR_TARGETS.sttmAddGroup}
+            size="small"
+            variant="outlined"
+            startIcon={<AddIcon sx={{ fontSize: 18 }} />}
+            onClick={
+              activeTab === "filters"
+                ? handleAddRootGroup
+                : activeTab === "grouping"
+                  ? handleAddGroupBy
+                  : handleAddOrderBy
+            }
+            disabled={tables.length === 0}
+            sx={{ minWidth: 0, boxShadow: "none", flexShrink: 0 }}
+            customBorderColor="var(--aia-state-success-color)"
+            customColor="var(--aia-state-success-color)"
+            customHoverBackgroundColor="var(--aia-state-success-hover-bg)"
+          >
+            {activeTab === "filters"
+              ? "Add Group"
               : activeTab === "grouping"
-                ? handleAddGroupBy
-                : handleAddOrderBy
-          }
-          disabled={tables.length === 0}
-          sx={{ minWidth: 0, boxShadow: "none", flexShrink: 0 }}
-          customBorderColor="var(--aia-state-success-color)"
-          customColor="var(--aia-state-success-color)"
-          customHoverBackgroundColor="var(--aia-state-success-hover-bg)"
-        >
-          {activeTab === "filters"
-            ? "Add Group"
-            : activeTab === "grouping"
-              ? "Add Grouping"
-              : "Add Sort"}
-        </AiaButton>
+                ? "Add Grouping"
+                : "Add Sort"}
+          </AiaButton>
+          <AiaIconButton
+            size="small"
+            onClick={() => setIsFiltersExpanded((expanded) => !expanded)}
+            aria-expanded={isFiltersExpanded}
+            aria-label={
+              isFiltersExpanded ? "Collapse filter conditions" : "Expand filter conditions"
+            }
+          >
+            {isFiltersExpanded ? (
+              <KeyboardArrowDownRoundedIcon sx={{ fontSize: 20, color: "#6b7280" }} />
+            ) : (
+              <KeyboardArrowRightRoundedIcon sx={{ fontSize: 20, color: "#6b7280" }} />
+            )}
+          </AiaIconButton>
+        </AiaBox>
       </AiaBox>
 
       <AiaBox
         className="filter-body"
         sx={{
+          display: isFiltersExpanded ? "flex" : "none",
           px: 3,
           pb: showPreview && tables.length > 0 ? 0 : 3,
           flex: 1,
-          minHeight: 320,
-          display: "flex",
           flexDirection: "column",
         }}
       >
@@ -1120,6 +1400,7 @@ export function FilterConditions({
                   hideLabel
                   freeSolo
                   options={allFields}
+                  groupBy={(option) => option.group ?? ""}
                   value={item.field}
                   placeholder="Search field…"
                   onChange={(val) => handleUpdateGroupBy(item.id, toFieldValue(val))}
@@ -1177,6 +1458,7 @@ export function FilterConditions({
                   hideLabel
                   freeSolo
                   options={allFields}
+                  groupBy={(option) => option.group ?? ""}
                   value={item.field}
                   placeholder="Search field…"
                   onChange={(val) =>
@@ -1210,17 +1492,77 @@ export function FilterConditions({
         )}
       </AiaBox>
 
-      {showPreview && tables.length > 0 && (
+      {isFiltersExpanded && showPreview && tables.length > 0 && (
         <AiaBox className="filter-preview">
+          <AiaResizeHandle
+            direction="vertical"
+            onMouseDown={handlePreviewResizeMouseDown}
+            aria-label="Resize query preview"
+          />
           <SqlEditor
             className="filter-preview__sql-editor"
-            value={resolvedPreviewSql}
-            readOnly
-            title={previewLabel}
+            value={editablePreviewSql}
+            onChange={handlePreviewSqlChange}
+            completionCandidates={sqlCompletionCandidates}
+            title={previewMode === "expanded" ? `${previewLabel} · DERIVED SOURCES EXPANDED` : previewLabel}
+            toolbarActions={(
+              <>
+                {expandedPreviewSql ? (
+                  <>
+                    <AiaButton
+                      size="small"
+                      variant={previewMode === "runtime" ? "contained" : "outlined"}
+                      onClick={() => setPreviewMode("runtime")}
+                      sx={{ minHeight: 28, py: 0.25, whiteSpace: "nowrap" }}
+                    >
+                      Runtime view
+                    </AiaButton>
+                    <AiaButton
+                      size="small"
+                      variant={previewMode === "expanded" ? "contained" : "outlined"}
+                      onClick={() => setPreviewMode("expanded")}
+                      sx={{ minHeight: 28, py: 0.25, whiteSpace: "nowrap" }}
+                    >
+                      Expanded SQL
+                    </AiaButton>
+                  </>
+                ) : null}
+                {hasPreviewOverride ? (
+                  <AiaButton
+                    size="small"
+                    variant="text"
+                    onClick={handleResetPreviewSql}
+                    sx={{ minHeight: 28, py: 0.25, whiteSpace: "nowrap" }}
+                  >
+                    Reset
+                  </AiaButton>
+                ) : null}
+                <AiaButton
+                  size="small"
+                  variant="outlined"
+                  disabled={isValidatingPreview}
+                  onClick={() => void handleValidatePreviewSql()}
+                  sx={{ minHeight: 28, py: 0.25, whiteSpace: "nowrap" }}
+                >
+                  {isValidatingPreview ? "Validating…" : "Validate & Run"}
+                </AiaButton>
+                {onApplySql ? (
+                  <AiaButton
+                    size="small"
+                    variant="contained"
+                    disabled={isValidatingPreview || isSyncingPreview}
+                    onClick={() => void handleSyncPreviewSql()}
+                    sx={{ minHeight: 28, py: 0.25, whiteSpace: "nowrap" }}
+                  >
+                    {isSyncingPreview ? "Syncing…" : "Sync to UI"}
+                  </AiaButton>
+                ) : null}
+              </>
+            )}
             emptyText="-- No query clauses defined"
             showCopy
-            minHeight={SQL_EDITOR_PREVIEW_HEIGHT}
-            maxHeight={SQL_EDITOR_PREVIEW_HEIGHT}
+            minHeight={previewHeight}
+            maxHeight={previewHeight}
             showLineNumbers={false}
             sx={{
               width: "100%",
@@ -1228,6 +1570,103 @@ export function FilterConditions({
               borderRadius: 0,
             }}
           />
+          {previewValidation ? (
+            <AiaBox
+              role={previewValidation.type === "error" ? "alert" : "status"}
+              sx={{
+                px: 1.5,
+                py: 1,
+                borderTop: "1px solid",
+                borderColor: previewValidation.type === "success" ? "#bbf7d0" : "#fecaca",
+                backgroundColor: previewValidation.type === "success" ? "#f0fdf4" : "#fef2f2",
+              }}
+            >
+              <AiaText sx={{ fontSize: 12, color: previewValidation.type === "success" ? "#166534" : "#b91c1c" }}>
+                {previewValidation.message}
+              </AiaText>
+            </AiaBox>
+          ) : null}
+          {validatedPreview ? (
+            <AiaBox sx={{ borderTop: "1px solid #e2e8f0", backgroundColor: "#ffffff" }}>
+              <AiaBox
+                sx={{
+                  display: "flex",
+                  justifyContent: "space-between",
+                  gap: 1,
+                  px: 1.5,
+                  py: 1,
+                  borderBottom: "1px solid #e2e8f0",
+                }}
+              >
+                <AiaText sx={{ fontSize: 12, fontWeight: 700, color: "#334155" }}>
+                  Sample data
+                </AiaText>
+                <AiaText sx={{ fontSize: 11, color: "#64748b" }}>
+                  {validatedPreview.columns.length} columns · {validatedPreview.rows.length} rows
+                </AiaText>
+              </AiaBox>
+              {validatedPreview.columns.length ? (
+                <AiaBox sx={{ width: "100%", maxHeight: 280, overflow: "auto" }}>
+                  <table style={{ width: "max-content", minWidth: "100%", borderCollapse: "collapse" }}>
+                    <thead>
+                      <tr>
+                        {validatedPreview.columns.map((column) => (
+                          <th
+                            key={column.name}
+                            style={{
+                              position: "sticky",
+                              top: 0,
+                              zIndex: 1,
+                              padding: "8px 12px",
+                              borderBottom: "1px solid #cbd5e1",
+                              background: "#f8fafc",
+                              color: "#334155",
+                              fontSize: 11,
+                              textAlign: "left",
+                              whiteSpace: "nowrap",
+                            }}
+                          >
+                            <div>{column.name}</div>
+                            <div style={{ color: "#94a3b8", fontWeight: 400 }}>{column.dataType}</div>
+                          </th>
+                        ))}
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {validatedPreview.rows.map((row, rowIndex) => (
+                        <tr key={rowIndex}>
+                          {validatedPreview.columns.map((column) => (
+                            <td
+                              key={`${rowIndex}:${column.name}`}
+                              style={{
+                                maxWidth: 320,
+                                padding: "8px 12px",
+                                borderBottom: "1px solid #f1f5f9",
+                                color: "#475569",
+                                fontSize: 11,
+                                whiteSpace: "normal",
+                                overflowWrap: "anywhere",
+                              }}
+                            >
+                              {row[column.name] == null
+                                ? "NULL"
+                                : typeof row[column.name] === "object"
+                                  ? JSON.stringify(row[column.name])
+                                  : String(row[column.name])}
+                            </td>
+                          ))}
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </AiaBox>
+              ) : (
+                <AiaText sx={{ px: 1.5, py: 1.25, fontSize: 12, color: "#64748b" }}>
+                  The query is valid but did not return a preview schema.
+                </AiaText>
+              )}
+            </AiaBox>
+          ) : null}
         </AiaBox>
       )}
     </AiaBox>

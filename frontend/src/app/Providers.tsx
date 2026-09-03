@@ -8,15 +8,20 @@ import {
   useState,
   type ReactNode,
 } from "react";
-import { CssBaseline, ThemeProvider } from "@mui/material";
-import { getAppTheme, type AppThemeMode } from "@/theme/theme";
+import dynamic from "next/dynamic";
 import { Provider as ReduxProvider } from "react-redux";
 import { store } from "@/store/store";
 import { GlobalErrorProvider } from "@/components/error/global-error-provider";
 import { AppSidebarProvider } from "@/features/layout/app-sidebar-context";
-import ChatWidget from "@/features/ai-agent/chat-widget";
-import { SttmBuilderProvider } from "@/features/sttm/context/sttm-builder-context";
-import { TourOverlay, TourProvider } from "@/features/tour/engine";
+import AppThemeProvider from "@/theme/ThemeProvider";
+import { type AppThemeMode } from "@/theme/theme";
+import AppBootstrapFallback from "./app-bootstrap-fallback";
+import { ChunkErrorRecovery } from "./chunk-error-recovery";
+
+const WorkspaceShell = dynamic(() => import("./workspace-shell"), {
+  ssr: false,
+  loading: () => <AppBootstrapFallback />,
+});
 
 type ThemeModeContextValue = {
   mode: AppThemeMode;
@@ -25,6 +30,15 @@ type ThemeModeContextValue = {
 };
 
 const ThemeModeContext = createContext<ThemeModeContextValue | null>(null);
+
+function readSavedThemeMode(): AppThemeMode | null {
+  if (typeof window === "undefined") {
+    return null;
+  }
+
+  const savedMode = window.localStorage.getItem("theme-mode");
+  return savedMode === "dark" ? "dark" : savedMode === "light" ? "light" : null;
+}
 
 export function useThemeMode() {
   const context = useContext(ThemeModeContext);
@@ -40,9 +54,8 @@ export default function Providers({ children }: { children: ReactNode }) {
   const [mode, setMode] = useState<AppThemeMode>("light");
 
   useEffect(() => {
-    const savedMode = window.localStorage.getItem("theme-mode") as AppThemeMode | null;
-
-    if (savedMode === "light" || savedMode === "dark") {
+    const savedMode = readSavedThemeMode();
+    if (savedMode) {
       setMode(savedMode);
     }
   }, []);
@@ -52,8 +65,6 @@ export default function Providers({ children }: { children: ReactNode }) {
     window.localStorage.setItem("theme-mode", mode);
   }, [mode]);
 
-  const theme = useMemo(() => getAppTheme(mode), [mode]);
-
   const value = useMemo(
     () => ({
       mode,
@@ -62,28 +73,23 @@ export default function Providers({ children }: { children: ReactNode }) {
         setMode((prev) => (prev === "light" ? "dark" : "light"));
       },
     }),
-    [mode]
+    [mode],
   );
 
   return (
-    <ThemeModeContext.Provider value={value}>
-      <ReduxProvider store={store}>
-        <TourProvider>
-          <SttmBuilderProvider>
-            <ThemeProvider theme={theme}>
-              <CssBaseline />
-              <GlobalErrorProvider>
-                <AppSidebarProvider>
-                  {children}
-                  <TourOverlay />
-                </AppSidebarProvider>
-                <ChatWidget />
-              </GlobalErrorProvider>
-            </ThemeProvider>
-          </SttmBuilderProvider>
-        </TourProvider>
-      </ReduxProvider>
-    </ThemeModeContext.Provider>
+    <>
+      <ChunkErrorRecovery />
+      <ThemeModeContext.Provider value={value}>
+        <ReduxProvider store={store}>
+          <AppThemeProvider mode={mode}>
+            <GlobalErrorProvider>
+              <AppSidebarProvider>
+                <WorkspaceShell>{children}</WorkspaceShell>
+              </AppSidebarProvider>
+            </GlobalErrorProvider>
+          </AppThemeProvider>
+        </ReduxProvider>
+      </ThemeModeContext.Provider>
+    </>
   );
 }
-

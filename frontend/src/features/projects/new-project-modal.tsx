@@ -1,8 +1,8 @@
 "use client";
-import { AiaBox, AiaButton, AiaIconButton, AiaStack, AiaInput } from '@/components/ui';
+import { AiaBox, AiaButton, AiaIconButton, AiaSelect, AiaStack, AiaInput } from '@/components/ui';
 import { AiaText } from '@/components/ui/aia-text';
 
-import { useEffect, useMemo, useState } from "react";
+import { useMemo, useState } from "react";
 import {
   CheckRoundedIcon,
   CloseOutlinedIcon,
@@ -20,7 +20,8 @@ import { createProjectItem } from "./project-utils";
 type NewProjectModalProps = {
   open: boolean;
   onClose: () => void;
-  onCreate: (project: ProjectItem) => void;
+  onCreate: (project: ProjectItem) => void | Promise<void>;
+  availableProjects?: ProjectItem[];
 };
 
 const fieldLabelSx = {
@@ -54,46 +55,72 @@ const inputSx = {
   },
 } as const;
 
-export default function NewProjectModal({ open, onClose, onCreate }: NewProjectModalProps) {
+export default function NewProjectModal({ open, onClose, onCreate, availableProjects = [] }: NewProjectModalProps) {
   const [projectName, setProjectName] = useState("");
   const [description, setDescription] = useState("");
+  const [domain, setDomain] = useState("");
+  const [intendedOutcome, setIntendedOutcome] = useState("");
+  const [businessProcess, setBusinessProcess] = useState("");
+  const [owner, setOwner] = useState("");
+  const [linkedProjectIds, setLinkedProjectIds] = useState<string[]>([]);
   const [selectedColorId, setSelectedColorId] = useState(DEFAULT_PROJECT_COLOR_ID);
+  const [isCreating, setIsCreating] = useState(false);
 
-  useEffect(() => {
-    if (!open) {
-      return;
-    }
+  const resetForm = () => {
     setProjectName("");
     setDescription("");
+    setDomain("");
+    setIntendedOutcome("");
+    setBusinessProcess("");
+    setOwner("");
+    setLinkedProjectIds([]);
     setSelectedColorId(DEFAULT_PROJECT_COLOR_ID);
-  }, [open]);
+  };
 
   const selectedColor = useMemo(
     () => getProjectColorById(selectedColorId),
     [selectedColorId],
   );
 
-  const canCreate = projectName.trim().length > 0;
+  const canCreate = Boolean(
+    projectName.trim()
+    && description.trim()
+    && domain.trim()
+    && intendedOutcome.trim()
+    && businessProcess.trim()
+  );
   const previewName = projectName.trim() || "Project Name";
   const previewDescription = description.trim() || "No description yet";
 
   const handleClose = () => {
     onClose();
+    resetForm();
   };
 
-  const handleCreate = () => {
+  const handleCreate = async () => {
     if (!canCreate) {
       return;
     }
 
-    onCreate(
-      createProjectItem({
-        name: projectName,
-        description,
-        color: selectedColor,
-      }),
-    );
-    onClose();
+    setIsCreating(true);
+    try {
+      await onCreate(
+        createProjectItem({
+          name: projectName,
+          description,
+          color: selectedColor,
+          domain,
+          intendedOutcome,
+          businessProcess,
+          owner,
+          linkedProjectIds,
+        }),
+      );
+      onClose();
+      resetForm();
+    } finally {
+      setIsCreating(false);
+    }
   };
 
   if (!open) {
@@ -105,7 +132,14 @@ export default function NewProjectModal({ open, onClose, onCreate }: NewProjectM
       role="dialog"
       aria-modal="true"
       aria-label="New Project"
-      onClick={handleClose}
+      onClick={(event) => {
+        // MUI Select menus render through a React portal. Portal click events
+        // still bubble through this component tree, so an unconditional close
+        // resets linkedProjectIds immediately after the user selects precedent.
+        if (event.target === event.currentTarget) {
+          handleClose();
+        }
+      }}
       sx={{
         position: "fixed",
         inset: 0,
@@ -124,6 +158,9 @@ export default function NewProjectModal({ open, onClose, onCreate }: NewProjectM
         sx={{
           width: "100%",
           maxWidth: 520,
+          maxHeight: "90vh",
+          display: "flex",
+          flexDirection: "column",
           borderRadius: "16px",
           border: "1px solid rgba(15, 23, 42, 0.08)",
           boxShadow: "0 30px 60px rgba(15, 23, 42, 0.18)",
@@ -184,7 +221,7 @@ export default function NewProjectModal({ open, onClose, onCreate }: NewProjectM
           </AiaIconButton>
         </AiaBox>
 
-        <AiaBox sx={{ px: 2.5, py: 2.25 }}>
+        <AiaBox sx={{ px: 2.5, py: 2.25, overflowY: "auto", minHeight: 0, flex: 1 }}>
           <AiaBox sx={{ mb: 2 }}>
             <AiaText sx={fieldLabelSx}>
               PROJECT NAME{" "}
@@ -196,23 +233,87 @@ export default function NewProjectModal({ open, onClose, onCreate }: NewProjectM
               fullWidth
               value={projectName}
               onChange={setProjectName}
-              placeholder="e.g. Marketing Analytics"
+              placeholder="e.g. Customer 360 Migration"
               sx={inputSx}
             />
           </AiaBox>
 
           <AiaBox sx={{ mb: 2 }}>
-            <AiaText sx={fieldLabelSx}>DESCRIPTION (optional)</AiaText>
+            <AiaText sx={fieldLabelSx}>DESCRIPTION *</AiaText>
             <AiaInput
               fullWidth
               multiline
               minRows={3}
               value={description}
               onChange={setDescription}
-              placeholder="Brief description of what this project covers..."
+              placeholder="e.g. Consolidate CRM and billing data into a trusted customer model"
               sx={inputSx}
             />
           </AiaBox>
+
+          <AiaBox sx={{ display: "grid", gridTemplateColumns: { xs: "1fr", sm: "1fr 1fr" }, gap: 1.5, mb: 2 }}>
+            <AiaBox>
+              <AiaText sx={fieldLabelSx}>BUSINESS DOMAIN *</AiaText>
+              <AiaInput
+                fullWidth
+                value={domain}
+                onChange={setDomain}
+                placeholder="e.g. Retail banking"
+                sx={inputSx}
+              />
+            </AiaBox>
+            <AiaBox>
+              <AiaText sx={fieldLabelSx}>OWNER (optional)</AiaText>
+              <AiaInput
+                fullWidth
+                value={owner}
+                onChange={setOwner}
+                placeholder="e.g. Customer Data Office"
+                sx={inputSx}
+              />
+            </AiaBox>
+          </AiaBox>
+
+          <AiaBox sx={{ mb: 2 }}>
+            <AiaText sx={fieldLabelSx}>INTENDED OUTCOME *</AiaText>
+            <AiaInput
+              fullWidth
+              value={intendedOutcome}
+              onChange={setIntendedOutcome}
+              placeholder="e.g. A publish-ready customer mapping for analytics and operations"
+              sx={inputSx}
+            />
+          </AiaBox>
+
+          <AiaBox sx={{ mb: 2 }}>
+            <AiaText sx={fieldLabelSx}>IMPORTANT BUSINESS PROCESS *</AiaText>
+            <AiaInput
+              fullWidth
+              value={businessProcess}
+              onChange={setBusinessProcess}
+              placeholder="e.g. Customer onboarding and account servicing"
+              sx={inputSx}
+            />
+          </AiaBox>
+
+          {availableProjects.length ? (
+            <AiaBox sx={{ mb: 2 }}>
+              <AiaText sx={fieldLabelSx}>REUSE KNOWLEDGE FROM (optional)</AiaText>
+              <AiaSelect
+                multiple
+                value={linkedProjectIds}
+                options={availableProjects.map((project) => ({
+                  value: project.id,
+                  label: project.name,
+                }))}
+                placeholder="Select precedent projects"
+                onChange={(value) => setLinkedProjectIds(Array.isArray(value) ? value : [])}
+              />
+              <AiaText sx={{ mt: 0.75, fontSize: 11, color: '#94A3B8', lineHeight: 1.45 }}>
+                Validated mappings, joins, transformations, and derived-source patterns from selected projects may be reused. Project-specific values remain excluded.
+              </AiaText>
+            </AiaBox>
+          ) : null}
 
           <AiaBox sx={{ mb: 2 }}>
             <AiaText sx={fieldLabelSx}>PROJECT COLOUR</AiaText>
@@ -325,7 +426,7 @@ export default function NewProjectModal({ open, onClose, onCreate }: NewProjectM
           </AiaButton>
           <AiaButton
             variant="contained"
-            disabled={!canCreate}
+            disabled={!canCreate || isCreating}
             onClick={handleCreate}
             sx={{
               minWidth: 132,
@@ -335,11 +436,11 @@ export default function NewProjectModal({ open, onClose, onCreate }: NewProjectM
               fontSize: 13,
               fontWeight: 700,
               boxShadow: "none",
-              bgcolor: canCreate ? "#111827" : "#E5E7EB",
-              color: canCreate ? "#FFFFFF" : "#94A3B8",
-              border: canCreate ? "1px solid #111827" : "1px solid #E5E7EB",
+              bgcolor: canCreate && !isCreating ? "#111827" : "#E5E7EB",
+              color: canCreate && !isCreating ? "#FFFFFF" : "#94A3B8",
+              border: canCreate && !isCreating ? "1px solid #111827" : "1px solid #E5E7EB",
               "&:hover": {
-                bgcolor: canCreate ? "#1F2937" : "#E5E7EB",
+                bgcolor: canCreate && !isCreating ? "#1F2937" : "#E5E7EB",
                 boxShadow: "none",
               },
               "&.Mui-disabled": {
@@ -349,7 +450,7 @@ export default function NewProjectModal({ open, onClose, onCreate }: NewProjectM
               },
             }}
           >
-            Create Project
+            {isCreating ? "Creating..." : "Create Project"}
           </AiaButton>
         </AiaBox>
       </AiaBox>

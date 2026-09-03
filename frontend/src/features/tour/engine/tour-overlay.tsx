@@ -3,7 +3,7 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 
-import { AiaBox, AiaButton, AiaIconButton } from "@/components/ui";
+import { AiaBox, AiaButton, AiaCheckbox, AiaIconButton } from "@/components/ui";
 import { AiaText } from "@/components/ui/aia-text";
 import { CloseRoundedIcon, EastRoundedIcon } from "@/utils/icons";
 
@@ -26,7 +26,19 @@ const TOUR_PRIMARY_BUTTON_SX = {
 } as const;
 
 export function TourOverlay() {
-  const { isOpen, activeTour, currentStep, stepIndex, stepCount, next, back, skip, close } = useTour();
+  const {
+    isOpen,
+    activeTour,
+    currentStep,
+    stepIndex,
+    stepCount,
+    next,
+    back,
+    skip,
+    close,
+    autoLaunchEnabled,
+    setAutoLaunchEnabled,
+  } = useTour();
   const [mounted, setMounted] = useState(false);
   const [targetEl, setTargetEl] = useState<Element | null>(null);
   const [popoverHeight, setPopoverHeight] = useState(300);
@@ -241,6 +253,18 @@ export function TourOverlay() {
                 Highlight target is not visible on this screen yet. Use Next when you are ready.
               </AiaText>
             ) : null}
+
+            <AiaBox sx={{ display: 'flex', alignItems: 'center', gap: 0.75, mt: 1.5 }}>
+              <AiaCheckbox
+                checked={!autoLaunchEnabled}
+                checkHandler={(checked) => setAutoLaunchEnabled(!checked)}
+                uncheckedColor="#94a3b8"
+                checkedColor="var(--aia-primary-bg-color)"
+              />
+              <AiaText sx={{ fontSize: 12.5, color: '#64748b' }}>
+                Do not automatically start tours
+              </AiaText>
+            </AiaBox>
 
             {/* Progress dots */}
             <AiaBox sx={{ display: "flex", alignItems: "center", gap: 0.75, mt: 2.25 }}>

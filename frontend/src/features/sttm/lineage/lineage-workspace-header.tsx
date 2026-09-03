@@ -5,6 +5,7 @@ import { AiaText } from '@/components/ui/aia-text';
 import { GridViewRoundedIcon } from "@/utils/icons";
 
 export type LineageLegendItem = {
+  id: string;
   label: string;
   color: string;
 };
@@ -80,7 +81,7 @@ export function LineageWorkspaceHeader({
         sx={{ flexWrap: "wrap", alignItems: "center", justifyContent: "flex-end" }}
       >
         {legend.map((item) => (
-          <AiaStack key={item.label} direction="row" spacing={0.75} sx={{ alignItems: "center" }}>
+          <AiaStack key={item.id} direction="row" spacing={0.75} sx={{ alignItems: "center" }}>
             <AiaBox
               sx={{
                 width: 10,

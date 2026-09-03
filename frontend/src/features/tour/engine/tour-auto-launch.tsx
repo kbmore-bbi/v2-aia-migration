@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef } from "react";
+import { useEffect } from "react";
 
 import type { TourId } from "../types/tour.types";
 import { hasSeenTour } from "./tour-persistence";
@@ -27,6 +27,7 @@ type TourAutoLaunchProps = {
   navigationLaunchKey?: string | number;
   /** Bumps on row selection, automap, tab change, etc. */
   contextLaunchKey?: string | number;
+  autoLaunchEnabled?: boolean;
 };
 
 export function TourAutoLaunch({
@@ -36,21 +37,17 @@ export function TourAutoLaunch({
   startTour,
   navigationLaunchKey = 0,
   contextLaunchKey = 0,
+  autoLaunchEnabled = true,
 }: TourAutoLaunchProps) {
-  const isOpenRef = useRef(isOpen);
-  isOpenRef.current = isOpen;
-
-  const startTourRef = useRef(startTour);
-  startTourRef.current = startTour;
-
   /** Primary page tour — first visit per session when navigating to a route. */
   useEffect(() => {
+    if (!autoLaunchEnabled) return;
     let cancelled = false;
     let attempts = 0;
     let retryTimer: number | undefined;
 
     const attempt = () => {
-      if (cancelled || isOpenRef.current) return;
+      if (cancelled || isOpen) return;
 
       const tourId = modalTourId ?? resolvePrimaryTourIdForPath(pathname);
       if (!tourId) {
@@ -63,7 +60,7 @@ export function TourAutoLaunch({
 
       if (hasSeenTour(tourId)) return;
 
-      startTourRef.current(tourId, { autoLaunch: true });
+      startTour(tourId, { autoLaunch: true });
     };
 
     const startTimer = window.setTimeout(attempt, NAV_AUTO_START_DELAY_MS);
@@ -73,10 +70,11 @@ export function TourAutoLaunch({
       window.clearTimeout(startTimer);
       if (retryTimer) window.clearTimeout(retryTimer);
     };
-  }, [modalTourId, pathname, navigationLaunchKey]);
+  }, [autoLaunchEnabled, isOpen, modalTourId, pathname, navigationLaunchKey, startTour]);
 
   /** Contextual tour — row selection, automap, tabs (first time per session only). */
   useEffect(() => {
+    if (!autoLaunchEnabled) return;
     if (modalTourId) return;
 
     let cancelled = false;
@@ -84,7 +82,7 @@ export function TourAutoLaunch({
     let retryTimer: number | undefined;
 
     const attempt = () => {
-      if (cancelled || isOpenRef.current) return;
+      if (cancelled || isOpen) return;
 
       const tourId = resolveContextualTourIdForPath(pathname);
       if (!tourId) {
@@ -97,7 +95,7 @@ export function TourAutoLaunch({
 
       if (hasSeenTour(tourId)) return;
 
-      startTourRef.current(tourId, { autoLaunch: true });
+      startTour(tourId, { autoLaunch: true });
     };
 
     const startTimer = window.setTimeout(attempt, CONTEXT_AUTO_START_DELAY_MS);
@@ -107,7 +105,7 @@ export function TourAutoLaunch({
       window.clearTimeout(startTimer);
       if (retryTimer) window.clearTimeout(retryTimer);
     };
-  }, [contextLaunchKey, isOpen, modalTourId, pathname]);
+  }, [autoLaunchEnabled, contextLaunchKey, isOpen, modalTourId, pathname, startTour]);
 
   return null;
 }

@@ -12,8 +12,8 @@ export type RelationshipLayoutMetrics = {
 export const RELATIONSHIP_LAYOUT_FULL: RelationshipLayoutMetrics = {
   nodeWidth: 360,
   nodeHeight: 380,
-  gapX: 64,
-  gapY: 40,
+  gapX: 140,
+  gapY: 110,
   startX: 48,
   startY: 48,
 };
@@ -21,18 +21,21 @@ export const RELATIONSHIP_LAYOUT_FULL: RelationshipLayoutMetrics = {
 export const RELATIONSHIP_LAYOUT_COMPACT: RelationshipLayoutMetrics = {
   nodeWidth: 280,
   nodeHeight: 300,
-  gapX: 48,
-  gapY: 32,
+  gapX: 110,
+  gapY: 90,
   startX: 32,
   startY: 40,
 };
 
-const NEAR_GAP_X = 48;
-const NEAR_GAP_Y = 36;
+const NEAR_GAP_X = 110;
+const NEAR_GAP_Y = 90;
 
-function columnX(metrics: RelationshipLayoutMetrics, columnIndex: number) {
-  return metrics.startX + columnIndex * (metrics.nodeWidth + metrics.gapX);
-}
+/** Minimum breathing room kept between two cards once real sizes are known. */
+const MIN_SEPARATION_X = 48;
+const MIN_SEPARATION_Y = 48;
+
+/** Cards stacked in one join-distance column before it wraps into a new one. */
+const MAX_ROWS_PER_LEVEL = 4;
 
 function rowY(metrics: RelationshipLayoutMetrics, rowIndex: number) {
   return metrics.startY + rowIndex * (metrics.nodeHeight + metrics.gapY);
@@ -229,12 +232,18 @@ export function buildRelationshipLayout(
     }
   }
 
-  let fallbackLevel = Math.max(0, ...Array.from(levels.values()));
-  for (const tableId of tableIds) {
-    if (levels.has(tableId)) continue;
-    fallbackLevel += 1;
-    levels.set(tableId, fallbackLevel);
-  }
+  const disconnectedIds = tableIds
+    .filter((tableId) => !levels.has(tableId))
+    .sort();
+  const connectedMaxLevel = Math.max(0, ...Array.from(levels.values()));
+  const disconnectedStartLevel = levels.size === 1 ? 0 : connectedMaxLevel + 1;
+  const disconnectedColumnCount = Math.min(3, Math.max(1, disconnectedIds.length));
+  disconnectedIds.forEach((tableId, index) => {
+    levels.set(
+      tableId,
+      disconnectedStartLevel + (index % disconnectedColumnCount),
+    );
+  });
 
   const tablesByLevel = new Map<number, string[]>();
   for (const tableId of tableIds) {
@@ -250,21 +259,116 @@ export function buildRelationshipLayout(
 
   const positions: Record<string, { x: number; y: number }> = {};
   const occupiedPositions: Array<{ x: number; y: number }> = [];
+  let columnCursor = 0;
 
-  for (const [level, ids] of Array.from(tablesByLevel.entries()).sort(([a], [b]) => a - b)) {
-    ids.forEach((tableId, rowIndex) => {
+  for (const [, ids] of Array.from(tablesByLevel.entries()).sort(([a], [b]) => a - b)) {
+    // A join distance holding many tables becomes an unreadable tower, so wrap
+    // it into a compact block of sub-columns instead of one tall stack.
+    ids.forEach((tableId, index) => {
       const position = findOpenSlotInColumn(
-        level,
+        columnCursor + Math.floor(index / MAX_ROWS_PER_LEVEL),
         occupiedPositions,
         metrics,
-        rowY(metrics, rowIndex),
+        rowY(metrics, index % MAX_ROWS_PER_LEVEL),
       );
       positions[tableId] = position;
       occupiedPositions.push(position);
     });
+
+    columnCursor += Math.max(1, Math.ceil(ids.length / MAX_ROWS_PER_LEVEL));
   }
 
   return positions;
+}
+
+export type RelationshipNodeSize = { width?: number | null; height?: number | null };
+
+type MeasurableNode = {
+  measured?: RelationshipNodeSize | null;
+  width?: number | null;
+  height?: number | null;
+};
+
+/** Real rendered size of a card, falling back to the layout estimate. */
+function resolveNodeSize(
+  nodeId: string,
+  node: unknown,
+  metrics: RelationshipLayoutMetrics,
+  sizeById?: Map<string, RelationshipNodeSize>,
+) {
+  const measurable = node as MeasurableNode | undefined;
+  const known = sizeById?.get(nodeId);
+  const width =
+    known?.width || measurable?.measured?.width || measurable?.width || metrics.nodeWidth;
+  const height =
+    known?.height || measurable?.measured?.height || measurable?.height || metrics.nodeHeight;
+  return { width, height };
+}
+
+/** Collects the sizes React Flow has already measured so layout can reuse them. */
+export function collectRelationshipNodeSizes<T extends { id: string }>(
+  nodes: T[],
+): Map<string, RelationshipNodeSize> {
+  const sizes = new Map<string, RelationshipNodeSize>();
+  for (const node of nodes) {
+    const measurable = node as unknown as MeasurableNode;
+    const width = measurable.measured?.width || measurable.width;
+    const height = measurable.measured?.height || measurable.height;
+    if (width || height) {
+      sizes.set(node.id, { width, height });
+    }
+  }
+  return sizes;
+}
+
+/**
+ * Pushes cards apart so no two overlap, keeping each card's column (x) and only
+ * shifting collisions downwards. Idempotent: a second pass is a no-op.
+ */
+export function resolveRelationshipNodeOverlaps<
+  T extends { id: string; position: { x: number; y: number } },
+>(
+  nodes: T[],
+  metrics: RelationshipLayoutMetrics = RELATIONSHIP_LAYOUT_FULL,
+  sizeById?: Map<string, RelationshipNodeSize>,
+): T[] {
+  if (nodes.length < 2) return nodes;
+
+  const boxes = nodes.map((node) => {
+    const { width, height } = resolveNodeSize(node.id, node, metrics, sizeById);
+    return { id: node.id, x: node.position.x, y: node.position.y, width, height };
+  });
+
+  const ordered = [...boxes].sort(
+    (left, right) => left.x - right.x || left.y - right.y || left.id.localeCompare(right.id),
+  );
+
+  const placed: typeof ordered = [];
+  for (const box of ordered) {
+    // Bounded loop: each iteration clears at least one collision.
+    for (let attempt = 0; attempt <= nodes.length; attempt += 1) {
+      const collisions = placed.filter(
+        (other) =>
+          box.x < other.x + other.width + MIN_SEPARATION_X &&
+          box.x + box.width + MIN_SEPARATION_X > other.x &&
+          box.y < other.y + other.height + MIN_SEPARATION_Y &&
+          box.y + box.height + MIN_SEPARATION_Y > other.y,
+      );
+      if (collisions.length === 0) break;
+      box.y = Math.max(...collisions.map((other) => other.y + other.height)) + metrics.gapY;
+    }
+    placed.push(box);
+  }
+
+  const resolvedById = new Map(boxes.map((box) => [box.id, { x: box.x, y: box.y }]));
+
+  return nodes.map((node) => {
+    const resolved = resolvedById.get(node.id);
+    if (!resolved || (resolved.x === node.position.x && resolved.y === node.position.y)) {
+      return node;
+    }
+    return { ...node, position: resolved };
+  });
 }
 
 export type MergeRelationshipNodeOptions = {
@@ -305,7 +409,7 @@ export function mergeRelationshipNodePositions<
     occupiedPositions.push(position);
   }
 
-  return nextNodes.map((node) => {
+  const merged = nextNodes.map((node) => {
     const existing = previousNodes.find((previous) => previous.id === node.id);
     if (existing) {
       return { ...node, position: existing.position };
@@ -319,6 +423,14 @@ export function mergeRelationshipNodePositions<
       },
     };
   });
+
+  // Cards vary in height (column lists expand), so settle the graph with the
+  // sizes React Flow has already measured rather than the layout estimate.
+  return resolveRelationshipNodeOverlaps(
+    merged,
+    metrics,
+    collectRelationshipNodeSizes(previousNodes),
+  );
 }
 
 export function getRelationshipViewportPadding(

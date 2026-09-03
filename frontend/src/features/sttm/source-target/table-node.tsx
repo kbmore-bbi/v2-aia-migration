@@ -2,17 +2,23 @@
 import React, { memo, useEffect, useMemo, useState } from "react";
 import { Handle, Position, type NodeProps } from "@xyflow/react";
 import {
+  EditOutlinedIcon,
   KeyIcon,
   KeyboardArrowDownRoundedIcon,
   KeyboardArrowRightRoundedIcon,
   KeyboardArrowUpRoundedIcon,
   LinkIcon,
   TableChartIcon,
+  ViewColumnOutlinedIcon,
 } from '@/utils/icons';
 
 import type { Column } from "@/features/sttm/types/sttm.types";
 import { AiaChip } from "@/components/ui/aia-chip";
 import { AiaSearchbox } from "@/components/ui/aia-searchbox";
+import {
+  TableColumnsAccordion,
+  type AccordionJoinChip,
+} from "./table-columns-accordion";
 import { buildTableHeaderHandleKey } from "./relationship-handles";
 
 export interface TableNodeData {
@@ -43,6 +49,26 @@ export interface TableNodeData {
   onToggleColumn?: (columnName: string, checked: boolean) => void;
   showColumnSearch?: boolean;
   onEdit?: () => void;
+  /** Opens the column inspector for this table. */
+  onInspect?: () => void;
+  /** Another card is being inspected, so this one is muted and inert. */
+  dimmed?: boolean;
+  /** This card is the one being inspected. */
+  inspected?: boolean;
+  /**
+   * Expands the column browser (search + Join Keys / All Columns sections)
+   * inside this card instead of relying on a side panel.
+   */
+  inlineInspector?: boolean;
+  /** Join chips for the inline inspector, e.g. `INNER → Orders`. */
+  joinChips?: AccordionJoinChip[];
+  /** Column names of this table referenced by a join condition. */
+  joinConditionColumns?: string[];
+  /**
+   * "inline" lists the columns inside the card (default).
+   * "summary" shows only a `N columns` pill, matching the Data Lineage card.
+   */
+  columnsMode?: "inline" | "summary";
   compact?: boolean;
   expandAllToken?: number;
   variant?: "default" | "lineage";
@@ -53,6 +79,9 @@ export interface TableNodeData {
   pillBg?: string;
   pillBorder?: string;
   pillFg?: string;
+  metaLabel?: string;
+  hideBadge?: boolean;
+  showTagChip?: boolean;
   [key: string]: unknown;
 }
 
@@ -98,17 +127,35 @@ function TableHeaderHandles({
 
   return (
     <>
+      {/* Interactive pair — drag starts on the right, drops on the left. */}
       <Handle
         type="target"
         position={Position.Left}
-        id={buildTableHeaderHandleKey(tableRef, "target")}
+        id={buildTableHeaderHandleKey(tableRef, "target", "left")}
         className="tnode__handle tnode__handle--left tnode__handle--header"
       />
       <Handle
         type="source"
         position={Position.Right}
-        id={buildTableHeaderHandleKey(tableRef, "source")}
+        id={buildTableHeaderHandleKey(tableRef, "source", "right")}
         className="tnode__handle tnode__handle--right tnode__handle--header"
+      />
+      {/*
+       * Anchor-only pair. Never interactive — they exist so an edge running
+       * right-to-left can attach on the near side instead of looping around
+       * the cards. See the handle-side choice in table-relationship-flow.
+       */}
+      <Handle
+        type="source"
+        position={Position.Left}
+        id={buildTableHeaderHandleKey(tableRef, "source", "left")}
+        className="tnode__handle tnode__handle--left tnode__handle--header tnode__handle--anchor"
+      />
+      <Handle
+        type="target"
+        position={Position.Right}
+        id={buildTableHeaderHandleKey(tableRef, "target", "right")}
+        className="tnode__handle tnode__handle--right tnode__handle--header tnode__handle--anchor"
       />
     </>
   );
@@ -117,6 +164,9 @@ function TableHeaderHandles({
 function TableNodeComponent({ data, selected }: NodeProps) {
   const d = data as unknown as TableNodeData;
   const isLineage = d.variant === "lineage";
+  // Cards that host the inspector inline expand in place; the shared
+  // `inspected` flag is what opens them, so the local collapse state is unused.
+  const inlineInspectorOpen = Boolean(d.inlineInspector && d.inspected);
   const [expanded, setExpanded] = useState(false);
   const [columnsCollapsed, setColumnsCollapsed] = useState(isLineage);
   const [columnSearch, setColumnSearch] = useState("");
@@ -134,6 +184,23 @@ function TableNodeComponent({ data, selected }: NodeProps) {
   }, [columnSearch, d.columns, d.globalColumnSearch]);
   const visibleCols = expanded ? filteredColumns : filteredColumns.slice(0, MAX_VISIBLE_COLS);
   const hiddenCount = Math.max(filteredColumns.length - MAX_VISIBLE_COLS, 0);
+  const visibleColumnNames = useMemo(
+    () => new Set(visibleCols.map((column) => column.name ?? "")),
+    [visibleCols],
+  );
+  const hiddenHandleColumns = useMemo(
+    () => d.columns.filter((column) => !visibleColumnNames.has(column.name ?? "")),
+    [d.columns, visibleColumnNames],
+  );
+  const rowCountLabel = String(d.rowCount ?? "").trim();
+  const showRowCount = rowCountLabel.length > 0 && rowCountLabel !== "—";
+  const isSummary = d.columnsMode === "summary";
+  // The pill already states the column count in summary mode, so keep it out
+  // of the header line rather than saying it twice.
+  const metaParts = [
+    ...(isSummary ? [] : [`${d.colCount} col${d.colCount === 1 ? "" : "s"}`]),
+    ...(showRowCount ? [`${rowCountLabel} rows`] : []),
+  ];
   const accentColor = d.accentColor ?? "#2563eb";
   const mappedCount = d.mappedCount ?? 0;
   const totalColumns = d.totalColumns ?? d.colCount;
@@ -276,19 +343,32 @@ function TableNodeComponent({ data, selected }: NodeProps) {
   if (isLineage) {
     return (
       <div
-        className={`tnode tnode--lineage ${selected ? "tnode--selected" : ""}`}
+        className={[
+          "tnode",
+          "tnode--lineage",
+          selected ? "tnode--selected" : "",
+          d.dimmed ? "tnode--dimmed" : "",
+          d.inspected ? "tnode--inspected" : "",
+        ]
+          .filter(Boolean)
+          .join(" ")}
         style={{
           width: d.width ?? 340,
-          cursor: d.onEdit ? "pointer" : "default",
+          cursor: d.onInspect || d.onEdit ? "pointer" : "default",
           borderColor: selected ? "#93c5fd" : accentColor,
         }}
         onClick={
-          d.onEdit
+          d.onInspect
             ? (event) => {
                 event.stopPropagation();
-                d.onEdit?.();
+                d.onInspect?.();
               }
-            : undefined
+            : d.onEdit
+              ? (event) => {
+                  event.stopPropagation();
+                  d.onEdit?.();
+                }
+              : undefined
         }
       >
         <div className="tnode__lineage-header" style={{ backgroundColor: d.headerBg ?? "#eef6ff" }}>
@@ -303,18 +383,33 @@ function TableNodeComponent({ data, selected }: NodeProps) {
             <div className="tnode__lineage-text">
               <div className="tnode__lineage-top-row">
                 <span className="tnode__lineage-meta" style={{ color: accentColor }}>
-                  {d.database} · {d.tag}
+                  {d.metaLabel ?? `${d.database} · ${d.tag}`}
                 </span>
                 <div className="tnode__lineage-actions">
-                  <span
-                    className="tnode__lineage-map-badge"
-                    style={{
-                      backgroundColor: d.badgeBg ?? "#dbeafe",
-                      color: d.badgeFg ?? accentColor,
-                    }}
-                  >
-                    {mappingLabel}
-                  </span>
+                  {d.hideBadge ? null : (
+                    <span
+                      className="tnode__lineage-map-badge"
+                      style={{
+                        backgroundColor: d.badgeBg ?? "#dbeafe",
+                        color: d.badgeFg ?? accentColor,
+                      }}
+                    >
+                      {mappingLabel}
+                    </span>
+                  )}
+                  {d.onInspect && d.onEdit ? (
+                    <button
+                      type="button"
+                      className="tnode__lineage-edit"
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        d.onEdit?.();
+                      }}
+                      aria-label="Edit derived source"
+                    >
+                      <EditOutlinedIcon sx={{ fontSize: 16 }} />
+                    </button>
+                  ) : null}
                   <button
                     type="button"
                     className="tnode__lineage-expand"
@@ -325,11 +420,19 @@ function TableNodeComponent({ data, selected }: NodeProps) {
                     }}
                     onClick={(event) => {
                       event.stopPropagation();
+                      if (d.inlineInspector) {
+                        d.onInspect?.();
+                        return;
+                      }
                       setColumnsCollapsed((previous) => !previous);
                     }}
-                    aria-label={columnsCollapsed ? "Expand columns" : "Collapse columns"}
+                    aria-label={
+                      (d.inlineInspector ? !inlineInspectorOpen : columnsCollapsed)
+                        ? "Expand columns"
+                        : "Collapse columns"
+                    }
                   >
-                    {columnsCollapsed ? (
+                    {(d.inlineInspector ? !inlineInspectorOpen : columnsCollapsed) ? (
                       <KeyboardArrowRightRoundedIcon sx={{ fontSize: 18 }} />
                     ) : (
                       <KeyboardArrowDownRoundedIcon sx={{ fontSize: 18 }} />
@@ -337,13 +440,20 @@ function TableNodeComponent({ data, selected }: NodeProps) {
                   </button>
                 </div>
               </div>
-              <div className="tnode__lineage-name">{d.label}</div>
+              <div className="tnode__lineage-name">
+                {d.label}
+                {d.showTagChip ? (
+                  <span style={{ marginLeft: 8 }}>
+                    <TableTagChip tag={d.tag} />
+                  </span>
+                ) : null}
+              </div>
             </div>
           </div>
         </div>
 
         <div className="tnode__lineage-body">
-          {columnsCollapsed ? (
+          {d.inlineInspector || columnsCollapsed ? (
             <div className="tnode__lineage-footer">
               <span
                 className="tnode__lineage-columns-pill"
@@ -364,36 +474,107 @@ function TableNodeComponent({ data, selected }: NodeProps) {
           ) : (
             columnList
           )}
+
+          {inlineInspectorOpen ? (
+            <TableColumnsAccordion
+              columns={d.columns}
+              joinChips={d.joinChips}
+              joinConditionColumns={d.joinConditionColumns}
+              accentColor={accentColor}
+            />
+          ) : null}
         </div>
       </div>
     );
   }
 
-  const visibleColumnNames = useMemo(
-    () => new Set(visibleCols.map((column) => column.name ?? "")),
-    [visibleCols],
-  );
-  const hiddenHandleColumns = useMemo(
-    () => d.columns.filter((column) => !visibleColumnNames.has(column.name ?? "")),
-    [d.columns, visibleColumnNames],
+  const isInteractive = Boolean(d.onInspect || d.onEdit);
+
+  const viewColumnsButton = (
+    <button
+      type="button"
+      className="tnode__view-columns"
+      style={isSummary ? { color: d.accentColor } : undefined}
+      aria-expanded={d.onInspect ? undefined : !columnsCollapsed}
+      onClick={(event) => {
+        event.stopPropagation();
+        if (d.onInspect) {
+          d.onInspect();
+          return;
+        }
+        setColumnsCollapsed((previous) => !previous);
+      }}
+    >
+      <ViewColumnOutlinedIcon sx={{ fontSize: 16 }} />
+      <span className="tnode__view-columns-label">View columns</span>
+      {isSummary ? null : (
+        <span className="tnode__view-columns-count">{filteredColumns.length}</span>
+      )}
+      {d.onInspect ? null : columnsCollapsed ? (
+        <KeyboardArrowDownRoundedIcon sx={{ fontSize: 16 }} />
+      ) : (
+        <KeyboardArrowUpRoundedIcon sx={{ fontSize: 16 }} />
+      )}
+    </button>
   );
 
+  const editButton =
+    d.onInspect && d.onEdit ? (
+      <button
+        type="button"
+        className="tnode__footer-action"
+        onClick={(event) => {
+          event.stopPropagation();
+          d.onEdit?.();
+        }}
+        aria-label="Edit derived source"
+      >
+        <EditOutlinedIcon sx={{ fontSize: 16 }} />
+        Edit
+      </button>
+    ) : null;
+
   return (
-    <div 
-      className={`tnode ${d.compact ? "tnode--compact" : ""} ${selected ? "tnode--selected" : ""}`}
+    <div
+      className={[
+        "tnode",
+        isSummary ? "tnode--summary" : "",
+        d.compact ? "tnode--compact" : "",
+        selected ? "tnode--selected" : "",
+        d.dimmed ? "tnode--dimmed" : "",
+        d.inspected ? "tnode--inspected" : "",
+      ]
+        .filter(Boolean)
+        .join(" ")}
       style={{
         width: d.width ?? (d.compact ? 268 : 360),
-        cursor: d.onEdit ? "pointer" : "default",
+        cursor: isInteractive ? "pointer" : "default",
         backgroundColor: d.surfaceTint ?? "#ffffff",
-        borderColor: selected ? "#93c5fd" : d.accentColor ? `${d.accentColor}45` : undefined,
+        borderColor: selected
+          ? "#93c5fd"
+          : d.accentColor
+            ? // Summary cards take the full accent border the lineage cards use.
+              isSummary
+              ? d.accentColor
+              : `${d.accentColor}45`
+            : undefined,
       }}
-      onClick={d.onEdit ? (e) => {
-        // Prevent click from affecting the background / selection if needed
-        e.stopPropagation();
-        d.onEdit?.();
-      } : undefined}
+      onClick={
+        d.onInspect
+          ? (event) => {
+              // Keep the click off the pane so canvas selection is unaffected.
+              event.stopPropagation();
+              d.onInspect?.();
+            }
+          : d.onEdit
+            ? (event) => {
+                event.stopPropagation();
+                d.onEdit?.();
+              }
+            : undefined
+      }
     >
-      {d.accentColor ? (
+      {d.accentColor && !isSummary ? (
         <div
           style={{
             height: 4,
@@ -413,8 +594,8 @@ function TableNodeComponent({ data, selected }: NodeProps) {
           </div>
           <div className="tnode__header-text">
             <div className="tnode__title-row">
-              <span className="tnode__name">
-                {d.schema}.{d.label}
+              <span className="tnode__name" title={d.label}>
+                {d.label}
               </span>
               <span className="tnode__chip-row">
                 <TableTagChip tag={d.tag} />
@@ -423,37 +604,83 @@ function TableNodeComponent({ data, selected }: NodeProps) {
                 ) : null}
               </span>
             </div>
-            <div className="tnode__meta">
-              {d.colCount} cols · {d.rowCount} rows
+            <div className="tnode__qualifier" title={`${d.database}.${d.schema}`}>
+              <span className="tnode__qualifier-part">{d.schema}</span>
+              <span className="tnode__qualifier-sep" aria-hidden>
+                ·
+              </span>
+              <span className="tnode__qualifier-part">{d.database}</span>
             </div>
+            {metaParts.length > 0 ? (
+              <div className="tnode__meta">
+                {metaParts.map((part, index) => (
+                  <React.Fragment key={part}>
+                    {index > 0 ? (
+                      <span className="tnode__meta-sep" aria-hidden>
+                        ·
+                      </span>
+                    ) : null}
+                    <span>{part}</span>
+                  </React.Fragment>
+                ))}
+              </div>
+            ) : null}
           </div>
         </div>
       </div>
 
-      <div className="tnode__divider" />
+      {isSummary ? null : <div className="tnode__divider" />}
 
-      <div className="tnode__section-head">
-        <button
-          type="button"
-          className="tnode__section-toggle"
-          onClick={(event) => {
-            event.stopPropagation();
-            setColumnsCollapsed((previous) => !previous);
-          }}
-        >
-          <span>Columns</span>
-          <span className="tnode__section-meta">
-            {filteredColumns.length}
-            {columnsCollapsed ? (
-              <KeyboardArrowDownRoundedIcon sx={{ fontSize: 18 }} />
-            ) : (
-              <KeyboardArrowUpRoundedIcon sx={{ fontSize: 18 }} />
-            )}
-          </span>
-        </button>
-      </div>
-
-      {!columnsCollapsed ? (
+      {isSummary ? (
+        <>
+          {/* Column handles stay mounted so existing edges keep resolving. */}
+          <div
+            aria-hidden
+            style={{ position: "absolute", width: 0, height: 0, overflow: "hidden", opacity: 0, pointerEvents: "none" }}
+          >
+            {d.columns.map((col) => {
+              const columnKey = `${d.database}.${d.schema}.${d.label}.${col.name ?? "column"}`;
+              return (
+                <React.Fragment key={`${columnKey}-summary`}>
+                  <Handle
+                    type="target"
+                    position={Position.Left}
+                    id={`${columnKey}-target`}
+                    className="tnode__handle tnode__handle--left"
+                    style={{ top: 0 }}
+                  />
+                  <Handle
+                    type="source"
+                    position={Position.Right}
+                    id={`${columnKey}-source`}
+                    className="tnode__handle tnode__handle--right"
+                    style={{ top: 0 }}
+                  />
+                </React.Fragment>
+              );
+            })}
+          </div>
+          <div className="tnode__summary">
+            <span
+              className="tnode__summary-pill"
+              style={{
+                backgroundColor: d.pillBg,
+                borderColor: d.pillBorder,
+                color: d.pillFg,
+              }}
+            >
+              <span
+                className="tnode__summary-dot"
+                style={{ backgroundColor: d.accentColor }}
+                aria-hidden
+              />
+              {d.colCount} column{d.colCount === 1 ? "" : "s"}
+            </span>
+            {viewColumnsButton}
+            {editButton}
+          </div>
+        </>
+      ) : !columnsCollapsed ? (
         <>
           {hiddenHandleColumns.length ? (
             <div
@@ -486,6 +713,13 @@ function TableNodeComponent({ data, selected }: NodeProps) {
           {columnList}
         </>
       ) : null}
+
+      {isSummary ? null : (
+        <div className="tnode__footer">
+          {viewColumnsButton}
+          {editButton}
+        </div>
+      )}
     </div>
   );
 }

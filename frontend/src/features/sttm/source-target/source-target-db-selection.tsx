@@ -33,9 +33,18 @@ import type {
   SelectionSide,
 } from "@/features/sttm/types/sttm.types";
 import { TOUR_TARGETS } from "@/features/tour/constants/tour-targets";
+import {
+  writeDerivedWorkspaceDragPayload,
+  writeWorkspaceDragPayload,
+} from "@/features/sttm/source-target/source-workspace-dnd";
 
 function getDerivedSourceCounts(source: DerivedSource) {
   const sourceTableCount = source.tableIds?.length ?? source.baseSourceTables?.length ?? 0;
+  const outputColumnCount =
+    source.outputColumns?.length
+    || source.previewColumns?.length
+    || source.columns?.length
+    || 0;
   const selectedColumnCount = source.selectedColumnsByTable
     ? Object.values(source.selectedColumnsByTable).reduce(
         (total, columns) => total + columns.length,
@@ -43,7 +52,7 @@ function getDerivedSourceCounts(source: DerivedSource) {
       )
     : (source.columns?.length ?? 0);
 
-  return { sourceTableCount, selectedColumnCount };
+  return { sourceTableCount, selectedColumnCount, outputColumnCount };
 }
 
 function SidebarStateShell({ children }: { children: React.ReactNode }) {
@@ -174,7 +183,7 @@ export default function DataSelectionPanel() {
           items={[
             { kind: "source", label: "Source Selection" },
             { kind: "target", label: "Target Selection" },
-            { kind: "derived", label: "Derived Sources Selection" },
+            { kind: "derived", label: "CTE Library" },
           ]}
         />
       </AiaBox>
@@ -231,6 +240,12 @@ export default function DataSelectionPanel() {
     return (
       <AiaBox key={schema.schemaId}>
         <AiaBox
+          draggable={!isTablesLoading}
+          onDragStart={(event) => {
+            writeWorkspaceDragPayload(event.dataTransfer, {
+              items: [{ kind: "schema", dbId, schemaId: schema.schemaId }],
+            });
+          }}
           onClick={() => {
             if (!isTablesLoading) {
               setExpandedSchemas((prev) => ({
@@ -335,6 +350,12 @@ export default function DataSelectionPanel() {
               visibleTables.map((table) => (
                 <AiaBox
                   key={table.tableId}
+                  draggable
+                  onDragStart={(event) => {
+                    writeWorkspaceDragPayload(event.dataTransfer, {
+                      items: [{ kind: "table", tableId: table.tableId }],
+                    });
+                  }}
                   sx={{
                     display: "flex",
                     alignItems: "center",
@@ -344,6 +365,8 @@ export default function DataSelectionPanel() {
                     py: 0.45,
                     borderRadius: "6px",
                     color: "var(--color-text)",
+                    cursor: "grab",
+                    "&:active": { cursor: "grabbing" },
                   }}
                 >
                   <HierarchyIcon level="table" sx={sttmSidebarHierarchyIconSx} />
@@ -392,6 +415,12 @@ export default function DataSelectionPanel() {
         return (
           <AiaBox key={db.dbId} sx={{ mb: 0.4 }}>
             <AiaBox
+              draggable={!isSchemasLoading}
+              onDragStart={(event) => {
+                writeWorkspaceDragPayload(event.dataTransfer, {
+                  items: [{ kind: "database", dbId: db.dbId }],
+                });
+              }}
               onClick={() => {
                 if (!isSchemasLoading) {
                   void toggleDb(type, db.dbId);
@@ -404,7 +433,7 @@ export default function DataSelectionPanel() {
                 px: 1,
                 py: 0.6,
                 borderRadius: "6px",
-                cursor: isSchemasLoading ? "default" : "pointer",
+                cursor: isSchemasLoading ? "default" : "grab",
                 backgroundColor: db.isSelected
                   ? "var(--color-surface-muted)"
                   : "transparent",
@@ -513,11 +542,18 @@ export default function DataSelectionPanel() {
       {derivedSources.length ? (
         derivedSources.map((source) => {
           const isSelected = !!source.isSelected;
-          const { sourceTableCount, selectedColumnCount } = getDerivedSourceCounts(source);
+          const { sourceTableCount, selectedColumnCount, outputColumnCount } =
+            getDerivedSourceCounts(source);
 
           return (
             <AiaBox
               key={source.id}
+              draggable
+              onDragStart={(event) => {
+                writeDerivedWorkspaceDragPayload(event.dataTransfer, {
+                  derivedSourceIds: [source.id],
+                });
+              }}
               sx={{
                 display: "flex",
                 alignItems: "center",
@@ -525,6 +561,8 @@ export default function DataSelectionPanel() {
                 py: 0.6,
                 mb: 0.5,
                 gap: 1,
+                cursor: "grab",
+                "&:active": { cursor: "grabbing" },
               }}
             >
               <AiaCheckbox
@@ -547,9 +585,9 @@ export default function DataSelectionPanel() {
                   sx={{
                     ...BODY_SX,
                     color: TYPOGRAPHY_TOKENS.body.color,
-                    whiteSpace: "nowrap",
-                    overflow: "hidden",
-                    textOverflow: "ellipsis",
+                    whiteSpace: "normal",
+                    overflowWrap: "anywhere",
+                    wordBreak: "break-word",
                   }}
                 >
                   {source.sourceName}
@@ -562,7 +600,10 @@ export default function DataSelectionPanel() {
                     color: TYPOGRAPHY_TOKENS.secondaryText.color,
                   }}
                 >
-                  {sourceTableCount} source tables · {selectedColumnCount} selected columns
+                  {sourceTableCount} source table{sourceTableCount === 1 ? "" : "s"} ·{" "}
+                  {outputColumnCount > 0
+                    ? `${outputColumnCount} output column${outputColumnCount === 1 ? "" : "s"}`
+                    : `${selectedColumnCount} selected columns`}
                 </AiaText>
               </AiaBox>
             </AiaBox>
@@ -643,7 +684,7 @@ export default function DataSelectionPanel() {
             },
             {
               id: "derived",
-              title: "Derived Sources Selection",
+              title: "CTE Library",
               icon: <SttmSidebarSectionIcon kind="derived" />,
               tourTarget: TOUR_TARGETS.sttmDerivedSources,
               content: renderDerivedSourcesContent(),

@@ -1,11 +1,21 @@
-import {
-  MOCK_ALL_MAPPINGS,
-  type AllMappingListItem,
-  type MappingListStatus,
-} from "@/data/mock/mappings";
+export type MappingListStatus = "Complete" | "Partial" | "Draft";
 
-export type { AllMappingListItem, MappingListStatus };
-export { MOCK_ALL_MAPPINGS as ALL_MAPPINGS };
+export type AllMappingListItem = {
+  id: string;
+  index: number;
+  name: string;
+  qualifiedName: string;
+  status: MappingListStatus;
+  projectId: string;
+  projectName: string;
+  aiSummary: string;
+  createdBy: {
+    initials: string;
+    name: string;
+  };
+  createdAt: string;
+  relativeTime: string;
+};
 
 export type MappingSortOption = "latest-first" | "name-asc" | "status";
 

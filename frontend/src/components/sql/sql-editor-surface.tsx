@@ -24,6 +24,7 @@ type SqlEditorSurfaceProps = {
   compact?: boolean;
   onSelectionChange?: (start: number, end: number) => void;
   editorRef?: React.RefObject<HTMLTextAreaElement | null>;
+  completionCandidates?: string[];
 };
 
 const editorTextSx = {
@@ -46,6 +47,7 @@ export function SqlEditorSurface({
   compact = false,
   onSelectionChange,
   editorRef,
+  completionCandidates = [],
 }: SqlEditorSurfaceProps) {
   const overlayRef = useRef<HTMLDivElement | null>(null);
   const lineNumbersRef = useRef<HTMLDivElement | null>(null);
@@ -53,12 +55,10 @@ export function SqlEditorSurface({
   const textareaRef = editorRef ?? internalEditorRef;
 
   const [highlightText, setHighlightText] = useState(value);
+  const [selection, setSelection] = useState({ start: value.length, end: value.length });
 
   useEffect(() => {
-    if (readOnly) {
-      setHighlightText(value);
-      return;
-    }
+    if (readOnly) return;
 
     const timeout = window.setTimeout(
       () => setHighlightText(value),
@@ -67,12 +67,42 @@ export function SqlEditorSurface({
     return () => window.clearTimeout(timeout);
   }, [readOnly, value]);
 
+  const visibleHighlightText = readOnly ? value : highlightText;
   const highlightTokens = useMemo(
-    () => (highlightText ? tokenizeSql(highlightText) : []),
-    [highlightText],
+    () => (visibleHighlightText ? tokenizeSql(visibleHighlightText) : []),
+    [visibleHighlightText],
   );
 
   const lineCount = useMemo(() => Math.max(1, value.split('\n').length), [value]);
+
+  const completion = useMemo(() => {
+    if (readOnly || selection.start !== selection.end || !completionCandidates.length) return null;
+    const beforeCaret = value.slice(0, selection.start);
+    const prefixMatch = beforeCaret.match(/[A-Za-z0-9_$."]+$/);
+    const prefix = prefixMatch?.[0] ?? '';
+    if (!prefix || prefix.endsWith('.')) return null;
+    const normalizedPrefix = prefix.replace(/^"/, '').toLowerCase();
+    const candidate = [...new Set(completionCandidates)]
+      .filter((item) => item.toLowerCase().startsWith(normalizedPrefix))
+      .filter((item) => item.toLowerCase() !== normalizedPrefix)
+      .sort((left, right) => left.length - right.length || left.localeCompare(right))[0];
+    if (!candidate) return null;
+    const suffix = candidate.slice(normalizedPrefix.length);
+    if (!suffix) return null;
+    return {
+      candidate,
+      prefixStart: selection.start - prefix.length,
+      suffix,
+    };
+  }, [completionCandidates, readOnly, selection, value]);
+
+  const updateSelection = useCallback(
+    (start: number, end: number) => {
+      setSelection({ start, end });
+      onSelectionChange?.(start, end);
+    },
+    [onSelectionChange],
+  );
 
   const syncScroll = useCallback((scrollTop: number, scrollLeft: number) => {
     if (overlayRef.current) {
@@ -192,8 +222,27 @@ export function SqlEditorSurface({
             ...editorTextSx,
           }}
         >
-          {highlightText ? (
-            <SqlHighlight text={highlightText} tokens={highlightTokens} />
+          {visibleHighlightText ? (
+            completion ? (
+              <>
+                <SqlHighlight
+                  text={value.slice(0, selection.start)}
+                  tokens={tokenizeSql(value.slice(0, selection.start))}
+                />
+                <AiaBox
+                  component="span"
+                  sx={{ color: '#64748b', opacity: 0.72 }}
+                >
+                  {completion.suffix}
+                </AiaBox>
+                <SqlHighlight
+                  text={value.slice(selection.start)}
+                  tokens={tokenizeSql(value.slice(selection.start))}
+                />
+              </>
+            ) : (
+              <SqlHighlight text={visibleHighlightText} tokens={highlightTokens} />
+            )
           ) : null}
         </AiaBox>
 
@@ -201,12 +250,27 @@ export function SqlEditorSurface({
           component="textarea"
           ref={textareaRef}
           value={value}
-          onChange={(event) => onChange?.(event.target.value)}
+          onChange={(event) => {
+            onChange?.(event.target.value);
+            updateSelection(event.currentTarget.selectionStart, event.currentTarget.selectionEnd);
+          }}
           onSelect={(event) => {
-            onSelectionChange?.(
+            updateSelection(
               event.currentTarget.selectionStart,
               event.currentTarget.selectionEnd,
             );
+          }}
+          onKeyDown={(event) => {
+            if (event.key !== 'Tab' || !completion || !onChange) return;
+            event.preventDefault();
+            const nextValue = `${value.slice(0, completion.prefixStart)}${completion.candidate}${value.slice(selection.end)}`;
+            const nextCaret = completion.prefixStart + completion.candidate.length;
+            onChange(nextValue);
+            updateSelection(nextCaret, nextCaret);
+            requestAnimationFrame(() => {
+              textareaRef.current?.focus();
+              textareaRef.current?.setSelectionRange(nextCaret, nextCaret);
+            });
           }}
           onScroll={(event) => {
             syncScroll(event.currentTarget.scrollTop, event.currentTarget.scrollLeft);

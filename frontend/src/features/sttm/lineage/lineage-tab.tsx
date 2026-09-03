@@ -22,6 +22,7 @@ import {
   type Edge,
   type EdgeProps,
   type Node,
+  type ReactFlowInstance,
   useEdgesState,
   useNodesState,
 } from "@xyflow/react";
@@ -40,6 +41,7 @@ import {
   readableOperationLabel,
   getLineageCardTheme,
   getNodeMappingProgress,
+  LINEAGE_SOURCE_ACCENTS,
   summarizeNode,
   type LineageEdgeOperation,
   type LineageGraphEdge,
@@ -49,7 +51,7 @@ import {
 
 const nodeTypes = { tableNode: TableNode };
 
-const SOURCE_LEGEND_COLORS = ["#8b5cf6", "#1d4ed8", "#2563eb", "#0891b2"];
+const SOURCE_LEGEND_COLORS = LINEAGE_SOURCE_ACCENTS;
 
 type LineageFocus =
   | { kind: "overview" }
@@ -247,6 +249,98 @@ function LineageEdgeView({
 
 const edgeTypes = { lineageEdge: LineageEdgeView };
 
+const LINEAGE_FIT_VIEW_OPTIONS = {
+  padding: 0.26,
+  minZoom: 0.25,
+  maxZoom: 1,
+  duration: 180,
+} as const;
+
+type LineageFlowCanvasProps = {
+  layoutSignature: string;
+  nodes: Node<TableNodeData>[];
+  edges: Edge<LineageEdgeData>[];
+  onNodesChange: ReturnType<typeof useNodesState<Node<TableNodeData>>>[2];
+  onEdgesChange: ReturnType<typeof useEdgesState<Edge<LineageEdgeData>>>[2];
+  onInspectNode: (nodeId: string) => void;
+  onInspectEdge: (edgeId: string) => void;
+  onPaneClick: () => void;
+};
+
+function LineageFlowCanvas({
+  layoutSignature,
+  nodes,
+  edges,
+  onNodesChange,
+  onEdgesChange,
+  onInspectNode,
+  onInspectEdge,
+  onPaneClick,
+}: LineageFlowCanvasProps) {
+  const hostRef = useRef<HTMLDivElement>(null);
+  const flowInstanceRef = useRef<
+    ReactFlowInstance<Node<TableNodeData>, Edge<LineageEdgeData>> | null
+  >(null);
+  const fitFrameRef = useRef<number | null>(null);
+
+  const scheduleFitView = useCallback(() => {
+    const instance = flowInstanceRef.current;
+    const host = hostRef.current;
+    if (!instance || !host || nodes.length === 0 || host.clientHeight < 80) {
+      return;
+    }
+    if (fitFrameRef.current !== null) {
+      window.cancelAnimationFrame(fitFrameRef.current);
+    }
+    fitFrameRef.current = window.requestAnimationFrame(() => {
+      fitFrameRef.current = null;
+      void instance.fitView(LINEAGE_FIT_VIEW_OPTIONS);
+    });
+  }, [nodes.length]);
+
+  useEffect(() => {
+    scheduleFitView();
+    const host = hostRef.current;
+    if (!host) return;
+    const observer = new ResizeObserver(scheduleFitView);
+    observer.observe(host);
+    return () => {
+      observer.disconnect();
+      if (fitFrameRef.current !== null) {
+        window.cancelAnimationFrame(fitFrameRef.current);
+      }
+    };
+  }, [layoutSignature, scheduleFitView]);
+
+  return (
+    <AiaBox ref={hostRef} sx={{ flex: 1, minHeight: 0, height: "100%", position: "relative" }}>
+      <ReactFlow
+        minZoom={0.25}
+        maxZoom={1.2}
+        nodes={nodes}
+        edges={edges}
+        nodeTypes={nodeTypes}
+        edgeTypes={edgeTypes}
+        onInit={(instance) => {
+          flowInstanceRef.current = instance;
+          scheduleFitView();
+        }}
+        onNodesChange={onNodesChange}
+        onEdgesChange={onEdgesChange}
+        onNodeClick={(_, node) => onInspectNode(node.id)}
+        onEdgeClick={(_, edge) => onInspectEdge(edge.id)}
+        onPaneClick={onPaneClick}
+        proOptions={{ hideAttribution: true }}
+        defaultEdgeOptions={{ type: "lineageEdge", animated: false }}
+        style={{ width: "100%", height: "100%" }}
+      >
+        <Background variant={BackgroundVariant.Dots} gap={26} size={1.2} color="#dbe2ea" />
+        <Controls position="bottom-right" style={{ marginBottom: 16, marginRight: 16 }} />
+      </ReactFlow>
+    </AiaBox>
+  );
+}
+
 function estimateNodeWidth(node: LineageGraphNode) {
   const longestColumnLength = node.columns.reduce((longest, column) => {
     return Math.max(longest, `${column.name ?? ""}${column.type ? ` ${column.type}` : ""}`.length);
@@ -351,6 +445,7 @@ export default function LineageTab() {
   const [selectedTargetColumn, setSelectedTargetColumn] = useState<string | null>(null);
   const [isDetailsOpen, setIsDetailsOpen] = useState(false);
   const [expandAllToken, setExpandAllToken] = useState(0);
+  const [inspectedNodeId, setInspectedNodeId] = useState<string | null>(null);
 
   const graph = useMemo(
     () =>
@@ -401,6 +496,12 @@ export default function LineageTab() {
     [graph.targetNodeId],
   );
 
+  const handleInspectNode = useCallback((nodeId: string) => {
+    setFocus({ kind: "node", id: nodeId });
+    setIsDetailsOpen(true);
+    setInspectedNodeId(nodeId);
+  }, []);
+
   const positionedNodes = useMemo<Node<TableNodeData>[]>(() => {
     const positions = buildNodePositionMap(orderedGroups, graph.nodes);
     let sourceIndex = 0;
@@ -439,6 +540,9 @@ export default function LineageTab() {
           highlightedColumns: node.highlightedColumns,
           activeColumnName: node.id === graph.targetNodeId ? selectedTargetColumn : null,
           onColumnSelect: node.id === graph.targetNodeId ? handleTargetColumnSelect : undefined,
+          onInspect: () => handleInspectNode(node.id),
+          inspected: inspectedNodeId === node.id,
+          dimmed: inspectedNodeId !== null && inspectedNodeId !== node.id,
           accentColor: cardTheme.accentColor,
           surfaceTint: "#ffffff",
           headerBg: cardTheme.headerBg,
@@ -460,9 +564,11 @@ export default function LineageTab() {
     graph.nodes,
     graph.targetNodeId,
     handleTargetColumnSelect,
+    handleInspectNode,
     orderedGroups,
     selectedTargetColumn,
     expandAllToken,
+    inspectedNodeId,
   ]);
 
   const [nodes, setNodes, onNodesChange] = useNodesState(positionedNodes);
@@ -493,12 +599,8 @@ export default function LineageTab() {
     previousLayoutSignature.current = layoutSignature;
   }, [layoutSignature, positionedNodes, setNodes]);
 
-  const handleInspectNode = useCallback((nodeId: string) => {
-    setFocus({ kind: "node", id: nodeId });
-    setIsDetailsOpen(true);
-  }, []);
-
   const handleInspectEdge = useCallback((edgeId: string) => {
+    setInspectedNodeId(null);
     setFocus({ kind: "edge", id: edgeId });
     setIsDetailsOpen(true);
   }, []);
@@ -576,6 +678,7 @@ export default function LineageTab() {
     return graph.nodes
       .filter((node) => node.kind === "source" || node.kind === "target")
       .map((node) => ({
+        id: node.id,
         label: node.label,
         color:
           node.kind === "target"
@@ -599,8 +702,12 @@ export default function LineageTab() {
         flex: 1,
         minWidth: 0,
         minHeight: 0,
+        height: "100%",
         display: "grid",
         gridTemplateColumns: { xs: "1fr", xl: isDetailsOpen ? "minmax(0, 1fr) 360px" : "1fr" },
+        gridTemplateRows: isDetailsOpen
+          ? { xs: "minmax(0, 1fr) minmax(280px, 40vh)", xl: "minmax(0, 1fr)" }
+          : "minmax(0, 1fr)",
         gap: 2,
         p: 2,
         background:
@@ -612,6 +719,7 @@ export default function LineageTab() {
         sx={{
           minWidth: 0,
           minHeight: 0,
+          height: "100%",
           borderRadius: "22px",
           border: "1px solid #e2e8f0",
           overflow: "hidden",
@@ -626,7 +734,7 @@ export default function LineageTab() {
           onExpandAll={() => setExpandAllToken((token) => token + 1)}
         />
 
-        <AiaBox sx={{ flex: 1, minHeight: 0, position: "relative" }}>
+        <AiaBox sx={{ flex: 1, minHeight: 0, height: "100%", position: "relative", display: "flex", flexDirection: "column" }}>
           {nodes.length === 0 ? (
             <AiaBox
               sx={{
@@ -652,32 +760,21 @@ export default function LineageTab() {
             </AiaBox>
           ) : null}
 
-          <ReactFlow
-            fitView
-            minZoom={0.25}
-            maxZoom={1.2}
-            fitViewOptions={{ padding: 0.26, minZoom: 0.25, maxZoom: 1 }}
-            nodes={nodes}
-            edges={edges}
-            nodeTypes={nodeTypes}
-            edgeTypes={edgeTypes}
-            onNodesChange={onNodesChange}
-            onEdgesChange={onEdgesChange}
-            onNodeClick={(_, node) => handleInspectNode(node.id)}
-            onEdgeClick={(_, edge) => handleInspectEdge(edge.id)}
-            onPaneClick={() => setFocus({ kind: "overview" })}
-            proOptions={{ hideAttribution: true }}
-            defaultEdgeOptions={{ type: "lineageEdge", animated: false }}
-            style={{ width: "100%", height: "100%" }}
-          >
-            <Background
-              variant={BackgroundVariant.Dots}
-              gap={26}
-              size={1.2}
-              color="#dbe2ea"
+          {nodes.length > 0 ? (
+            <LineageFlowCanvas
+              layoutSignature={layoutSignature}
+              nodes={nodes}
+              edges={edges}
+              onNodesChange={onNodesChange}
+              onEdgesChange={onEdgesChange}
+              onInspectNode={handleInspectNode}
+              onInspectEdge={handleInspectEdge}
+              onPaneClick={() => {
+                setInspectedNodeId(null);
+                setFocus({ kind: "overview" });
+              }}
             />
-            <Controls position="bottom-right" style={{ marginBottom: 16, marginRight: 16 }} />
-          </ReactFlow>
+          ) : null}
         </AiaBox>
       </AiaPaper>
 
@@ -687,6 +784,7 @@ export default function LineageTab() {
           sx={{
             minWidth: 0,
             minHeight: 0,
+            height: "100%",
             borderRadius: "22px",
             border: "1px solid #e2e8f0",
             backgroundColor: "#fff",

@@ -73,6 +73,7 @@ export type CachedDbtConversion = {
 };
 
 const completedDbtConversionCache = new Map<string, CachedDbtConversion>();
+const activeDbtConversionRuns = new Map<string, Promise<void>>();
 
 const CHECKLIST = [
   "File names should follow the standard release and project naming rules where applicable.",
@@ -151,6 +152,9 @@ function mapSummaryMappings(
     targetType: string;
     sourceColumn: string | null;
     sourceColumns?: string[];
+    mappingMode?: "source" | "constant" | "attribute";
+    constantValue?: string | null;
+    attributeName?: string | null;
     expression: string | null;
     rule: string;
     status: string;
@@ -163,6 +167,9 @@ function mapSummaryMappings(
     target_type: mapping.targetType || null,
     source_column: mapping.sourceColumn ?? null,
     source_columns: mapping.sourceColumns ?? [],
+    mapping_mode: mapping.mappingMode ?? "source",
+    constant_value: mapping.constantValue ?? null,
+    attribute_name: mapping.attributeName ?? null,
     expression: mapping.expression ?? null,
     rule: mapping.rule ?? null,
     status: mapping.status ?? null,
@@ -172,6 +179,8 @@ function mapSummaryMappings(
 }
 
 type DbtConversionRequestBuilderParams = {
+  projectId?: string | null;
+  sttmId?: string | null;
   targets: Array<{ isSelected: boolean; qualifiedName: string }>;
   sources: Array<{ isSelected: boolean; qualifiedName: string }>;
   relationships: Array<{
@@ -215,6 +224,8 @@ export function buildDbtConversionRequestPayload(
   params: DbtConversionRequestBuilderParams,
 ): DbtConversionRequest | null {
   const {
+    projectId,
+    sttmId,
     targets,
     sources,
     relationships,
@@ -268,6 +279,8 @@ export function buildDbtConversionRequestPayload(
   const sourceSchemas = sourceTables.map((table) => table.schema);
 
   return {
+    project_id: projectId ?? null,
+    sttm_id: sttmId ?? null,
     project_name: `${targetTable.table} DBT Conversion`,
     domain_name: deriveDomainName(targetTable.schema, sourceSchemas),
     target_layer: deriveLayer(targetTable.schema),
@@ -560,6 +573,8 @@ export function DbtConversionTab({
     semanticContextItems,
     semanticLineage,
     semanticDatahubContext,
+    activeProjectId,
+    activeSttmId,
   } = useSttmBuilderContext();
 
   const [status, setStatus] = useState<"idle" | "running" | "completed" | "error">("idle");
@@ -578,11 +593,14 @@ export function DbtConversionTab({
   });
   const observedSignatureRef = useRef<string | null>(null);
   const requestPayloadRef = useRef<DbtConversionRequest | null>(null);
+  const onCompletedRef = useRef(onCompleted);
   const stepCounterRef = useRef(0);
 
   const requestPayload = useMemo<DbtConversionRequest | null>(
     () =>
       buildDbtConversionRequestPayload({
+        projectId: activeProjectId,
+        sttmId: activeSttmId,
         targets,
         sources,
         relationships,
@@ -600,6 +618,8 @@ export function DbtConversionTab({
         generatedSql,
       }),
     [
+      activeProjectId,
+      activeSttmId,
       derivedSources,
       generatedSql,
       mappings,
@@ -626,6 +646,10 @@ export function DbtConversionTab({
   useEffect(() => {
     requestPayloadRef.current = requestPayload;
   }, [requestPayload]);
+
+  useEffect(() => {
+    onCompletedRef.current = onCompleted;
+  }, [onCompleted]);
 
   useEffect(() => {
     if (!requestSignature) {
@@ -689,12 +713,40 @@ export function DbtConversionTab({
     if (!validatedSql.trim() || payload.mappings.length === 0) return;
     if (retryNonce === 0 && completedDbtConversionCache.has(requestSignature)) return;
 
+    const existingRun = activeDbtConversionRuns.get(requestSignature);
+    if (existingRun) {
+      let mounted = true;
+      setStatus("running");
+      setStatusMessage("DBT conversion is continuing in the background...");
+      void existingRun.finally(() => {
+        if (!mounted) return;
+        const cached = completedDbtConversionCache.get(requestSignature);
+        if (cached) {
+          setStatus("completed");
+          setStatusMessage(cached.statusMessage);
+          setSteps(cached.steps);
+          setResult(cached.result);
+          setStreamArtifacts(cached.streamArtifacts);
+          setSelectedFileId(cached.selectedFileId);
+          setErrorMessage(null);
+        } else {
+          setStatus("error");
+          setStatusMessage("The background DBT conversion did not return a final result.");
+          setErrorMessage("The background DBT conversion did not return a final result. Retry the conversion.");
+        }
+      });
+      return () => {
+        mounted = false;
+      };
+    }
+
     logDbtTelemetry("effect_start", {
       requestSignature: summarizeSignature(requestSignature),
       retryNonce,
       hasValidatedSql: Boolean(validatedSql.trim()),
       mappedCount: payload.mappings.length,
     });
+    let attached = true;
     const abortController = new AbortController();
     let receivedFinal = false;
     let idleTimedOut = false;
@@ -716,6 +768,7 @@ export function DbtConversionTab({
     };
 
     const appendStep = (phase: string, message: string) => {
+      if (!attached) return;
       setSteps((current) => {
         const trimmed = message.trim();
         if (!trimmed) return current;
@@ -735,23 +788,25 @@ export function DbtConversionTab({
     };
 
     const run = async () => {
-      setStatus("running");
-      setStatusMessage("Starting DBT conversion from the summary SQL...");
-      setSteps([
-        {
-          id: `boot-${stepCounterRef.current++}`,
-          phase: "request_prepared",
-          message: "Starting DBT conversion from the summary SQL.",
-        },
-      ]);
-      setSummaryDismissed(false);
-      setErrorMessage(null);
-      setResult(null);
-      setStreamArtifacts({
-        generatedFiles: [],
-        schemaFiles: [],
-        sourceUpdate: null,
-      });
+      if (attached) {
+        setStatus("running");
+        setStatusMessage("Starting DBT conversion from the summary SQL...");
+        setSteps([
+          {
+            id: `boot-${stepCounterRef.current++}`,
+            phase: "request_prepared",
+            message: "Starting DBT conversion from the summary SQL.",
+          },
+        ]);
+        setSummaryDismissed(false);
+        setErrorMessage(null);
+        setResult(null);
+        setStreamArtifacts({
+          generatedFiles: [],
+          schemaFiles: [],
+          sourceUpdate: null,
+        });
+      }
       armIdleTimer();
 
       try {
@@ -796,7 +851,7 @@ export function DbtConversionTab({
               typeof event.data.message === "string"
                 ? event.data.message
                 : "AGT_DBT_CONVERSION is working on the request.";
-            setStatusMessage(message);
+            if (attached) setStatusMessage(message);
             appendStep(phase, message);
             continue;
           }
@@ -812,7 +867,7 @@ export function DbtConversionTab({
                 : "unknown";
             appendStep("file_ready", buildArtifactStepMessage(kind, filePath));
             if (kind === "generated_file") {
-              setStreamArtifacts((current) => ({
+              if (attached) setStreamArtifacts((current) => ({
                 ...current,
                 generatedFiles: appendGeneratedFile(
                   current.generatedFiles,
@@ -822,7 +877,7 @@ export function DbtConversionTab({
               continue;
             }
             if (kind === "schema_file") {
-              setStreamArtifacts((current) => ({
+              if (attached) setStreamArtifacts((current) => ({
                 ...current,
                 schemaFiles: appendGeneratedFile(
                   current.schemaFiles,
@@ -832,7 +887,7 @@ export function DbtConversionTab({
               continue;
             }
             if (kind === "source_update") {
-              setStreamArtifacts((current) => ({
+              if (attached) setStreamArtifacts((current) => ({
                 ...current,
                 sourceUpdate: file as NonNullable<DbtConversionResponse["source_update"]>,
               }));
@@ -852,16 +907,20 @@ export function DbtConversionTab({
             if (!finalData) {
               throw new Error("DBT conversion finished without a result payload.");
             }
-            setResult(finalData);
+            if (attached) setResult(finalData);
             if (envelope.error) {
               const detail = envelope.error.detail || envelope.error.title || "DBT conversion failed.";
-              setStatus("error");
-              setErrorMessage(detail);
-              setStatusMessage(detail);
+              if (attached) {
+                setStatus("error");
+                setErrorMessage(detail);
+                setStatusMessage(detail);
+              }
               appendStep("failed", detail);
             } else {
-              setStatus("completed");
-              setStatusMessage(finalData.message || "DBT conversion completed.");
+              if (attached) {
+                setStatus("completed");
+                setStatusMessage(finalData.message || "DBT conversion completed.");
+              }
               appendStep("completed", finalData.message || "DBT conversion completed.");
               const cachedResult: CachedDbtConversion = {
                 result: finalData,
@@ -875,16 +934,18 @@ export function DbtConversionTab({
                 selectedFileId: null,
               };
               completedDbtConversionCache.set(requestSignature, cachedResult);
-              onCompleted?.(cachedResult);
+              if (attached) onCompletedRef.current?.(cachedResult);
             }
           }
         }
         if (!receivedFinal) {
           const detail =
             "AGT_DBT_CONVERSION ended the stream before returning a final payload.";
-          setStatus("error");
-          setErrorMessage(detail);
-          setStatusMessage(detail);
+          if (attached) {
+            setStatus("error");
+            setErrorMessage(detail);
+            setStatusMessage(detail);
+          }
           appendStep("failed", detail);
         }
       } catch (error) {
@@ -909,26 +970,36 @@ export function DbtConversionTab({
         }
         const detail =
           error instanceof Error ? error.message : "Unable to generate DBT conversion.";
-        setStatus("error");
-        setErrorMessage(detail);
-        setStatusMessage(detail);
+        if (attached) {
+          setStatus("error");
+          setErrorMessage(detail);
+          setStatusMessage(detail);
+        }
         appendStep("failed", detail);
       } finally {
         clearIdleTimer();
       }
     };
 
-    void run();
+    const runPromise = run();
+    activeDbtConversionRuns.set(requestSignature, runPromise);
+    void runPromise.finally(() => {
+      if (activeDbtConversionRuns.get(requestSignature) === runPromise) {
+        activeDbtConversionRuns.delete(requestSignature);
+      }
+    });
 
     return () => {
-      clearIdleTimer();
-      logDbtTelemetry("effect_cleanup_abort", {
+      attached = false;
+      // The conversion is a Summary-session job, not a tab component request.
+      // Keep it alive across tab changes and Mapping/Summary navigation; a
+      // remounted Summary attaches to the shared promise/cache above.
+      logDbtTelemetry("effect_cleanup_detach", {
         requestSignature: summarizeSignature(requestSignature),
-        reason: "effect_cleanup",
+        reason: "component_detached",
       });
-      abortController.abort();
     };
-  }, [onCompleted, requestSignature, retryNonce, validatedSql]);
+  }, [requestSignature, retryNonce, validatedSql]);
 
   return (
     <AiaBox

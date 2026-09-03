@@ -1,8 +1,10 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import {
+  Alert,
   Box,
+  CircularProgress,
   IconButton,
   Menu,
   MenuItem,
@@ -16,6 +18,12 @@ import {
   Typography,
 } from "@mui/material";
 import { AiaButton } from "@/components/ui";
+import { dbService } from "@/services/dbService";
+import type {
+  TestCaseDocumentItem,
+  TestCaseGenerationRequest,
+  TestCaseGenerationResponse,
+} from "@/types/api-contract";
 import {
   AutoAwesomeRoundedIcon,
   BoltIcon,
@@ -39,7 +47,6 @@ import {
   SAMPLE_DATA_COLUMNS,
   SAMPLE_DATA_META,
   SAMPLE_DATA_ROWS,
-  STATIC_TEST_CASES,
   TEST_CASE_RECOMMENDATIONS,
   TEST_SUITE_LABELS,
   type SttmTestCase,
@@ -55,6 +62,67 @@ const PANEL_COLLAPSED_WIDTH = 44;
 type SuiteFilter = "all" | TestSuiteKey;
 
 type PanelView = "test-cases" | "sample-data";
+
+export type CachedTestCaseGeneration = {
+  result: TestCaseGenerationResponse;
+  generatedAt: string;
+};
+
+const completedTestCaseGenerationCache = new Map<string, CachedTestCaseGeneration>();
+const testCaseGenerationRequests = new Map<string, Promise<TestCaseGenerationResponse>>();
+
+function requestKey(payload: TestCaseGenerationRequest | null) {
+  return payload ? JSON.stringify(payload) : null;
+}
+
+export function getCachedTestCaseGeneration(
+  payload: TestCaseGenerationRequest | null,
+): CachedTestCaseGeneration | null {
+  const key = requestKey(payload);
+  return key ? completedTestCaseGenerationCache.get(key) ?? null : null;
+}
+
+function normalizeConfidence(value?: string | null): TestCaseConfidence {
+  const normalized = (value ?? "").trim().toLowerCase();
+  if (normalized === "high") return "High";
+  if (normalized === "low") return "Low";
+  return "Medium";
+}
+
+function normalizeSuite(value: string): TestSuiteKey {
+  const normalized = value.toLowerCase();
+  if (normalized.includes("null") || normalized.includes("required")) return "null-checks";
+  if (normalized.includes("range") || normalized.includes("boundary")) return "range-validations";
+  if (
+    normalized.includes("referential") ||
+    normalized.includes("relationship") ||
+    normalized.includes("join") ||
+    normalized.includes("unique")
+  ) {
+    return "referential-integrity";
+  }
+  return "transformation-rules";
+}
+
+function toUiTestCase(item: TestCaseDocumentItem): SttmTestCase {
+  const negative = item.test_type.trim().toLowerCase().includes("negative");
+  return {
+    id: item.test_case_id,
+    name: `${item.target_attribute}: ${item.group}`,
+    targetAttribute: item.target_attribute,
+    sourceColumn: item.source_columns,
+    mappingRule: item.mapping_rule
+      .split(/\s*\|\s*/)
+      .map((rule) => rule.trim())
+      .filter(Boolean),
+    description: item.test_case_description,
+    testType: negative ? "Negative" : "Positive",
+    sampleSourceInput: item.sample_source_input,
+    expectedTargetValue: item.expected_target_value,
+    confidence: normalizeConfidence(item.confidence),
+    suite: normalizeSuite(item.group),
+  };
+}
 
 const COLUMN_WIDTH = {
   id: 92,
@@ -315,14 +383,86 @@ function SampleDataView() {
 }
 
 type TestCasesTabProps = {
-  testCases?: SttmTestCase[];
+  active: boolean;
+  requestPayload: TestCaseGenerationRequest | null;
+  workbookLoading?: boolean;
+  onDownloadWorkbook?: () => void;
+  onCompleted?: (cached: CachedTestCaseGeneration) => void;
 };
 
-export function TestCasesTab({ testCases = STATIC_TEST_CASES }: TestCasesTabProps) {
+export function TestCasesTab({
+  active,
+  requestPayload,
+  workbookLoading = false,
+  onDownloadWorkbook,
+  onCompleted,
+}: TestCasesTabProps) {
   const [panelCollapsed, setPanelCollapsed] = useState(false);
   const [panelView, setPanelView] = useState<PanelView>("test-cases");
   const [suiteFilter, setSuiteFilter] = useState<SuiteFilter>("all");
   const [downloadAnchor, setDownloadAnchor] = useState<null | HTMLElement>(null);
+  const [result, setResult] = useState<TestCaseGenerationResponse | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+
+  const payloadKey = useMemo(() => requestKey(requestPayload), [requestPayload]);
+
+  useEffect(() => {
+    const cached = getCachedTestCaseGeneration(requestPayload);
+    setResult(cached?.result ?? null);
+    setErrorMessage(null);
+  }, [payloadKey, requestPayload]);
+
+  const generate = useCallback(
+    async (force = false) => {
+      if (!requestPayload || !payloadKey) {
+        setErrorMessage("A target table and valid generated SQL are required before test cases can be generated.");
+        return;
+      }
+      if (!force) {
+        const cached = completedTestCaseGenerationCache.get(payloadKey);
+        if (cached) {
+          setResult(cached.result);
+          return;
+        }
+      }
+
+      setLoading(true);
+      setErrorMessage(null);
+      try {
+        let pending = !force ? testCaseGenerationRequests.get(payloadKey) : undefined;
+        if (!pending) {
+          pending = dbService.generateTestCases(requestPayload);
+          testCaseGenerationRequests.set(payloadKey, pending);
+        }
+        const generated = await pending;
+        if (generated.status.toLowerCase() === "failed") {
+          throw new Error("The test-case generation agent reported a failed result.");
+        }
+        const cached = { result: generated, generatedAt: new Date().toISOString() };
+        completedTestCaseGenerationCache.set(payloadKey, cached);
+        setResult(generated);
+        onCompleted?.(cached);
+      } catch (error) {
+        setErrorMessage(error instanceof Error ? error.message : "Unable to generate test cases.");
+      } finally {
+        testCaseGenerationRequests.delete(payloadKey);
+        setLoading(false);
+      }
+    },
+    [onCompleted, payloadKey, requestPayload],
+  );
+
+  useEffect(() => {
+    if (requestPayload && payloadKey && !result && !loading && !errorMessage) {
+      void generate(false);
+    }
+  }, [errorMessage, generate, loading, payloadKey, requestPayload, result]);
+
+  const testCases = useMemo(
+    () => (result?.test_case_document ?? []).map(toUiTestCase),
+    [result],
+  );
 
   const stats = useMemo(() => {
     const positive = testCases.filter((row) => row.testType === "Positive").length;
@@ -376,7 +516,7 @@ export function TestCasesTab({ testCases = STATIC_TEST_CASES }: TestCasesTabProp
   return (
     <Box
       data-tour={TOUR_TARGETS.sttmTestCasesPanel}
-      sx={{ display: "flex", flexDirection: "column", flex: 1, minHeight: 0, minWidth: 0, overflow: "hidden", bgcolor: "#fff" }}
+      sx={{ display: active ? "flex" : "none", flexDirection: "column", flex: 1, minHeight: 0, minWidth: 0, overflow: "hidden", bgcolor: "#fff" }}
     >
       {/* AI banner */}
       <Box
@@ -408,21 +548,39 @@ export function TestCasesTab({ testCases = STATIC_TEST_CASES }: TestCasesTabProp
         </Box>
         <Box sx={{ minWidth: 0 }}>
           <Typography sx={{ fontSize: "0.8rem", fontWeight: 700, color: "#065F46", lineHeight: 1.3 }}>
-            AI Agent generated {stats.total} test cases
+            {loading
+              ? "AI agent is generating test cases"
+              : result
+                ? `${result.agent_name} generated ${stats.total} test cases`
+                : "Generate test cases from the current mapping"}
           </Typography>
           <Typography sx={{ fontSize: "0.7rem", color: "#047857", lineHeight: 1.3 }}>
-            {stats.positive} positive · {stats.negative} negative · {stats.highConfidence} high confidence
+            {loading
+              ? "Using the validated SQL, mappings, semantic context, relationships, and derived sources."
+              : `${stats.positive} positive · ${stats.negative} negative · ${stats.highConfidence} high confidence`}
           </Typography>
         </Box>
 
         <Box sx={{ ml: "auto", display: "flex", alignItems: "center", gap: 1.25, flexShrink: 0 }}>
+          {loading ? <CircularProgress size={18} thickness={5} /> : null}
           <Typography sx={{ fontSize: "0.72rem", fontWeight: 600, color: "#047857" }}>
             {stats.total} tests
           </Typography>
           <AiaButton
+            variant="outlined"
+            color="primary"
+            size="small"
+            disabled={loading || !requestPayload}
+            onClick={() => void generate(Boolean(result))}
+            sx={{ height: 30, px: 1.5, fontSize: "0.74rem", fontWeight: 700 }}
+          >
+            {result ? "Regenerate" : errorMessage ? "Retry" : "Generate"}
+          </AiaButton>
+          <AiaButton
             variant="contained"
             color="primary"
             size="small"
+            disabled={loading || stats.total === 0}
             onClick={(event) => setDownloadAnchor(event.currentTarget)}
             endIcon={<KeyboardArrowDownRoundedIcon sx={{ fontSize: 15 }} />}
             sx={{
@@ -448,8 +606,26 @@ export function TestCasesTab({ testCases = STATIC_TEST_CASES }: TestCasesTabProp
               Download as JSON
             </MenuItem>
           </Menu>
+          {onDownloadWorkbook ? (
+            <AiaButton
+              variant="outlined"
+              color="primary"
+              size="small"
+              disabled={workbookLoading || stats.total === 0}
+              onClick={onDownloadWorkbook}
+              sx={{ height: 30, px: 1.5, fontSize: "0.74rem", fontWeight: 700 }}
+            >
+              {workbookLoading ? "Preparing..." : "Excel"}
+            </AiaButton>
+          ) : null}
         </Box>
       </Box>
+
+      {errorMessage ? (
+        <Alert severity="error" sx={{ mx: 2, mt: 1, flexShrink: 0 }}>
+          {errorMessage}
+        </Alert>
+      ) : null}
 
       {/* Stats strip */}
       <Box
@@ -728,9 +904,22 @@ export function TestCasesTab({ testCases = STATIC_TEST_CASES }: TestCasesTabProp
                   {!filteredRows.length ? (
                     <TableRow>
                       <TableCell colSpan={10} sx={{ py: 4, textAlign: "center" }}>
-                        <Typography sx={{ fontSize: "0.82rem", color: "#64748b" }}>
-                          No test cases in this suite.
-                        </Typography>
+                        {loading ? (
+                          <Box sx={{ display: "inline-flex", alignItems: "center", gap: 1 }}>
+                            <CircularProgress size={18} />
+                            <Typography sx={{ fontSize: "0.82rem", color: "#64748b" }}>
+                              Generating test cases from the current mapping...
+                            </Typography>
+                          </Box>
+                        ) : (
+                          <Typography sx={{ fontSize: "0.82rem", color: "#64748b" }}>
+                            {result
+                              ? "No test cases in this suite."
+                              : requestPayload
+                                ? "Open this tab to generate test cases, or select Generate."
+                                : "Complete the target selection and generated SQL before creating test cases."}
+                          </Typography>
+                        )}
                       </TableCell>
                     </TableRow>
                   ) : null}

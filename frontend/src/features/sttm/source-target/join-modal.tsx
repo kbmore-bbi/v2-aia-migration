@@ -3,7 +3,7 @@ import { AiaBox } from '@/components/ui';
 import { AiaText } from '@/components/ui/aia-text';
 import React, { useEffect, useState } from "react";
 
-import { AllInclusiveIcon } from '@/utils/icons';
+import { AllInclusiveIcon, ArrowBackRoundedIcon } from '@/utils/icons';
 import { textStyleCssVars } from '@/config/typography-tokens';
 
 import type { JoinConfig, TableMeta } from "@/features/sttm/types/sttm.types";
@@ -11,12 +11,11 @@ import { AiaButton } from "@/components/ui/aia-button";
 import { AiaChip } from "@/components/ui/aia-chip";
 import { AiaSelect } from "@/components/ui/aia-select";
 import { AiaAutocomplete } from "@/components/ui/aia-auto-complete";
-import { SqlEditor, SQL_EDITOR_FRAME_SX, SQL_EDITOR_PREVIEW_HEIGHT } from "@/components/sql";
-import { useSttmBuilderContext } from "@/features/sttm/context/sttm-builder-context";
 
 interface JoinModalProps {
   isOpen: boolean;
   onClose: () => void;
+  onBack?: () => void;
   tables: TableMeta[];
   initialLeftTableId?: string;
   initialRightTableId?: string;
@@ -28,10 +27,10 @@ interface JoinModalProps {
 export function JoinModal({
   isOpen,
   onClose,
+  onBack,
   tables,
   initialLeftTableId,
   initialRightTableId,
-  drivingTableIdOverride,
   editingJoin,
   onConfirm,
 }: JoinModalProps) {
@@ -45,28 +44,17 @@ export function JoinModal({
     operator: string;
     rightColumn: string;
   };
-  const { drivingTableId } = useSttmBuilderContext();
   const [leftTableId, setLeftTableId] = useState<string>("");
   const [rightTableId, setRightTableId] = useState<string>("");
   const [rows, setRows] = useState<PairRow[]>([]);
-
-  const drivingTableMetaId = React.useMemo(() => {
-    if (drivingTableIdOverride) {
-      return tables.find((table) => table.id === drivingTableIdOverride)?.id || "";
-    }
-    if (!drivingTableId) return "";
-    return tables.find((table) => table.id?.endsWith(`:${drivingTableId}`) || table.id === drivingTableId)?.id || "";
-  }, [drivingTableId, drivingTableIdOverride, tables]);
 
   useEffect(() => {
     if (isOpen) {
       if (editingJoin) {
         setJoinType(editingJoin.joinType ?? "INNER");
-        setLeftTableId(editingJoin.leftTableId || drivingTableMetaId || "");
+        setLeftTableId(editingJoin.leftTableId ?? "");
         setRightTableId(editingJoin.rightTableId ?? "");
-        const conds = editingJoin.conditions?.length
-          ? editingJoin.conditions
-          : [];
+        const conds = editingJoin.conditions?.length ? editingJoin.conditions : [];
         setRows(
           conds.length
             ? conds.map((c, idx) => ({
@@ -75,27 +63,18 @@ export function JoinModal({
                 operator: c.operator ?? "",
                 rightColumn: c.rightColumn ?? "",
               }))
-            : [{ id: "row-1", leftColumn: "", operator: "", rightColumn: "" }]
+            : [{ id: "row-1", leftColumn: "", operator: "=", rightColumn: "" }]
         );
       } else {
         setJoinType("INNER");
-        const defaultLeft = drivingTableMetaId || initialLeftTableId || (tables[0]?.id ?? "");
-        const defaultRight = initialRightTableId || "";
-        setLeftTableId(defaultLeft);
-        setRightTableId(defaultRight);
+        setLeftTableId(initialLeftTableId ?? "");
+        setRightTableId(initialRightTableId ?? "");
         setRows([
-          { id: "row-1", leftColumn: "", operator: "", rightColumn: "" },
+          { id: "row-1", leftColumn: "", operator: "=", rightColumn: "" },
         ]);
       }
     }
-  }, [
-    drivingTableMetaId,
-    editingJoin,
-    initialLeftTableId,
-    initialRightTableId,
-    isOpen,
-    tables,
-  ]);
+  }, [editingJoin, initialLeftTableId, initialRightTableId, isOpen]);
 
   if (!isOpen) return null;
 
@@ -105,7 +84,7 @@ export function JoinModal({
       const schema = t.schema ?? "";
       const name = t.name ?? "";
       return {
-        label: `${schema}.${name}`.replace(/\.+/g, "."),
+        label: name || schema,
         value: t.id as string,
       };
     });
@@ -123,7 +102,7 @@ export function JoinModal({
       leftTableId,
       rightTableId,
       constraintName: editingJoin?.constraintName,
-      source: editingJoin ? "USER_DEFINED" : "USER_DEFINED",
+      source: editingJoin?.source ?? "USER_DEFINED",
       locked: false,
       conditions: validRows.map((r) => ({
         leftColumn: r.leftColumn,
@@ -148,7 +127,7 @@ export function JoinModal({
   const addRow = () => {
     setRows((prev) => [
       ...prev,
-      { id: `row-${prev.length + 1}`, leftColumn: "", operator: "", rightColumn: "" },
+      { id: `row-${prev.length + 1}`, leftColumn: "", operator: "=", rightColumn: "" },
     ]);
   };
 
@@ -173,25 +152,6 @@ export function JoinModal({
       label: `${c.name} (${c.type ?? ""})`,
       value: c.name as string,
     }));
-
-  const sqlPreview = (() => {
-    const pairs = rows.filter((r) => r.leftColumn && r.operator && r.rightColumn);
-    if (!leftTable || !rightTable || pairs.length === 0) return "";
-    const lSchema = leftTable.schema ?? "";
-    const lName = leftTable.name ?? "";
-    const rSchema = rightTable.schema ?? "";
-    const rName = rightTable.name ?? "";
-    const conditions = pairs
-      .map(
-        (p) =>
-          `${lSchema}.${lName}.${p.leftColumn} ${p.operator} ${rSchema}.${rName}.${p.rightColumn}`.replace(
-            /\.+/g,
-            "."
-          )
-      )
-      .join("\n  AND ");
-    return `${joinType} JOIN ${rSchema}.${rName}`.replace(/\.+/g, ".") + `\nON ${conditions}`;
-  })();
 
   const operatorOptions = [
     { label: "— op —", value: "" },
@@ -358,16 +318,19 @@ export function JoinModal({
                 <AiaText sx={{ ...sectionLabelSx, mb: 1 }}>
                   LEFT TABLE
                 </AiaText>
-                <AiaSelect
+                <AiaAutocomplete
+                  hideLabel
                   options={tableOptions}
                   value={leftTableId}
-                  placeholder="Select table"
+                  placeholder="Search table…"
                   onChange={(val) => {
-                    setLeftTableId(String(val));
+                    setLeftTableId(Array.isArray(val) ? val[0] ?? "" : String(val));
                     setRows((prev) => prev.map((r) => ({ ...r, leftColumn: "" })));
                   }}
-                  disabled={true}
                 />
+                <AiaText sx={{ mt: 0.65, fontSize: 11, color: "#64748b", overflowWrap: "anywhere" }}>
+                  {leftTable ? `${leftTable.database ?? ""}.${leftTable.schema ?? ""}.${leftTable.name ?? ""}`.replace(/\.+/g, ".") : "Select a table"}
+                </AiaText>
                 {leftIsDerived ? (
                   <AiaBox sx={{ mt: 0.9 }}>
                     <DerivedChip />
@@ -389,6 +352,9 @@ export function JoinModal({
                     setRows((prev) => prev.map((r) => ({ ...r, rightColumn: "" })));
                   }}
                 />
+                <AiaText sx={{ mt: 0.65, fontSize: 11, color: "#64748b", overflowWrap: "anywhere" }}>
+                  {rightTable ? `${rightTable.database ?? ""}.${rightTable.schema ?? ""}.${rightTable.name ?? ""}`.replace(/\.+/g, ".") : "Select a related table"}
+                </AiaText>
                 {rightIsDerived ? (
                   <AiaBox sx={{ mt: 0.9 }}>
                     <DerivedChip />
@@ -519,29 +485,24 @@ export function JoinModal({
               ))}
             </AiaBox>
           </AiaBox>
-
-          <AiaBox
-            sx={{
-              mt: 3,
-              height: SQL_EDITOR_PREVIEW_HEIGHT,
-              flexShrink: 0,
-              ...SQL_EDITOR_FRAME_SX,
-            }}
-          >
-            <SqlEditor
-              value={sqlPreview || "Select tables and columns to preview SQL join..."}
-              readOnly
-              title="SQL PREVIEW"
-              emptyText="Select tables and columns to preview SQL join..."
-              showCopy
-              minHeight={SQL_EDITOR_PREVIEW_HEIGHT}
-              maxHeight={SQL_EDITOR_PREVIEW_HEIGHT}
-              showLineNumbers={false}
-            />
-          </AiaBox>
         </AiaBox>
 
-        <AiaBox sx={{ px: 3, py: 2.25, borderTop: "1px solid #f1f5f9", display: "flex", justifyContent: "flex-end", gap: 1.5 }}>
+        <AiaBox sx={{ px: 3, py: 2.25, borderTop: "1px solid #f1f5f9", display: "flex", justifyContent: "space-between", alignItems: "center", gap: 1.5 }}>
+          {onBack ? (
+            <AiaButton
+              variant="outlined"
+              size="large"
+              startIcon={<ArrowBackRoundedIcon sx={{ fontSize: 18 }} />}
+              onClick={onBack}
+              customBorderColor="var(--aia-primary-bg-color)"
+              customColor="var(--aia-primary-bg-color)"
+            >
+              Back
+            </AiaButton>
+          ) : (
+            <AiaBox />
+          )}
+          <AiaBox sx={{ display: "flex", justifyContent: "flex-end", gap: 1.5 }}>
           <AiaButton
             variant="outlined"
             size="large"
@@ -564,6 +525,7 @@ export function JoinModal({
           >
             {editingJoin ? "Update Join" : "Add Join"}
           </AiaButton>
+          </AiaBox>
         </AiaBox>
       </div>
     </div>

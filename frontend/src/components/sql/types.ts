@@ -30,6 +30,8 @@ export type SqlEditorProps = {
 
   title?: string;
   subtitle?: string;
+  /** Optional controls rendered in the SQL toolbar beside the built-in actions. */
+  toolbarActions?: import('react').ReactNode;
   placeholder?: string;
   emptyText?: string;
 
@@ -58,6 +60,8 @@ export type SqlEditorProps = {
   };
 
   showLineNumbers?: boolean;
+  /** SQL identifiers/keywords offered as inline ghost-text completions. Tab accepts the active completion. */
+  completionCandidates?: string[];
   /** Fill parent height with min/max bounds instead of a fixed height. */
   fillHeight?: boolean;
   minHeight?: number | string;

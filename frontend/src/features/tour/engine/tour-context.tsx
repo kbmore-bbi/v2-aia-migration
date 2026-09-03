@@ -11,6 +11,7 @@ import {
   type ReactNode,
 } from "react";
 import { usePathname, useRouter } from "next/navigation";
+import { authService } from '@/services/authService';
 
 import {
   buildCombinedTourSteps,
@@ -19,7 +20,13 @@ import {
 } from "../registry";
 import type { TourDefinition, TourId, TourStep } from "../types/tour.types";
 import { TourAutoLaunch } from "./tour-auto-launch";
-import { hasSeenTour, markPrimaryTourSeenForPath, markTourSeen } from "./tour-persistence";
+import {
+  hasSeenTour,
+  isTourAutoLaunchEnabled,
+  markPrimaryTourSeenForPath,
+  markTourSeen,
+  setTourAutoLaunchEnabled,
+} from "./tour-persistence";
 import { resolveTourIdForContext } from "./tour-resolve";
 
 type StartTourOptions = {
@@ -50,6 +57,8 @@ type TourContextValue = {
   back: () => void;
   skip: () => void;
   close: () => void;
+  autoLaunchEnabled: boolean;
+  setAutoLaunchEnabled: (enabled: boolean) => void;
 };
 
 const TourContext = createContext<TourContextValue | null>(null);
@@ -79,6 +88,32 @@ export function TourProvider({ children }: { children: ReactNode }) {
   const [navigationLaunchKey, setNavigationLaunchKey] = useState(0);
   const [contextLaunchKey, setContextLaunchKey] = useState(0);
   const pathnameRef = useRef(pathname);
+  const [tourUserId, setTourUserId] = useState<string | null>(null);
+  const [autoLaunchEnabled, setAutoLaunchEnabledState] = useState(false);
+  const [tourPreferenceLoaded, setTourPreferenceLoaded] = useState(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    authService.getSession()
+      .then((session) => {
+        if (cancelled) return;
+        const userId = session?.user_id != null ? String(session.user_id) : null;
+        setTourUserId(userId);
+        setAutoLaunchEnabledState(isTourAutoLaunchEnabled(userId));
+        setTourPreferenceLoaded(true);
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setAutoLaunchEnabledState(isTourAutoLaunchEnabled(null));
+        setTourPreferenceLoaded(true);
+      });
+    return () => { cancelled = true; };
+  }, []);
+
+  const setAutoLaunchEnabled = useCallback((enabled: boolean) => {
+    setAutoLaunchEnabledState(enabled);
+    setTourAutoLaunchEnabled(enabled, tourUserId);
+  }, [tourUserId]);
 
   const availableTours = useMemo(() => getAllTours(), []);
 
@@ -217,12 +252,15 @@ export function TourProvider({ children }: { children: ReactNode }) {
       back,
       skip,
       close,
+      autoLaunchEnabled,
+      setAutoLaunchEnabled,
     }),
     [
       activeTour,
       availableTours,
       back,
       close,
+      autoLaunchEnabled,
       currentStep,
       isOpen,
       next,
@@ -232,6 +270,7 @@ export function TourProvider({ children }: { children: ReactNode }) {
       startTour,
       startTourForPath,
       registerModalTour,
+      setAutoLaunchEnabled,
       stepCount,
       stepIndex,
     ],
@@ -247,6 +286,7 @@ export function TourProvider({ children }: { children: ReactNode }) {
         startTour={startTour}
         navigationLaunchKey={navigationLaunchKey}
         contextLaunchKey={contextLaunchKey}
+        autoLaunchEnabled={tourPreferenceLoaded && autoLaunchEnabled}
       />
     </TourContext>
   );

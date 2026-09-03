@@ -7,11 +7,11 @@ import { AiaText } from '@/components/ui/aia-text';
 import React from 'react';
 
 import { AutoFixHighIcon, BoltIcon, CloseIcon, OpenInFullIcon, SmartToyIcon, VisibilityIcon } from '@/utils/icons';
-import { useRouter } from 'next/navigation';
 import Footer from '@/features/layout/app-footer';
 import AppHeader from '@/features/layout/app-header';
 import { CLIENT_CONFIG as config } from '@/config/client.config';
 import { TOUR_TARGETS } from "@/features/tour/constants/tour-targets";
+import { API_ROUTES } from "@/api/routes";
 
 /* --- FEATURE CARD SUB-COMPONENT --- */
 const FeatureCard = ({ icon, title }: { icon: any, title: string }) => (
@@ -39,7 +39,11 @@ const FeatureCard = ({ icon, title }: { icon: any, title: string }) => (
 );
 
 export default function LandingPage() {
-  const router = useRouter();
+  const startSnowflakeLogin = () => {
+    const next = encodeURIComponent("/dashboard");
+    window.location.href = `/api${API_ROUTES.auth.login}?next=${next}`;
+  };
+
   return (
   <>
      <AppHeader/>
@@ -115,8 +119,8 @@ export default function LandingPage() {
               data-tour={TOUR_TARGETS.landingGetStarted}
               variant="contained"
               sx={{ bgcolor: '#007bb2', textTransform: 'none', px: 5, py: 1.5, borderRadius: '10px', fontWeight: 700 }}
-              onClick={() => router.push('/dashboard')} >
-              Get Started
+              onClick={startSnowflakeLogin} >
+              Sign in with Snowflake
             </AiaButton>
           </AiaGrid>
 

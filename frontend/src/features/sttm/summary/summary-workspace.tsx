@@ -42,7 +42,11 @@ import {
   buildTableLineageMermaid,
 } from "./summary-utils";
 import { SttmSheetTab } from "./sttm-sheet-tab";
-import { TestCasesTab } from "./test-cases-tab";
+import {
+  getCachedTestCaseGeneration,
+  TestCasesTab,
+} from "./test-cases-tab";
+import type { TestCaseGenerationRequest } from "@/types/api-contract";
 
 type SummaryTab = "sttm-sheet" | "sql-preview" | "data-lineage" | "dbt-conversion" | "test-cases";
 
@@ -89,12 +93,17 @@ export function SummaryWorkspace() {
     mappingSql,
     mappingPreviewSql,
     mappingSqlVariant,
+    compiledMappingSql,
+    compiledMappingPreviewSql,
     drivingTableId,
     semanticLineage,
     semanticContextItems,
     semanticDatahubContext,
     sourceAttributeGroups,
     semanticBundleId,
+    activeProjectId,
+    activeSttmId,
+    activeProjectName,
   } = useSttmBuilderContext();
 
   const [tab, setTab] = useState<SummaryTab>("sttm-sheet");
@@ -110,6 +119,7 @@ export function SummaryWorkspace() {
   const [excelExportNotice, setExcelExportNotice] = useState<string | null>(null);
   const [gitPushNotice, setGitPushNotice] = useState<string | null>(null);
   const [dbtCacheVersion, setDbtCacheVersion] = useState(0);
+  const [testCaseCacheVersion, setTestCaseCacheVersion] = useState(0);
   const exportProgressTimerRef = useRef<number | null>(null);
 
   const selectedTargetQualifiedName =
@@ -298,12 +308,18 @@ export function SummaryWorkspace() {
     ],
   );
   const finalGeneratedSql = useMemo(
-    () => (mappingSql?.trim() ? mappingSql : generatedSql),
-    [generatedSql, mappingSql],
+    () => (mappingSql?.trim() ? mappingSql : compiledMappingSql?.trim() ? compiledMappingSql : generatedSql),
+    [compiledMappingSql, generatedSql, mappingSql],
   );
   const finalPreviewSql = useMemo(
-    () => (mappingPreviewSql?.trim() ? mappingPreviewSql : previewSql),
-    [mappingPreviewSql, previewSql],
+    () => (
+      mappingSql?.trim()
+        ? mappingPreviewSql?.trim() ? mappingPreviewSql : mappingSql
+        : compiledMappingPreviewSql?.trim()
+          ? compiledMappingPreviewSql
+          : mappingPreviewSql?.trim() ? mappingPreviewSql : previewSql
+    ),
+    [compiledMappingPreviewSql, mappingPreviewSql, mappingSql, previewSql],
   );
   const sqlVariantLabel = useMemo(() => {
     if (mappingSqlVariant === "optimized") {
@@ -335,6 +351,8 @@ export function SummaryWorkspace() {
   const dbtRequestPayload = useMemo(
     () =>
       buildDbtConversionRequestPayload({
+        projectId: activeProjectId,
+        sttmId: activeSttmId,
         targets,
         sources,
         relationships,
@@ -352,6 +370,8 @@ export function SummaryWorkspace() {
         generatedSql: finalGeneratedSql,
       }),
     [
+      activeProjectId,
+      activeSttmId,
       derivedSources,
       finalGeneratedSql,
       finalPreviewSql,
@@ -372,6 +392,59 @@ export function SummaryWorkspace() {
   const cachedDbtConversion = useMemo(
     () => getCachedDbtConversion(dbtRequestPayload),
     [dbtCacheVersion, dbtRequestPayload],
+  );
+  const testCaseRequestPayload = useMemo<TestCaseGenerationRequest | null>(() => {
+    if (!dbtRequestPayload) return null;
+    const validatedSql = (finalPreviewSql || finalGeneratedSql).trim();
+    if (!validatedSql) return null;
+
+    return {
+      project_id: activeProjectId,
+      sttm_id: activeSttmId,
+      project_name: activeProjectName ?? `${dbtRequestPayload.target_table.table} Test Cases`,
+      domain_name: dbtRequestPayload.domain_name ?? null,
+      target_layer: dbtRequestPayload.target_layer ?? null,
+      materialization: dbtRequestPayload.materialization ?? null,
+      source_tables: dbtRequestPayload.source_tables,
+      target_table: dbtRequestPayload.target_table,
+      relationships: dbtRequestPayload.relationships ?? [],
+      validated_sql: validatedSql,
+      mappings: dbtRequestPayload.mappings,
+      semantic_context: dbtRequestPayload.semantic_context ?? [],
+      derived_sources: selectedDerivedSourceRecords.map((source) => ({
+        derived_source_name: source.sourceName,
+        sql_text: source.sqlText ?? null,
+        semantic_view_name: source.semanticViewName ?? null,
+        base_sources: (source.baseSourceTables ?? []).map((table) => {
+          const qualifiedName = `${table.database}.${table.schema}.${table.table}`;
+          const group = sourceAttributeGroups.find(
+            (candidate) => candidate.qualifiedName === qualifiedName,
+          );
+          return {
+            table,
+            attribute_semantic_model: (group?.columns ?? []).map((column) => ({
+              name: column.name ?? null,
+              data_type: column.type ?? null,
+              is_primary_key: column.isPrimaryKey ?? false,
+              is_foreign_key: column.isForeignKey ?? false,
+            })),
+          };
+        }),
+      })),
+    };
+  }, [
+    activeProjectId,
+    activeProjectName,
+    activeSttmId,
+    dbtRequestPayload,
+    finalGeneratedSql,
+    finalPreviewSql,
+    selectedDerivedSourceRecords,
+    sourceAttributeGroups,
+  ]);
+  const cachedTestCaseGeneration = useMemo(
+    () => getCachedTestCaseGeneration(testCaseRequestPayload),
+    [testCaseCacheVersion, testCaseRequestPayload],
   );
 
   const narrative = useMemo(() => {
@@ -471,6 +544,19 @@ export function SummaryWorkspace() {
             source_update: cachedDbtConversion.result.source_update ?? null,
           }
         : null,
+      test_case_generation: cachedTestCaseGeneration?.result
+        ? {
+            status: cachedTestCaseGeneration.result.status,
+            domain_name: cachedTestCaseGeneration.result.domain_name ?? null,
+            target_layer: cachedTestCaseGeneration.result.target_layer ?? null,
+            materialization: cachedTestCaseGeneration.result.materialization ?? null,
+            target_model: cachedTestCaseGeneration.result.target_model ?? null,
+            target_table: cachedTestCaseGeneration.result.target_table ?? null,
+            test_groups: cachedTestCaseGeneration.result.test_groups,
+            seed_files: cachedTestCaseGeneration.result.seed_files,
+            test_case_document: cachedTestCaseGeneration.result.test_case_document,
+          }
+        : null,
       mappings: mappings
         .filter((mapping) => mapping.status === "MAPPED")
         .map((mapping) => ({
@@ -481,6 +567,9 @@ export function SummaryWorkspace() {
             mapping.sourceColumns && mapping.sourceColumns.length
               ? mapping.sourceColumns
               : parseSourceColumns(mapping.sourceColumn),
+          mapping_mode: mapping.mappingMode ?? "source",
+          constant_value: mapping.constantValue ?? null,
+          attribute_name: mapping.attributeName ?? null,
           expression: mapping.expression,
           rule: mapping.rule,
           status: mapping.status,
@@ -696,6 +785,7 @@ export function SummaryWorkspace() {
             >
               <MappingSqlPreview
                 readOnly
+                sqlTitle={mappingSql?.trim() ? "Imported SQL" : "Agent mappings · compiled SQL"}
                 targetLabel={selectedTargetQualifiedName?.split(".").pop() ?? null}
                 mappedCount={metrics.mappedCount}
                 tableCount={selectedInputCount}
@@ -711,7 +801,13 @@ export function SummaryWorkspace() {
               <SttmLineageWorkspacePanel />
             </AiaBox>
           ) : null}
-          {tab === "test-cases" ? <TestCasesTab /> : null}
+          <TestCasesTab
+            active={tab === "test-cases"}
+            requestPayload={testCaseRequestPayload}
+            workbookLoading={excelExportLoading}
+            onDownloadWorkbook={() => void handleExportExcel()}
+            onCompleted={() => setTestCaseCacheVersion((current) => current + 1)}
+          />
           <DbtConversionTab
             active={tab === "dbt-conversion"}
             validatedSql={finalPreviewSql}

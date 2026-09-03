@@ -47,7 +47,10 @@ export default function AIAgentPopover() {
     const { assistantSignals, assistantUnreadCount, respondToAssistantSignal, relationships } = useSttmBuilderContext();
     const previewSignal =
         assistantSignals.find(
-            (item) => item.status === 'new' && !shouldSuppressSignalForCurrentState(item, relationships.length),
+            (item) =>
+                item.source !== 'conversation_agent' &&
+                item.status === 'new' &&
+                !shouldSuppressSignalForCurrentState(item, relationships.length),
         ) ?? null;
 
     const handleClick = (event: React.MouseEvent<HTMLButtonElement>) => {
@@ -64,7 +67,7 @@ export default function AIAgentPopover() {
 
     return (
         <>
-            {previewSignal ? (
+            {previewSignal && !open ? (
                 <AiaPaper
                     elevation={6}
                     onClick={() => fabRef.current?.click()}

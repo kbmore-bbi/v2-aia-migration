@@ -1,5 +1,5 @@
 from datetime import datetime
-from typing import Optional
+from typing import Any, Literal, Optional
 
 from pydantic import BaseModel
 
@@ -53,10 +53,29 @@ class RelationshipItem(BaseModel):
     conditions: list[RelationshipColumnMapping]
     source: str = "FOREIGN_KEY"
     locked: bool = True
+    review_required: bool = False
+    confidence: float | None = None
+    review_reason: str | None = None
+    evidence: dict[str, Any] | None = None
+
+
+class RelationshipDiscoveryResponse(BaseModel):
+    """Active joins and the complete semantic recommendation set for a selection."""
+
+    active: list[RelationshipItem] = []
+    recommendations: list[RelationshipItem] = []
 
 
 class RelationshipRequest(BaseModel):
     tables: list[TableRef]
+
+
+class RelationshipReviewRequest(BaseModel):
+    relationship: RelationshipItem
+    outcome: Literal["accepted", "rejected", "used"]
+    project_id: str | None = None
+    sttm_id: str | None = None
+    context_hash: str | None = None
 
 
 class ListDatabasesRequestData(BaseModel):

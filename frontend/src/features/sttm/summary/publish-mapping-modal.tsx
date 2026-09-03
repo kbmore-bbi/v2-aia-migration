@@ -2,9 +2,8 @@
 import { AiaBox, AiaButton, AiaIconButton, AiaStack } from '@/components/ui';
 import { AiaText } from '@/components/ui/aia-text';
 
-import { useEffect, useMemo, useState } from "react";
+import { useState } from "react";
 import {
-  AddCircleOutlineRoundedIcon,
   CheckCircleOutlinedIcon,
   CloseOutlinedIcon,
   CreateNewFolderOutlinedIcon,
@@ -18,14 +17,22 @@ import type { SummaryMetrics } from "./summary-utils";
 import { summaryStatusLabel } from "./summary-utils";
 import {
   PUBLISH_PROJECT_OPTIONS,
+  type PublishProjectItem,
   type PublishSaveTab,
 } from "./publish-mapping-data";
+import type { AssistantSignal } from "@/types/api-contract";
 
 export type PublishMappingPayload = {
   mappingName: string;
+  mappingDescription: string;
   saveTab: PublishSaveTab;
   projectId?: string;
   projectName?: string;
+  projectDescription?: string;
+  projectDomain?: string;
+  projectOutcome?: string;
+  projectBusinessProcess?: string;
+  projectOwner?: string;
 };
 
 type PublishMappingModalProps = {
@@ -34,6 +41,10 @@ type PublishMappingModalProps = {
   onPublish: (payload: PublishMappingPayload) => void;
   defaultMappingName: string;
   metrics: SummaryMetrics;
+  projectOptions?: PublishProjectItem[];
+  isPublishing?: boolean;
+  checkpointQuestions?: AssistantSignal[];
+  onAnswerQuestion?: (signalId: string, option: string, comment?: string) => void;
 };
 
 const STATUS_STYLES = {
@@ -52,50 +63,83 @@ export default function PublishMappingModal({
   onPublish,
   defaultMappingName,
   metrics,
+  projectOptions = PUBLISH_PROJECT_OPTIONS,
+  isPublishing = false,
+  checkpointQuestions = [],
+  onAnswerQuestion,
 }: PublishMappingModalProps) {
   const [mappingName, setMappingName] = useState(defaultMappingName);
+  const [mappingDescription, setMappingDescription] = useState("");
   const [saveTab, setSaveTab] = useState<PublishSaveTab>("existing");
   const [selectedProjectId, setSelectedProjectId] = useState<string | null>(null);
   const [newProjectName, setNewProjectName] = useState("");
+  const [projectDescription, setProjectDescription] = useState("");
+  const [projectDomain, setProjectDomain] = useState("");
+  const [projectOutcome, setProjectOutcome] = useState("");
+  const [projectBusinessProcess, setProjectBusinessProcess] = useState("");
+  const [projectOwner, setProjectOwner] = useState("");
+  const [questionComments, setQuestionComments] = useState<Record<string, string>>({});
 
-  useEffect(() => {
-    if (!open) {
-      return;
-    }
+  const resetForm = () => {
     setMappingName(defaultMappingName);
+    setMappingDescription("");
     setSaveTab("existing");
     setSelectedProjectId(null);
     setNewProjectName("");
-  }, [defaultMappingName, open]);
+    setProjectDescription("");
+    setProjectDomain("");
+    setProjectOutcome("");
+    setProjectBusinessProcess("");
+    setProjectOwner("");
+    setQuestionComments({});
+  };
+
+  const handleClose = () => {
+    onClose();
+    resetForm();
+  };
 
   const status = summaryStatusLabel(metrics);
   const statusStyle = getStatusStyle(status);
   const progressColor = status === "Complete" ? "#22C55E" : "#F97316";
+  const visibleQuestions = checkpointQuestions.slice(0, 3);
+  const hasBlockingQuestion = visibleQuestions.some((question) =>
+    ["conflicting", "unsafe", "steward_review"].includes(
+      String(question.attributes?.validation_status || "").toLowerCase(),
+    ),
+  );
 
-  const canPublish = useMemo(() => {
-    if (!mappingName.trim()) {
+  const canPublish = (() => {
+    if (!mappingName.trim() || !mappingDescription.trim() || hasBlockingQuestion) {
       return false;
     }
     if (saveTab === "existing") {
       return Boolean(selectedProjectId);
     }
     if (saveTab === "new") {
-      return newProjectName.trim().length > 0;
+      return Boolean(
+        newProjectName.trim()
+        && projectDescription.trim()
+        && projectDomain.trim()
+        && projectOutcome.trim()
+        && projectBusinessProcess.trim()
+      );
     }
     return true;
-  }, [mappingName, newProjectName, saveTab, selectedProjectId]);
+  })();
 
   const handlePublish = () => {
     if (!canPublish) {
       return;
     }
 
-    const selectedProject = PUBLISH_PROJECT_OPTIONS.find(
+    const selectedProject = projectOptions.find(
       (project) => project.id === selectedProjectId,
     );
 
     onPublish({
       mappingName: mappingName.trim(),
+      mappingDescription: mappingDescription.trim(),
       saveTab,
       projectId: saveTab === "existing" ? selectedProjectId ?? undefined : undefined,
       projectName:
@@ -104,7 +148,13 @@ export default function PublishMappingModal({
           : saveTab === "existing"
             ? selectedProject?.name
             : undefined,
+      projectDescription: saveTab === "new" ? projectDescription.trim() : undefined,
+      projectDomain: saveTab === "new" ? projectDomain.trim() : undefined,
+      projectOutcome: saveTab === "new" ? projectOutcome.trim() : undefined,
+      projectBusinessProcess: saveTab === "new" ? projectBusinessProcess.trim() : undefined,
+      projectOwner: saveTab === "new" ? projectOwner.trim() || undefined : undefined,
     });
+    resetForm();
   };
 
   if (!open) {
@@ -116,7 +166,7 @@ export default function PublishMappingModal({
       role="dialog"
       aria-modal="true"
       aria-label="Publish Mapping"
-      onClick={onClose}
+      onClick={handleClose}
       sx={{
         position: "fixed",
         inset: 0,
@@ -135,6 +185,7 @@ export default function PublishMappingModal({
         sx={{
           width: "100%",
           maxWidth: 560,
+          maxHeight: "90vh",
           borderRadius: "16px",
           border: "1px solid rgba(15, 23, 42, 0.08)",
           boxShadow: "0 30px 60px rgba(15, 23, 42, 0.18)",
@@ -180,7 +231,7 @@ export default function PublishMappingModal({
           </AiaStack>
 
           <AiaIconButton
-            onClick={onClose}
+            onClick={handleClose}
             sx={{
               border: "1px solid #e2e8f0",
               color: "#64748b",
@@ -194,7 +245,7 @@ export default function PublishMappingModal({
           </AiaIconButton>
         </AiaBox>
 
-        <AiaBox sx={{ px: 2.5, py: 2 }}>
+        <AiaBox sx={{ px: 2.5, py: 2, overflowY: "auto", maxHeight: "calc(90vh - 145px)" }}>
           <AiaText
             sx={{
               fontSize: 11,
@@ -217,6 +268,68 @@ export default function PublishMappingModal({
                 color: "#0f172a",
               },
             }}
+          />
+
+          {visibleQuestions.length ? (
+            <AiaBox sx={{ mt: 1.5, borderTop: "1px solid #e5e7eb", pt: 1.5 }}>
+              <AiaText sx={{ fontSize: 11, fontWeight: 700, color: "#64748b", mb: 1 }}>
+                CURRENT UNDERSTANDING
+              </AiaText>
+              <AiaStack spacing={1.25}>
+                {visibleQuestions.map((question) => (
+                  <AiaBox key={question.signal_id} sx={{ borderLeft: "3px solid #2563eb", pl: 1.25 }}>
+                    <AiaText sx={{ fontSize: 13, fontWeight: 700, color: "#0f172a" }}>
+                      {question.title}
+                    </AiaText>
+                    <AiaText sx={{ fontSize: 12, color: "#475569", mt: 0.25, lineHeight: 1.45 }}>
+                      {String(question.attributes?.current_understanding || question.message)}
+                    </AiaText>
+                    <AiaBox sx={{ display: "flex", flexWrap: "wrap", gap: 0.75, mt: 0.75 }}>
+                      {question.options.slice(0, 3).map((option) => (
+                        <AiaButton
+                          key={option}
+                          size="small"
+                          variant="outlined"
+                          onClick={() => onAnswerQuestion?.(question.signal_id, option)}
+                          sx={{ textTransform: "none", fontSize: 11 }}
+                        >
+                          {option}
+                        </AiaButton>
+                      ))}
+                    </AiaBox>
+                    {question.allow_free_text ? (
+                      <AiaBox sx={{ display: "flex", gap: 0.75, mt: 0.75 }}>
+                        <AiaInput
+                          value={questionComments[question.signal_id] || ""}
+                          onChange={(value) => setQuestionComments((current) => ({ ...current, [question.signal_id]: value }))}
+                          placeholder="Correct our understanding"
+                        />
+                        <AiaButton
+                          variant="contained"
+                          disabled={!questionComments[question.signal_id]?.trim()}
+                          onClick={() => onAnswerQuestion?.(
+                            question.signal_id,
+                            "Needs correction",
+                            questionComments[question.signal_id]?.trim(),
+                          )}
+                        >
+                          Save
+                        </AiaButton>
+                      </AiaBox>
+                    ) : null}
+                  </AiaBox>
+                ))}
+              </AiaStack>
+            </AiaBox>
+          ) : null}
+          <AiaInput
+            value={mappingDescription}
+            onChange={setMappingDescription}
+            placeholder="Why is this mapping needed, and what should it produce?"
+            multiline
+            minRows={2}
+            maxRows={3}
+            sx={{ mt: 1 }}
           />
 
           <AiaBox
@@ -330,7 +443,7 @@ export default function PublishMappingModal({
                   pr: 0.5,
                 }}
               >
-                {PUBLISH_PROJECT_OPTIONS.map((project) => {
+                {projectOptions.map((project) => {
                   const selected = selectedProjectId === project.id;
                   return (
                     <AiaButton
@@ -385,17 +498,16 @@ export default function PublishMappingModal({
             ) : null}
 
             {saveTab === "new" ? (
-              <AiaInput
-                value={newProjectName}
-                onChange={setNewProjectName}
-                placeholder="e.g. Marketing Analytics"
-                sx={{
-                  "& .MuiOutlinedInput-root": {
-                    borderRadius: "10px",
-                    fontSize: 14,
-                  },
-                }}
-              />
+              <AiaStack spacing={1}>
+                <AiaInput value={newProjectName} onChange={setNewProjectName} placeholder="Project name" />
+                <AiaInput value={projectDescription} onChange={setProjectDescription} placeholder="What is this project about?" multiline minRows={2} maxRows={3} />
+                <AiaBox sx={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 1 }}>
+                  <AiaInput value={projectDomain} onChange={setProjectDomain} placeholder="Business domain" />
+                  <AiaInput value={projectOwner} onChange={setProjectOwner} placeholder="Owner (optional)" />
+                </AiaBox>
+                <AiaInput value={projectOutcome} onChange={setProjectOutcome} placeholder="What business outcome should this enable?" />
+                <AiaInput value={projectBusinessProcess} onChange={setProjectBusinessProcess} placeholder="Which business process does it support?" />
+              </AiaStack>
             ) : null}
 
             {saveTab === "none" ? (
@@ -436,7 +548,7 @@ export default function PublishMappingModal({
         >
           <AiaButton
             variant="outlined"
-            onClick={onClose}
+            onClick={handleClose}
             sx={{
               minWidth: 96,
               height: 38,
@@ -453,7 +565,7 @@ export default function PublishMappingModal({
           <AiaButton
             variant="contained"
             color="primary"
-            disabled={!canPublish}
+            disabled={!canPublish || isPublishing}
             onClick={handlePublish}
             sx={{
               minWidth: 160,
@@ -463,7 +575,7 @@ export default function PublishMappingModal({
               fontWeight: 700,
             }}
           >
-            Publish to Project
+            {isPublishing ? "Publishing..." : "Publish to Project"}
           </AiaButton>
         </AiaBox>
       </AiaBox>

@@ -21,7 +21,8 @@ export const RELATIONSHIP_EDGE_TYPES = { tableEdge: TableEdge };
 export const RELATIONSHIP_PRO_OPTIONS = { hideAttribution: true } as const;
 export const RELATIONSHIP_DEFAULT_EDGE_OPTIONS = {
   type: 'tableEdge',
-  animated: true,
+  // Solid, static connectors — the animated preset paints a marching-dash stroke.
+  animated: false,
 } as const;
 
 type RelationshipFlowViewProps = ReactFlowProps<any, any> & {

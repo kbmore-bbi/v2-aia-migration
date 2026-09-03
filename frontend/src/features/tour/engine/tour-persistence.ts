@@ -8,6 +8,7 @@ import type { TourId } from "../types/tour.types";
  * Manual "Tour Guide" button always works regardless.
  */
 const STORAGE_KEY = "aia-tour-seen";
+const AUTO_LAUNCH_STORAGE_PREFIX = "aia-tour-auto-launch";
 
 type SeenTours = Partial<Record<TourId, boolean>>;
 
@@ -112,5 +113,28 @@ export function markPrimaryTourSeenForPath(pathname: string) {
 
   if (normalized === "/landing" || normalized === "/home" || normalized === "/") {
     markTourSeen("landing");
+  }
+}
+
+export function isTourAutoLaunchEnabled(userId?: string | null): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    return window.localStorage.getItem(
+      `${AUTO_LAUNCH_STORAGE_PREFIX}:${userId || 'anonymous'}`,
+    ) !== 'false';
+  } catch {
+    return true;
+  }
+}
+
+export function setTourAutoLaunchEnabled(enabled: boolean, userId?: string | null) {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(
+      `${AUTO_LAUNCH_STORAGE_PREFIX}:${userId || 'anonymous'}`,
+      String(enabled),
+    );
+  } catch {
+    // Preference persistence is best effort in restricted browser modes.
   }
 }
