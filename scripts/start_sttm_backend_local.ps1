@@ -227,6 +227,14 @@ try {
     $env:APP_NAME = if ($env:APP_NAME) { $env:APP_NAME } else { "BBI AI Migration Workbench API" }
     $env:APP_VERSION = if ($env:APP_VERSION) { $env:APP_VERSION } else { "local" }
     $env:PORT = "$Port"
+    $env:DEV_SNAPSHOT_CACHE_MODE = if ($env:DEV_SNAPSHOT_CACHE_MODE) { $env:DEV_SNAPSHOT_CACHE_MODE } else { "auto" }
+    if (-not $env:DEV_SNAPSHOT_CACHE_DIR) {
+        $env:DEV_SNAPSHOT_CACHE_DIR = (Join-Path $RootDir ".dev-cache\snowflake-api")
+    }
+    if (-not (Test-Path $env:DEV_SNAPSHOT_CACHE_DIR)) {
+        New-Item -ItemType Directory -Path $env:DEV_SNAPSHOT_CACHE_DIR -Force | Out-Null
+    }
+    Log-Info "Snapshot cache mode=$($env:DEV_SNAPSHOT_CACHE_MODE) dir=$($env:DEV_SNAPSHOT_CACHE_DIR)"
     & $PythonExe -m uvicorn app.main:app --host $HostAddress --port $Port @reloadArgs
 }
 finally {

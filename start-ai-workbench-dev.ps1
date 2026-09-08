@@ -10,6 +10,14 @@ $ROOT_DIR      = Split-Path -Parent $MyInvocation.MyCommand.Definition
 $BACKEND_PORT  = if ($env:BACKEND_PORT)  { $env:BACKEND_PORT }  else { "8000" }
 $FRONTEND_PORT = if ($env:FRONTEND_PORT) { $env:FRONTEND_PORT } else { "3000" }
 $BACKEND_DEV_ORIGIN = if ($env:BACKEND_DEV_ORIGIN) { $env:BACKEND_DEV_ORIGIN } else { "http://127.0.0.1:$BACKEND_PORT" }
+# Local Snowflake API snapshot cache (matches start-ai-workbench-dev.sh).
+# Modes: off | auto | record | replay. Default auto for credit-friendly local UI work.
+$DEV_SNAPSHOT_CACHE_MODE = if ($env:DEV_SNAPSHOT_CACHE_MODE) { $env:DEV_SNAPSHOT_CACHE_MODE } else { "auto" }
+$DEV_SNAPSHOT_CACHE_DIR = if ($env:DEV_SNAPSHOT_CACHE_DIR) {
+    $env:DEV_SNAPSHOT_CACHE_DIR
+} else {
+    Join-Path $ROOT_DIR ".dev-cache\snowflake-api"
+}
 
 $BACKEND_SERVICE_DIR = Join-Path $ROOT_DIR "services\sttm-builder"
 $VENV_DIR            = Join-Path $BACKEND_SERVICE_DIR ".venv"
@@ -112,19 +120,32 @@ function Start-Backend {
     Log-Backend "Starting STTM backend on http://127.0.0.1:$BACKEND_PORT"
     Log-Backend "Health check : http://127.0.0.1:$BACKEND_PORT/health"
     Log-Backend "Docs         : http://127.0.0.1:$BACKEND_PORT/docs"
+    Log-Backend "Snapshot cache mode=$DEV_SNAPSHOT_CACHE_MODE dir=$DEV_SNAPSHOT_CACHE_DIR"
     Log-Backend "For local dev auth set LOCAL_DEV_AUTH_ENABLED=true in $ENV_FILE"
 
-    $env:APP_ENV   = "local"
-    $env:APP_NAME  = "BBI AI Migration Workbench API"
-    $env:APP_VERSION = "0.1.0"
-    $env:PORT      = $BACKEND_PORT
-    $env:CORS_ALLOWED_ORIGINS = "http://127.0.0.1:$FRONTEND_PORT,http://localhost:$FRONTEND_PORT,http://127.0.0.1:8080,http://localhost:8080"
+    if (-not (Test-Path $DEV_SNAPSHOT_CACHE_DIR)) {
+        New-Item -ItemType Directory -Path $DEV_SNAPSHOT_CACHE_DIR -Force | Out-Null
+    }
 
     $backendJob = Start-Job -ScriptBlock {
-        param($serviceDir, $venvPy, $port)
+        param($serviceDir, $venvPy, $port, $cacheMode, $cacheDir, $corsOrigins)
         Set-Location $serviceDir
+        $env:APP_ENV = "local"
+        $env:APP_NAME = "BBI AI Migration Workbench API"
+        $env:APP_VERSION = "0.1.0"
+        $env:PORT = "$port"
+        $env:CORS_ALLOWED_ORIGINS = $corsOrigins
+        $env:DEV_SNAPSHOT_CACHE_MODE = $cacheMode
+        $env:DEV_SNAPSHOT_CACHE_DIR = $cacheDir
         & $venvPy -m uvicorn app.main:app --host 0.0.0.0 --port $port --reload
-    } -ArgumentList $BACKEND_SERVICE_DIR, $venvPy, $BACKEND_PORT
+    } -ArgumentList @(
+        $BACKEND_SERVICE_DIR,
+        $venvPy,
+        $BACKEND_PORT,
+        $DEV_SNAPSHOT_CACHE_MODE,
+        $DEV_SNAPSHOT_CACHE_DIR,
+        "http://127.0.0.1:$FRONTEND_PORT,http://localhost:$FRONTEND_PORT,http://127.0.0.1:8080,http://localhost:8080"
+    )
 
     return $backendJob
 }
@@ -164,6 +185,12 @@ function Start-Frontend {
 Write-Host "============================================" -ForegroundColor Yellow
 Write-Host "  BBI AI Migration Workbench - Dev Server  " -ForegroundColor Yellow
 Write-Host "============================================" -ForegroundColor Yellow
+Write-Host "Snowflake snapshot cache: $DEV_SNAPSHOT_CACHE_MODE" -ForegroundColor DarkYellow
+Write-Host "  auto   = use cache, record misses from Snowflake" -ForegroundColor DarkGray
+Write-Host "  replay = cache only (no Snowflake)" -ForegroundColor DarkGray
+Write-Host "  record = force refresh from Snowflake" -ForegroundColor DarkGray
+Write-Host "  Status: services/sttm-builder/.venv/Scripts/python.exe scripts/dev_snapshot_cache.py status" -ForegroundColor DarkGray
+Write-Host ""
 
 Ensure-EnvFile
 Ensure-Venv
