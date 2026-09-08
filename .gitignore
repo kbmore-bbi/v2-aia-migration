@@ -29,6 +29,7 @@ dist/
 coverage/
 artifacts/
 release/
+.dev-cache/
 
 # Snowflake deploy envs
 infra/snowflake/env/*.env

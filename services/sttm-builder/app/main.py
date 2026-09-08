@@ -15,6 +15,7 @@ from app.api.error_handlers import (
 from app.auth.router import admin_router, auth_router
 from app.core.config import get_settings
 from app.core.docs import setup_docs
+from app.core.dev_snapshot_cache import DevSnapshotCacheMiddleware
 from app.core.exceptions import AppError
 from app.core.performance import observe, snapshot
 from app.guardrails.config.loader import load_config
@@ -33,6 +34,13 @@ app = FastAPI(
     docs_url=None,
 )
 setup_docs(app)
+if _settings.app_env.lower() == "local" and _settings.dev_snapshot_cache_mode.lower() != "off":
+    app.add_middleware(
+        DevSnapshotCacheMiddleware,
+        mode=_settings.dev_snapshot_cache_mode,
+        directory=_settings.dev_snapshot_cache_dir,
+        ttl_seconds=_settings.dev_snapshot_cache_ttl_seconds,
+    )
 app.add_middleware(GuardrailsMiddleware, config=load_config(settings=_settings))
 
 _origins: list[str] = []

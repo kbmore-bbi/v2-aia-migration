@@ -503,6 +503,18 @@ class Settings(BaseSettings):
         default=True,
         alias="BACKEND_READ_CACHE_V1",
     )
+    dev_snapshot_cache_mode: str = Field(
+        default="off",
+        alias="DEV_SNAPSHOT_CACHE_MODE",
+    )
+    dev_snapshot_cache_dir: str = Field(
+        default=".dev-cache/snowflake-api",
+        alias="DEV_SNAPSHOT_CACHE_DIR",
+    )
+    dev_snapshot_cache_ttl_seconds: int = Field(
+        default=1_209_600,
+        alias="DEV_SNAPSHOT_CACHE_TTL_SECONDS",
+    )
     sttm_source_bulk_write_v1: bool = Field(
         default=True,
         alias="STTM_SOURCE_BULK_WRITE_V1",
