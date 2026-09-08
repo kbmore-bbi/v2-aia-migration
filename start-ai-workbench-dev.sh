@@ -7,6 +7,8 @@ BACKEND_PORT="${BACKEND_PORT:-8000}"
 FRONTEND_PORT="${FRONTEND_PORT:-3000}"
 COCO_PORT="${COCO_PORT:-8001}"
 BACKEND_DEV_ORIGIN="${BACKEND_DEV_ORIGIN:-http://127.0.0.1:${BACKEND_PORT}}"
+DEV_SNAPSHOT_CACHE_MODE="${DEV_SNAPSHOT_CACHE_MODE:-auto}"
+DEV_SNAPSHOT_CACHE_DIR="${DEV_SNAPSHOT_CACHE_DIR:-${ROOT_DIR}/.dev-cache/snowflake-api}"
 # Set COCO_ENABLED=true to start the CoCo deep-agent service
 COCO_ENABLED="${COCO_ENABLED:-false}"
 
@@ -119,6 +121,8 @@ echo "Starting backend on http://127.0.0.1:${BACKEND_PORT}"
   APP_VERSION="0.1.0" \
   PORT="${BACKEND_PORT}" \
   COCO_ENABLED="${COCO_ENABLED}" \
+  DEV_SNAPSHOT_CACHE_MODE="${DEV_SNAPSHOT_CACHE_MODE}" \
+  DEV_SNAPSHOT_CACHE_DIR="${DEV_SNAPSHOT_CACHE_DIR}" \
   COCO_SERVICE_URL="ws://127.0.0.1:${COCO_PORT}/api/v1/coco/ws" \
   CORS_ALLOWED_ORIGINS="http://127.0.0.1:${FRONTEND_PORT},http://localhost:${FRONTEND_PORT},http://127.0.0.1:8080,http://localhost:8080" \
   ./scripts/start_sttm_backend_local.sh
