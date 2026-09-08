@@ -16,7 +16,6 @@ import {
 import { buildApiEnvelope, getApiData, postEnvelopeData, resolveApiBaseUrl } from '@/api/axiosInstance';
 import { API_ROUTES } from '@/api/routes';
 import { handleApiClientError } from '@/api/errors/error-bus';
-import { apiFetch } from '@/api/mock/mockHttpGateway';
 import { extractSseChunk } from './streaming/sse';
 
 type WorkbenchStreamEvent =
@@ -245,7 +244,7 @@ export const workbenchService = {
 
     const maxAttempts = payload.interface === "CHAT" ? 2 : 1;
     for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
-      const response = await apiFetch(`${resolveApiBaseUrl()}${API_ROUTES.workbench.invokeStream}`, {
+      const response = await fetch(`${resolveApiBaseUrl()}${API_ROUTES.workbench.invokeStream}`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(toEnvelope(payload)),
@@ -356,7 +355,7 @@ export const workbenchService = {
     | { event: "final"; data: DirectAutoMapResponse }
     | { event: "error"; data: { message?: string; code?: string } }
   > {
-    const response = await apiFetch(
+    const response = await fetch(
       `${resolveApiBaseUrl()}${API_ROUTES.workbench.autoMapDirectStream}`,
       {
         method: "POST",

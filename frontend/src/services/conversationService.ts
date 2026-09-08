@@ -18,7 +18,6 @@ import type {
   SemanticSurface,
   TableRef,
 } from "@/types/api-contract";
-import { apiFetch } from "@/api/mock/mockHttpGateway";
 import { extractSseChunk } from "@/services/streaming/sse";
 
 export type ConversationRequestPayload = {
@@ -206,7 +205,7 @@ export const conversationService = {
   invokeStream: async function* (
     payload: ConversationRequestPayload,
   ): AsyncGenerator<ConversationStreamEvent> {
-    const response = await apiFetch(`${resolveApiBaseUrl()}/v1/workbench/conversation/invoke/stream`, {
+    const response = await fetch(`${resolveApiBaseUrl()}/v1/workbench/conversation/invoke/stream`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(toEnvelope(payload)),

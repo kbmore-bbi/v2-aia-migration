@@ -5,7 +5,6 @@ import { API_CONTRACT_VERSION } from '@/types/api-contract';
 import './axios.types';
 import { extractApiErrorMessage } from './errors/app-error';
 import { handleApiClientError } from './errors/error-bus';
-import { attachMockAxiosInterceptor } from './mock/mockHttpGateway';
 
 export function resolveApiBaseUrl() {
   if (typeof window !== "undefined") {
@@ -30,10 +29,6 @@ const api = axios.create({
   timeout: 30000,
   headers: { 'Content-Type': 'application/json' }
 });
-
-// Opt-in mock gateway only. Never used as a timeout/API-error fallback.
-// Requires NEXT_PUBLIC_USE_MOCK_DB=true in .env.local + local/dev runtime.
-attachMockAxiosInterceptor(api);
 
 // Response interceptor for global error handling
 api.interceptors.response.use(

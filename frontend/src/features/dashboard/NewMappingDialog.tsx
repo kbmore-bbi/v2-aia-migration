@@ -26,7 +26,6 @@ import {
   type SqlUploadResult as UploadResult,
 } from "@/features/sttm/mapping/sql-bundle-review-panel";
 import { resolveApiBaseUrl } from "@/api/axiosInstance";
-import { apiFetch } from "@/api/mock/mockHttpGateway";
 import {
   createProjectAttribute,
   createProjectSttm,
@@ -324,7 +323,7 @@ export default function NewMappingDialog({
       formData.append("target_table_hint", targetTableHint.trim());
 
       const endpoint = type === "sql" ? API_ROUTES.upload.sql : API_ROUTES.upload.excel;
-      const response = await apiFetch(`${resolveApiBaseUrl()}${endpoint}`, {
+      const response = await fetch(`${resolveApiBaseUrl()}${endpoint}`, {
         method: "POST",
         body: formData,
       });
@@ -455,7 +454,7 @@ export default function NewMappingDialog({
       formData.append("asset_id", uploadResult.asset_id);
       formData.append("project_id", selectedProjectId || projectId || "default");
       formData.append("approved_project_values", JSON.stringify(selectedProjectValueNames));
-      const response = await apiFetch(
+      const response = await fetch(
         `${resolveApiBaseUrl()}${API_ROUTES.upload.triggerLearning}`,
         {
         method: "POST",
@@ -478,7 +477,7 @@ export default function NewMappingDialog({
         let attempts = 0;
         while (!["completed", "failed"].includes(status) && attempts < 20) {
           attempts += 1;
-          const resume = await apiFetch(
+          const resume = await fetch(
             `${resolveApiBaseUrl()}${API_ROUTES.workbench.firJobResume(jobId)}`,
             {
               method: "POST",
