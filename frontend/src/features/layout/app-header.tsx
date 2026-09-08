@@ -688,7 +688,7 @@ export default function AppHeader({
         onClose={() => setIsPublishModalOpen(false)}
         defaultMappingName={defaultMappingName}
         metrics={publishMetrics}
-        projectOptions={publishProjectOptions.length ? publishProjectOptions : undefined}
+        projectOptions={publishProjectOptions}
         isPublishing={isPublishing}
         onPublish={handlePublishMapping}
       />

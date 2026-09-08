@@ -2,31 +2,48 @@
 
 import { useEffect } from "react";
 
-const CHUNK_RELOAD_KEY = "app-chunk-reload-attempt";
+export const CHUNK_RELOAD_KEY = "app-chunk-reload-attempt";
+export const CHUNK_RELOAD_MAX_ATTEMPTS = 2;
 
-function isChunkLoadFailure(message: string) {
+export function isChunkLoadFailure(message: string) {
   return (
     message.includes("ChunkLoadError")
     || message.includes("Loading chunk")
     || message.includes("Failed to fetch dynamically imported module")
+    || message.includes("error loading dynamically imported module")
   );
 }
 
+/**
+ * Client-side recovery after React mounts. Pair with the inline layout script so
+ * failures that happen before Providers load still trigger a reload.
+ */
 export function ChunkErrorRecovery() {
   useEffect(() => {
-    sessionStorage.removeItem(CHUNK_RELOAD_KEY);
+    // Clear the attempt counter only after the app has stayed healthy briefly.
+    const clearTimer = window.setTimeout(() => {
+      try {
+        sessionStorage.removeItem(CHUNK_RELOAD_KEY);
+      } catch {
+        // Ignore storage failures.
+      }
+    }, 8_000);
 
     const attemptReload = (message: string) => {
       if (!isChunkLoadFailure(message)) {
         return;
       }
 
-      const attempts = Number(sessionStorage.getItem(CHUNK_RELOAD_KEY) || "0");
-      if (attempts >= 2) {
-        return;
+      try {
+        const attempts = Number(sessionStorage.getItem(CHUNK_RELOAD_KEY) || "0");
+        if (attempts >= CHUNK_RELOAD_MAX_ATTEMPTS) {
+          return;
+        }
+        sessionStorage.setItem(CHUNK_RELOAD_KEY, String(attempts + 1));
+      } catch {
+        // Fall through and still try a single reload.
       }
 
-      sessionStorage.setItem(CHUNK_RELOAD_KEY, String(attempts + 1));
       window.location.reload();
     };
 
@@ -49,6 +66,7 @@ export function ChunkErrorRecovery() {
     window.addEventListener("unhandledrejection", onUnhandledRejection);
 
     return () => {
+      window.clearTimeout(clearTimer);
       window.removeEventListener("error", onError);
       window.removeEventListener("unhandledrejection", onUnhandledRejection);
     };

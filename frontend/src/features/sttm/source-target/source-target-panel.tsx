@@ -439,8 +439,17 @@ export default function SourceTargetPanel({ type }: { type: "source" | "target" 
         </AiaBox>
       )}
 
-      <AiaBox sx={{ pr: 0.5, minHeight: type === "derived" ? 130 : undefined }}>
-        <AiaStack spacing={0.5}>
+      <AiaBox
+        sx={{
+          pr: 0.5,
+          minHeight: type === "derived" ? 130 : undefined,
+          width: "100%",
+          minWidth: 0,
+          flex: type === "derived" ? 1 : undefined,
+          alignSelf: "stretch",
+        }}
+      >
+        <AiaStack spacing={0.5} sx={{ width: "100%", minWidth: 0, alignItems: "stretch" }}>
           {type === "derived" ? (
             <DerivedWorkspaceList
               orderedIds={derivedSources.filter((source) => source.isSelected).map((source) => source.id)}

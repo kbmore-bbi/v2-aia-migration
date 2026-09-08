@@ -5,6 +5,7 @@ import { usePathname } from "next/navigation";
 import { dbService } from "@/services/dbService";
 import { preparedContextService } from "@/services/preparedContextService";
 import { authService } from "@/services/authService";
+import { getSttmBuilderAssistantPage } from "@/features/sttm/shared/sttm-builder-routes";
 import { useAppDispatch, useAppSelector } from "@/store/hooks";
 import {
   abortPendingEvaluateSignals,
@@ -259,8 +260,8 @@ export function SttmBuilderProvider({
         })
         .catch(() => {
           // The other tab may use a different authenticated access scope.
-        });
-    };
+    });
+  };
     return () => channel.close();
   }, [
     dispatch,
@@ -306,11 +307,10 @@ export function SttmBuilderProvider({
     });
   }, []);
 
-  const currentAssistantPage = useMemo(() => {
-    if (pathname.includes("/summary")) return "summary";
-    if (pathname.includes("/mapping")) return "mapping";
-    return "builder";
-  }, [pathname]);
+  const currentAssistantPage = useMemo(
+    () => getSttmBuilderAssistantPage(pathname),
+    [pathname],
+  );
 
   const currentAssistantSurface = currentAssistantPage === "mapping" ? "MAPPING" : "SOURCE_SELECTION";
 

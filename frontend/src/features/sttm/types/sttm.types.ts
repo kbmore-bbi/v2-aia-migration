@@ -539,6 +539,11 @@ export interface MappingState {
   descriptionEdited?: boolean;
   confidenceScore?: number | null;
   confidenceReason?: string | null;
+  /**
+   * True when an auto-mapped row (with confidence) was later edited by the user.
+   * Confidence score is preserved for ranking; UI shows a Manual tag.
+   */
+  manuallyEditedAfterAutoMap?: boolean;
   candidateSourceColumns?: string[];
   unmatchedReason?: string | null;
   usedInferenceIds?: string[];

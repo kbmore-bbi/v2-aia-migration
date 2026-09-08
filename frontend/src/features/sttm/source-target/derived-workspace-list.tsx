@@ -46,13 +46,13 @@ export default function DerivedWorkspaceList({
   if (workspaceItems.length === 0) {
     return (
       <WorkspaceEmptyMessage>
-        Drag CTE sources from CTE Library into this area.
+        Drag CTEs from CTE Library into this area.
       </WorkspaceEmptyMessage>
     );
   }
 
   return (
-    <AiaBox sx={{ width: '100%' }}>
+    <AiaBox sx={{ width: "100%", minWidth: 0, alignSelf: "stretch" }}>
       {workspaceItems.map((source) => {
         const { sourceTableCount, selectedColumnCount, outputColumnCount } =
           getDerivedSourceCounts(source);
@@ -62,7 +62,10 @@ export default function DerivedWorkspaceList({
           <AiaCard
             key={source.id}
             variant="outlined"
-            sx={workspaceCardSx(selected)}
+            sx={{
+              ...workspaceCardSx(selected),
+              alignSelf: "stretch",
+            }}
             onClick={(event) => onSelect(source.id, event, orderedIds)}
           >
             <AiaBox

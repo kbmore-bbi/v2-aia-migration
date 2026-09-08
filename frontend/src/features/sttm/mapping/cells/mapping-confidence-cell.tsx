@@ -15,6 +15,7 @@ type MappingConfidenceCellProps = {
   status?: 'MAPPED' | 'UNMAPPED' | 'PROCESSING';
   reason?: string | null;
   businessMeaning?: string | null;
+  manuallyEditedAfterAutoMap?: boolean;
   width?: number | string;
   minWidth?: number | string;
   sx?: SxProps<Theme>;
@@ -30,12 +31,14 @@ function buildTooltipContent({
   confidenceScore,
   reason,
   businessMeaning,
+  manuallyEditedAfterAutoMap,
 }: {
   confidenceScore: number | null | undefined;
   reason?: string | null;
   businessMeaning?: string | null;
+  manuallyEditedAfterAutoMap?: boolean;
 }): ReactNode {
-  if (confidenceScore == null && !reason && !businessMeaning) {
+  if (confidenceScore == null && !reason && !businessMeaning && !manuallyEditedAfterAutoMap) {
     return null;
   }
 
@@ -57,6 +60,11 @@ function buildTooltipContent({
           {band}
         </AiaText>
       ) : null}
+      {manuallyEditedAfterAutoMap ? (
+        <AiaText sx={{ fontSize: 'inherit', lineHeight: 'inherit' }}>
+          <strong>Manual:</strong> Auto-mapped, then edited manually. Original confidence is kept.
+        </AiaText>
+      ) : null}
       {businessMeaning ? (
         <AiaText sx={{ fontSize: 'inherit', lineHeight: 'inherit' }}>
           <strong>Business fit:</strong> {businessMeaning}
@@ -76,6 +84,7 @@ export function MappingConfidenceCell({
   status,
   reason,
   businessMeaning,
+  manuallyEditedAfterAutoMap = false,
   width,
   minWidth,
   sx,
@@ -87,6 +96,7 @@ export function MappingConfidenceCell({
     confidenceScore,
     reason,
     businessMeaning,
+    manuallyEditedAfterAutoMap,
   });
 
   return (
@@ -103,7 +113,7 @@ export function MappingConfidenceCell({
             width: '100%',
           }}
         >
-          <AiaBox sx={{ display: 'flex', alignItems: 'center', justifyContent: 'flex-start', gap: 0.5 }}>
+          <AiaBox sx={{ display: 'flex', alignItems: 'center', justifyContent: 'flex-start', gap: 0.5, flexWrap: 'wrap' }}>
             <AiaText
               sx={{
                 fontSize: '0.75rem',
@@ -115,6 +125,25 @@ export function MappingConfidenceCell({
             >
               {`${Math.round(percent)}%`}
             </AiaText>
+            {manuallyEditedAfterAutoMap ? (
+              <AiaText
+                component="span"
+                sx={{
+                  fontSize: '0.62rem',
+                  fontWeight: 700,
+                  letterSpacing: '0.04em',
+                  textTransform: 'uppercase',
+                  color: '#475569',
+                  bgcolor: '#e2e8f0',
+                  borderRadius: '4px',
+                  px: 0.55,
+                  py: 0.15,
+                  lineHeight: 1.3,
+                }}
+              >
+                Manual
+              </AiaText>
+            ) : null}
             {tooltipContent ? (
               <AiaTooltip
                 title={tooltipContent}

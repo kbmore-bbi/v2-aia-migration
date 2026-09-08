@@ -37,8 +37,8 @@ export const sttmTableSelectionTour: TourDefinition = {
     {
       id: "sttm-derived-sources",
       screen: "Screen 4",
-      title: "CTE Sources",
-      body: "Displays any CTEs (Common Table Expressions) the user has created. A CTE is a temporary SQL-based virtual table built from source tables to produce intermediate columns for mapping.",
+      title: "CTE Library",
+      body: "Lists saved CTEs (Common Table Expressions). Drag a CTE from this library into CTE Sources to use it in the mapping. Use Edit on any CTE to change its definition.",
       target: tourSelector(TOUR_TARGETS.sttmDerivedSources),
       placement: "right",
       route: "/sttm/builder/new",

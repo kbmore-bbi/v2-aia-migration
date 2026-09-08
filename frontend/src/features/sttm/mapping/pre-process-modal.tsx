@@ -14,6 +14,7 @@ import { useAiChatLayout } from '@/features/ai-agent/ai-chat-layout-context';
 import { useTour } from '@/features/tour/engine/tour-context';
 import { TOUR_TARGETS } from '@/features/tour/constants/tour-targets';
 import type { ColumnGroup } from '@/features/sttm/types/sttm.types';
+import { withPreservedAutoMapConfidence } from './mapping-confidence-groups';
 import { formatSqlType, generateMappingDescription, parseSourceColumns } from './mapping-utils';
 import {
   sttmSidebarBodyTextSx,
@@ -180,14 +181,24 @@ export default function PreProcessModal() {
 
     const hasContent = trimmedExpression || selectedColumns.length > 0;
 
-    updateMapping(activeMappingId, {
+    const updates = {
       expression: trimmedExpression || null,
       sourceColumns: selectedColumns,
       sourceColumn: selectedColumns.join(', ') || null,
+      mappingMode: 'source' as const,
+      constantValue: null,
+      attributeName: null,
       rule: nextRule,
-      status: hasContent ? 'MAPPED' : 'UNMAPPED',
+      status: (hasContent ? 'MAPPED' : 'UNMAPPED') as 'MAPPED' | 'UNMAPPED',
       ...(activeMapping?.descriptionEdited ? {} : { description }),
-    });
+    };
+
+    updateMapping(
+      activeMappingId,
+      activeMapping
+        ? withPreservedAutoMapConfidence(activeMapping, updates)
+        : updates,
+    );
     window.setTimeout(() => refreshAssistantSignals('on_transformation_review'), 0);
     handleClose();
   };

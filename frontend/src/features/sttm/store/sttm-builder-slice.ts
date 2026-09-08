@@ -8,6 +8,7 @@ import {
   type PreparedWorkspaceContext,
 } from "@/services/preparedContextService";
 import { authService } from "@/services/authService";
+import { getSttmBuilderAssistantPage } from "@/features/sttm/shared/sttm-builder-routes";
 import {
   getSttm,
   listProjectAttributes,
@@ -448,10 +449,7 @@ function getCurrentAssistantPage() {
   if (typeof window === "undefined") {
     return "builder" as const;
   }
-  const pathname = window.location.pathname;
-  if (pathname.includes("/summary")) return "summary" as const;
-  if (pathname.includes("/mapping")) return "mapping" as const;
-  return "builder" as const;
+  return getSttmBuilderAssistantPage(window.location.pathname);
 }
 
 function getCurrentAssistantSurface(page: "builder" | "mapping" | "summary", isDerivedSourcePrompt: boolean) {
@@ -1303,6 +1301,7 @@ function applyMappingSuggestion(mapping: MappingState, suggestion: PendingAiMapp
   mapping.sourceColumn = sourceColumn;
   mapping.confidenceScore = suggestion.confidenceScore ?? 0;
   mapping.confidenceReason = suggestion.confidenceReason ?? null;
+  mapping.manuallyEditedAfterAutoMap = false;
   mapping.candidateSourceColumns = suggestion.candidateSourceAttributes ?? [];
   mapping.unmatchedReason = suggestion.unmatchedReason ?? null;
   mapping.usedInferenceIds = suggestion.usedInferenceIds ?? [];

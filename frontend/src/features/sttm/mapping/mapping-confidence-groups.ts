@@ -110,3 +110,73 @@ export function countMappingsByConfidenceGroup(
     { high: 0, medium: 0, low: 0 } satisfies Record<ConfidenceGroupId, number>,
   );
 }
+
+/**
+ * When the user edits an auto-mapped row, keep its confidence score (and sort
+ * position) and mark it as manually edited after auto-map.
+ */
+export function withPreservedAutoMapConfidence(
+  row: Pick<MappingState, 'confidenceScore' | 'confidenceReason' | 'manuallyEditedAfterAutoMap' | 'mappingMode' | 'expression'>,
+  updates: Partial<MappingState>,
+): Partial<MappingState> {
+  // Explicit confidence updates (auto-map / FIR / recommendation) replace prior score.
+  if (Object.prototype.hasOwnProperty.call(updates, 'confidenceScore')) {
+    return {
+      ...updates,
+      manuallyEditedAfterAutoMap: false,
+    };
+  }
+
+  if (!hasConfidenceScore(row.confidenceScore)) {
+    return {
+      ...updates,
+      manuallyEditedAfterAutoMap: false,
+    };
+  }
+
+  const priorMode = row.mappingMode ?? 'source';
+  const nextMode = updates.mappingMode ?? priorMode;
+  // Only drop confidence when the user clears the value in the same mapping mode.
+  // Mode switches (e.g. Direct → Attribute) should keep the auto-map score.
+  const modeUnchanged = priorMode === nextMode;
+  const nextExpression =
+    Object.prototype.hasOwnProperty.call(updates, 'expression')
+      ? updates.expression
+      : row.expression;
+  const clearedMapping =
+    modeUnchanged
+    && updates.status === 'UNMAPPED'
+    && (
+      (
+        nextMode === 'source'
+        && (updates.sourceColumns?.length ?? 0) === 0
+        && !(updates.sourceColumn ?? '').toString().trim()
+        && !(nextExpression ?? '').toString().trim()
+      )
+      || (
+        nextMode === 'attribute'
+        && !(updates.attributeName ?? '').toString().trim()
+      )
+      || (
+        nextMode === 'constant'
+        && !(updates.constantValue ?? '').toString().trim()
+      )
+    );
+
+  if (clearedMapping) {
+    return {
+      ...updates,
+      confidenceScore: null,
+      confidenceReason: null,
+      manuallyEditedAfterAutoMap: false,
+    };
+  }
+
+  return {
+    ...updates,
+    confidenceScore: row.confidenceScore,
+    confidenceReason: row.confidenceReason ?? updates.confidenceReason ?? null,
+    manuallyEditedAfterAutoMap: true,
+  };
+}
+

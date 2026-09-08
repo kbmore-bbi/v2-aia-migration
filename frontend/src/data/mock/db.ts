@@ -171,7 +171,15 @@ const defaultColumnsByTable: Record<string, Array<{ column_name: string; data_ty
     { column_name: "CUSTOMER_ID", data_type: "NUMBER", is_primary_key: true },
     { column_name: "CUSTOMER_NAME", data_type: "VARCHAR" },
     { column_name: "EMAIL", data_type: "VARCHAR" },
+    { column_name: "PHONE", data_type: "VARCHAR" },
     { column_name: "COUNTRY_CODE", data_type: "VARCHAR" },
+    { column_name: "REGION", data_type: "VARCHAR" },
+    { column_name: "CITY", data_type: "VARCHAR" },
+    { column_name: "POSTAL_CODE", data_type: "VARCHAR" },
+    { column_name: "SEGMENT", data_type: "VARCHAR" },
+    { column_name: "STATUS", data_type: "VARCHAR" },
+    { column_name: "CREATED_AT", data_type: "TIMESTAMP" },
+    { column_name: "UPDATED_AT", data_type: "TIMESTAMP" },
   ],
   ORDER_ITEMS: [
     { column_name: "ORDER_ITEM_ID", data_type: "NUMBER", is_primary_key: true },
@@ -179,6 +187,65 @@ const defaultColumnsByTable: Record<string, Array<{ column_name: string; data_ty
     { column_name: "PRODUCT_ID", data_type: "NUMBER", is_foreign_key: true },
     { column_name: "QUANTITY", data_type: "NUMBER" },
     { column_name: "LINE_AMOUNT", data_type: "NUMBER" },
+  ],
+  PRODUCTS: [
+    { column_name: "PRODUCT_ID", data_type: "NUMBER", is_primary_key: true },
+    { column_name: "PRODUCT_NAME", data_type: "VARCHAR" },
+    { column_name: "CATEGORY", data_type: "VARCHAR" },
+    { column_name: "UNIT_PRICE", data_type: "NUMBER" },
+    { column_name: "STATUS", data_type: "VARCHAR" },
+  ],
+  RETURNS: [
+    { column_name: "RETURN_ID", data_type: "NUMBER", is_primary_key: true },
+    { column_name: "ORDER_ID", data_type: "NUMBER", is_foreign_key: true },
+    { column_name: "RETURN_DATE", data_type: "DATE" },
+    { column_name: "RETURN_AMOUNT", data_type: "NUMBER" },
+    { column_name: "REASON_CODE", data_type: "VARCHAR" },
+  ],
+  PROMOTIONS: [
+    { column_name: "PROMO_ID", data_type: "NUMBER", is_primary_key: true },
+    { column_name: "PROMO_CODE", data_type: "VARCHAR" },
+    { column_name: "DISCOUNT_PCT", data_type: "NUMBER" },
+    { column_name: "START_DATE", data_type: "DATE" },
+    { column_name: "END_DATE", data_type: "DATE" },
+  ],
+  COUNTRY: [
+    { column_name: "COUNTRY_CODE", data_type: "VARCHAR", is_primary_key: true },
+    { column_name: "COUNTRY_NAME", data_type: "VARCHAR" },
+    { column_name: "REGION", data_type: "VARCHAR" },
+  ],
+  STG_ORDERS: [
+    { column_name: "ORDER_ID", data_type: "NUMBER", is_primary_key: true },
+    { column_name: "CUSTOMER_ID", data_type: "NUMBER", is_foreign_key: true },
+    { column_name: "ORDER_DATE", data_type: "DATE" },
+    { column_name: "ORDER_AMOUNT", data_type: "NUMBER" },
+    { column_name: "LOAD_TS", data_type: "TIMESTAMP" },
+  ],
+  STG_CUSTOMERS: [
+    { column_name: "CUSTOMER_ID", data_type: "NUMBER", is_primary_key: true },
+    { column_name: "CUSTOMER_NAME", data_type: "VARCHAR" },
+    { column_name: "EMAIL", data_type: "VARCHAR" },
+    { column_name: "COUNTRY_CODE", data_type: "VARCHAR" },
+    { column_name: "LOAD_TS", data_type: "TIMESTAMP" },
+  ],
+  PAYMENTS: [
+    { column_name: "PAYMENT_ID", data_type: "NUMBER", is_primary_key: true },
+    { column_name: "CUSTOMER_ID", data_type: "NUMBER", is_foreign_key: true },
+    { column_name: "PAYMENT_DATE", data_type: "DATE" },
+    { column_name: "AMOUNT", data_type: "NUMBER" },
+    { column_name: "CURRENCY_CODE", data_type: "VARCHAR" },
+  ],
+  CURRENCY: [
+    { column_name: "CURRENCY_CODE", data_type: "VARCHAR", is_primary_key: true },
+    { column_name: "CURRENCY_NAME", data_type: "VARCHAR" },
+    { column_name: "SYMBOL", data_type: "VARCHAR" },
+  ],
+  EXCHANGE_RATES: [
+    { column_name: "RATE_ID", data_type: "NUMBER", is_primary_key: true },
+    { column_name: "FROM_CURRENCY", data_type: "VARCHAR" },
+    { column_name: "TO_CURRENCY", data_type: "VARCHAR" },
+    { column_name: "RATE", data_type: "NUMBER" },
+    { column_name: "RATE_DATE", data_type: "DATE" },
   ],
   FACT_SALES: [
     { column_name: "SALES_KEY", data_type: "NUMBER", is_primary_key: true },
@@ -193,20 +260,196 @@ const defaultColumnsByTable: Record<string, Array<{ column_name: string; data_ty
     { column_name: "SEGMENT", data_type: "VARCHAR" },
     { column_name: "COUNTRY", data_type: "VARCHAR" },
   ],
+  DIM_PRODUCT: [
+    { column_name: "PRODUCT_KEY", data_type: "NUMBER", is_primary_key: true },
+    { column_name: "PRODUCT_NAME", data_type: "VARCHAR" },
+    { column_name: "CATEGORY", data_type: "VARCHAR" },
+    { column_name: "BRAND", data_type: "VARCHAR" },
+  ],
+  DIM_DATE: [
+    { column_name: "DATE_KEY", data_type: "NUMBER", is_primary_key: true },
+    { column_name: "FULL_DATE", data_type: "DATE" },
+    { column_name: "YEAR", data_type: "NUMBER" },
+    { column_name: "MONTH", data_type: "NUMBER" },
+    { column_name: "DAY_NAME", data_type: "VARCHAR" },
+  ],
+  FACT_SALES_UNIFIED: [
+    { column_name: "SALES_KEY", data_type: "NUMBER", is_primary_key: true },
+    { column_name: "CUSTOMER_KEY", data_type: "NUMBER", is_foreign_key: true },
+    { column_name: "PRODUCT_KEY", data_type: "NUMBER", is_foreign_key: true },
+    { column_name: "SALE_DATE", data_type: "DATE" },
+    { column_name: "GROSS_AMOUNT", data_type: "NUMBER" },
+    { column_name: "NET_AMOUNT", data_type: "NUMBER" },
+  ],
+  FACT_PAYMENTS: [
+    { column_name: "PAYMENT_KEY", data_type: "NUMBER", is_primary_key: true },
+    { column_name: "CUSTOMER_KEY", data_type: "NUMBER", is_foreign_key: true },
+    { column_name: "ACCOUNT_KEY", data_type: "NUMBER", is_foreign_key: true },
+    { column_name: "PAYMENT_DATE", data_type: "DATE" },
+    { column_name: "PAYMENT_AMOUNT", data_type: "NUMBER" },
+    { column_name: "CURRENCY_CODE", data_type: "VARCHAR" },
+    { column_name: "PAYMENT_STATUS", data_type: "VARCHAR" },
+  ],
+  DIM_ACCOUNT: [
+    { column_name: "ACCOUNT_KEY", data_type: "NUMBER", is_primary_key: true },
+    { column_name: "ACCOUNT_NUMBER", data_type: "VARCHAR" },
+    { column_name: "ACCOUNT_TYPE", data_type: "VARCHAR" },
+    { column_name: "STATUS", data_type: "VARCHAR" },
+  ],
+  DIM_CURRENCY: [
+    { column_name: "CURRENCY_KEY", data_type: "NUMBER", is_primary_key: true },
+    { column_name: "CURRENCY_CODE", data_type: "VARCHAR" },
+    { column_name: "CURRENCY_NAME", data_type: "VARCHAR" },
+  ],
+  DIM_CUSTOMER_MASTER: [
+    { column_name: "CUSTOMER_MASTER_KEY", data_type: "NUMBER", is_primary_key: true },
+    { column_name: "CUSTOMER_NAME", data_type: "VARCHAR" },
+    { column_name: "EMAIL", data_type: "VARCHAR" },
+    { column_name: "COUNTRY", data_type: "VARCHAR" },
+  ],
+  BRIDGE_CUSTOMER_ID: [
+    { column_name: "BRIDGE_ID", data_type: "NUMBER", is_primary_key: true },
+    { column_name: "CUSTOMER_KEY", data_type: "NUMBER", is_foreign_key: true },
+    { column_name: "SOURCE_CUSTOMER_ID", data_type: "VARCHAR" },
+    { column_name: "SOURCE_SYSTEM", data_type: "VARCHAR" },
+  ],
+  MASTER_CUSTOMER: [
+    { column_name: "MASTER_CUSTOMER_ID", data_type: "NUMBER", is_primary_key: true },
+    { column_name: "CUSTOMER_NAME", data_type: "VARCHAR" },
+    { column_name: "EMAIL", data_type: "VARCHAR" },
+    { column_name: "PHONE", data_type: "VARCHAR" },
+    { column_name: "STATUS", data_type: "VARCHAR" },
+  ],
+  MASTER_ADDRESS: [
+    { column_name: "ADDRESS_ID", data_type: "NUMBER", is_primary_key: true },
+    { column_name: "MASTER_CUSTOMER_ID", data_type: "NUMBER", is_foreign_key: true },
+    { column_name: "ADDRESS_LINE1", data_type: "VARCHAR" },
+    { column_name: "CITY", data_type: "VARCHAR" },
+    { column_name: "COUNTRY_CODE", data_type: "VARCHAR" },
+  ],
+  MASTER_CONTACT: [
+    { column_name: "CONTACT_ID", data_type: "NUMBER", is_primary_key: true },
+    { column_name: "MASTER_CUSTOMER_ID", data_type: "NUMBER", is_foreign_key: true },
+    { column_name: "CONTACT_TYPE", data_type: "VARCHAR" },
+    { column_name: "CONTACT_VALUE", data_type: "VARCHAR" },
+  ],
+  CUSTOMER_PROFILE: [
+    { column_name: "PROFILE_ID", data_type: "NUMBER", is_primary_key: true },
+    { column_name: "CUSTOMER_ID", data_type: "NUMBER", is_foreign_key: true },
+    { column_name: "PREFERENCE_KEY", data_type: "VARCHAR" },
+    { column_name: "PREFERENCE_VALUE", data_type: "VARCHAR" },
+  ],
+  CUSTOMER_SEGMENT: [
+    { column_name: "SEGMENT_ID", data_type: "NUMBER", is_primary_key: true },
+    { column_name: "CUSTOMER_ID", data_type: "NUMBER", is_foreign_key: true },
+    { column_name: "SEGMENT_CODE", data_type: "VARCHAR" },
+    { column_name: "EFFECTIVE_DATE", data_type: "DATE" },
+  ],
+  CONSENT_EVENTS: [
+    { column_name: "EVENT_ID", data_type: "NUMBER", is_primary_key: true },
+    { column_name: "CUSTOMER_ID", data_type: "NUMBER", is_foreign_key: true },
+    { column_name: "CONSENT_TYPE", data_type: "VARCHAR" },
+    { column_name: "EVENT_TS", data_type: "TIMESTAMP" },
+  ],
+  CONSENT_STATUS: [
+    { column_name: "STATUS_ID", data_type: "NUMBER", is_primary_key: true },
+    { column_name: "CUSTOMER_ID", data_type: "NUMBER", is_foreign_key: true },
+    { column_name: "CONSENT_TYPE", data_type: "VARCHAR" },
+    { column_name: "IS_GRANTED", data_type: "BOOLEAN" },
+  ],
+  PURCHASE_ORDERS: [
+    { column_name: "PO_ID", data_type: "NUMBER", is_primary_key: true },
+    { column_name: "VENDOR_ID", data_type: "NUMBER", is_foreign_key: true },
+    { column_name: "PO_DATE", data_type: "DATE" },
+    { column_name: "TOTAL_AMOUNT", data_type: "NUMBER" },
+    { column_name: "STATUS", data_type: "VARCHAR" },
+  ],
+  VENDORS: [
+    { column_name: "VENDOR_ID", data_type: "NUMBER", is_primary_key: true },
+    { column_name: "VENDOR_NAME", data_type: "VARCHAR" },
+    { column_name: "COUNTRY_CODE", data_type: "VARCHAR" },
+    { column_name: "STATUS", data_type: "VARCHAR" },
+  ],
+  STOCK_LEVELS: [
+    { column_name: "STOCK_ID", data_type: "NUMBER", is_primary_key: true },
+    { column_name: "SKU_ID", data_type: "NUMBER", is_foreign_key: true },
+    { column_name: "WAREHOUSE_ID", data_type: "NUMBER", is_foreign_key: true },
+    { column_name: "QUANTITY_ON_HAND", data_type: "NUMBER" },
+  ],
+  WAREHOUSES: [
+    { column_name: "WAREHOUSE_ID", data_type: "NUMBER", is_primary_key: true },
+    { column_name: "WAREHOUSE_NAME", data_type: "VARCHAR" },
+    { column_name: "REGION", data_type: "VARCHAR" },
+  ],
+  SKU: [
+    { column_name: "SKU_ID", data_type: "NUMBER", is_primary_key: true },
+    { column_name: "SKU_CODE", data_type: "VARCHAR" },
+    { column_name: "PRODUCT_NAME", data_type: "VARCHAR" },
+    { column_name: "UNIT_COST", data_type: "NUMBER" },
+  ],
+  SHIPMENTS: [
+    { column_name: "SHIPMENT_ID", data_type: "NUMBER", is_primary_key: true },
+    { column_name: "ORDER_ID", data_type: "NUMBER", is_foreign_key: true },
+    { column_name: "CARRIER_ID", data_type: "NUMBER", is_foreign_key: true },
+    { column_name: "SHIP_DATE", data_type: "DATE" },
+    { column_name: "STATUS", data_type: "VARCHAR" },
+  ],
+  CARRIERS: [
+    { column_name: "CARRIER_ID", data_type: "NUMBER", is_primary_key: true },
+    { column_name: "CARRIER_NAME", data_type: "VARCHAR" },
+    { column_name: "SERVICE_LEVEL", data_type: "VARCHAR" },
+  ],
+  DELIVERY_EVENTS: [
+    { column_name: "EVENT_ID", data_type: "NUMBER", is_primary_key: true },
+    { column_name: "SHIPMENT_ID", data_type: "NUMBER", is_foreign_key: true },
+    { column_name: "EVENT_TYPE", data_type: "VARCHAR" },
+    { column_name: "EVENT_TS", data_type: "TIMESTAMP" },
+  ],
+  AML_ALERTS: [
+    { column_name: "ALERT_ID", data_type: "NUMBER", is_primary_key: true },
+    { column_name: "CUSTOMER_ID", data_type: "NUMBER", is_foreign_key: true },
+    { column_name: "ALERT_TYPE", data_type: "VARCHAR" },
+    { column_name: "SEVERITY", data_type: "VARCHAR" },
+    { column_name: "CREATED_AT", data_type: "TIMESTAMP" },
+  ],
+  TRANSACTION_MONITORING: [
+    { column_name: "MONITOR_ID", data_type: "NUMBER", is_primary_key: true },
+    { column_name: "CUSTOMER_ID", data_type: "NUMBER", is_foreign_key: true },
+    { column_name: "TXN_AMOUNT", data_type: "NUMBER" },
+    { column_name: "TXN_DATE", data_type: "DATE" },
+    { column_name: "RISK_SCORE", data_type: "NUMBER" },
+  ],
+  KYC_CASES: [
+    { column_name: "CASE_ID", data_type: "NUMBER", is_primary_key: true },
+    { column_name: "CUSTOMER_ID", data_type: "NUMBER", is_foreign_key: true },
+    { column_name: "CASE_STATUS", data_type: "VARCHAR" },
+    { column_name: "OPENED_AT", data_type: "TIMESTAMP" },
+  ],
+  CUSTOMER_DOCUMENTS: [
+    { column_name: "DOCUMENT_ID", data_type: "NUMBER", is_primary_key: true },
+    { column_name: "CUSTOMER_ID", data_type: "NUMBER", is_foreign_key: true },
+    { column_name: "DOCUMENT_TYPE", data_type: "VARCHAR" },
+    { column_name: "FILE_NAME", data_type: "VARCHAR" },
+    { column_name: "UPLOADED_AT", data_type: "TIMESTAMP" },
+  ],
 };
 
 export function getMockAttributes(tables: string[]) {
   return tables.map((qualifiedName) => {
-    const [database, schema, table] = qualifiedName.split(".");
+    const parts = String(qualifiedName).split(".").filter(Boolean);
+    const table = (parts.at(-1) ?? qualifiedName).toUpperCase();
+    const schema = parts.at(-2) ?? "";
+    const database = parts.at(-3) ?? "";
 
     return {
-      table: { database, schema, table },
+      table: { database, schema, table: parts.at(-1) ?? qualifiedName },
       columns:
-        defaultColumnsByTable[table] ?? [
+        defaultColumnsByTable[table]
+        ?? [
           { column_name: "ID", data_type: "NUMBER", is_primary_key: true },
-          { column_name: "CUSTOMER_KEY", data_type: "VARCHAR" },
-          { column_name: "ORDER_DATE", data_type: "DATE" },
-          { column_name: "AMOUNT", data_type: "NUMBER" },
+          { column_name: `${table}_NAME`, data_type: "VARCHAR" },
+          { column_name: "STATUS", data_type: "VARCHAR" },
+          { column_name: "CREATED_AT", data_type: "TIMESTAMP" },
         ],
     };
   });

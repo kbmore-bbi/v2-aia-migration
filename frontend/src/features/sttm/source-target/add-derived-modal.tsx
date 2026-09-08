@@ -748,6 +748,7 @@ export function AddDerivedModal({
       );
 
       if (physicalSelectedTableIds.length < 2) {
+        // Keep user-defined joins (including CTE↔table joins). Only drop auto/locked FK suggestions.
         setJoins((prev) => prev.filter((join) => !join.locked));
         return;
       }
@@ -1464,7 +1465,7 @@ export function AddDerivedModal({
                   letterSpacing: "-0.01em",
                 }}
               >
-                Create CTE
+                {editingSource ? "Edit CTE" : "Create CTE"}
               </AiaText>
               <AiaText
                 sx={{
@@ -1473,7 +1474,9 @@ export function AddDerivedModal({
                   display: "block",
                 }}
               >
-                Build a CTE source from selected tables, joins, and chosen columns.
+                {editingSource
+                  ? "Update this CTE from selected tables, joins, and chosen columns."
+                  : "Build a CTE source from selected tables, joins, and chosen columns."}
               </AiaText>
             </AiaBox>
             <AiaBox sx={{ display: "flex", gap: 1, ml: 3, flexWrap: "wrap", flexShrink: 0 }}>
@@ -2023,7 +2026,7 @@ export function AddDerivedModal({
             }
             {...derivedPrimaryButtonColors}
           >
-            {isSaving ? "Saving..." : "Create CTE"}
+            {isSaving ? "Saving..." : editingSource ? "Update CTE" : "Create CTE"}
           </AiaButton>
         </AiaBox>
       </AiaBox>

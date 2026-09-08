@@ -1,13 +1,6 @@
 import { getApiData } from '@/api/axiosInstance';
 import { API_ROUTES } from '@/api/routes';
 import type { PermissionSet, UserSession } from '@/types/user';
-import {
-  mockPermissions,
-  mockSnowflakeContext,
-  mockUserRoles,
-  mockUserSession,
-} from '@/data/mock/auth';
-import { mockDelay, throwMockError, useMockDb } from './mock/mockConfig';
 
 // v3 was sessionStorage (cleared on tab close); v4 is localStorage (persists across sessions).
 const STTM_BUILDER_SESSION_STORAGE_KEY_LEGACY = "sttm-builder-session-v3";
@@ -49,10 +42,6 @@ export type UserRolesResponse = {
 
 export const authService = {
   getSession: async (): Promise<UserSession> => {
-    if (useMockDb) {
-      throwMockError();
-      return mockDelay(mockUserSession);
-    }
     if (cachedUserSession && cachedUserSession.expiresAt > Date.now()) {
       return cachedUserSession.value;
     }
@@ -74,26 +63,14 @@ export const authService = {
   },
 
   getPermissions: async (): Promise<PermissionSet> => {
-    if (useMockDb) {
-      throwMockError();
-      return mockDelay(mockPermissions);
-    }
     return getApiData<PermissionSet>(API_ROUTES.auth.permissions);
   },
 
   getSnowflakeContext: async (): Promise<SnowflakeContext> => {
-    if (useMockDb) {
-      throwMockError();
-      return mockDelay(mockSnowflakeContext);
-    }
     return getApiData<SnowflakeContext>(API_ROUTES.auth.snowflakeContext);
   },
 
   getUserRoles: async (): Promise<UserRolesResponse> => {
-    if (useMockDb) {
-      throwMockError();
-      return mockDelay(mockUserRoles);
-    }
     return getApiData<UserRolesResponse>(API_ROUTES.user.roles);
   },
 

@@ -7,6 +7,11 @@ import { SidebarSlotProvider, useSidebarSlot } from '@/features/sttm/layout/side
 import { usePathname, useRouter } from 'next/navigation';
 import { useSttmBuilderContext } from '@/features/sttm/context/sttm-builder-context';
 import { resolveBuilderSelectionState } from '@/features/sttm/shared/sttm-selection-utils';
+import {
+  isSttmBuilderMappingPath,
+  isSttmBuilderSummaryPath,
+  isSttmBuilderWorkspacePath,
+} from '@/features/sttm/shared/sttm-builder-routes';
 import { AiaResizeHandle } from '@/components/ui/aia-resize-handle';
 import { SttmSidebarCollapseFooter } from '@/features/sttm/layout/sttm-sidebar-collapse-footer';
 
@@ -103,7 +108,7 @@ function BuilderLayoutShell({ children }: { children: ReactNode }) {
     };
   };
 
-  const isWorkspacePage = pathname.includes('/mapping') || pathname.includes('/summary');
+  const isWorkspacePage = isSttmBuilderWorkspacePath(pathname);
   const showSidebarHost = !isWorkspacePage && content !== null;
 
   const proceedToMapping = async () => {
@@ -235,14 +240,14 @@ function BuilderLayoutShell({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     const handleProceedToMapping = () => {
-      if (pathname.includes('/mapping') || pathname.includes('/summary')) {
+      if (isSttmBuilderMappingPath(pathname) || isSttmBuilderSummaryPath(pathname)) {
         return;
       }
       proceedToMappingRef.current();
     };
 
     const handleProceedToSummary = () => {
-      if (pathname.includes('/summary')) {
+      if (isSttmBuilderSummaryPath(pathname)) {
         return;
       }
       proceedToSummaryRef.current();
@@ -313,7 +318,7 @@ function BuilderLayoutShell({ children }: { children: ReactNode }) {
         <div className="flex min-h-0 flex-1 overflow-hidden">
           {showSidebarHost ? (
             <aside
-              className="hidden shrink-0 border-r border-gray-200 bg-white md:flex"
+              className="flex shrink-0 border-r border-gray-200 bg-white"
               style={{ width: collapsed ? COLLAPSED_SIDEBAR_WIDTH : width }}
             >
               {collapsed ? (

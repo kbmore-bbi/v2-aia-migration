@@ -21,23 +21,6 @@ import type {
   TestCaseGenerationResponse,
   WorkbookExportRequest,
 } from "@/types/api-contract";
-import {
-  buildMockDbtConversion,
-  buildMockMappingSqlPreview,
-  buildMockMappingSqlReview,
-  buildMockSemanticContextRefresh,
-  buildMockValidateDerivedSource,
-  buildMockWorkbookBlob,
-  getMockAttributes,
-  getMockRelationships,
-  listMockDerivedSources,
-  mockDatabases,
-  mockSchemasByDatabase,
-  mockStreamDbtConversion,
-  mockTablesBySchema,
-  saveMockDerivedSource,
-} from "@/data/mock";
-import { mockDelay, throwMockError, useMockDb } from "./mock/mockConfig";
 
 type TableRef = { database: string; schema: string; table: string };
 
@@ -349,62 +332,8 @@ function metadataSchemaHash(attributes: TableAttributes[]): string {
     .join("|");
 }
 
-function buildMockTestCaseGeneration(
-  payload: TestCaseGenerationRequest,
-): TestCaseGenerationResponse {
-  const documents = (payload.mappings ?? []).map((mapping, index) => ({
-    test_case_id: `MOCK-TC-${String(index + 1).padStart(3, "0")}`,
-    group: mapping.rule?.toLowerCase().includes("direct")
-      ? "Null Checks"
-      : "Transformation Rules",
-    target_attribute: mapping.target_column,
-    source_columns:
-      mapping.source_columns?.join(", ") ||
-      mapping.source_column ||
-      mapping.constant_value ||
-      "Value binding",
-    mapping_rule: mapping.expression || mapping.rule || "Direct",
-    test_case_description: `Mock validation for ${mapping.target_column}.`,
-    test_type: "Positive",
-    sample_source_input: "mock input",
-    expected_target_value: "mock expected value",
-    confidence: "High",
-  }));
-  const groups = new Map<string, string[]>();
-  documents.forEach((document) => {
-    groups.set(document.group, [
-      ...(groups.get(document.group) ?? []),
-      document.target_attribute,
-    ]);
-  });
-  return {
-    status: "completed",
-    domain_name: payload.domain_name ?? null,
-    target_layer: payload.target_layer ?? null,
-    materialization: payload.materialization ?? null,
-    target_model: payload.target_table.table,
-    target_table: `${payload.target_table.database}.${payload.target_table.schema}.${payload.target_table.table}`,
-    test_groups: [...groups.entries()].map(([group, target_columns]) => ({
-      group,
-      target_columns,
-    })),
-    seed_files: [],
-    test_case_document: documents,
-    agent_name: "MOCK_TEST_CASE_GENERATION_AGENT",
-    retrieved_inference_ids: [],
-    retrieved_recommendation_ids: [],
-    used_inference_ids: [],
-    used_recommendation_ids: [],
-  };
-}
-
 export const dbService = {
   getExplorerData: async (): Promise<DatabaseItem[]> => {
-    if (useMockDb) {
-      throwMockError();
-      return mockDelay(mockDatabases);
-    }
-
     return cachedMetadata("databases", () =>
       postEnvelopeData<DatabaseItem[]>(
         API_ROUTES.tableSelection.databases,
@@ -414,11 +343,6 @@ export const dbService = {
   },
 
   getDatabaseSchemas: async (database: string): Promise<SchemaItem[]> => {
-    if (useMockDb) {
-      throwMockError();
-      return mockDelay(mockSchemasByDatabase[database] ?? []);
-    }
-
     return cachedMetadata(`schemas:${database.toUpperCase()}`, () => postEnvelopeData<SchemaItem[]>(
       API_ROUTES.tableSelection.schemas,
       buildApiEnvelope("table_selection.list_schemas", { database }, { database }),
@@ -426,11 +350,6 @@ export const dbService = {
   },
 
   getSchemaTables: async (database: string, schema: string): Promise<TableItem[]> => {
-    if (useMockDb) {
-      throwMockError();
-      return mockDelay(mockTablesBySchema[`${database}.${schema}`] ?? []);
-    }
-
     return cachedMetadata(
       `tables:${database.toUpperCase()}.${schema.toUpperCase()}`,
       () => postEnvelopeData<TableItem[]>(
@@ -442,11 +361,6 @@ export const dbService = {
   },
 
   getTableAttributes: async (tables: string[]): Promise<TableAttributes[]> => {
-    if (useMockDb) {
-      throwMockError();
-      return mockDelay(getMockAttributes(tables));
-    }
-
     const key = tableSetKey(tables);
     const cached = attributeCache.get(key);
     if (cached && cached.expiresAt > Date.now()) return cached.data;
@@ -473,11 +387,6 @@ export const dbService = {
   getTableRelationships: async (
     tables: Array<{ database: string; schema: string; table: string }>
   ): Promise<RelationshipItem[]> => {
-    if (useMockDb) {
-      throwMockError();
-      return mockDelay(getMockRelationships(tables));
-    }
-
     const key = relationshipTableSetKey(tables);
     const cached = relationshipCache.get(key);
     if (cached && cached.expiresAt > Date.now()) return cached.data;
@@ -504,10 +413,6 @@ export const dbService = {
   getRelationshipRecommendations: async (
     tables: TableRef[],
   ): Promise<RelationshipDiscovery> => {
-    if (useMockDb) {
-      throwMockError();
-      return { active: [], recommendations: [] };
-    }
     return postEnvelopeData<RelationshipDiscovery>(
       API_ROUTES.tableSelection.relationshipRecommendations,
       buildApiEnvelope(
@@ -528,7 +433,6 @@ export const dbService = {
       context_hash?: string | null;
     },
   ): Promise<void> => {
-    if (useMockDb) return;
     await postEnvelopeData<{ recorded: boolean }>(
       API_ROUTES.tableSelection.relationshipReview,
       buildApiEnvelope(
@@ -547,11 +451,6 @@ export const dbService = {
   },
 
   listDerivedSources: async (): Promise<DerivedSourceRecord[]> => {
-    if (useMockDb) {
-      throwMockError();
-      return mockDelay(listMockDerivedSources() as DerivedSourceRecord[]);
-    }
-
     return cachedMetadata("derived-sources", () =>
       getApiData<DerivedSourceRecord[]>(API_ROUTES.derivedSources.list),
     );
@@ -564,11 +463,6 @@ export const dbService = {
   },
 
   validateDerivedSource: async (payload: DerivedSourcePayload): Promise<DerivedSourceValidateResult> => {
-    if (useMockDb) {
-      throwMockError();
-      return mockDelay(buildMockValidateDerivedSource(payload));
-    }
-
     return postEnvelopeData<DerivedSourceValidateResult>(
       API_ROUTES.derivedSources.validate,
       buildApiEnvelope("derived_source.validate", payload, {
@@ -582,11 +476,6 @@ export const dbService = {
   },
 
   saveDerivedSource: async (payload: DerivedSourcePayload): Promise<DerivedSourceRecord> => {
-    if (useMockDb) {
-      throwMockError();
-      return mockDelay(saveMockDerivedSource(payload) as DerivedSourceRecord);
-    }
-
     const result = await postEnvelopeData<DerivedSourceRecord>(
       API_ROUTES.derivedSources.save,
       buildApiEnvelope("derived_source.save", payload, {
@@ -605,11 +494,6 @@ export const dbService = {
   refreshSemanticContext: async (
     payload: SemanticContextRefreshPayload
   ): Promise<SemanticContextBundleResponse> => {
-    if (useMockDb) {
-      throwMockError();
-      return mockDelay(buildMockSemanticContextRefresh(payload) as SemanticContextBundleResponse);
-    }
-
     const normalizedPayload = { ...payload, requested_level: "FULL_REGISTRY" as const };
     const key = stableKey(normalizedPayload);
     if (!payload.force) {
@@ -663,11 +547,6 @@ export const dbService = {
   reviewMappingSql: async (
     payload: MappingSqlReviewRequest,
   ): Promise<MappingSqlReviewResponse> => {
-    if (useMockDb) {
-      throwMockError();
-      return mockDelay(buildMockMappingSqlReview(payload));
-    }
-
     return postEnvelopeData<MappingSqlReviewResponse>(
       "/v1/workbench/mapping-sql/review",
       buildApiEnvelope("mapping_sql.review", payload, {
@@ -695,11 +574,6 @@ export const dbService = {
   previewMappingSql: async (
     payload: MappingSqlPreviewRequest,
   ): Promise<MappingSqlPreviewResponse> => {
-    if (useMockDb) {
-      throwMockError();
-      return mockDelay(buildMockMappingSqlPreview(payload));
-    }
-
     return postEnvelopeData<MappingSqlPreviewResponse>(
       "/v1/workbench/mapping-sql/preview",
       buildApiEnvelope("mapping_sql.preview", payload, {
@@ -717,11 +591,6 @@ export const dbService = {
   generateDbtConversion: async (
     payload: DbtConversionRequest,
   ): Promise<DbtConversionResponse> => {
-    if (useMockDb) {
-      throwMockError();
-      return mockDelay(buildMockDbtConversion(payload));
-    }
-
     return postEnvelopeData<DbtConversionResponse>(
       "/v1/workbench/dbt-conversion",
       buildApiEnvelope("dbt_conversion.generate", payload, {
@@ -741,11 +610,6 @@ export const dbService = {
   generateTestCases: async (
     payload: TestCaseGenerationRequest,
   ): Promise<TestCaseGenerationResponse> => {
-    if (useMockDb) {
-      throwMockError();
-      return mockDelay(buildMockTestCaseGeneration(payload));
-    }
-
     const started = await postEnvelopeData<AgentArtifactJob>(
       API_ROUTES.testCases.jobs,
       buildApiEnvelope("test_cases.generate", payload, {
@@ -776,15 +640,6 @@ export const dbService = {
     | { event: "final"; data: Record<string, unknown> }
     | { event: "error"; data: { message?: string; code?: string } }
   > {
-    if (useMockDb) {
-      throwMockError();
-      if (signal?.aborted) {
-        return;
-      }
-      yield* mockStreamDbtConversion(payload);
-      return;
-    }
-
     const url = `${resolveApiBaseUrl()}${API_ROUTES.dbtConversion.jobs}`;
     telemetry?.onEvent?.({
       type: "fetch_begin",
@@ -849,11 +704,6 @@ export const dbService = {
   exportSttmWorkbook: async (
     payload: WorkbookExportRequest,
   ): Promise<Blob> => {
-    if (useMockDb) {
-      throwMockError();
-      return mockDelay(buildMockWorkbookBlob(payload));
-    }
-
     try {
       const response = await api.post(
         "/v1/workbench/exports/sttm-excel",

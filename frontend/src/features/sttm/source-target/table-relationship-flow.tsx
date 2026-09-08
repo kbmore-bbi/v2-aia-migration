@@ -964,6 +964,116 @@ export default function SttmTableRelationshipFlow({
 
   const joinCount = currentJoins.length;
   const joinBadgeLabel = joinCount === 1 ? "1 join" : `${joinCount} joins`;
+
+  const selectedDerivedSources = useMemo(
+    () => (derivedSources ?? []).filter((source) => source.isSelected),
+    [derivedSources],
+  );
+
+  /** Workspace joins plus internal joins from selected CTEs (for Join Definitions). */
+  const joinDefinitionJoins = useMemo(() => {
+    const workspaceJoins = joinFilterPair ? joinFilterPair.joins : currentJoins;
+    if (joinFilterPair) {
+      return workspaceJoins;
+    }
+
+    const seen = new Set(
+      workspaceJoins.map(
+        (join) =>
+          join.id ??
+          `${join.leftTableId ?? ""}->${join.rightTableId ?? ""}:${join.joinType ?? "INNER"}`,
+      ),
+    );
+    const fromCtes: JoinConfig[] = [];
+
+    for (const source of selectedDerivedSources) {
+      for (const join of source.joins ?? []) {
+        const id =
+          join.id ||
+          `cte-internal:${source.id}:${join.leftTableId}->${join.rightTableId}:${join.joinType}`;
+        if (seen.has(id)) continue;
+        seen.add(id);
+        fromCtes.push({
+          id,
+          joinType: join.joinType,
+          leftTableId: join.leftTableId,
+          rightTableId: join.rightTableId,
+          source: "USER_DEFINED",
+          conditions: (join.conditions ?? []).map((condition) => ({
+            leftColumn: condition.leftColumn,
+            operator: condition.operator,
+            rightColumn: condition.rightColumn,
+          })),
+        });
+      }
+    }
+
+    return [...workspaceJoins, ...fromCtes];
+  }, [currentJoins, joinFilterPair, selectedDerivedSources]);
+
+  /** Tables for join UI: workspace tables + physical catalog (for CTE-internal endpoints).
+   * Library-only CTEs (not in CTE Sources) are excluded from create/edit dropdowns. */
+  const joinDefinitionTables = useMemo(() => {
+    const byId = new Map<string, TableMeta>();
+    for (const table of activeTables) {
+      byId.set(table.id as string, table);
+    }
+    const selectedDerivedIds = new Set(selectedDerivedSources.map((source) => source.id));
+    for (const table of sqlCatalogTables) {
+      const tableId = table.id as string;
+      if (byId.has(tableId)) continue;
+      const isDerived =
+        table.tag === "Derived"
+        || table.database === "DERIVED"
+        || (derivedSources ?? []).some((source) => source.id === tableId);
+      if (isDerived && !selectedDerivedIds.has(tableId)) {
+        continue;
+      }
+      byId.set(tableId, table);
+    }
+    for (const join of joinDefinitionJoins) {
+      for (const tableId of [join.leftTableId, join.rightTableId]) {
+        if (!tableId || byId.has(tableId)) continue;
+        const parts = tableId.split(".");
+        byId.set(tableId, {
+          id: tableId,
+          name: parts.at(-1) ?? tableId,
+          schema: parts.length >= 2 ? (parts.at(-2) ?? "") : "",
+          database: parts.length >= 3 ? (parts[0] ?? "") : "",
+          columns: [],
+          tag: "Source",
+        });
+      }
+    }
+    return Array.from(byId.values());
+  }, [activeTables, derivedSources, joinDefinitionJoins, selectedDerivedSources, sqlCatalogTables]);
+
+  const removeJoinDefinition = useCallback(
+    (joinId: string) => {
+      if (currentJoins.some((join) => join.id === joinId)) {
+        setJoinState((prev) => prev.filter((item) => item.id !== joinId));
+        return;
+      }
+
+      for (const source of selectedDerivedSources) {
+        const nextJoins = (source.joins ?? []).filter((join) => {
+          const resolvedId =
+            join.id ||
+            `cte-internal:${source.id}:${join.leftTableId}->${join.rightTableId}:${join.joinType}`;
+          return resolvedId !== joinId && join.id !== joinId;
+        });
+        if (nextJoins.length !== (source.joins ?? []).length) {
+          updateDerivedSource({
+            ...source,
+            joins: nextJoins,
+          });
+          return;
+        }
+      }
+    },
+    [currentJoins, selectedDerivedSources, setJoinState, updateDerivedSource],
+  );
+
   const relationshipQueryPreviewSql = useMemo(() => {
     return buildRelationshipQuery(activeTables, currentJoins, effectiveDrivingTableId);
   }, [activeTables, currentJoins, effectiveDrivingTableId]);
@@ -1181,10 +1291,10 @@ export default function SttmTableRelationshipFlow({
           setIsJoinDefinitionsOpen(false);
           setJoinFilterPair(null);
         }}
-        joins={joinFilterPair ? joinFilterPair.joins : currentJoins}
+        joins={joinDefinitionJoins}
         filterLabel={joinFilterPair ? joinPairLabel(joinFilterPair) : undefined}
         onClearFilter={joinFilterPair ? () => setJoinFilterPair(null) : undefined}
-        tables={activeTables}
+        tables={joinDefinitionTables}
         recommendations={relationshipCandidates}
         onCreateJoin={() => {
           setEditingJoin(null);
@@ -1194,9 +1304,7 @@ export default function SttmTableRelationshipFlow({
           setEditingJoin(join);
           setIsJoinModalOpen(true);
         }}
-        onDeleteJoin={(joinId) => {
-          setJoinState((prev) => prev.filter((item) => item.id !== joinId));
-        }}
+        onDeleteJoin={removeJoinDefinition}
         onAcceptRecommendation={(join) => {
           setJoinState((prev) => {
             const next = prev.filter((item) => item.id !== join.id);
@@ -1228,10 +1336,50 @@ export default function SttmTableRelationshipFlow({
           setEditingJoin(null);
           setIsJoinDefinitionsOpen(true);
         }}
-        tables={activeTables}
+        tables={joinDefinitionTables}
         drivingTableIdOverride={effectiveDrivingTableId}
         editingJoin={editingJoin}
           onConfirm={(join: JoinConfig) => {
+            const cteOwner = selectedDerivedSources.find((source) => {
+              if (!editingJoin?.id) return false;
+              const matchesInternal = (source.joins ?? []).some((item) => {
+                const resolvedId =
+                  item.id ||
+                  `cte-internal:${source.id}:${item.leftTableId}->${item.rightTableId}:${item.joinType}`;
+                return resolvedId === editingJoin.id || item.id === editingJoin.id;
+              });
+              return matchesInternal;
+            });
+
+            if (cteOwner) {
+              const nextJoins = (cteOwner.joins ?? []).map((item) => {
+                const resolvedId =
+                  item.id ||
+                  `cte-internal:${cteOwner.id}:${item.leftTableId}->${item.rightTableId}:${item.joinType}`;
+                if (resolvedId !== editingJoin?.id && item.id !== editingJoin?.id) {
+                  return item;
+                }
+                return {
+                  id: join.id ?? item.id,
+                  joinType: join.joinType ?? item.joinType,
+                  leftTableId: join.leftTableId ?? item.leftTableId,
+                  rightTableId: join.rightTableId ?? item.rightTableId,
+                  conditions: (join.conditions ?? item.conditions ?? []).map((condition, index) => ({
+                    id: `cond-${index + 1}`,
+                    leftColumn: condition.leftColumn ?? "",
+                    operator: condition.operator ?? "=",
+                    rightColumn: condition.rightColumn ?? "",
+                  })),
+                };
+              });
+              updateDerivedSource({
+                ...cteOwner,
+                joins: nextJoins,
+              });
+              window.setTimeout(() => refreshAssistantSignals("join_completed"), 0);
+              return;
+            }
+
             setJoinState((prev) => {
               const next = prev.filter((item) => item.id !== join.id);
               return [

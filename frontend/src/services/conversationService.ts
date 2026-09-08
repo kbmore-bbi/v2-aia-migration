@@ -18,15 +18,7 @@ import type {
   SemanticSurface,
   TableRef,
 } from "@/types/api-contract";
-import {
-  buildMockConversationInvokeResponse,
-  getMockAssistantSettings,
-  listMockAssistantSignals,
-  mockConversationInvokeStream,
-  respondToMockAssistantSignal,
-  updateMockAssistantSettings,
-} from "@/data/mock/conversation";
-import { mockDelay, throwMockError, useMockDb } from "@/services/mock/mockConfig";
+import { apiFetch } from "@/api/mock/mockHttpGateway";
 import { extractSseChunk } from "@/services/streaming/sse";
 
 export type ConversationRequestPayload = {
@@ -206,16 +198,6 @@ export const conversationService = {
       },
     ) as ConversationEnvelopeRequest;
 
-    if (useMockDb) {
-      throwMockError();
-      return mockDelay(
-        buildMockConversationInvokeResponse({
-          ...payload,
-          operation: payload.operation,
-        }),
-      );
-    }
-
     const response = await api.post<ConversationEnvelopeResponse>("/v1/workbench/conversation/invoke", envelope, {
       timeout: 60000,
     });
@@ -224,37 +206,7 @@ export const conversationService = {
   invokeStream: async function* (
     payload: ConversationRequestPayload,
   ): AsyncGenerator<ConversationStreamEvent> {
-    if (useMockDb) {
-      throwMockError();
-      for await (const event of mockConversationInvokeStream({
-        interface: "CHAT",
-        message: payload.message,
-        thread_id: payload.thread_id ?? null,
-        source_tables: payload.source_tables ?? null,
-        driving_table: payload.driving_table ?? null,
-        relationships: payload.relationships ?? null,
-        semantic_context: payload.semantic_context ?? null,
-        selected_columns_by_table: payload.selected_columns_by_table ?? null,
-        surface: payload.surface ?? "SOURCE_SELECTION",
-        semantic_level_requested: payload.semantic_level_requested ?? "FULL_REGISTRY",
-        target_table: payload.target_table ?? null,
-        selected_derived_sources: payload.selected_derived_sources ?? null,
-        semantic_bundle_id: payload.semantic_bundle_id ?? null,
-        semantic_view_name: payload.semantic_view_name ?? null,
-        derived_source_lineage: payload.derived_source_lineage ?? null,
-        datahub_context: payload.datahub_context ?? null,
-        mapping_intent: payload.mapping_intent ?? null,
-      })) {
-        if (event.event === "final") {
-          yield { event: "final", data: event.data as unknown as Record<string, unknown> };
-          continue;
-        }
-        yield event as ConversationStreamEvent;
-      }
-      return;
-    }
-
-    const response = await fetch(`${resolveApiBaseUrl()}/v1/workbench/conversation/invoke/stream`, {
+    const response = await apiFetch(`${resolveApiBaseUrl()}/v1/workbench/conversation/invoke/stream`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(toEnvelope(payload)),
@@ -296,31 +248,16 @@ export const conversationService = {
     }
   },
   getAssistantSettings: async (): Promise<ConversationSettingsResponseData> => {
-    if (useMockDb) {
-      throwMockError();
-      return mockDelay(getMockAssistantSettings());
-    }
-
     const envelope = buildApiEnvelope("conversation.settings.get", {}, {}) as ConversationEnvelopeRequest;
     const response = await api.post("/v1/workbench/conversation/settings", envelope, { timeout: 30000 });
     return response.data.data as ConversationSettingsResponseData;
   },
   updateAssistantSettings: async (settings: AssistantPreferenceState): Promise<ConversationSettingsResponseData> => {
-    if (useMockDb) {
-      throwMockError();
-      return mockDelay(updateMockAssistantSettings(settings));
-    }
-
     const envelope = buildApiEnvelope("conversation.settings.update", settings, {}) as ConversationEnvelopeRequest;
     const response = await api.post("/v1/workbench/conversation/settings", envelope, { timeout: 30000 });
     return response.data.data as ConversationSettingsResponseData;
   },
   listSignals: async (): Promise<ConversationSignalsResponseData> => {
-    if (useMockDb) {
-      throwMockError();
-      return mockDelay(listMockAssistantSignals());
-    }
-
     const envelope = buildApiEnvelope("conversation.signals.list", {}, {}) as ConversationEnvelopeRequest;
     const response = await api.post("/v1/workbench/conversation/signals", envelope, { timeout: 30000 });
     return response.data.data as ConversationSignalsResponseData;
@@ -333,16 +270,6 @@ export const conversationService = {
     comment?: string | null;
     feedback_type?: string;
   }): Promise<AssistantSignalResponseData> => {
-    if (useMockDb) {
-      throwMockError();
-      return mockDelay(
-        respondToMockAssistantSignal({
-          signal_id: payload.signal_id,
-          status: payload.status,
-        }),
-      );
-    }
-
     const envelope = buildApiEnvelope("conversation.signals.respond", payload, {}) as ConversationEnvelopeRequest;
     const response = await api.post("/v1/workbench/conversation/signals/respond", envelope, { timeout: 60000 });
     return response.data.data as AssistantSignalResponseData;

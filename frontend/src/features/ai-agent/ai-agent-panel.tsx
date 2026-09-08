@@ -41,6 +41,7 @@ import { useSttmBuilderContext } from "@/features/sttm/context/sttm-builder-cont
 import type { StreamingStatusPhase } from "@/features/sttm/types/sttm.types";
 import { usePathname } from "next/navigation";
 import { buildWorkbenchContextSnapshot } from "@/features/sttm/context/workbench-context";
+import { getSttmBuilderAssistantPage } from "@/features/sttm/shared/sttm-builder-routes";
 
 // User-friendly labels for each streaming phase
 const STATUS_PHASE_LABELS: Record<StreamingStatusPhase, string> = {
@@ -1033,11 +1034,7 @@ export default function AIAgentPanel({
     const selectedSourceTables = sources.filter((s) => s.isSelected);
     const selectedTargetTable = targets.find((t) => t.isSelected) ?? null;
 
-    const currentPage = pathname.includes('/summary')
-      ? 'summary'
-      : pathname.includes('/mapping')
-        ? 'mapping'
-        : 'builder';
+    const currentPage = getSttmBuilderAssistantPage(pathname);
     const surface = currentPage === 'mapping' ? 'MAPPING' : 'SOURCE_SELECTION';
 
     return buildWorkbenchContextSnapshot({

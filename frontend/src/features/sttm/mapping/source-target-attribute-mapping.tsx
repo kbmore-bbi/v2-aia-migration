@@ -59,6 +59,7 @@ import {
   getConfidenceGroup,
   hasConfidenceScore,
   sortMappingsByConfidenceGroups,
+  withPreservedAutoMapConfidence,
   type ConfidenceGroupId,
 } from './mapping-confidence-groups';
 import { MappingConfidenceGroupHeaderRow } from './mapping-confidence-group-header';
@@ -322,6 +323,7 @@ const SourceTargetAttributeMapping = () => {
     status: "MAPPED" | "UNMAPPED" | "PROCESSING";
     confidenceScore: number | null;
     confidenceReason: string | null;
+    manuallyEditedAfterAutoMap?: boolean;
     usedRecommendationIds: string[];
   }>>({});
   const [recommendationActionErrors, setRecommendationActionErrors] = useState<Record<string, string>>({});
@@ -420,7 +422,6 @@ const SourceTargetAttributeMapping = () => {
         : null;
       updates.attributeName = row.attributeName ?? null;
       updates.status = (row.attributeName ?? '').trim() ? 'MAPPED' : 'UNMAPPED';
-      updates.confidenceScore = null;
       updates.confidenceReason = (row.attributeName ?? '').trim()
         ? 'A firm value was assigned manually.'
         : null;
@@ -431,8 +432,6 @@ const SourceTargetAttributeMapping = () => {
       updates.attributeName = null;
       updates.status =
         row.sourceColumns?.length || row.sourceColumn ? 'MAPPED' : 'UNMAPPED';
-      updates.confidenceScore = null;
-      updates.confidenceReason = null;
     }
 
     const nextRule = (updates.rule ?? row.rule) as string;
@@ -447,7 +446,7 @@ const SourceTargetAttributeMapping = () => {
         }) || null;
     }
 
-    updateMappingWithUndo(id, updates);
+    updateMappingWithUndo(id, withPreservedAutoMapConfidence(row, updates));
   };
 
   const filteredMappings = useMemo(() => {
@@ -1169,29 +1168,31 @@ const SourceTargetAttributeMapping = () => {
                       const selectedAttribute = projectAttributesForActiveProject.find(
                         (attribute) => attribute.attribute_name === nextAttributeName,
                       );
-                      updateMappingWithUndo(row.id, {
-                        mappingMode: "attribute",
-                        attributeName: nextAttributeName || null,
-                        constantValue: selectedAttribute?.attribute_value ?? null,
-                        sourceColumn: null,
-                        sourceColumns: [],
-                        sourceType: selectedAttribute?.attribute_type ?? null,
-                        expression: null,
-                        rule: "Direct",
-                        status: nextAttributeName.trim() ? "MAPPED" : "UNMAPPED",
-                        confidenceScore: null,
-                        confidenceReason: nextAttributeName.trim()
-                          ? "A firm value was assigned manually."
-                          : null,
-                        usedInferenceIds: [],
-                        usedRecommendationIds: [],
-                        usedLearningIds: [],
-                        description: row.descriptionEdited
-                          ? row.description
-                          : nextAttributeName.trim()
-                            ? `Assign the firm value ${nextAttributeName.trim()} to ${row.targetColumn}.`
+                      updateMappingWithUndo(
+                        row.id,
+                        withPreservedAutoMapConfidence(row, {
+                          mappingMode: "attribute",
+                          attributeName: nextAttributeName || null,
+                          constantValue: selectedAttribute?.attribute_value ?? null,
+                          sourceColumn: null,
+                          sourceColumns: [],
+                          sourceType: selectedAttribute?.attribute_type ?? null,
+                          expression: null,
+                          rule: "Direct",
+                          status: nextAttributeName.trim() ? "MAPPED" : "UNMAPPED",
+                          confidenceReason: nextAttributeName.trim()
+                            ? "A firm value was assigned manually."
                             : null,
-                      });
+                          usedInferenceIds: [],
+                          usedRecommendationIds: [],
+                          usedLearningIds: [],
+                          description: row.descriptionEdited
+                            ? row.description
+                            : nextAttributeName.trim()
+                              ? `Assign the firm value ${nextAttributeName.trim()} to ${row.targetColumn}.`
+                              : null,
+                        }),
+                      );
                       };
                       confirmIfMappedRowChange(
                         row,
@@ -1213,13 +1214,12 @@ const SourceTargetAttributeMapping = () => {
                         constantValue: null,
                         attributeName: null,
                         status: nextColumns.length > 0 ? 'MAPPED' : 'UNMAPPED',
-                        confidenceScore: null,
                         confidenceReason: nextColumns.length
                           ? 'Source columns were edited manually after the AI suggestion.'
                           : null,
-                        usedInferenceIds: [],
-                        usedRecommendationIds: [],
-                        usedLearningIds: [],
+                        usedInferenceIds: row.usedInferenceIds ?? [],
+                        usedRecommendationIds: row.usedRecommendationIds ?? [],
+                        usedLearningIds: row.usedLearningIds ?? [],
                         sourceType:
                           sourceColumnOptions.find(
                             (option) => option.value.toLowerCase() === nextColumns[0]?.toLowerCase(),
@@ -1236,7 +1236,7 @@ const SourceTargetAttributeMapping = () => {
                           }) || null;
                       }
 
-                      updateMappingWithUndo(row.id, updates);
+                      updateMappingWithUndo(row.id, withPreservedAutoMapConfidence(row, updates));
                       };
                       confirmIfMappedRowChange(
                         row,
@@ -1291,6 +1291,7 @@ const SourceTargetAttributeMapping = () => {
                               status: row.status,
                               confidenceScore: row.confidenceScore ?? null,
                               confidenceReason: row.confidenceReason ?? null,
+                              manuallyEditedAfterAutoMap: row.manuallyEditedAfterAutoMap,
                               usedRecommendationIds: row.usedRecommendationIds ?? [],
                             },
                           }));
@@ -1306,6 +1307,7 @@ const SourceTargetAttributeMapping = () => {
                               candidate.businessRationale
                               || candidate.evidenceSummary
                               || candidate.title,
+                            manuallyEditedAfterAutoMap: false,
                             usedRecommendationIds: Array.from(new Set([
                               ...(row.usedRecommendationIds ?? []),
                               candidate.recommendationId,
@@ -1368,6 +1370,7 @@ const SourceTargetAttributeMapping = () => {
                       status={row.status}
                       reason={row.confidenceReason}
                       businessMeaning={row.description ?? row.nlRule ?? null}
+                      manuallyEditedAfterAutoMap={Boolean(row.manuallyEditedAfterAutoMap)}
                       width={columnWidths.confidence}
                       minWidth={MAPPING_COLUMN_MIN_WIDTH.confidence}
                       sx={scrollableBodyCellSx}
@@ -1528,32 +1531,34 @@ const SourceTargetAttributeMapping = () => {
           if (!directPickerMapping) return;
           const applyDirectPick = () => {
             const nextColumns = parseSourceColumns(sourceColumn);
-            updateMappingWithUndo(directPickerMapping.id, {
-              sourceColumn: sourceColumn.trim() || null,
-              sourceColumns: nextColumns,
-              mappingMode: 'source',
-              constantValue: null,
-              attributeName: null,
-              expression: null,
-              rule: 'Direct',
-              status: nextColumns.length > 0 ? 'MAPPED' : 'UNMAPPED',
-              confidenceScore: null,
-              confidenceReason: nextColumns.length
-                ? 'Source column was selected via Direct pick.'
-                : null,
-              usedInferenceIds: [],
-              usedRecommendationIds: [],
-              usedLearningIds: [],
-              sourceType: sourceType ?? directPickerMapping.sourceType ?? null,
-              description: directPickerMapping.descriptionEdited
-                ? directPickerMapping.description
-                : generateMappingDescription({
-                    rule: 'Direct',
-                    sourceColumns: nextColumns,
-                    targetColumn: directPickerMapping.targetColumn,
-                    expression: null,
-                  }) || null,
-            });
+            updateMappingWithUndo(
+              directPickerMapping.id,
+              withPreservedAutoMapConfidence(directPickerMapping, {
+                sourceColumn: sourceColumn.trim() || null,
+                sourceColumns: nextColumns,
+                mappingMode: 'source',
+                constantValue: null,
+                attributeName: null,
+                expression: null,
+                rule: 'Direct',
+                status: nextColumns.length > 0 ? 'MAPPED' : 'UNMAPPED',
+                confidenceReason: nextColumns.length
+                  ? 'Source column was selected via Direct pick.'
+                  : null,
+                usedInferenceIds: directPickerMapping.usedInferenceIds ?? [],
+                usedRecommendationIds: directPickerMapping.usedRecommendationIds ?? [],
+                usedLearningIds: directPickerMapping.usedLearningIds ?? [],
+                sourceType: sourceType ?? directPickerMapping.sourceType ?? null,
+                description: directPickerMapping.descriptionEdited
+                  ? directPickerMapping.description
+                  : generateMappingDescription({
+                      rule: 'Direct',
+                      sourceColumns: nextColumns,
+                      targetColumn: directPickerMapping.targetColumn,
+                      expression: null,
+                    }) || null,
+              }),
+            );
             setDirectPickerMappingId(null);
           };
 

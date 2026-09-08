@@ -102,6 +102,14 @@ function mappingItemFromSttm(
   const metadata = record.metadata ?? {};
   const sourceSummary =
     typeof metadata.source_summary === "string" ? metadata.source_summary : null;
+  const description =
+    typeof record.description === "string" && record.description.trim()
+      ? record.description
+      : null;
+  const createdByName =
+    typeof metadata.created_by === "string" && metadata.created_by.trim()
+      ? metadata.created_by
+      : project.created_by;
   const target = record.target_table || "Target not selected";
   const mapped = `${record.mapped_count ?? 0}/${record.mapping_count ?? 0}`;
 
@@ -115,12 +123,13 @@ function mappingItemFromSttm(
     projectName: project.project_name,
     aiSummary:
       sourceSummary ||
+      description ||
       `STTM draft for ${target}. ${mapped} mapped row${record.mapping_count === 1 ? "" : "s"}; latest semantic bundle ${
         record.semantic_bundle_id ? "is linked" : "has not been linked yet"
       }.`,
     createdBy: {
-      initials: initialsFor(project.created_by),
-      name: project.created_by || "AI Workbench",
+      initials: initialsFor(createdByName),
+      name: createdByName || "AI Workbench",
     },
     createdAt: formatCreatedAt(record.updated_at ?? record.created_at),
     relativeTime: relativeTime(record.updated_at ?? record.created_at),

@@ -1,13 +1,13 @@
 "use client";
-import { AiaBox, AiaButton, AiaCircularProgress, AiaCollapse } from '@/components/ui';
+import { AiaBox, AiaButton, AiaCircularProgress, AiaCollapse, AiaIconButton } from '@/components/ui';
 import { AiaText } from '@/components/ui/aia-text';
 import { useState } from "react";
 import {
+  EditOutlinedIcon,
   KeyboardArrowDownRoundedIcon,
   KeyboardArrowRightRoundedIcon,
   TableChartOutlinedIcon,
 } from '@/utils/icons';
-import { AiaCheckbox } from "@/components/ui/aia-checkbox";
 import { BODY_SX, SECONDARY_TEXT_SX, TYPOGRAPHY_TOKENS } from "@/config/typography-tokens";
 import { HierarchyIcon } from '@/features/sttm/shared/hierarchy-icons';
 
@@ -33,6 +33,7 @@ import type {
   SelectionSide,
 } from "@/features/sttm/types/sttm.types";
 import { TOUR_TARGETS } from "@/features/tour/constants/tour-targets";
+import { AddDerivedModal } from "@/features/sttm/source-target/add-derived-modal";
 import {
   writeDerivedWorkspaceDragPayload,
   writeWorkspaceDragPayload,
@@ -78,7 +79,7 @@ export default function DataSelectionPanel() {
   const {
     fullData,
     derivedSources,
-    toggleDerivedSource,
+    updateDerivedSource,
     loadState,
     errorState,
     reloadInitialData,
@@ -91,6 +92,7 @@ export default function DataSelectionPanel() {
   const [targetSearchText, setTargetSearchText] = useState("");
   const [expandedDbs, setExpandedDbs] = useState<Record<string, boolean>>({});
   const [expandedSchemas, setExpandedSchemas] = useState<Record<string, boolean>>({});
+  const [editingDerivedSource, setEditingDerivedSource] = useState<DerivedSource | null>(null);
 
   if (loadState.initial === "loading") {
     return (
@@ -538,77 +540,126 @@ export default function DataSelectionPanel() {
   );
 
   const renderDerivedSourcesContent = () => (
-    <AiaBox sx={{ py: 0.5, px: 0.5 }}>
+    <AiaBox sx={{ py: 0.5, px: 0.5, width: "100%", minWidth: 0, boxSizing: "border-box" }}>
       {derivedSources.length ? (
-        derivedSources.map((source) => {
-          const isSelected = !!source.isSelected;
-          const { sourceTableCount, selectedColumnCount, outputColumnCount } =
-            getDerivedSourceCounts(source);
+        <>
+          <AiaText
+            sx={{
+              ...sttmSidebarBodyTextMutedSx,
+              px: 1,
+              pb: 0.75,
+              fontSize: 11,
+            }}
+          >
+            Drag a CTE into CTE Sources to use it.
+          </AiaText>
+          {derivedSources.map((source) => {
+            const inWorkspace = !!source.isSelected;
+            const { sourceTableCount, selectedColumnCount, outputColumnCount } =
+              getDerivedSourceCounts(source);
 
-          return (
-            <AiaBox
-              key={source.id}
-              draggable
-              onDragStart={(event) => {
-                writeDerivedWorkspaceDragPayload(event.dataTransfer, {
-                  derivedSourceIds: [source.id],
-                });
-              }}
-              sx={{
-                display: "flex",
-                alignItems: "center",
-                px: 1,
-                py: 0.6,
-                mb: 0.5,
-                gap: 1,
-                cursor: "grab",
-                "&:active": { cursor: "grabbing" },
-              }}
-            >
-              <AiaCheckbox
-                checked={isSelected}
-                checkHandler={() => toggleDerivedSource(source.id)}
-                uncheckedColor="var(--aia-primary-bg-color)"
-                checkedColor="var(--aia-primary-bg-color)"
-              />
-
-              <TableChartOutlinedIcon
-                sx={{
-                  color: "#9ca3af",
-                  fontSize: 20,
-                  flexShrink: 0,
+            return (
+              <AiaBox
+                key={source.id}
+                draggable
+                onDragStart={(event) => {
+                  writeDerivedWorkspaceDragPayload(event.dataTransfer, {
+                    derivedSourceIds: [source.id],
+                  });
                 }}
-              />
+                sx={{
+                  display: "flex",
+                  alignItems: "center",
+                  width: "100%",
+                  minWidth: 0,
+                  boxSizing: "border-box",
+                  px: 1,
+                  py: 0.6,
+                  mb: 0.5,
+                  gap: 0.75,
+                  borderRadius: "6px",
+                  border: "1px solid",
+                  borderColor: inWorkspace ? "#bbf7d0" : "#e5e7eb",
+                  backgroundColor: inWorkspace ? "#f0fdf4" : "transparent",
+                  cursor: "grab",
+                  "&:hover": {
+                    borderColor: inWorkspace ? "#86efac" : "#d1d5db",
+                    backgroundColor: inWorkspace ? "#ecfdf5" : "#f8fafc",
+                  },
+                  "&:active": { cursor: "grabbing" },
+                }}
+              >
+                <TableChartOutlinedIcon
+                  sx={{
+                    color: "#9ca3af",
+                    fontSize: 20,
+                    flexShrink: 0,
+                  }}
+                />
 
-              <AiaBox sx={{ flexGrow: 1, minWidth: 0 }}>
-                <AiaText
+                <AiaBox sx={{ flexGrow: 1, minWidth: 0 }}>
+                  <AiaText
+                    sx={{
+                      ...BODY_SX,
+                      color: TYPOGRAPHY_TOKENS.body.color,
+                      whiteSpace: "normal",
+                      overflowWrap: "anywhere",
+                      wordBreak: "break-word",
+                    }}
+                  >
+                    {source.sourceName}
+                  </AiaText>
+                  <AiaText
+                    sx={{
+                      ...SECONDARY_TEXT_SX,
+                      display: "block",
+                      mt: 0,
+                      color: TYPOGRAPHY_TOKENS.secondaryText.color,
+                    }}
+                  >
+                    {inWorkspace ? "In CTE Sources · " : ""}
+                    {sourceTableCount} source table{sourceTableCount === 1 ? "" : "s"} ·{" "}
+                    {outputColumnCount > 0
+                      ? `${outputColumnCount} output column${outputColumnCount === 1 ? "" : "s"}`
+                      : `${selectedColumnCount} selected columns`}
+                  </AiaText>
+                </AiaBox>
+
+                <AiaIconButton
+                  size="small"
+                  aria-label={`Edit ${source.sourceName}`}
+                  title="Edit CTE"
+                  draggable={false}
+                  onMouseDown={(event) => {
+                    event.stopPropagation();
+                    event.preventDefault();
+                  }}
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    event.preventDefault();
+                    setEditingDerivedSource(source);
+                  }}
+                  onDragStart={(event) => {
+                    event.stopPropagation();
+                    event.preventDefault();
+                  }}
                   sx={{
-                    ...BODY_SX,
-                    color: TYPOGRAPHY_TOKENS.body.color,
-                    whiteSpace: "normal",
-                    overflowWrap: "anywhere",
-                    wordBreak: "break-word",
+                    flexShrink: 0,
+                    width: 28,
+                    height: 28,
+                    color: "#64748b",
+                    "&:hover": {
+                      color: "var(--color-primary-save)",
+                      backgroundColor: "rgba(15, 23, 42, 0.04)",
+                    },
                   }}
                 >
-                  {source.sourceName}
-                </AiaText>
-                <AiaText
-                  sx={{
-                    ...SECONDARY_TEXT_SX,
-                    display: "block",
-                    mt: 0,
-                    color: TYPOGRAPHY_TOKENS.secondaryText.color,
-                  }}
-                >
-                  {sourceTableCount} source table{sourceTableCount === 1 ? "" : "s"} ·{" "}
-                  {outputColumnCount > 0
-                    ? `${outputColumnCount} output column${outputColumnCount === 1 ? "" : "s"}`
-                    : `${selectedColumnCount} selected columns`}
-                </AiaText>
+                  <EditOutlinedIcon sx={{ fontSize: 16 }} />
+                </AiaIconButton>
               </AiaBox>
-            </AiaBox>
-          );
-        })
+            );
+          })}
+        </>
       ) : (
         <AiaText
           sx={{
@@ -617,7 +668,7 @@ export default function DataSelectionPanel() {
             py: 0.5,
           }}
         >
-          No derived sources saved yet.
+          No CTEs in the library yet. Create one from CTE Sources.
         </AiaText>
       )}
     </AiaBox>
@@ -698,6 +749,16 @@ export default function DataSelectionPanel() {
         collapsed={false}
         collapseLabel="Collapse source sidebar"
         onToggle={() => setCollapsed(true)}
+      />
+
+      <AddDerivedModal
+        isOpen={editingDerivedSource !== null}
+        editingSource={editingDerivedSource}
+        onClose={() => setEditingDerivedSource(null)}
+        onConfirm={(source) => {
+          updateDerivedSource(source);
+          setEditingDerivedSource(null);
+        }}
       />
     </AiaBox>
   );

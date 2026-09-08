@@ -16,12 +16,7 @@ import {
 import { buildApiEnvelope, getApiData, postEnvelopeData, resolveApiBaseUrl } from '@/api/axiosInstance';
 import { API_ROUTES } from '@/api/routes';
 import { handleApiClientError } from '@/api/errors/error-bus';
-import {
-  buildMockWorkbenchInvokeResponse,
-  mockInvokeStream,
-  mockWorkbenchInfo,
-} from '@/data/mock/workbench';
-import { mockDelay, throwMockError, useMockDb } from './mock/mockConfig';
+import { apiFetch } from '@/api/mock/mockHttpGateway';
 import { extractSseChunk } from './streaming/sse';
 
 type WorkbenchStreamEvent =
@@ -215,11 +210,6 @@ export const workbenchService = {
     }),
 
   invoke: async (payload: WorkbenchRequest) => {
-    if (useMockDb) {
-      throwMockError();
-      return mockDelay(buildMockWorkbenchInvokeResponse(payload));
-    }
-
     const response = await api.post<STTMBuilderEnvelopeResponse>(API_ROUTES.workbench.invoke, toEnvelope(payload), {
       timeout: 300000,
     });
@@ -227,20 +217,10 @@ export const workbenchService = {
   },
 
   getInfo: async () => {
-    if (useMockDb) {
-      throwMockError();
-      return mockDelay(mockWorkbenchInfo);
-    }
     return getApiData(API_ROUTES.workbench.info);
   },
 
   invokeStream: async function* (payload: WorkbenchRequest): AsyncGenerator<WorkbenchStreamEvent> {
-    if (useMockDb) {
-      throwMockError();
-      yield* mockInvokeStream(payload);
-      return;
-    }
-
     const parseChunk = (chunk: string) => {
       let eventName = "message";
       const dataParts: string[] = [];
@@ -265,7 +245,7 @@ export const workbenchService = {
 
     const maxAttempts = payload.interface === "CHAT" ? 2 : 1;
     for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
-      const response = await fetch(`${resolveApiBaseUrl()}${API_ROUTES.workbench.invokeStream}`, {
+      const response = await apiFetch(`${resolveApiBaseUrl()}${API_ROUTES.workbench.invokeStream}`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(toEnvelope(payload)),
@@ -356,20 +336,6 @@ export const workbenchService = {
    * This provides faster auto-mapping by calling the source mapping agent directly.
    */
   directAutoMap: async (payload: DirectAutoMapRequest): Promise<DirectAutoMapResponse> => {
-    if (useMockDb) {
-      throwMockError();
-      // Return a mock response structure
-      return mockDelay({
-        request_id: payload.request_id ?? 'mock-request-id',
-        status: 'completed' as const,
-        mappings: {},
-        message: 'Mock direct auto-map response',
-        warnings: [],
-        error: null,
-        meta: { mock: true },
-      });
-    }
-
     const response = await api.post<DirectAutoMapResponse>(
       API_ROUTES.workbench.autoMapDirect,
       payload,
@@ -390,25 +356,7 @@ export const workbenchService = {
     | { event: "final"; data: DirectAutoMapResponse }
     | { event: "error"; data: { message?: string; code?: string } }
   > {
-    if (useMockDb) {
-      throwMockError();
-      yield { event: "status", data: { phase: "mock", message: "Mock streaming" } };
-      yield {
-        event: "final",
-        data: {
-          request_id: payload.request_id ?? 'mock-request-id',
-          status: 'completed' as const,
-          mappings: {},
-          message: 'Mock direct auto-map stream response',
-          warnings: [],
-          error: null,
-          meta: { mock: true, streaming: true },
-        },
-      };
-      return;
-    }
-
-    const response = await fetch(
+    const response = await apiFetch(
       `${resolveApiBaseUrl()}${API_ROUTES.workbench.autoMapDirectStream}`,
       {
         method: "POST",

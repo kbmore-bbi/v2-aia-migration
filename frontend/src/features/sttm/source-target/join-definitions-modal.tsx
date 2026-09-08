@@ -545,8 +545,8 @@ export function JoinDefinitionsModal({
 
   const subtitle =
     joins.length === 1
-      ? "1 join configured across source tables"
-      : `${joins.length} joins configured across source tables`;
+      ? "1 join configured across source tables and CTEs"
+      : `${joins.length} joins configured across source tables and CTEs`;
   const totalLabel =
     activeTab === "joins"
       ? joins.length === 1

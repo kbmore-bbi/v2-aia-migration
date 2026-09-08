@@ -12,15 +12,15 @@ export type PendingMappedRowChange = {
 
 export const MAPPED_ROW_CHANGE_MESSAGES = {
   transformRule:
-    'Changing the transform rule will clear the current source mapping and confidence score.',
+    'Changing the transform rule will update the current mapping. Auto-map confidence is kept and marked as Manual.',
   sourceColumn:
-    'Changing the source will replace the current mapping and clear the confidence score.',
+    'Changing the source will replace the current mapping. Auto-map confidence is kept and marked as Manual.',
   projectAttribute:
-    'Changing the firm value will replace the current mapping and clear the confidence score.',
+    'Changing the firm value will replace the current mapping. Auto-map confidence is kept and marked as Manual.',
   directPick:
-    'Selecting a new source column will replace the current mapping and clear the confidence score.',
+    'Selecting a new source column will replace the current mapping. Auto-map confidence is kept and marked as Manual.',
   preProcess:
-    'Editing pre-process will modify the current mapping and clear the confidence score.',
+    'Editing pre-process will modify the current mapping. Auto-map confidence is kept and marked as Manual.',
   recommendation:
     'Applying this recommendation will replace the current mapping.',
 } as const;

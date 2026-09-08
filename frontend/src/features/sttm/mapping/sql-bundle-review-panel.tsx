@@ -5,6 +5,7 @@ import { AiaBox, AiaButton, AiaStack } from "@/components/ui";
 import { AiaText } from "@/components/ui/aia-text";
 import { API_ROUTES } from "@/api/routes";
 import { resolveApiBaseUrl } from "@/api/axiosInstance";
+import { apiFetch } from "@/api/mock/mockHttpGateway";
 
 export type SqlUploadResult = {
   asset_id: string;
@@ -240,7 +241,7 @@ export function SqlBundleReviewPanel({
 
   useEffect(() => {
     let cancelled = false;
-    void fetch(
+    void apiFetch(
       `${resolveApiBaseUrl()}${API_ROUTES.upload.sqlExplanations(result.asset_id)}`,
       { method: "POST" },
     )
