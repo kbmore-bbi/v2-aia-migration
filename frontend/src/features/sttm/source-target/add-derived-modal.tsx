@@ -210,7 +210,7 @@ function AvailableTableRow({
               ) : null}
             </AiaBox>
             {isDerivedTableMeta(table) ? (
-              <AiaChip label="Derived" size="small" color="success" sx={{ alignSelf: "center" }} />
+              <AiaChip label="CTE" size="small" color="success" sx={{ alignSelf: "center" }} />
             ) : null}
           </AiaBox>
           <AiaText
@@ -417,17 +417,17 @@ export function AddDerivedModal({
       .map((source) => ({
         id: source.id,
         name: source.sourceName,
-        schema: "DERIVED",
-        database: "DERIVED",
+        schema: "CTE",
+        database: "CTE",
         rowCount: "—",
         colCount: source.columns.length,
         columns: normalizeColumns(source.columns, {
           id: source.id,
           name: source.sourceName,
-          schema: "DERIVED",
-          database: "DERIVED",
+          schema: "CTE",
+          database: "CTE",
         }),
-        tag: "Derived",
+        tag: "CTE",
       }));
 
     return [...selectedTables, ...derivedTables];
@@ -877,7 +877,7 @@ export function AddDerivedModal({
         tag: table.id === drivingTable ? "Driving" : table.tag ?? "Source",
         tagBg: tagChipPalette(table.tag ?? "Source").tagBg,
         tagFg: tagChipPalette(table.tag ?? "Source").tagFg,
-        secondaryTag: isDerivedTableMeta(table) ? "Derived" : undefined,
+        secondaryTag: isDerivedTableMeta(table) ? "CTE" : undefined,
         secondaryTagBg: "#dcfce7",
         secondaryTagFg: "#166534",
         rowCount: table.rowCount ?? "—",

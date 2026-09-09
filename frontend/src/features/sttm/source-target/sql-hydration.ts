@@ -886,9 +886,9 @@ export function hydrateBuilderFromSql(
   const virtualCteTables: TableMeta[] = parsedCtes.map((cte) => ({
     id: cte.id,
     name: cte.name,
-    database: "DERIVED",
-    schema: "DERIVED",
-    tag: "Derived",
+    database: "CTE",
+    schema: "CTE",
+    tag: "CTE",
     columns: inferCteColumns(cte).map((name) => ({
       name,
       tableId: cte.id,

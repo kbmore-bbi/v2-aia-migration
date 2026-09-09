@@ -133,7 +133,7 @@ function parseHandleId(
 function tagChipPalette(tag?: string) {
   const t = (tag || "").toLowerCase();
   if (t.includes("driving")) return { tagBg: "#fef3c7", tagFg: "#854d0e" };
-  if (t.includes("derived")) return { tagBg: "#dcfce3", tagFg: "#166534" };
+  if (t.includes("derived") || t.includes("cte")) return { tagBg: "#dcfce3", tagFg: "#166534" };
   if (t.includes("staging")) return { tagBg: "#f3e8ff", tagFg: "#7c3aed" };
   if (t.includes("sales")) return { tagBg: "#dbeafe", tagFg: "#1d4ed8" };
   if (t.includes("core")) return { tagBg: "#f3f4f6", tagFg: "#4b5563" };
@@ -335,9 +335,9 @@ export default function SttmTableRelationshipFlow({
     const derivedTables = (derivedSources ?? []).map((source) => ({
       id: source.id,
       name: source.sourceName,
-      schema: "DERIVED",
-      database: "DERIVED",
-      tag: "Derived",
+      schema: "CTE",
+      database: "CTE",
+      tag: "CTE",
       columns: normalizeColumns(source.columns, source.id, source.sourceName),
     }));
     return [...allPhysicalTables, ...derivedTables];
@@ -379,17 +379,17 @@ export default function SttmTableRelationshipFlow({
     const derived: TableMeta[] = (derivedSources || [])
       .filter((source) => source.isSelected)
       .map((source) => {
-        const chip = tagChipPalette("Derived");
+        const chip = tagChipPalette("CTE");
         const columns = normalizeColumns(source.columns, source.id, source.sourceName);
         return {
           id: source.id,
           name: source.sourceName,
-          schema: "DERIVED",
-          database: "DERIVED",
+          schema: "CTE",
+          database: "CTE",
           rowCount: "—",
           colCount: columns.length,
           columns,
-          tag: "Derived",
+          tag: "CTE",
           tagBg: chip.tagBg,
           tagFg: chip.tagFg,
         };
@@ -685,7 +685,7 @@ export default function SttmTableRelationshipFlow({
       // (blue) card, derived sources amber, the rest cycle the source accents.
       const cardKind = isDriving
         ? "target"
-        : table.schema === "DERIVED"
+        : table.schema === "CTE"
           ? "derived"
           : "source";
       const cardTheme = getTableCardTheme(
@@ -900,8 +900,8 @@ export default function SttmTableRelationshipFlow({
             target: source.id,
             type: "tableEdge",
             data: {
-              joinType: "DERIVED",
-              label: tableId === source.drivingTableId ? "DRIVING → DERIVED" : "SOURCE → DERIVED",
+              joinType: "CTE",
+              label: tableId === source.drivingTableId ? "DRIVING → CTE" : "SOURCE → CTE",
               readOnly: true,
               muted: !touchesInspected(tableId, source.id),
               conditionCount: 1,
@@ -959,7 +959,7 @@ export default function SttmTableRelationshipFlow({
     { label: "LEFT JOIN", bg: "#1e40af" },
     { label: "RIGHT JOIN", bg: "#0d9488" },
     { label: "FULL JOIN", bg: "#9333ea" },
-    { label: "DERIVED", bg: "#16a34a" },
+    { label: "CTE", bg: "#16a34a" },
   ];
 
   const joinCount = currentJoins.length;
@@ -994,13 +994,13 @@ export default function SttmTableRelationshipFlow({
       return `${aliases.get(source.id)} AS (\n${sql.split("\n").map((line) => `  ${line}`).join("\n")}\n)`;
     });
     const replacements = Object.fromEntries(
-      selectedDerived.map((source) => [`DERIVED.DERIVED.${source.sourceName}`, aliases.get(source.id) as string]),
+      selectedDerived.map((source) => [`CTE.CTE.${source.sourceName}`, aliases.get(source.id) as string]),
     );
     return { sql: `WITH\n${ctes.join(",\n")}\n${query}`, replacements };
   }, [activeTables, currentJoins, derivedSources, effectiveDrivingTableId]);
 
   // Inline derived SQL/CTEs in the default runtime query. A synthetic
-  // DERIVED.DERIVED reference is a canvas identity, not an executable object.
+  // CTE.CTE reference is a canvas identity, not an executable object.
   const queryPreviewSql = expandedPreview?.sql ?? relationshipQueryPreviewSql;
 
   useEffect(() => {

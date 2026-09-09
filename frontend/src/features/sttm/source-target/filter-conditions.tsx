@@ -1070,11 +1070,11 @@ export function FilterConditions({
       schema: table?.schema ?? "",
       table: table?.name ?? "",
     });
-    // DERIVED.DERIVED is a canvas identity, not a physical Snowflake object.
-    // Derived SQL is already represented by its physical view or inline CTE.
+    // CTE.CTE is a canvas identity, not a physical Snowflake object.
+    // CTE SQL is already represented by its physical view or inline CTE.
     const isSyntheticDerived = (table: TableMeta) =>
-      table.tag === "Derived" ||
-      (table.database ?? "").toUpperCase() === "DERIVED";
+      table.tag === "CTE" ||
+      (table.database ?? "").toUpperCase() === "CTE";
     const sourceTables = effectiveSqlCatalog
       .filter((table) => !isSyntheticDerived(table))
       .map((table) => toTableRef(table))

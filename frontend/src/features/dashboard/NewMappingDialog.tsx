@@ -1,4 +1,5 @@
 "use client";
+import axios from "axios";
 import { AiaBox, AiaButton, AiaIconButton, AiaSelect, AiaStack } from '@/components/ui';
 import { AiaInput } from '@/components/ui/aia-input';
 import { AiaText } from '@/components/ui/aia-text';
@@ -54,6 +55,11 @@ type NewMappingDialogProps = {
   projectOptions?: NewMappingProjectOption[];
   precedentMappings?: Array<{ id: string; name: string; projectName: string }>;
 };
+
+function isAbortError(err: unknown) {
+  return (err instanceof DOMException && err.name === "AbortError")
+    || axios.isCancel(err);
+}
 
 function tableRefFromQualifiedName(qualifiedName: string | null | undefined) {
   const [database, schema, table] = String(qualifiedName ?? "").split(".", 3);
@@ -163,6 +169,8 @@ export default function NewMappingDialog({
   const [isLoadingProjects, setIsLoadingProjects] = useState(false);
   const sqlInputRef = useRef<HTMLInputElement | null>(null);
   const excelInputRef = useRef<HTMLInputElement | null>(null);
+  const abortControllerRef = useRef<AbortController | null>(null);
+  const [uploadingOperation, setUploadingOperation] = useState<string>("");
 
   useEffect(() => {
     if (!open) {
@@ -172,6 +180,12 @@ export default function NewMappingDialog({
     registerModalTour("new-mapping");
     return () => registerModalTour(null);
   }, [open, registerModalTour]);
+
+  useEffect(() => {
+    return () => {
+      abortControllerRef.current?.abort();
+    };
+  }, []);
 
   useEffect(() => {
     if (open) {
@@ -217,6 +231,8 @@ export default function NewMappingDialog({
   );
 
   const handleClose = () => {
+    abortControllerRef.current?.abort();
+    abortControllerRef.current = null;
     setSelectedMode(null);
     setSelectedProjectId(projectId?.trim() || "");
     setMappingName("");
@@ -227,6 +243,7 @@ export default function NewMappingDialog({
     setUploadResult(null);
     setSelectedProjectValueNames([]);
     setLearningComplete(false);
+    setUploadingOperation("");
     onClose();
   };
 
@@ -251,6 +268,12 @@ export default function NewMappingDialog({
         linkedMappingIds,
         projectId: selectedProjectId.trim(),
       };
+
+      abortControllerRef.current?.abort();
+      const controller = new AbortController();
+      abortControllerRef.current = controller;
+
+      setUploadingOperation("Creating mapping...");
       setUploading(true);
       try {
         const sttm = await createProjectSttm(details.projectId ?? "", {
@@ -268,7 +291,8 @@ export default function NewMappingDialog({
             ],
             allow_project_specific_values: false,
           })),
-        });
+        }, controller.signal);
+        if (controller.signal.aborted) return;
         await dispatch(openSttmFromBackend({
           sttmId: sttm.sttm_id,
           projectId: details.projectId ?? "",
@@ -284,6 +308,7 @@ export default function NewMappingDialog({
             : "/sttm/builder/new",
         );
       } catch (error) {
+        if (isAbortError(error)) return;
         alert(error instanceof Error ? error.message : "Unable to create mapping.");
       } finally {
         setUploading(false);
@@ -313,6 +338,11 @@ export default function NewMappingDialog({
       return;
     }
 
+    abortControllerRef.current?.abort();
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+
+    setUploadingOperation(type === "sql" ? "Uploading SQL file..." : "Uploading Excel file...");
     setUploading(true);
     try {
       const formData = new FormData();
@@ -326,6 +356,7 @@ export default function NewMappingDialog({
       const response = await fetch(`${resolveApiBaseUrl()}${endpoint}`, {
         method: "POST",
         body: formData,
+        signal: controller.signal,
       });
 
       if (!response.ok) {
@@ -354,10 +385,12 @@ export default function NewMappingDialog({
           .filter((item) => item.project_value_candidate)
           .map((item) => item.name),
       );
-    } catch {
+    } catch (error) {
+      if (isAbortError(error)) return;
       alert("Upload failed. Please try again.");
     } finally {
       setUploading(false);
+      setUploadingOperation("");
     }
   };
 
@@ -365,12 +398,18 @@ export default function NewMappingDialog({
     if (!uploadResult) return;
     const selectedProject = selectedProjectId || projectId || "";
     if (!selectedProject) return;
+
+    abortControllerRef.current?.abort();
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+
+    setUploadingOperation("Processing mapping...");
     setUploading(true);
     try {
       const workspace = buildSqlUploadWorkspace(uploadResult, {
         approvedProjectValueNames: selectedProjectValueNames,
       });
-      const existingAttributes = await listProjectAttributes(selectedProject);
+      const existingAttributes = await listProjectAttributes(selectedProject, controller.signal);
       const attributesByName = new Map(
         existingAttributes.map((attribute) => [attribute.attribute_name.toUpperCase(), attribute]),
       );
@@ -395,7 +434,7 @@ export default function NewMappingDialog({
           attribute_name: binding.name,
           attribute_type: String(binding.inferred_type || "VARCHAR").toUpperCase(),
           attribute_value: String(binding.resolved_value),
-        });
+        }, controller.signal);
         attributesByName.set(key, created);
       }
       for (const mapping of workspace.mappings) {
@@ -423,7 +462,7 @@ export default function NewMappingDialog({
         description: `Imported from ${filename}`,
         target_table: tableRefFromQualifiedName(workspace.targetTableFqn),
         workspace_snapshot: uploadWorkspaceSnapshot(workspace),
-      });
+      }, controller.signal);
       await dispatch(openSttmFromBackend({
         sttmId: sttm.sttm_id,
         projectId: selectedProject,
@@ -440,14 +479,22 @@ export default function NewMappingDialog({
             : "/sttm/builder/new?source=upload",
       );
     } catch (error) {
+      if (isAbortError(error)) return;
       alert(error instanceof Error ? error.message : "Unable to create mapping from SQL.");
     } finally {
       setUploading(false);
+      setUploadingOperation("");
     }
   };
 
   const handleUseAsLearning = async () => {
     if (!uploadResult?.asset_id) return;
+
+    abortControllerRef.current?.abort();
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+
+    setUploadingOperation("Submitting for offline learning...");
     setLearningInProgress(true);
     try {
       const formData = new FormData();
@@ -459,6 +506,7 @@ export default function NewMappingDialog({
         {
         method: "POST",
         body: formData,
+        signal: controller.signal,
         },
       );
       if (!response.ok) {
@@ -476,6 +524,7 @@ export default function NewMappingDialog({
         let status = String(queued?.learning_job?.status ?? "running");
         let attempts = 0;
         while (!["completed", "failed"].includes(status) && attempts < 20) {
+          if (controller.signal.aborted) break;
           attempts += 1;
           const resume = await fetch(
             `${resolveApiBaseUrl()}${API_ROUTES.workbench.firJobResume(jobId)}`,
@@ -483,6 +532,7 @@ export default function NewMappingDialog({
               method: "POST",
               headers: { "Content-Type": "application/json" },
               body: JSON.stringify({ max_items: 10 }),
+              signal: controller.signal,
             },
           );
           if (!resume.ok) break;
@@ -491,10 +541,12 @@ export default function NewMappingDialog({
         }
       }
       setLearningComplete(true);
-    } catch {
+    } catch (error) {
+      if (isAbortError(error)) return;
       alert("Failed to create learnings. Please try again.");
     } finally {
       setLearningInProgress(false);
+      setUploadingOperation("");
     }
   };
 
@@ -647,7 +699,43 @@ export default function NewMappingDialog({
             </AiaStack>
           </AiaBox>
 
-          <AiaBox sx={{ minHeight: 0, overflowY: "auto", overflowX: "hidden" }}>
+          <AiaBox sx={{ minHeight: 0, overflowY: "auto", overflowX: "hidden", position: "relative" }}>
+            {uploading && (
+              <AiaBox
+                sx={{
+                  position: "absolute",
+                  inset: 0,
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "center",
+                  backgroundColor: "rgba(255, 255, 255, 0.2)",
+                  backdropFilter: "blur(1px)",
+                  zIndex: 10,
+                }}
+              >
+                <AiaStack spacing={2} sx={{ alignItems: "center" }}>
+                  <AiaBox
+                    sx={{
+                      width: 64,
+                      height: 64,
+                      borderRadius: "50%",
+                      border: "4px solid #e2e8f0",
+                      borderTopColor: "var(--aia-button-color)",
+                      animation: "spin 1s linear infinite",
+                      "@keyframes spin": {
+                        from: { transform: "rotate(0deg)" },
+                        to: { transform: "rotate(360deg)" },
+                      },
+                    }}
+                  />
+                  {uploadingOperation && (
+                    <AiaText sx={{ fontSize: 14, fontWeight: 600, color: "#0f172a", textAlign: "center" }}>
+                      {uploadingOperation}
+                    </AiaText>
+                  )}
+                </AiaStack>
+              </AiaBox>
+            )}
           {uploadResult ? (
             <AiaBox sx={{ px: { xs: 2, sm: 4 }, py: { xs: 2, sm: 3.5 }, minWidth: 0 }}>
               {learningComplete ? (
@@ -739,6 +827,7 @@ export default function NewMappingDialog({
                   <AiaButton
                     key={option.id}
                     variant="text"
+                    disabled={uploading}
                     onClick={() => setSelectedMode(option.id)}
                     data-tour={
                       option.id === "sql"
@@ -758,10 +847,13 @@ export default function NewMappingDialog({
                         ? "1px solid var(--aia-button-color)"
                         : "1px solid #dbe2ea",
                       boxShadow: selected ? "none" : "0 2px 8px rgba(15, 23, 42, 0.06)",
-                      backgroundColor: "#fff",
+                      backgroundColor: uploading ? "#f1f5f9" : "#fff",
+                      opacity: uploading ? 0.6 : 1,
+                      pointerEvents: uploading ? "none" : "auto",
+                      cursor: uploading ? "not-allowed" : "pointer",
                       "&:hover": {
-                        backgroundColor: "#fff",
-                        borderColor: selected ? "var(--aia-button-color)" : "#cbd5e1",
+                        backgroundColor: uploading ? "#f1f5f9" : "#fff",
+                        borderColor: uploading ? "#e2e8f0" : selected ? "var(--aia-button-color)" : "#cbd5e1",
                       },
                     }}
                   >
@@ -865,6 +957,7 @@ export default function NewMappingDialog({
                       value={sourceTableHints}
                       onChange={setSourceTableHints}
                       placeholder="e.g. DB.SCHEMA.CUSTOMERS, ORDERS"
+                      disabled={uploading}
                       fullWidth
                     />
                   </AiaBox>
@@ -876,6 +969,7 @@ export default function NewMappingDialog({
                       value={targetTableHint}
                       onChange={setTargetTableHint}
                       placeholder="e.g. DB.SCHEMA.CUSTOMER_360"
+                      disabled={uploading}
                       fullWidth
                     />
                   </AiaBox>
@@ -897,7 +991,7 @@ export default function NewMappingDialog({
                 value={selectedProjectId}
                 options={projectOptions}
                 placeholder={isLoadingProjects ? "Loading projects..." : "Select a project"}
-                disabled={isLoadingProjects && projectOptions.length === 0}
+                disabled={uploading || (isLoadingProjects && projectOptions.length === 0)}
                 onChange={(value) => setSelectedProjectId(
                   typeof value === "string" ? value : "",
                 )}
@@ -921,6 +1015,7 @@ export default function NewMappingDialog({
                 value={mappingName}
                 onChange={setMappingName}
                 placeholder="e.g. Customer Orders → DW_ORDERS"
+                disabled={uploading}
                 fullWidth
               />
               <AiaInput
@@ -928,6 +1023,7 @@ export default function NewMappingDialog({
                 value={mappingDescription}
                 onChange={setMappingDescription}
                 placeholder="Briefly describe the purpose of this mapping"
+                disabled={uploading}
                 multiline
                 minRows={2}
                 maxRows={4}
@@ -946,6 +1042,7 @@ export default function NewMappingDialog({
                       label: `${mapping.name} · ${mapping.projectName}`,
                     }))}
                     placeholder="Select precedent mappings"
+                    disabled={uploading}
                     onChange={(value) => setLinkedMappingIds(Array.isArray(value) ? value : [])}
                   />
                   <AiaText sx={{ mt: 0.75, fontSize: 11, color: '#94A3B8', lineHeight: 1.45 }}>

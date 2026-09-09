@@ -1491,7 +1491,7 @@ function MappingPageContent() {
     { key: 'mapping', label: 'Mapping', icon: <ChecklistRtlRoundedIcon sx={{ fontSize: 17 }} /> },
     {
       key: 'sql-preview',
-      label: 'SQL Preview',
+      label: 'SQL',
       icon: <TerminalRoundedIcon sx={{ fontSize: 17 }} />,
       badge: mappedCount > 0 ? mappedCount : undefined,
       tourTarget: TOUR_TARGETS.sttmSqlPreviewTab,
