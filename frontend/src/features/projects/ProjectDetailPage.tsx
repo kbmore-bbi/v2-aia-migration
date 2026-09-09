@@ -100,9 +100,11 @@ function mappingItemFromSttm(
       ? record.description
       : null;
   const createdByName =
-    typeof metadata.created_by === "string" && metadata.created_by.trim()
-      ? metadata.created_by
-      : project.created_by;
+    typeof metadata.actor_user_id === "string" && metadata.actor_user_id.trim()
+      ? metadata.actor_user_id
+      : typeof metadata.created_by === "string" && metadata.created_by.trim()
+        ? metadata.created_by
+        : null;
   const target = record.target_table || "Target not selected";
   const mapped = `${record.mapped_count ?? 0}/${record.mapping_count ?? 0}`;
 
