@@ -88,11 +88,11 @@ function buildDerivedHierarchy(derivedSources: DerivedSource[]): SourceHierarchy
 
   return {
     dbId: DERIVED_DB_ID,
-    dbName: 'Derived',
+    dbName: 'CTE',
     schemas: [
       {
         schemaId: 'derived',
-        schemaName: 'derived',
+        schemaName: 'cte',
         tables: selected.map((source) => {
           const aliasSeed = source.alias || source.sourceName || source.id;
           const alias = tableAlias(String(aliasSeed).replace(/\s+/g, '_'));

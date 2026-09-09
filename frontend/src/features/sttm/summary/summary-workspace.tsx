@@ -619,7 +619,7 @@ export function SummaryWorkspace() {
           { key: "sttm-sheet", label: "STTM Sheet", icon: <TableChartOutlinedIcon sx={{ fontSize: 17 }} /> },
           {
             key: "sql-preview",
-            label: "SQL Preview",
+            label: "Final SQL",
             icon: <TerminalRoundedIcon sx={{ fontSize: 17 }} />,
             badge: metrics.mappedCount > 0 ? metrics.mappedCount : undefined,
           },

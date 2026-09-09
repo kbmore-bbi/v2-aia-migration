@@ -186,16 +186,16 @@ function buildDerivedNode(source: DerivedSource): LineageGraphNode {
     id: source.id,
     kind: "derived",
     label: source.sourceName,
-    database: "DERIVED",
-    schema: "DERIVED",
-    tag: "Derived",
+    database: "CTE",
+    schema: "CTE",
+    tag: "CTE",
     rowCount: "—",
     colCount: displayColumns.length,
     columns: displayColumns,
     highlightedColumns: [],
     summary: source.semanticViewName
-      ? `Derived source backed by ${source.semanticViewName}`
-      : "Reusable derived source",
+      ? `CTE source backed by ${source.semanticViewName}`
+      : "Reusable CTE source",
     ...NODE_COLORS.derived,
   };
 }

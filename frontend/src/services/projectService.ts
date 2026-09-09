@@ -343,10 +343,11 @@ export async function listProjectSttms(projectId: string): Promise<STTMRecord[]>
   });
 }
 
-export async function listProjectAttributes(projectId: string): Promise<ProjectAttributeRecord[]> {
+export async function listProjectAttributes(projectId: string, signal?: AbortSignal): Promise<ProjectAttributeRecord[]> {
   const payload = await getApiData<unknown>(API_ROUTES.projects.attributes(projectId), {
     skipGlobalError: true,
     timeout: 30000,
+    signal,
   });
   return normalizeProjectAttributeRecords(payload, projectId);
 }
@@ -354,10 +355,12 @@ export async function listProjectAttributes(projectId: string): Promise<ProjectA
 export async function createProjectAttribute(
   projectId: string,
   payload: { attribute_name: string; attribute_type: string; attribute_value: string },
+  signal?: AbortSignal,
 ): Promise<ProjectAttributeRecord> {
   return postEnvelopeData<ProjectAttributeRecord>(
     API_ROUTES.projects.attributes(projectId),
     buildApiEnvelope("projects.attributes.create", payload, { project_id: projectId }),
+    { signal },
   );
 }
 
@@ -448,11 +451,12 @@ export async function getAllProjectsSummary(): Promise<ProjectsSummary> {
 export async function createProjectSttm(
   projectId: string,
   payload: JsonRecord,
+  signal?: AbortSignal,
 ): Promise<STTMRecord> {
   const sttm = await postEnvelopeData<STTMRecord>(
     API_ROUTES.projects.sttms(projectId),
     buildApiEnvelope("projects.sttms.create", payload, { project_id: projectId }),
-    { timeout: 90000 },
+    { timeout: 90000, signal },
   );
   invalidateProjectMetadataCache();
   return sttm;

@@ -163,7 +163,7 @@ export function JoinModal({
     { label: "≤", value: "<=" },
   ];
 
-  const DerivedChip = () => <AiaChip label="Derived" size="small" color="success" />;
+  const DerivedChip = () => <AiaChip label="CTE" size="small" color="success" />;
 
   const sectionLabelSx = {
     ...textStyleCssVars("caption"),
