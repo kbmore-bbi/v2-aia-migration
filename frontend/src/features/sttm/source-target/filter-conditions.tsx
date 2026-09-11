@@ -2,7 +2,7 @@
 import { AiaBox } from '@/components/ui';
 import { AiaText } from '@/components/ui/aia-text';
 
-import React, { useCallback, useMemo, useState } from "react";
+import React, { useCallback, useMemo, useRef, useState } from "react";
 
 import type { SxProps, Theme } from "@mui/material/styles";
 import type {
@@ -91,8 +91,10 @@ const DEFAULT_CONTROL_SIZES: Required<FilterControlSizes> = {
   valueMaxPx: 152,
   groupLogicWidthPx: 88,
 };
+/** Smallest height the filter builder body can be dragged down to. */
+const FILTER_BODY_MIN_HEIGHT = 120;
 // The query preview grows with the generated SQL instead of sitting at a fixed
-// height, and the user can drag it to any size from the handle above it.
+// height, and the user can drag it to any size from the handle below it.
 const SOURCE_QUERY_PREVIEW_MIN_HEIGHT = 140;
 const SOURCE_QUERY_PREVIEW_MAX_AUTO_HEIGHT = 420;
 const SOURCE_QUERY_PREVIEW_LINE_HEIGHT = 20;
@@ -253,10 +255,7 @@ export function FilterConditions({
   );
 
   const [rootGroups, _setRootGroups] = useState<RuleGroup[]>(cloneRuleGroups(initialGroups));
-  const [previewMode, setPreviewMode] = useState<"runtime" | "expanded">("runtime");
-  // Stored as an offset, not an absolute height, so a manual resize does not
-  // stop the panel from tracking clauses as they are added and removed.
-  const [previewHeightDelta, setPreviewHeightDelta] = useState(0);
+  const [previewMode, setPreviewMode] = useState<"runtime" | "expanded">("runtime");  const [previewHeightDelta, setPreviewHeightDelta] = useState(0);
   const [previewOverrides, setPreviewOverrides] = useState<Partial<Record<"runtime" | "expanded", string>>>({});
   const [isValidatingPreview, setIsValidatingPreview] = useState(false);
   const [isSyncingPreview, setIsSyncingPreview] = useState(false);
@@ -297,6 +296,10 @@ export function FilterConditions({
   }, [effectiveSqlCatalog]);
   const [activeTab, setActiveTab] = useState<"filters" | "grouping" | "sorting">("filters");
   const [isFiltersExpanded, setIsFiltersExpanded] = useState(true);
+  // null keeps the body sized to its content; dragging the handle below it pins
+  // an explicit height, the same way the relationships canvas resizes.
+  const [filterBodyHeight, setFilterBodyHeight] = useState<number | null>(null);
+  const filterBodyRef = useRef<HTMLDivElement>(null);
   const [groupByItems, setGroupByItems] = useState<GroupByItem[]>(
     (initialGroupBy ?? []).map((field) => ({
       id: Math.random().toString(36).slice(2, 9),
@@ -999,8 +1002,6 @@ export function FilterConditions({
   const editablePreviewSql = previewOverrides[previewMode] ?? resolvedPreviewSql;
   const hasPreviewOverride = previewOverrides[previewMode] !== undefined;
 
-  // Grows as clauses are added to the generated SQL and shrinks as they are
-  // removed, capped so a long query cannot push the rest of the page away.
   const autoPreviewHeight = useMemo(() => {
     const lineCount = editablePreviewSql ? editablePreviewSql.split("\n").length : 1;
     const contentHeight =
@@ -1021,10 +1022,12 @@ export function FilterConditions({
       event.preventDefault();
       const startY = event.clientY;
       const startDelta = previewHeightDelta;
+      const minDelta = SOURCE_QUERY_PREVIEW_MIN_HEIGHT - autoPreviewHeight;
 
-      // Handle sits above the panel, so dragging up must grow it.
       const handleMouseMove = (moveEvent: MouseEvent) => {
-        setPreviewHeightDelta(startDelta - (moveEvent.clientY - startY));
+        setPreviewHeightDelta(
+          Math.max(minDelta, startDelta + (moveEvent.clientY - startY)),
+        );
       };
 
       const handleMouseUp = () => {
@@ -1039,7 +1042,34 @@ export function FilterConditions({
       document.addEventListener("mousemove", handleMouseMove);
       document.addEventListener("mouseup", handleMouseUp);
     },
-    [previewHeightDelta],
+    [autoPreviewHeight, previewHeightDelta],
+  );
+
+  const handleFilterBodyResizeMouseDown = useCallback(
+    (event: React.MouseEvent<HTMLDivElement>) => {
+      event.preventDefault();
+      const startY = event.clientY;
+      const startHeight = filterBodyRef.current?.offsetHeight ?? FILTER_BODY_MIN_HEIGHT;
+
+      const handleMouseMove = (moveEvent: MouseEvent) => {
+        setFilterBodyHeight(
+          Math.max(FILTER_BODY_MIN_HEIGHT, startHeight + (moveEvent.clientY - startY)),
+        );
+      };
+
+      const handleMouseUp = () => {
+        document.removeEventListener("mousemove", handleMouseMove);
+        document.removeEventListener("mouseup", handleMouseUp);
+        document.body.style.removeProperty("cursor");
+        document.body.style.removeProperty("user-select");
+      };
+
+      document.body.style.cursor = "row-resize";
+      document.body.style.userSelect = "none";
+      document.addEventListener("mousemove", handleMouseMove);
+      document.addEventListener("mouseup", handleMouseUp);
+    },
+    [],
   );
 
   const handlePreviewSqlChange = (nextSql: string) => {
@@ -1070,8 +1100,6 @@ export function FilterConditions({
       schema: table?.schema ?? "",
       table: table?.name ?? "",
     });
-    // CTE.CTE is a canvas identity, not a physical Snowflake object.
-    // CTE SQL is already represented by its physical view or inline CTE.
     const isSyntheticDerived = (table: TableMeta) =>
       table.tag === "CTE" ||
       (table.database ?? "").toUpperCase() === "CTE";
@@ -1195,6 +1223,7 @@ export function FilterConditions({
   });
 
   return (
+    <AiaBox sx={{ display: "flex", flexDirection: "column", gap: 1.5, flexShrink: 0 }}>
     <AiaBox
       className="filter-section"
       sx={{
@@ -1323,14 +1352,21 @@ export function FilterConditions({
         </AiaBox>
       </AiaBox>
 
+    
       <AiaBox
+        ref={filterBodyRef}
         className="filter-body"
         sx={{
-          display: isFiltersExpanded ? "flex" : "none",
           px: 3,
-          pb: showPreview && tables.length > 0 ? 0 : 3,
-          flex: 1,
+          pb: 3,
           flexDirection: "column",
+          boxSizing: "border-box",
+        }}
+        style={{
+          display: isFiltersExpanded ? "flex" : "none",
+          ...(filterBodyHeight === null
+            ? {}
+            : { flex: "0 0 auto", height: filterBodyHeight }),
         }}
       >
         {tables.length === 0 ? (
@@ -1492,13 +1528,17 @@ export function FilterConditions({
         )}
       </AiaBox>
 
-      {isFiltersExpanded && showPreview && tables.length > 0 && (
+      {isFiltersExpanded ? (
+        <AiaResizeHandle
+          className="canvas-area__resize-handle"
+          direction="vertical"
+          onMouseDown={handleFilterBodyResizeMouseDown}
+        />
+      ) : null}
+    </AiaBox>
+
+      {showPreview && tables.length > 0 && (
         <AiaBox className="filter-preview">
-          <AiaResizeHandle
-            direction="vertical"
-            onMouseDown={handlePreviewResizeMouseDown}
-            aria-label="Resize query preview"
-          />
           <SqlEditor
             className="filter-preview__sql-editor"
             value={editablePreviewSql}
@@ -1569,6 +1609,11 @@ export function FilterConditions({
               border: "none",
               borderRadius: 0,
             }}
+          />
+          <AiaResizeHandle
+            className="canvas-area__resize-handle"
+            direction="vertical"
+            onMouseDown={handlePreviewResizeMouseDown}
           />
           {previewValidation ? (
             <AiaBox

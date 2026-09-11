@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useId, useState } from "react";
 import {
   BaseEdge,
   EdgeLabelRenderer,
@@ -58,8 +58,11 @@ export function TableEdge({
   targetPosition,
   data,
   selected,
+  markerEnd,
 }: EdgeProps) {
   const [edgeHovered, setEdgeHovered] = useState(false);
+  const reactId = useId();
+  const arrowId = `tedge-arrow-${reactId.replace(/[^A-Za-z0-9_-]/g, "")}`;
 
   const [edgePath, labelX, labelY] = getBezierPath({
     sourceX,
@@ -83,14 +86,33 @@ export function TableEdge({
   // Controls are noise at rest — hundreds of edges would each show a pair.
   const showActions = !readOnly && !muted && (edgeHovered || Boolean(selected));
   const showCountPill = !muted && !showActions && joinCount > 1;
+  const edgeStroke = selected ? "#4f46e5" : stroke;
 
   return (
     <>
+      
+      {markerEnd ? (
+        <defs>
+          <marker
+            id={arrowId}
+            viewBox="0 0 10 10"
+            refX={8}
+            refY={5}
+            markerWidth={12}
+            markerHeight={12}
+            markerUnits="userSpaceOnUse"
+            orient="auto"
+          >
+            <path d="M 0 0 L 10 5 L 0 10 z" fill={edgeStroke} />
+          </marker>
+        </defs>
+      ) : null}
       <BaseEdge
         id={id}
         path={edgePath}
+        markerEnd={markerEnd ? `url(#${arrowId})` : undefined}
         style={{
-          stroke: selected ? "#4f46e5" : stroke,
+          stroke: edgeStroke,
           strokeWidth: joinStrokeWidth(joinCount, dashed),
           strokeDasharray: dashed ? "6 4" : "none",
           strokeLinecap: "round",

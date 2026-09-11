@@ -1339,6 +1339,10 @@ export default function SttmTableRelationshipFlow({
         tables={joinDefinitionTables}
         drivingTableIdOverride={effectiveDrivingTableId}
         editingJoin={editingJoin}
+        confirmAddsJoin={
+          !!editingJoin
+          && !joinDefinitionJoins.some((item) => item.id === editingJoin.id)
+        }
           onConfirm={(join: JoinConfig) => {
             const cteOwner = selectedDerivedSources.find((source) => {
               if (!editingJoin?.id) return false;

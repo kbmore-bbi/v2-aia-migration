@@ -2081,6 +2081,9 @@ export function AddDerivedModal({
         tables={selectedTables}
         drivingTableIdOverride={drivingTable}
         editingJoin={editingJoin}
+        confirmAddsJoin={
+          !!editingJoin && !joins.some((item) => item.id === editingJoin.id)
+        }
         onConfirm={(join: JoinConfig) => {
           const normalizedJoin = orientJoinAroundDrivingTable(join, drivingTable);
           setJoins((prev) => {

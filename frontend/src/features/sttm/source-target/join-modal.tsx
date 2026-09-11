@@ -12,6 +12,29 @@ import { AiaChip } from "@/components/ui/aia-chip";
 import { AiaSelect } from "@/components/ui/aia-select";
 import { AiaAutocomplete } from "@/components/ui/aia-auto-complete";
 
+function DrivingChip() {
+  return (
+    <AiaChip
+      label="Driving"
+      size="small"
+      color="warning"
+      customBackgroundColor="#fef08a"
+      customColor="#854d0e"
+      customBorderColor="#fde047"
+      sx={{
+        height: 22,
+        fontSize: 10,
+        fontWeight: 700,
+        "& .MuiChip-label": { px: 0.75, py: 0 },
+      }}
+    />
+  );
+}
+
+function DerivedChip() {
+  return <AiaChip label="CTE" size="small" color="success" />;
+}
+
 interface JoinModalProps {
   isOpen: boolean;
   onClose: () => void;
@@ -21,6 +44,7 @@ interface JoinModalProps {
   initialRightTableId?: string;
   drivingTableIdOverride?: string | null;
   editingJoin?: JoinConfig | null;
+  confirmAddsJoin?: boolean;
   onConfirm: (join: JoinConfig) => void;
 }
 
@@ -31,7 +55,9 @@ export function JoinModal({
   tables,
   initialLeftTableId,
   initialRightTableId,
+  drivingTableIdOverride,
   editingJoin,
+  confirmAddsJoin = false,
   onConfirm,
 }: JoinModalProps) {
   const [joinType, setJoinType] = useState<"INNER" | "LEFT" | "RIGHT" | "FULL">(
@@ -78,6 +104,8 @@ export function JoinModal({
 
   if (!isOpen) return null;
 
+  const drivingTableId = drivingTableIdOverride ?? null;
+
   const tableOptions = tables
     .filter((t) => !!t.id)
     .map((t) => {
@@ -86,6 +114,7 @@ export function JoinModal({
       return {
         label: name || schema,
         value: t.id as string,
+        badge: t.id === drivingTableId ? <DrivingChip /> : undefined,
       };
     });
 
@@ -162,8 +191,6 @@ export function JoinModal({
     { label: "≥", value: ">=" },
     { label: "≤", value: "<=" },
   ];
-
-  const DerivedChip = () => <AiaChip label="CTE" size="small" color="success" />;
 
   const sectionLabelSx = {
     ...textStyleCssVars("caption"),
@@ -523,7 +550,11 @@ export function JoinModal({
             customBorderColor="var(--aia-primary-bg-color)"
             customHoverBackgroundColor="var(--aia-primary-bg-hover-color)"
           >
-            {editingJoin ? "Update Join" : "Add Join"}
+            {editingJoin
+              ? confirmAddsJoin
+                ? "Update and Add Join"
+                : "Update Join"
+              : "Add Join"}
           </AiaButton>
           </AiaBox>
         </AiaBox>

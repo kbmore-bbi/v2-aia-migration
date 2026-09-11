@@ -10,6 +10,7 @@ export interface AiaAutocompleteOption {
   value: string;
   group?: string;
   dataType?: string;
+  badge?: React.ReactNode;
 }
 
 export interface AiaAutocompleteProps {
@@ -132,6 +133,34 @@ const AiaAutocomplete = ({
     [multiple, onChange, value, currentSingleValue],
   );
 
+  
+  const hasBadges = useMemo(
+    () => options.some((option) => !!option.badge),
+    [options],
+  );
+
+  const renderOptionWithBadge = useCallback(
+    (
+      props: React.HTMLAttributes<HTMLLIElement> & { key: React.Key },
+      option: AiaAutocompleteOption | string,
+    ) => {
+      const { key, ...liProps } = props;
+      const optionLabel = typeof option === 'string' ? option : option.label;
+      const badge = typeof option === 'string' ? null : option.badge;
+      return (
+        <li key={key} {...liProps}>
+          <span style={{ minWidth: 0, overflowWrap: 'anywhere' }}>{optionLabel}</span>
+          {badge ? (
+            <span style={{ display: 'inline-flex', marginLeft: 6, flexShrink: 0 }}>
+              {badge}
+            </span>
+          ) : null}
+        </li>
+      );
+    },
+    [],
+  );
+
   const renderInput = useCallback(
     (params: Parameters<NonNullable<React.ComponentProps<typeof Autocomplete>['renderInput']>>[0]) => (
       <TextField
@@ -232,6 +261,7 @@ const AiaAutocomplete = ({
               })
           : undefined
       }
+      renderOption={hasBadges ? renderOptionWithBadge : undefined}
       renderInput={renderInput}
     />
   );

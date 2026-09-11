@@ -13,6 +13,7 @@ type WorkspaceRemoveConfirmDialogProps = {
   kind: WorkspaceRemoveKind;
   mode: WorkspaceRemoveMode;
   count: number;
+  showCount?: boolean;
   onClose: () => void;
   onConfirm: () => void;
 };
@@ -24,7 +25,12 @@ const KIND_LABELS = {
   join: { singular: 'join', plural: 'joins' },
 } as const;
 
-function getCopy(kind: WorkspaceRemoveKind, mode: WorkspaceRemoveMode, count: number) {
+function getCopy(
+  kind: WorkspaceRemoveKind,
+  mode: WorkspaceRemoveMode,
+  count: number,
+  showCount: boolean,
+) {
   const labels = KIND_LABELS[kind];
   // A bundled canvas edge can stand for dozens of joins, so name the number.
   const scope = kind === 'join' ? 'this relationship' : 'the workspace';
@@ -34,6 +40,14 @@ function getCopy(kind: WorkspaceRemoveKind, mode: WorkspaceRemoveMode, count: nu
       title: `Remove all ${labels.plural}?`,
       message: `Are you sure you want to remove all ${labels.plural} from ${scope}?`,
       confirmLabel: 'Remove all',
+    };
+  }
+
+  if (!showCount) {
+    return {
+      title: `Remove ${labels.singular}?`,
+      message: `Are you sure you want to remove this ${labels.singular}?`,
+      confirmLabel: 'Remove',
     };
   }
 
@@ -50,6 +64,7 @@ export function WorkspaceRemoveConfirmDialog({
   kind,
   mode,
   count,
+  showCount = true,
   onClose,
   onConfirm,
 }: WorkspaceRemoveConfirmDialogProps) {
@@ -57,7 +72,7 @@ export function WorkspaceRemoveConfirmDialog({
     return null;
   }
 
-  const copy = getCopy(kind, mode, count);
+  const copy = getCopy(kind, mode, count, showCount);
 
   return (
     <AiaBox

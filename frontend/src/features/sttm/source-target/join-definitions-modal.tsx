@@ -13,6 +13,7 @@ import {
   DeleteOutlinedIcon,
   EditOutlinedIcon,
 } from "@/utils/icons";
+import { WorkspaceRemoveConfirmDialog } from "./workspace-remove-confirm-dialog";
 
 type JoinType = NonNullable<JoinConfig["joinType"]>;
 type JoinDefinitionsTab = "joins" | "recommendations";
@@ -300,6 +301,7 @@ function JoinRelationCard({
   const palette = JOIN_TYPE_COLORS[joinType];
   const leftLabel = resolveTableLabel(tables, join.leftTableId);
   const rightLabel = resolveTableLabel(tables, join.rightTableId);
+  const actionsDisabled = showAddInsteadOfDelete && isAdded;
   const isFromRecommendation = join.source === "SEMANTIC_VIEW";
   // Origin chips use fixed palettes so every User Created / AI Suggested chip matches.
   const originLabel = isFromRecommendation ? "AI Suggested" : "User Created";
@@ -320,14 +322,18 @@ function JoinRelationCard({
         py: 1.25,
         border: "1px solid #e5e7eb",
         borderRadius: "12px",
-        bgcolor: "#fff",
-        cursor: "pointer",
-        "&:hover": {
-          borderColor: "#cbd5e1",
-          bgcolor: "#f8fafc",
-        },
+        bgcolor: actionsDisabled ? "#f8fafc" : "#fff",
+        cursor: actionsDisabled ? "default" : "pointer",
+        ...(actionsDisabled
+          ? {}
+          : {
+              "&:hover": {
+                borderColor: "#cbd5e1",
+                bgcolor: "#f8fafc",
+              },
+            }),
       }}
-      onClick={() => onEdit(join)}
+      onClick={actionsDisabled ? undefined : () => onEdit(join)}
     >
       <AiaBox
         sx={{
@@ -439,8 +445,8 @@ function JoinRelationCard({
           onClick={(event) => event.stopPropagation()}
         >
           {showAddInsteadOfDelete ? (
-            <>
-              {isAdded ? null : (
+            actionsDisabled ? null : (
+              <>
                 <AiaButton
                   variant="outlined"
                   size="small"
@@ -452,19 +458,19 @@ function JoinRelationCard({
                 >
                   <AddIcon sx={{ fontSize: 18 }} />
                 </AiaButton>
-              )}
-              <AiaButton
-                variant="outlined"
-                size="small"
-                onClick={() => onEdit(join)}
-                sx={iconButtonSx}
-                customBorderColor="#cbd5e1"
-                customColor="#475569"
-                aria-label="Edit join"
-              >
-                <EditOutlinedIcon sx={{ fontSize: 16 }} />
-              </AiaButton>
-            </>
+                <AiaButton
+                  variant="outlined"
+                  size="small"
+                  onClick={() => onEdit(join)}
+                  sx={iconButtonSx}
+                  customBorderColor="#cbd5e1"
+                  customColor="#475569"
+                  aria-label="Edit join"
+                >
+                  <EditOutlinedIcon sx={{ fontSize: 16 }} />
+                </AiaButton>
+              </>
+            )
           ) : (
             <>
               <AiaButton
@@ -512,11 +518,13 @@ export function JoinDefinitionsModal({
   const [activeTab, setActiveTab] = useState<JoinDefinitionsTab>("joins");
   const [selectedJoinType, setSelectedJoinType] = useState<JoinType | "ALL">("ALL");
   const [localRecommendations, setLocalRecommendations] = useState<JoinConfig[]>([]);
+  const [pendingDeleteJoinId, setPendingDeleteJoinId] = useState<string | null>(null);
 
   useEffect(() => {
     if (!isOpen) return;
     setActiveTab("joins");
     setSelectedJoinType("ALL");
+    setPendingDeleteJoinId(null);
     const seed =
       recommendations.length > 0 ? recommendations : buildMockRecommendations(tables);
     setLocalRecommendations(seed);
@@ -558,6 +566,17 @@ export function JoinDefinitionsModal({
 
   const isRecommendationAdded = (recommendation: JoinConfig) =>
     joins.some((join) => isSameJoin(join, recommendation));
+
+  const handleRequestDeleteJoin = (joinId: string) => {
+    setPendingDeleteJoinId(joinId);
+  };
+
+  const handleConfirmDeleteJoin = () => {
+    if (pendingDeleteJoinId) {
+      onDeleteJoin(pendingDeleteJoinId);
+    }
+    setPendingDeleteJoinId(null);
+  };
 
   const handleAddRecommendation = (join: JoinConfig) => {
     if (isRecommendationAdded(join)) return;
@@ -606,6 +625,7 @@ export function JoinDefinitionsModal({
   let recommendationIndex = 0;
 
   return (
+    <>
     <div className="join-definitions-overlay">
       <div className="join-definitions-modal">
         <AiaBox sx={{ px: 3, pt: 2.5, pb: 0, borderBottom: "1px solid #f1f5f9", flexShrink: 0 }}>
@@ -785,7 +805,7 @@ export function JoinDefinitionsModal({
                     index={index}
                     tables={tables}
                     onEdit={onEditJoin}
-                    onDelete={onDeleteJoin}
+                    onDelete={handleRequestDeleteJoin}
                   />
                 ))}
               </AiaBox>
@@ -886,5 +906,16 @@ export function JoinDefinitionsModal({
         </AiaBox>
       </div>
     </div>
+
+    <WorkspaceRemoveConfirmDialog
+      open={pendingDeleteJoinId !== null}
+      kind="join"
+      mode="selected"
+      count={1}
+      showCount={false}
+      onClose={() => setPendingDeleteJoinId(null)}
+      onConfirm={handleConfirmDeleteJoin}
+    />
+    </>
   );
 }
