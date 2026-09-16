@@ -40,7 +40,6 @@ export function SqlPreviewSection({
       <SqlEditorSurface
         value={sql}
         readOnly
-        showLineNumbers={false}
         compact
         emptyText={emptyText}
       />

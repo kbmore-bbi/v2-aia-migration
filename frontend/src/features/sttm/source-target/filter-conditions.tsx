@@ -97,7 +97,7 @@ const FILTER_BODY_MIN_HEIGHT = 120;
 // height, and the user can drag it to any size from the handle below it.
 const SOURCE_QUERY_PREVIEW_MIN_HEIGHT = 140;
 const SOURCE_QUERY_PREVIEW_MAX_AUTO_HEIGHT = 420;
-const SOURCE_QUERY_PREVIEW_LINE_HEIGHT = 20;
+const SOURCE_QUERY_PREVIEW_LINE_HEIGHT = 21;
 /** Toolbar + padding that sit around the SQL text inside the editor panel. */
 const SOURCE_QUERY_PREVIEW_CHROME_HEIGHT = 76;
 
@@ -1603,7 +1603,6 @@ export function FilterConditions({
             showCopy
             minHeight={previewHeight}
             maxHeight={previewHeight}
-            showLineNumbers={false}
             sx={{
               width: "100%",
               border: "none",

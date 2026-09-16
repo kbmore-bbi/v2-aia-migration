@@ -2,7 +2,7 @@
 import { AiaBox } from '@/components/ui';
 import { AiaText } from '@/components/ui/aia-text';
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import { SqlHighlight } from './sql-highlight';
 import {
@@ -10,9 +10,10 @@ import {
   SQL_EDITOR_METRICS,
   SQL_EDITOR_SCROLL_SX,
   SQL_HIGHLIGHT_DEBOUNCE_MS,
+  SQL_LINE_NUMBER_COLOR,
   SQL_MONO_FONT,
 } from './sql-styles';
-import { tokenizeSql } from './sql-tokenizer';
+import { tokenizeSql, type SqlToken } from './sql-tokenizer';
 
 type SqlEditorSurfaceProps = {
   value: string;
@@ -36,6 +37,24 @@ const editorTextSx = {
   whiteSpace: 'pre-wrap',
   wordBreak: 'break-word',
 } as const;
+
+const editorTextNoWrapSx = {
+  ...editorTextSx,
+  whiteSpace: 'pre',
+  wordBreak: 'normal',
+} as const;
+
+function splitTokensByLine(tokens: SqlToken[]): SqlToken[][] {
+  const lines: SqlToken[][] = [[]];
+  for (const token of tokens) {
+    const parts = token.value.split('\n');
+    parts.forEach((part, index) => {
+      if (index > 0) lines.push([]);
+      if (part) lines[lines.length - 1].push({ type: token.type, value: part });
+    });
+  }
+  return lines;
+}
 
 export function SqlEditorSurface({
   value,
@@ -74,6 +93,11 @@ export function SqlEditorSurface({
   );
 
   const lineCount = useMemo(() => Math.max(1, value.split('\n').length), [value]);
+  const highlightLines = useMemo(
+    () => (readOnly && showLineNumbers ? splitTokensByLine(highlightTokens) : []),
+    [highlightTokens, readOnly, showLineNumbers],
+  );
+  const textSx = showLineNumbers ? editorTextNoWrapSx : editorTextSx;
 
   const completion = useMemo(() => {
     if (readOnly || selection.start !== selection.end || !completionCandidates.length) return null;
@@ -106,8 +130,7 @@ export function SqlEditorSurface({
 
   const syncScroll = useCallback((scrollTop: number, scrollLeft: number) => {
     if (overlayRef.current) {
-      overlayRef.current.scrollTop = scrollTop;
-      overlayRef.current.scrollLeft = scrollLeft;
+      overlayRef.current.style.transform = `translate(-${scrollLeft}px, -${scrollTop}px)`;
     }
     if (lineNumbersRef.current) {
       lineNumbersRef.current.style.transform = `translateY(-${scrollTop}px)`;
@@ -132,7 +155,49 @@ export function SqlEditorSurface({
           ...SQL_EDITOR_SCROLL_SX,
         }}
       >
-        {value.trim() ? (
+        {value.trim() && showLineNumbers ? (
+    
+          <AiaBox
+            component="pre"
+            sx={{
+              m: 0,
+              display: 'grid',
+              gridTemplateColumns: 'max-content minmax(0, 1fr)',
+              fontFamily: SQL_MONO_FONT,
+              fontSize: readOnlyFontSize,
+              color: '#cbd5e1',
+              lineHeight: readOnlyLineHeight,
+            }}
+          >
+            {highlightLines.map((lineTokens, index) => (
+              <Fragment key={index}>
+                <AiaBox
+                  component="span"
+                  aria-hidden
+                  sx={{
+                    pr: 1.25,
+                    mr: 1.5,
+                    textAlign: 'right',
+                    color: SQL_LINE_NUMBER_COLOR,
+                    borderRight: `1px solid ${SQL_EDITOR_COLORS.border}`,
+                    userSelect: 'none',
+                  }}
+                >
+                  {index + 1}
+                </AiaBox>
+                <AiaBox
+                  component="span"
+                  sx={{ minWidth: 0, whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}
+                >
+                  <SqlHighlight
+                    text={lineTokens.map((token) => token.value).join('')}
+                    tokens={lineTokens}
+                  />
+                </AiaBox>
+              </Fragment>
+            ))}
+          </AiaBox>
+        ) : value.trim() ? (
           <AiaBox
             component="pre"
             sx={{
@@ -178,7 +243,7 @@ export function SqlEditorSurface({
       {showLineNumbers ? (
         <AiaBox
           sx={{
-            width: SQL_EDITOR_METRICS.lineNumberWidth,
+            minWidth: SQL_EDITOR_METRICS.lineNumberWidth,
             flexShrink: 0,
             alignSelf: 'stretch',
             borderRight: `1px solid ${SQL_EDITOR_COLORS.border}`,
@@ -190,13 +255,14 @@ export function SqlEditorSurface({
             ref={lineNumbersRef}
             sx={{
               py: SQL_EDITOR_METRICS.paddingY,
+              px: 1,
               display: 'flex',
               flexDirection: 'column',
-              alignItems: 'center',
+              alignItems: 'flex-end',
               fontFamily: SQL_MONO_FONT,
-              fontSize: '0.75rem',
+              fontSize: SQL_EDITOR_METRICS.fontSize,
               lineHeight: SQL_EDITOR_METRICS.lineHeight,
-              color: SQL_EDITOR_COLORS.muted,
+              color: SQL_LINE_NUMBER_COLOR,
               pointerEvents: 'none',
               userSelect: 'none',
               willChange: 'transform',
@@ -211,7 +277,6 @@ export function SqlEditorSurface({
 
       <AiaBox sx={{ position: 'relative', flex: 1, minWidth: 0, minHeight: 0 }}>
         <AiaBox
-          ref={overlayRef}
           aria-hidden
           sx={{
             position: 'absolute',
@@ -219,37 +284,42 @@ export function SqlEditorSurface({
             overflow: 'hidden',
             pointerEvents: 'none',
             color: SQL_EDITOR_COLORS.text,
-            ...editorTextSx,
           }}
         >
-          {visibleHighlightText ? (
-            completion ? (
-              <>
-                <SqlHighlight
-                  text={value.slice(0, selection.start)}
-                  tokens={tokenizeSql(value.slice(0, selection.start))}
-                />
-                <AiaBox
-                  component="span"
-                  sx={{ color: '#64748b', opacity: 0.72 }}
-                >
-                  {completion.suffix}
-                </AiaBox>
-                <SqlHighlight
-                  text={value.slice(selection.start)}
-                  tokens={tokenizeSql(value.slice(selection.start))}
-                />
-              </>
-            ) : (
-              <SqlHighlight text={visibleHighlightText} tokens={highlightTokens} />
-            )
-          ) : null}
+          <AiaBox
+            ref={overlayRef}
+            sx={{ ...textSx, willChange: 'transform' }}
+          >
+            {visibleHighlightText ? (
+              completion ? (
+                <>
+                  <SqlHighlight
+                    text={value.slice(0, selection.start)}
+                    tokens={tokenizeSql(value.slice(0, selection.start))}
+                  />
+                  <AiaBox
+                    component="span"
+                    sx={{ color: '#64748b', opacity: 0.72 }}
+                  >
+                    {completion.suffix}
+                  </AiaBox>
+                  <SqlHighlight
+                    text={value.slice(selection.start)}
+                    tokens={tokenizeSql(value.slice(selection.start))}
+                  />
+                </>
+              ) : (
+                <SqlHighlight text={visibleHighlightText} tokens={highlightTokens} />
+              )
+            ) : null}
+          </AiaBox>
         </AiaBox>
 
         <AiaBox
           component="textarea"
           ref={textareaRef}
           value={value}
+          wrap={showLineNumbers ? 'off' : undefined}
           onChange={(event) => {
             onChange?.(event.target.value);
             updateSelection(event.currentTarget.selectionStart, event.currentTarget.selectionEnd);
@@ -290,7 +360,7 @@ export function SqlEditorSurface({
             WebkitTextFillColor: 'transparent',
             outline: 'none',
             boxSizing: 'border-box',
-            ...editorTextSx,
+            ...textSx,
             ...SQL_EDITOR_SCROLL_SX,
             '&::placeholder': {
               color: SQL_EDITOR_COLORS.placeholder,

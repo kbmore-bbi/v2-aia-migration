@@ -73,6 +73,8 @@ export const SQL_EDITOR_SCROLL_SX = {
   },
 } as const;
 
+export const SQL_LINE_NUMBER_COLOR = '#64748b';
+
 export const SQL_EDITOR_METRICS = {
   fontSize: '0.82rem',
   lineHeight: 1.6,

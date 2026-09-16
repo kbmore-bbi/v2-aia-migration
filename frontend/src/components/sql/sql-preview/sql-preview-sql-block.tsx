@@ -23,7 +23,6 @@ export function SqlPreviewSqlBlock({
         value={sql}
         readOnly={readOnly}
         onChange={onChange}
-        showLineNumbers={false}
         compact
         emptyText={emptyText}
       />
