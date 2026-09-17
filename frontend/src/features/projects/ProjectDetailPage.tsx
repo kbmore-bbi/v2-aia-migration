@@ -128,6 +128,8 @@ function mappingItemFromSttm(
     },
     createdAt: formatCreatedAt(record.updated_at ?? record.created_at),
     relativeTime: relativeTime(record.updated_at ?? record.created_at),
+    logicalTargetKey: typeof metadata.logical_target_table_key === "string" ? metadata.logical_target_table_key : undefined,
+    sourceSystemKey: typeof metadata.source_system_key === "string" ? metadata.source_system_key : undefined,
   };
 }
 
@@ -146,6 +148,10 @@ export default function ProjectDetailPage({ projectId }: ProjectDetailPageProps)
   const [isLoading, setIsLoading] = useState(true);
   const [isOpening, setIsOpening] = useState(false);
   const [isNewMappingOpen, setIsNewMappingOpen] = useState(false);
+  const [mappingUpload, setMappingUpload] = useState<{
+    item: AllMappingListItem;
+    mode: "sql" | "excel";
+  } | null>(null);
   const [statusFilter, setStatusFilter] = useState<MappingStatusFilter>("all");
   const [sortBy, setSortBy] = useState<MappingSortOption>("latest-first");
   const [searchQuery, setSearchQuery] = useState("");
@@ -430,7 +436,12 @@ export default function ProjectDetailPage({ projectId }: ProjectDetailPageProps)
               backgroundColor: "#FFFFFF",
             }}
           >
-            <AllMappingsTable rows={paginatedRows} onOpen={handleOpenMapping} />
+            <AllMappingsTable
+              rows={paginatedRows}
+              onOpen={handleOpenMapping}
+              onUploadSql={(item) => setMappingUpload({ item, mode: "sql" })}
+              onUploadExcel={(item) => setMappingUpload({ item, mode: "excel" })}
+            />
 
             <MappingsTableFooter
               total={filteredSummary.total}
@@ -483,6 +494,21 @@ export default function ProjectDetailPage({ projectId }: ProjectDetailPageProps)
         onClose={() => setIsNewMappingOpen(false)}
         projectId={projectId}
       />
+      {mappingUpload ? (
+        <NewMappingDialog
+          open
+          onClose={() => setMappingUpload(null)}
+          projectId={projectId}
+          projectOptions={project ? [{ value: projectId, label: project.project_name }] : []}
+          existingSttmId={mappingUpload.item.id}
+          fixedTargetTable={mappingUpload.item.qualifiedName === "Target not selected"
+            ? undefined
+            : mappingUpload.item.qualifiedName}
+          logicalTargetKey={mappingUpload.item.logicalTargetKey}
+          sourceSystemKey={mappingUpload.item.sourceSystemKey}
+          initialMode={mappingUpload.mode}
+        />
+      ) : null}
     </AiaBox>
   );
 }

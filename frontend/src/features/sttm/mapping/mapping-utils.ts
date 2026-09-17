@@ -803,13 +803,17 @@ export function buildMappingSelectSql(params: {
     sourceOrderBySql,
   } = params;
   const activeMappings = mappings.filter((mapping) => mapping.status === 'MAPPED');
-  if (!activeMappings.length) {
-    return '-- No columns mapped yet. Map columns to generate SQL.';
-  }
-
   const fromClause = normalizeBaseQuerySql(sourceQuerySql);
   if (!fromClause) {
     return '-- Select source tables and relationships in Step 1 to generate SQL.';
+  }
+
+  if (!activeMappings.length) {
+    const lines = ['SELECT', '  *', fromClause];
+    if (sourceFilterSql?.trim()) lines.push(`WHERE\n${sourceFilterSql.trim()}`);
+    if (sourceGroupBySql?.trim()) lines.push(`GROUP BY\n  ${sourceGroupBySql.trim()}`);
+    if (sourceOrderBySql?.trim()) lines.push(`ORDER BY\n  ${sourceOrderBySql.trim()}`);
+    return lines.join('\n');
   }
 
   const lines = [

@@ -74,6 +74,34 @@ def test_agent_and_promotion_stages_emit_run_telemetry() -> None:
     assert "VW_FIR_OPERATIONAL_ALERTS" in grants
 
 
+def test_agent_reconciles_stale_budget_reservations_before_invocation() -> None:
+    agent = _read(
+        "infra/snowflake/fir_system/procedures/sp-fir-invoke-agent.sql"
+    )
+
+    assert "DEF _RECONCILE_STALE_RESERVATIONS" in agent
+    assert "SET STATUS = 'ABANDONED'" in agent
+    assert "DATEADD('MINUTE', -20" in agent
+    assert agent.index("LEDGER_RECONCILED = _RECONCILE_STALE_RESERVATIONS") < agent.index(
+        "REQUESTS_USED, TOKENS_USED = _DAILY_USAGE"
+    )
+
+
+def test_upload_learning_escalates_only_non_routine_patterns() -> None:
+    service = _read(
+        "services/sttm-builder/app/core/target_mapping_patterns.py"
+    )
+
+    assert "ROUTINE_ENRICHMENT_COMPLETE" in service
+    assert "AGENT_INVOKED" in service
+    assert "CONTRADICTION_COUNT" in service
+    assert "RELATIONSHIP_DEPENDENCIES" in service
+    assert "DERIVED_DEPENDENCIES" in service
+    assert service.index("WHEN 'PATTERN_CONFLICT_ANALYSIS' THEN 2") < service.index(
+        "WHEN 'AGENT_SEMANTIC_ENRICHMENT' THEN 3"
+    )
+
+
 def test_semantic_change_streams_use_raw_metadata_registry_tables() -> None:
     streams = _read("infra/snowflake/fir_system/streams/fir_streams.sql")
 
@@ -86,3 +114,6 @@ def test_semantic_change_streams_use_raw_metadata_registry_tables() -> None:
         "ON TABLE __STTM_METADATA_NAMESPACE__.SEM_COLUMN_VIEWS"
         in streams
     )
+    assert "VW_FIR_STREAM_HEALTH" in streams
+    assert "HAS_PENDING_DATA" in streams
+    assert "DROP STREAM IF EXISTS __STTM_METADATA_NAMESPACE__.STM_FIR_INFERENCES" in streams

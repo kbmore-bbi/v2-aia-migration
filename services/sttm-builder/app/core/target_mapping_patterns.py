@@ -167,6 +167,8 @@ class TargetMappingPatternService:
             target_table = str(row.get("target_table") or default_target).strip()
             if not target_column:
                 continue
+            if row.get("unresolved_references"):
+                continue
             logical_source_columns = _split_sources(
                 row.get("source_columns")
                 or row.get("source_field")
@@ -195,6 +197,8 @@ class TargetMappingPatternService:
                 or ""
             ).strip()
             constant = row.get("constant_value")
+            if not source_columns and not expression and constant is None:
+                continue
             mapping_mode = str(row.get("mapping_mode") or "").lower()
             if constant is not None or (
                 expression and _PLACEHOLDER.match(expression)
@@ -222,7 +226,11 @@ class TargetMappingPatternService:
                 and placeholder is None
                 and _LITERAL.match(str(constant))
             )
-            scope = "project" if has_project_literal else "client"
+            scope = (
+                "project"
+                if has_project_literal or evidence_class == "explicit_user_correction"
+                else "client"
+            )
             recipe = {
                 "mode": mapping_mode,
                 "source_dependencies": source_columns,
@@ -238,6 +246,7 @@ class TargetMappingPatternService:
             }
             target_contract = {
                 "target_fqn": target_table,
+                "logical_target_key": parsed_document.get("logical_target_key"),
                 "target_column": target_column,
                 "business_meaning": row.get("field_definition"),
                 "semantic_role": _semantic_role(target_column),
@@ -273,11 +282,12 @@ class TargetMappingPatternService:
                 }
             )
             identity = {
-                "asset_id": asset_id,
-                "target_table": target_table.upper(),
+                "target_table": str(
+                    parsed_document.get("logical_target_key") or target_table
+                ).upper(),
                 "target_column": target_column.upper(),
-                "index": index,
                 "recipe": recipe,
+                "project_scope": project_id if scope == "project" else None,
             }
             content_hash = _stable_hash(identity)
             lineage_text = json.dumps(
@@ -678,8 +688,8 @@ class TargetMappingPatternService:
             ORDER BY
                 CASE WORK_ITEM_TYPE
                     WHEN 'semantic_enrichment' THEN 1
-                    WHEN 'agent_semantic_enrichment' THEN 2
-                    WHEN 'pattern_conflict_analysis' THEN 3
+                    WHEN 'pattern_conflict_analysis' THEN 2
+                    WHEN 'agent_semantic_enrichment' THEN 3
                     WHEN 'recommendation_generation' THEN 4
                     WHEN 'search_index_promotion' THEN 5
                     ELSE 6
@@ -903,6 +913,36 @@ class TargetMappingPatternService:
         if item_type == "agent_semantic_enrichment":
             if not self._settings.fir_agent_processing_enabled:
                 raise _FIRWorkDeferred("FIR agent processing is disabled.")
+            asset_id = str(payload.get("asset_id") or "")
+            escalation_rows = self._session.sql(
+                f"""
+                SELECT COUNT_IF(
+                    COALESCE(CONTRADICTION_COUNT, 0) > 0
+                    OR LOWER(COALESCE(
+                        PATTERN_PAYLOAD:mapping_recipe:mode::STRING, ''
+                    )) = 'complex'
+                    OR COALESCE(ARRAY_SIZE(
+                        PATTERN_PAYLOAD:relationship_dependencies
+                    ), 0) > 0
+                    OR COALESCE(ARRAY_SIZE(
+                        PATTERN_PAYLOAD:derived_dependencies
+                    ), 0) > 0
+                ) AS ESCALATION_COUNT
+                FROM {self._patterns_table}
+                WHERE STATUS = 'active'
+                  AND PATTERN_PAYLOAD:provenance:asset_id::STRING = {self._quote(asset_id)}
+                """
+            ).collect()
+            escalation_count = int(
+                escalation_rows[0].as_dict().get("ESCALATION_COUNT") or 0
+            ) if escalation_rows else 0
+            if escalation_count == 0:
+                return {
+                    "asset_id": asset_id,
+                    "status": "routine_enrichment_complete",
+                    "agent_invoked": False,
+                    "reason": "No ambiguous, complex, derived, relational, or contradictory pattern requires escalation.",
+                }
             procedure = self._settings.qualify_metadata_object_name(
                 "SP_FIR_INVOKE_AGENT"
             )
@@ -917,6 +957,7 @@ class TargetMappingPatternService:
                     "processing_options": {
                         "priority_asset_id": payload.get("asset_id"),
                         "target_row_count": payload.get("pattern_count"),
+                        "escalation_pattern_count": escalation_count,
                         "collect_feedback": False,
                         "generate_inferences": True,
                         "create_semantic_versions": True,
@@ -1307,12 +1348,20 @@ class TargetMappingPatternService:
         derived_outputs: list[str] | None = None,
         workspace_context_id: str | None = None,
         project_id: str | None = None,
+        logical_target_key: str | None = None,
         limit: int = 100,
     ) -> list[TargetMappingPatternCandidate]:
-        predicates = [
+        target_leaf = str(target_table).split(".")[-1]
+        target_predicates = [
             f"UPPER(TARGET_TABLE) = UPPER({self._quote(target_table)})",
-            "STATUS = 'active'",
+            f"UPPER(SPLIT_PART(TARGET_TABLE, '.', -1)) = UPPER({self._quote(target_leaf)})",
         ]
+        if logical_target_key:
+            target_predicates.append(
+                "UPPER(PATTERN_PAYLOAD:target_contract:logical_target_key::STRING) = "
+                f"UPPER({self._quote(logical_target_key)})"
+            )
+        predicates = [f"({' OR '.join(target_predicates)})", "STATUS = 'active'"]
         if target_columns:
             values = ", ".join(
                 self._quote(str(item).upper()) for item in target_columns

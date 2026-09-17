@@ -577,6 +577,20 @@ function MappingPageContent() {
     [sourceAttributeGroups],
   );
 
+  const sqlCompletionCandidates = useMemo(
+    () => [...new Set([
+      ...sourceAttributeGroups.flatMap((group) =>
+        group.columns.flatMap((column) => {
+          const name = String(column.name ?? '').trim();
+          if (!name) return [];
+          const tableName = group.qualifiedName.split('.').pop();
+          return tableName ? [name, `${tableName}.${name}`] : [name];
+        })),
+      ...(targetAttributeGroup?.columns ?? []).map((column) => String(column.name ?? '').trim()),
+    ].filter(Boolean))],
+    [sourceAttributeGroups, targetAttributeGroup],
+  );
+
   const relationshipPayload = useMemo(
     () =>
       relationships
@@ -1858,12 +1872,12 @@ function MappingPageContent() {
               tableCount={selectedInputCount}
               filterCount={filterCount}
               joinCount={relationships.length}
-              sourceQuerySql={sourceQueryPreviewSql}
               generatedSql={
                 approvedVariant === 'optimized' && approvedPreviewSql
                   ? approvedPreviewSql
                   : canonicalOrGeneratedPreviewSql
               }
+              suggestions={sqlCompletionCandidates}
               onValidate={() => {
                 void handleValidateSql();
               }}

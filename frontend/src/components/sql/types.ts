@@ -27,6 +27,8 @@ export type SqlEditorProps = {
   value: string;
   onChange?: (next: string) => void;
   readOnly?: boolean;
+  /** SQL identifiers offered by the editor. Tab or Enter accepts the active match. */
+  suggestions?: string[];
 
   title?: string;
   subtitle?: string;

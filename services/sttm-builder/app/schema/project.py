@@ -11,6 +11,7 @@ from app.schema.workspace_context import WorkbenchContextSnapshotV1
 
 ProjectStatus = Literal["ACTIVE", "ARCHIVED"]
 ProjectAttributeStatus = Literal["ACTIVE", "INACTIVE"]
+ProjectBootstrapMode = Literal["AUTO", "EMPTY"]
 STTMStatus = Literal[
     "DRAFT",
     "IMPORTING",
@@ -76,6 +77,39 @@ class ProjectCreateRequest(BaseModel):
     status: ProjectStatus = "ACTIVE"
     metadata: dict[str, Any] = Field(default_factory=dict)
     precedent_links: list[ProjectPrecedentLinkInput] = Field(default_factory=list)
+
+
+class ProjectTemplateTarget(BaseModel):
+    logical_target_key: str
+    table_name: str
+    physical_fqn: str
+    available: bool = True
+    column_count: int = 0
+    columns: list[dict[str, Any]] = Field(default_factory=list)
+    missing_columns: list[str] = Field(default_factory=list)
+
+
+class ProjectTemplateRecord(BaseModel):
+    template_id: str
+    template_version: str
+    label: str
+    source_systems: list[str] = Field(default_factory=list)
+    target_contract_id: str
+    target_contract_version: str
+    target_database: str
+    target_schema: str
+    available_targets: list[ProjectTemplateTarget] = Field(default_factory=list)
+    missing_targets: list[ProjectTemplateTarget] = Field(default_factory=list)
+    unexpected_tables: list[str] = Field(default_factory=list)
+
+
+class ProjectCreateFromTemplateRequest(ProjectCreateRequest):
+    template_id: str = "CRM_MIGRATION"
+    source_system_key: str = Field(min_length=1, max_length=100)
+    bootstrap_mode: ProjectBootstrapMode = "AUTO"
+    idempotency_key: str = Field(min_length=8, max_length=255)
+    target_database: str | None = None
+    target_schema: str | None = None
 
 
 class ProjectRecord(BaseModel):
@@ -172,6 +206,14 @@ class STTMRecord(BaseModel):
     coverage_percent: float = 0
     metadata: dict[str, Any] = Field(default_factory=dict)
     linked_mapping_ids: list[str] = Field(default_factory=list)
+
+
+class ProjectBootstrapResponse(BaseModel):
+    project: ProjectRecord
+    mappings: list[STTMRecord] = Field(default_factory=list)
+    template: ProjectTemplateRecord
+    bootstrap_status: str
+    unavailable_target_tables: list[str] = Field(default_factory=list)
 
 
 class STTMAutosaveRequest(BaseModel):

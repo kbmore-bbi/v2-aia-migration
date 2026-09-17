@@ -30,6 +30,7 @@ import { resolveApiBaseUrl } from "@/api/axiosInstance";
 import {
   createProjectAttribute,
   createProjectSttm,
+  autosaveSttm,
   getAllProjectsSummary,
   listProjectAttributes,
 } from "@/services/projectService";
@@ -54,6 +55,11 @@ type NewMappingDialogProps = {
   projectId?: string;
   projectOptions?: NewMappingProjectOption[];
   precedentMappings?: Array<{ id: string; name: string; projectName: string }>;
+  existingSttmId?: string;
+  fixedTargetTable?: string;
+  initialMode?: Exclude<MappingCreationMode, null>;
+  logicalTargetKey?: string;
+  sourceSystemKey?: string;
 };
 
 function isAbortError(err: unknown) {
@@ -64,6 +70,16 @@ function isAbortError(err: unknown) {
 function tableRefFromQualifiedName(qualifiedName: string | null | undefined) {
   const [database, schema, table] = String(qualifiedName ?? "").split(".", 3);
   return database && schema && table ? { database, schema, table } : null;
+}
+
+function targetNamesMatch(expected: string, actual: string | null | undefined) {
+  const expectedParts = expected.replaceAll('"', "").toUpperCase().split(".").filter(Boolean);
+  const actualParts = String(actual ?? "").replaceAll('"', "").toUpperCase().split(".").filter(Boolean);
+  if (!expectedParts.length || !actualParts.length) return false;
+  if (expectedParts.length === 3 && actualParts.length === 3) {
+    return expectedParts.every((value, index) => value === actualParts[index]);
+  }
+  return expectedParts.at(-1) === actualParts.at(-1);
 }
 
 function uploadWorkspaceSnapshot(workspace: ParsedSqlWorkspaceApplyPayload) {
@@ -155,6 +171,11 @@ export default function NewMappingDialog({
   projectId,
   projectOptions: projectOptionsProp,
   precedentMappings = [],
+  existingSttmId,
+  fixedTargetTable,
+  initialMode,
+  logicalTargetKey,
+  sourceSystemKey,
 }: NewMappingDialogProps) {
   const dispatch = useAppDispatch();
   const { registerModalTour, startTour } = useTour();
@@ -190,8 +211,10 @@ export default function NewMappingDialog({
   useEffect(() => {
     if (open) {
       setSelectedProjectId(projectId?.trim() || "");
+      setSelectedMode(initialMode ?? null);
+      setTargetTableHint(fixedTargetTable ?? "");
     }
-  }, [open, projectId]);
+  }, [fixedTargetTable, initialMode, open, projectId]);
 
   useEffect(() => {
     if (!open || (projectOptionsProp && projectOptionsProp.length > 0)) return;
@@ -233,12 +256,12 @@ export default function NewMappingDialog({
   const handleClose = () => {
     abortControllerRef.current?.abort();
     abortControllerRef.current = null;
-    setSelectedMode(null);
+    setSelectedMode(initialMode ?? null);
     setSelectedProjectId(projectId?.trim() || "");
     setMappingName("");
     setMappingDescription("");
     setSourceTableHints("");
-    setTargetTableHint("");
+    setTargetTableHint(fixedTargetTable ?? "");
     setLinkedMappingIds([]);
     setUploadResult(null);
     setSelectedProjectValueNames([]);
@@ -291,7 +314,7 @@ export default function NewMappingDialog({
             ],
             allow_project_specific_values: false,
           })),
-        }, controller.signal);
+        });
         if (controller.signal.aborted) return;
         await dispatch(openSttmFromBackend({
           sttmId: sttm.sttm_id,
@@ -351,6 +374,10 @@ export default function NewMappingDialog({
       formData.append("mode", "auto_populate");
       formData.append("source_table_hints", sourceTableHints.trim());
       formData.append("target_table_hint", targetTableHint.trim());
+      if (existingSttmId) formData.append("sttm_id", existingSttmId);
+      if (fixedTargetTable) formData.append("expected_target_table", fixedTargetTable);
+      if (logicalTargetKey) formData.append("logical_target_key", logicalTargetKey);
+      if (sourceSystemKey) formData.append("source_system_key", sourceSystemKey);
 
       const endpoint = type === "sql" ? API_ROUTES.upload.sql : API_ROUTES.upload.excel;
       const response = await fetch(`${resolveApiBaseUrl()}${endpoint}`, {
@@ -409,6 +436,16 @@ export default function NewMappingDialog({
       const workspace = buildSqlUploadWorkspace(uploadResult, {
         approvedProjectValueNames: selectedProjectValueNames,
       });
+      if (fixedTargetTable) {
+        if (!targetNamesMatch(fixedTargetTable, workspace.targetTableFqn)) {
+          throw new Error(
+            workspace.targetTableFqn
+              ? `This upload targets ${workspace.targetTableFqn}, but this mapping is locked to ${fixedTargetTable}.`
+              : `The uploaded target could not be resolved. This mapping is locked to ${fixedTargetTable}.`,
+          );
+        }
+        workspace.targetTableFqn = fixedTargetTable;
+      }
       const existingAttributes = await listProjectAttributes(selectedProject, controller.signal);
       const attributesByName = new Map(
         existingAttributes.map((attribute) => [attribute.attribute_name.toUpperCase(), attribute]),
@@ -457,12 +494,26 @@ export default function NewMappingDialog({
         mapping.constantValue = created.attribute_value;
       }
       const filename = uploadResult.filename || "SQL mapping";
-      const sttm = await createProjectSttm(selectedProject, {
-        sttm_name: filename.replace(/\.[^.]+$/, ""),
-        description: `Imported from ${filename}`,
-        target_table: tableRefFromQualifiedName(workspace.targetTableFqn),
-        workspace_snapshot: uploadWorkspaceSnapshot(workspace),
-      }, controller.signal);
+      const sttm = existingSttmId
+        ? { sttm_id: existingSttmId }
+        : await createProjectSttm(selectedProject, {
+            sttm_name: filename.replace(/\.[^.]+$/, ""),
+            description: `Imported from ${filename}`,
+            target_table: tableRefFromQualifiedName(workspace.targetTableFqn),
+            workspace_snapshot: uploadWorkspaceSnapshot(workspace),
+          }, controller.signal);
+      if (existingSttmId) {
+        await autosaveSttm(existingSttmId, {
+          workspace_snapshot: uploadWorkspaceSnapshot(workspace),
+          action: "import.completed",
+          metadata: {
+            upload_asset_id: uploadResult.asset_id,
+            upload_learning_job_id: uploadResult.learning_job_id,
+            upload_filename: filename,
+            expected_target_table: fixedTargetTable,
+          },
+        });
+      }
       await dispatch(openSttmFromBackend({
         sttmId: sttm.sttm_id,
         projectId: selectedProject,
@@ -786,6 +837,18 @@ export default function NewMappingDialog({
                       selectedProjectValueNames={selectedProjectValueNames}
                       onProjectValueSelectionChange={setSelectedProjectValueNames}
                     />
+                  ) : null}
+                  {uploadResult.learning_coverage ? (
+                    <AiaBox sx={{ p: 1.5, borderRadius: "12px", bgcolor: "#F8FAFC", border: "1px solid #E2E8F0" }}>
+                      <AiaText sx={{ fontSize: 12.5, fontWeight: 700, color: "#334155" }}>
+                        Learning coverage: {uploadResult.learning_coverage.deterministic_learnings_saved} deterministic pattern(s) saved from {uploadResult.learning_coverage.resolved_mapping_rows}/{uploadResult.learning_coverage.parsed_mapping_rows} resolved row(s)
+                      </AiaText>
+                      {uploadResult.learning_coverage.unresolved_rows.length || uploadResult.learning_coverage.skipped_rows.length ? (
+                        <AiaText sx={{ mt: 0.5, fontSize: 11.5, color: "#B45309" }}>
+                          {uploadResult.learning_coverage.unresolved_rows.length} unresolved row(s), {uploadResult.learning_coverage.skipped_rows.length} parser warning(s). These are not reported as learned.
+                        </AiaText>
+                      ) : null}
+                    </AiaBox>
                   ) : null}
                   <AiaText sx={{ fontSize: 14, fontWeight: 600, color: "#0f172a" }}>
                     What would you like to do with this file?

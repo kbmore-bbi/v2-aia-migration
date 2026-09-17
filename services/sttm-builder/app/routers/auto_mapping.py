@@ -256,6 +256,29 @@ def _enrich_with_learning_context(
             attr.target_attribute for attr in (envelope.data.attributes or [])
         ]
         workspace = envelope.context.workspace_context
+        selected_columns = envelope.context.selected_columns_by_table or {}
+        source_columns = [
+            str(column)
+            for table_name, columns in selected_columns.items()
+            if str(table_name).upper() not in {
+                target_table.upper(),
+                target_table.split(".")[-1].upper() if target_table else "",
+            }
+            for column in columns
+        ]
+        source_column_profiles = [
+            {
+                "physical_name": source_column,
+                "type": row.source_type,
+                "grain": (
+                    (envelope.context.mapping_intent or {}).get("source_grain")
+                    if isinstance(envelope.context.mapping_intent, dict)
+                    else None
+                ),
+            }
+            for row in (workspace.mapping_rows if workspace else [])
+            for source_column in row.source_columns
+        ]
 
         learning_context = learning_service.get_comprehensive_learning_context(
             project_id=project_id,
@@ -269,6 +292,27 @@ def _enrich_with_learning_context(
             derived_set_hash=workspace.derived_set_hash if workspace else None,
             milestone=workspace.milestone if workspace else None,
             target_agent="AGT_SOURCE_MAPPING",
+            source_columns=source_columns,
+            source_column_profiles=source_column_profiles,
+            relationship_paths=[
+                json.dumps(item, sort_keys=True, default=str)
+                for item in (workspace.relationships if workspace else [])
+            ],
+            derived_outputs=[
+                str(item.name)
+                for item in (workspace.derived_sources if workspace else [])
+                if getattr(item, "name", None)
+            ],
+            logical_target_key=str(
+                (envelope.context.mapping_intent or {}).get("logical_target_key")
+                if isinstance(envelope.context.mapping_intent, dict)
+                else ""
+            ) or None,
+            crm_family=str(
+                (envelope.context.mapping_intent or {}).get("source_system_key")
+                if isinstance(envelope.context.mapping_intent, dict)
+                else ""
+            ) or None,
         )
 
         return envelope.model_copy(

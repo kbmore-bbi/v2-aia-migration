@@ -9,6 +9,7 @@ export type SqlPreviewSqlBlockProps = {
   emptyText?: string;
   readOnly?: boolean;
   onChange?: (sql: string) => void;
+  suggestions?: string[];
 };
 
 export function SqlPreviewSqlBlock({
@@ -16,6 +17,7 @@ export function SqlPreviewSqlBlock({
   emptyText = '-- No columns mapped yet. Map columns to generate SQL.',
   readOnly = true,
   onChange,
+  suggestions,
 }: SqlPreviewSqlBlockProps) {
   return (
     <AiaBox sx={{ minHeight: 0 }}>
@@ -23,6 +25,7 @@ export function SqlPreviewSqlBlock({
         value={sql}
         readOnly={readOnly}
         onChange={onChange}
+        completionCandidates={suggestions}
         compact
         emptyText={emptyText}
       />

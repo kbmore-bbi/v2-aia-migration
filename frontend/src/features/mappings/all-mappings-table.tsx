@@ -17,6 +17,8 @@ import {
   AutoAwesomeRoundedIcon,
   EastRoundedIcon,
   GridViewRoundedIcon,
+  TerminalRoundedIcon,
+  GridOnRoundedIcon,
 } from '@/utils/icons';
 
 import type { AllMappingListItem } from "./all-mappings-data";
@@ -38,7 +40,7 @@ const TABLE_COLUMNS = [
   { key: "aiSummary", label: "AI SUMMARY", align: "left" as const, tourTarget: TOUR_TARGETS.mappingsColumnAiSummary },
   { key: "createdBy", label: "CREATED BY", align: "left" as const, tourTarget: TOUR_TARGETS.mappingsColumnCreatedBy },
   { key: "dateTime", label: "DATE & TIME", align: "left" as const },
-  { key: "open", label: "OPEN", align: "right" as const },
+  { key: "open", label: "ACTIONS", align: "right" as const },
 ];
 
 const mappingsTableContainerSx = {
@@ -68,10 +70,12 @@ const mappingsTableContainerSx = {
 type AllMappingsTableProps = {
   rows: AllMappingListItem[];
   onOpen: (item: AllMappingListItem) => void;
+  onUploadSql: (item: AllMappingListItem) => void;
+  onUploadExcel: (item: AllMappingListItem) => void;
   isLoading?: boolean;
 };
 
-export default function AllMappingsTable({ rows, onOpen, isLoading = false }: AllMappingsTableProps) {
+export default function AllMappingsTable({ rows, onOpen, onUploadSql, onUploadExcel, isLoading = false }: AllMappingsTableProps) {
   return (
     <AiaTableContainer sx={mappingsTableContainerSx}>
       <AiaTablePrimitive size="small" stickyHeader>
@@ -188,7 +192,25 @@ export default function AllMappingsTable({ rows, onOpen, isLoading = false }: Al
                 </AiaText>
               </AiaTableCellPrimitive>
 
-              <AiaTableCellPrimitive align="right" sx={{ width: 96 }}>
+              <AiaTableCellPrimitive align="right" sx={{ minWidth: 250 }}>
+                <AiaButton
+                  variant="text"
+                  size="small"
+                  startIcon={<TerminalRoundedIcon />}
+                  onClick={() => onUploadSql(item)}
+                  disabled={item.status !== "Draft"}
+                >
+                  SQL
+                </AiaButton>
+                <AiaButton
+                  variant="text"
+                  size="small"
+                  startIcon={<GridOnRoundedIcon />}
+                  onClick={() => onUploadExcel(item)}
+                  disabled={item.status !== "Draft"}
+                >
+                  Excel
+                </AiaButton>
                 <AiaButton
                   variant="outlined"
                   size="small"

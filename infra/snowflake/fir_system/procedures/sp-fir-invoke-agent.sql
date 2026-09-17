@@ -60,6 +60,29 @@ def _active_requests(session, namespace):
         return None
 
 
+def _reconcile_stale_reservations(session, namespace):
+    """Close reservations left running after the agent timeout window."""
+    try:
+        session.sql(f"""
+            UPDATE {namespace}.TBL_FIR_AGENT_BUDGET_LEDGER
+            SET STATUS = 'abandoned',
+                COMPLETED_AT = CURRENT_TIMESTAMP(),
+                METADATA = OBJECT_INSERT(
+                    COALESCE(METADATA, OBJECT_CONSTRUCT()),
+                    'reconciled_reason',
+                    'agent reservation exceeded 20 minutes',
+                    TRUE
+                )
+            WHERE STATUS = 'running'
+              AND STARTED_AT <= DATEADD('minute', -20, CURRENT_TIMESTAMP())
+        """).collect()
+        return True
+    except Exception:
+        # Fail closed with the other ledger checks. A deployment without the
+        # ledger table must not permit an unmetered agent invocation.
+        return False
+
+
 def _reserve_request(session, namespace, run_id, task_type, asset_id):
     session.sql(f"""
         INSERT INTO {namespace}.TBL_FIR_AGENT_BUDGET_LEDGER (
@@ -509,6 +532,7 @@ def invoke_agent(session, task_payload=None) -> dict:
         max_concurrency = max(
             1, int(payload_opts.get("max_concurrency", 2))
         )
+        ledger_reconciled = _reconcile_stale_reservations(session, namespace)
         requests_used, tokens_used = _daily_usage(session, namespace)
         active_requests = _active_requests(session, namespace)
         result["budget"] = {
@@ -518,9 +542,11 @@ def invoke_agent(session, task_payload=None) -> dict:
             "tokens_used_before_run": tokens_used,
             "active_requests_before_run": active_requests,
             "max_concurrency": max_concurrency,
+            "stale_reservations_reconciled": ledger_reconciled,
         }
         if (
-            requests_used is None
+            not ledger_reconciled
+            or requests_used is None
             or tokens_used is None
             or active_requests is None
         ):

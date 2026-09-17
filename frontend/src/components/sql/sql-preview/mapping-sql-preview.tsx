@@ -4,8 +4,6 @@ import { useState, type ReactNode } from 'react';
 import { AiaBox, AiaButton, AiaCircularProgress, AiaPaper } from '@/components/ui';
 
 import { SqlPreviewHeader } from './sql-preview-header';
-import { SqlPreviewMetaBox } from './sql-preview-meta-box';
-import { SqlPreviewSection } from './sql-preview-section';
 import { SqlPreviewSqlBlock } from './sql-preview-sql-block';
 import { SQL_PREVIEW_WORKSPACE_BG } from './sql-preview-styles';
 
@@ -16,8 +14,11 @@ export type MappingSqlPreviewProps = {
   tableCount: number;
   filterCount: number;
   joinCount: number;
-  sourceQuerySql: string;
   generatedSql: string;
+  suggestions?: string[];
+  onCompile?: () => void;
+  compileDisabled?: boolean;
+  compileLoading?: boolean;
   onCopyGeneratedSql?: () => void | Promise<void>;
   onValidate?: () => void;
   validateDisabled?: boolean;
@@ -45,8 +46,11 @@ export function MappingSqlPreview({
   tableCount,
   filterCount,
   joinCount,
-  sourceQuerySql,
   generatedSql,
+  suggestions,
+  onCompile,
+  compileDisabled = false,
+  compileLoading = false,
   onCopyGeneratedSql,
   onValidate,
   validateDisabled,
@@ -100,6 +104,7 @@ export function MappingSqlPreview({
             { id: 'mapped', label: `${mappedCount} MAPPED` },
             { id: 'tables', label: `${tableCount} TABLES` },
             { id: 'filters', label: `${filterCount} FILTERS` },
+            { id: 'joins', label: `${joinCount} JOINS` },
           ]}
           copyValue={generatedSql}
           onCopy={onCopyGeneratedSql}
@@ -109,14 +114,24 @@ export function MappingSqlPreview({
                 <AiaButton
                   variant="outlined"
                   size="small"
+                  disabled={compileDisabled || compileLoading}
+                  onClick={onCompile}
+                  startIcon={compileLoading ? <AiaCircularProgress size={14} color="inherit" /> : undefined}
+                  customColor="#e2e8f0"
+                  customBorderColor="rgba(148,163,184,0.28)"
+                >
+                  {compileLoading ? 'Compiling...' : 'Compile SQL'}
+                </AiaButton>
+                <AiaButton
+                  variant="outlined"
+                  size="small"
                   onClick={() => {
                     if (editing) {
                       onReviewSqlChanges?.();
                     } else {
-                      // Imported/saved mappings already provide canonical raw
-                      // SQL. Do not replace it with generated preview SQL when
-                      // edit mode starts. A brand-new mapping may explicitly
-                      // use the generated SQL as its initial draft.
+                      // Seed a new draft from the one canonical query shown in
+                      // the preview. Parsed imports and row edits use this same
+                      // surface, so there is no second hidden SQL document.
                       if (!(editableSql ?? '').trim()) {
                         onEditableSqlChange?.(generatedSql);
                       }
@@ -180,26 +195,12 @@ export function MappingSqlPreview({
             </AiaBox>
           ) : null}
 
-          <SqlPreviewSection
-            title="Source query foundation"
-            subtitle="Lowest-level Step 1 SQL with joins, filters, grouping, and ordering."
-            badge={`${joinCount} JOINS`}
-            sql={sourceQuerySql}
-            emptyText="-- No source query available yet."
-          />
-
-          <SqlPreviewMetaBox
-            lines={[
-              'STTM Builder · Frontend-generated SQL',
-              `Target: ${targetLabel ?? 'TARGET_TABLE'}`,
-              'Live from source prep + mapping selections',
-            ]}
-          />
-
           <SqlPreviewSqlBlock
             sql={editing ? editableSql ?? generatedSql : generatedSql}
             readOnly={!editing}
             onChange={onEditableSqlChange}
+            suggestions={suggestions}
+            emptyText="-- Select source tables to generate SQL."
           />
         </AiaBox>
       </AiaPaper>

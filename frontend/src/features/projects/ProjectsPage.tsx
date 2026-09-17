@@ -14,7 +14,7 @@ import { buildProjectsSummary } from "./project-utils";
 import { PROJECT_CARD_WIDTH } from "./projects-ui-styles";
 import { PROJECT_COLOR_OPTIONS } from "./project-color-options";
 import {
-  createProject,
+  createProjectFromTemplate,
   getAllProjectsSummary,
   getCachedProjectsSummary,
   projectRecordToItem,
@@ -65,7 +65,7 @@ export default function ProjectsPage() {
     const color = PROJECT_COLOR_OPTIONS.find((option) => option.color === project.themeColor);
 
     try {
-      const saved = await createProject({
+      const result = await createProjectFromTemplate({
         project_name: project.name,
         description: project.description,
         theme_color_id: color?.id,
@@ -74,9 +74,13 @@ export default function ProjectsPage() {
         business_process: project.businessProcess,
         owner: project.owner,
         linked_project_ids: project.linkedProjectIds,
+        template_id: project.projectTemplateId || "CRM_MIGRATION",
+        source_system_key: project.sourceSystemKey || "OTHER",
+        bootstrap_mode: project.bootstrapMode || "AUTO",
+        idempotency_key: project.bootstrapIdempotencyKey || `project-${Date.now()}`,
       });
-      setProjects((current) => [projectRecordToItem(saved), ...current]);
-      router.push(`/mappings?project=${encodeURIComponent(saved.project_id)}`);
+      setProjects((current) => [projectRecordToItem(result.project), ...current]);
+      router.push(`/mappings?project=${encodeURIComponent(result.project.project_id)}`);
     } catch (error) {
       if (process.env.NODE_ENV === "development") {
         console.warn("Project creation failed; backend did not persist the project.", error);

@@ -202,6 +202,9 @@ def attach_agent_execution_context(
         exact_fir_recommendations=recommendations,
         retrieved_inference_ids=inference_ids,
         retrieved_recommendation_ids=recommendation_ids,
+        retrieved_learning_ids=(
+            list(learning.retrieved_learning_ids) if learning else []
+        ),
         confidence=sum(confidences) / len(confidences) if confidences else None,
         evidence_ids=evidence_ids,
         linked_project_ids=list(learning.linked_project_ids) if learning else [],
@@ -221,6 +224,7 @@ def attach_agent_execution_context(
                 "fir_recommendations": recommendations,
                 "retrieved_inference_ids": inference_ids,
                 "retrieved_recommendation_ids": recommendation_ids,
+                "retrieved_learning_ids": list(learning.retrieved_learning_ids),
             }
         )
     return req.model_copy(

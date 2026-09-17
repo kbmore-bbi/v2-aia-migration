@@ -26,4 +26,8 @@ export type ProjectItem = {
   businessProcess?: string;
   owner?: string;
   linkedProjectIds?: string[];
+  projectTemplateId?: string;
+  sourceSystemKey?: string;
+  bootstrapMode?: "AUTO" | "EMPTY";
+  bootstrapIdempotencyKey?: string;
 };

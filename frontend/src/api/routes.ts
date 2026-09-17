@@ -40,9 +40,11 @@ export const API_ROUTES = {
       `/v1/workbench/bundle-curations/${encodeURIComponent(bundleVersionId)}/promote`,
   },
   projects: {
+    templates: '/v1/project-templates',
     list: '/v1/projects',
     summary: '/v1/projects/summary',
     create: '/v1/projects',
+    createFromTemplate: '/v1/projects/from-template',
     sttms: (projectId: string) => `/v1/projects/${encodeURIComponent(projectId)}/sttms`,
     attributes: (projectId: string) =>
       `/v1/projects/${encodeURIComponent(projectId)}/attributes`,

@@ -791,7 +791,6 @@ export function SummaryWorkspace() {
                 tableCount={selectedInputCount}
                 filterCount={filterCount}
                 joinCount={relationships.length}
-                sourceQuerySql={sourceQueryPreviewSql}
                 generatedSql={finalGeneratedSql}
               />
             </AiaBox>

@@ -21,13 +21,17 @@ export function buildSqlUploadWorkspace(
     : null;
   const rows = uploaded.import_preview?.mapping_rows ?? parsed?.column_mappings ?? [];
   const mappings: MappingState[] = rows.map((item, index) => {
-    const targetColumn = String(item.target_alias ?? `COLUMN_${index + 1}`);
+    const targetColumn = String(
+      item.target_alias ?? item.target_field ?? item.target_column ?? `COLUMN_${index + 1}`,
+    );
     const physical = Array.isArray(item.physical_source_columns)
       ? item.physical_source_columns.map(String)
       : [];
     const logical = Array.isArray(item.source_columns)
       ? item.source_columns.map(String)
-      : [];
+      : item.source_field
+        ? String(item.source_field).split(",").map((value) => value.trim()).filter(Boolean)
+        : [];
     const sourceColumns = physical.length ? physical : logical;
     const isConstant = String(item.mapping_mode ?? "").toLowerCase() === "constant";
     const rawConstantValue = isConstant ? String(item.constant_value ?? "") : "";
@@ -38,12 +42,12 @@ export function buildSqlUploadWorkspace(
     const hasResolvedSqlVariable = resolvedVariableValue !== undefined;
     const isProjectAttribute = hasResolvedSqlVariable
       && (!approvedProjectValueKeys || approvedProjectValueKeys.has(String(variableName).toUpperCase()));
-    const transformation = item.transformation ?? item.expression;
+    const transformation = item.transformation ?? item.expression ?? item.preprocessing_rule;
 
     return {
       id: `upload:${targetColumn}:${index}`,
       targetColumn,
-      targetType: "TEXT",
+      targetType: String(item.target_data_type ?? item.target_type ?? "TEXT"),
       sourceColumn: isConstant ? null : sourceColumns[0] ?? null,
       sourceColumns,
       sourceType: null,
@@ -107,7 +111,7 @@ export function buildSqlUploadWorkspace(
   );
   const sourceTableFqns = resolvedSources.length
     ? resolvedSources
-    : parsed?.source_tables ?? [];
+    : parsed?.source_tables ?? parsed?.source_datasets ?? [];
   const resolveInputTable = (value: string) => {
     const normalized = value.trim().replace(/^"|"$/g, "").toUpperCase();
     if (normalized.split(".").length === 3) return value;
@@ -121,7 +125,7 @@ export function buildSqlUploadWorkspace(
     sourceTableFqns,
     targetTableFqn: resolvedTarget
       ? String(resolvedTarget.resolved_fqn)
-      : parsed?.target_table ?? null,
+      : parsed?.target_table ?? parsed?.target_tables?.[0] ?? null,
     relationships,
     mappings,
     derivedSources: (parsed?.ctes ?? [])

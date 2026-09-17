@@ -125,3 +125,56 @@ def test_incompatible_cross_crm_pattern_returns_prepare_source() -> None:
     assert candidate.prepare_source_action
     assert "compatible_source_types" in candidate.missing_dependencies
     assert "compatible_source_grain" in candidate.missing_dependencies
+
+
+def test_generalized_pattern_identity_is_stable_across_assets() -> None:
+    service = TargetMappingPatternService(_Session(_pattern()), Settings())
+    document = {
+        "logical_target_key": "CRM.CUSTOMER",
+        "target_table": "CLIENT_A.SALESFORCE.CUSTOMER",
+        "source_system": "HUBSPOT",
+        "source_tables": ["RAW.HUBSPOT.CONTACT"],
+        "column_mappings": [{
+            "target_column": "CUSTOMER_NAME",
+            "source_columns": ["RAW.HUBSPOT.CONTACT.FULL_NAME"],
+        }],
+    }
+
+    first = service.extract_document_patterns(
+        asset_id="asset-a",
+        project_id="project-a",
+        parsed_document=document,
+        evidence_class="validated_imported_sql",
+        base_confidence=0.8,
+    )[0]
+    second = service.extract_document_patterns(
+        asset_id="asset-b",
+        project_id="project-b",
+        parsed_document={**document, "target_table": "CLIENT_B.CRM.CUSTOMER"},
+        evidence_class="validated_imported_sql",
+        base_confidence=0.8,
+    )[0]
+
+    assert first.content_hash == second.content_hash
+    assert first.scope == "client"
+    assert first.target_contract["logical_target_key"] == "CRM.CUSTOMER"
+
+
+def test_unresolved_document_rows_do_not_create_patterns() -> None:
+    service = TargetMappingPatternService(_Session(_pattern()), Settings())
+    patterns = service.extract_document_patterns(
+        asset_id="asset-a",
+        project_id="project-a",
+        parsed_document={
+            "target_table": "CLIENT.CRM.CUSTOMER",
+            "column_mappings": [{
+                "target_column": "CUSTOMER_NAME",
+                "source_columns": [],
+                "unresolved_references": ["UNKNOWN.NAME"],
+            }],
+        },
+        evidence_class="unvalidated_authored_sql",
+        base_confidence=0.5,
+    )
+
+    assert patterns == []

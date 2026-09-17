@@ -19,6 +19,9 @@ from app.schema.project import (
     ProjectAttributeRecord,
     ProjectAttributeUpdateRequest,
     ProjectCreateRequest,
+    ProjectCreateFromTemplateRequest,
+    ProjectBootstrapResponse,
+    ProjectTemplateRecord,
     ProjectRecord,
     ProjectPrecedentLinkRecord,
     ProjectPrecedentLinksUpdate,
@@ -92,6 +95,28 @@ def _unwrap(body, expected_type):
     return expected_type.model_validate(body)
 
 
+@router.get(
+    "/project-templates",
+    response_model=ApiResponseEnvelope[list[ProjectTemplateRecord]],
+)
+def list_project_templates(
+    request: Request,
+    service: Annotated[ProjectService, Depends(get_project_service)],
+    target_database: str | None = None,
+    target_schema: str | None = None,
+) -> ApiResponseEnvelope[list[ProjectTemplateRecord]]:
+    get_current_principal(request)
+    return build_response_envelope(
+        operation="project_templates.list",
+        request=request,
+        actor=_actor_from_request(request),
+        data=service.get_project_templates(
+            target_database=target_database,
+            target_schema=target_schema,
+        ),
+    )
+
+
 @router.get("/projects/summary", response_model=ApiResponseEnvelope[ProjectsSummaryResponse])
 def get_projects_summary(
     request: Request,
@@ -154,6 +179,31 @@ def create_project(
         raise HTTPException(status_code=500, detail=str(exc)) from exc
     return build_response_envelope(
         operation="projects.create",
+        request=request,
+        request_id=getattr(body, "request_id", None),
+        actor=_actor_from_request(request),
+        data=data,
+    )
+
+
+@router.post(
+    "/projects/from-template",
+    response_model=ApiResponseEnvelope[ProjectBootstrapResponse],
+)
+def create_project_from_template(
+    request: Request,
+    body: ApiRequestEnvelope[ProjectCreateFromTemplateRequest] | ProjectCreateFromTemplateRequest,
+    service: Annotated[ProjectService, Depends(get_project_service)],
+) -> ApiResponseEnvelope[ProjectBootstrapResponse]:
+    _require_edit(request)
+    payload = _unwrap(body, ProjectCreateFromTemplateRequest)
+    data = service.create_project_from_template(
+        payload,
+        user_id=_project_creator_id(request),
+        display_name=_user_display_name(request),
+    )
+    return build_response_envelope(
+        operation="projects.create_from_template",
         request=request,
         request_id=getattr(body, "request_id", None),
         actor=_actor_from_request(request),

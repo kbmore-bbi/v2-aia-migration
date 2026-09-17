@@ -41,6 +41,10 @@ export function createProjectItem(params: {
   businessProcess?: string;
   owner?: string;
   linkedProjectIds?: string[];
+  projectTemplateId?: string;
+  sourceSystemKey?: string;
+  bootstrapMode?: "AUTO" | "EMPTY";
+  bootstrapIdempotencyKey?: string;
 }): ProjectItem {
   const timestamp = formatProjectTimestamp(new Date());
   const person =
@@ -74,5 +78,9 @@ export function createProjectItem(params: {
     businessProcess: params.businessProcess?.trim() || undefined,
     owner: params.owner?.trim() || undefined,
     linkedProjectIds: params.linkedProjectIds ?? [],
+    projectTemplateId: params.projectTemplateId,
+    sourceSystemKey: params.sourceSystemKey,
+    bootstrapMode: params.bootstrapMode,
+    bootstrapIdempotencyKey: params.bootstrapIdempotencyKey,
   };
 }

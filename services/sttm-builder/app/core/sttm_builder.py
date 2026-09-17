@@ -678,6 +678,31 @@ class STTMBuilderService:
                 used_inference_ids.update(str(value) for value in item.get("used_inference_ids") or [] if value)
                 used_recommendation_ids.update(str(value) for value in item.get("used_recommendation_ids") or [] if value)
             workspace = req.context.workspace_context
+            selected_columns = req.context.selected_columns_by_table or {}
+            source_columns = [
+                str(column)
+                for table_name, columns in selected_columns.items()
+                if str(table_name).upper() not in {
+                    target_table.upper(),
+                    target_table.split(".")[-1].upper() if target_table else "",
+                }
+                for column in columns
+            ]
+            relationships = workspace.relationships if workspace else []
+            derived_sources = workspace.derived_sources if workspace else []
+            source_column_profiles = [
+                {
+                    "physical_name": source_column,
+                    "type": row.source_type,
+                    "grain": (
+                        (req.context.mapping_intent or {}).get("source_grain")
+                        if isinstance(req.context.mapping_intent, dict)
+                        else None
+                    ),
+                }
+                for row in (workspace.mapping_rows if workspace else [])
+                for source_column in row.source_columns
+            ]
             execution = req.context.execution_context
             context_key = (execution.context_key if execution else None) or (workspace.context_key if workspace else "")
             snapshot_id = (execution.snapshot_id if execution else None) or (workspace.snapshot_id if workspace else None)
@@ -1106,6 +1131,27 @@ class STTMBuilderService:
                 derived_set_hash=workspace.derived_set_hash if workspace else None,
                 milestone=workspace.milestone if workspace else None,
                 target_agent=target_agent,
+                source_columns=source_columns,
+                source_column_profiles=source_column_profiles,
+                relationship_paths=[
+                    json.dumps(item, sort_keys=True, default=str)
+                    for item in relationships
+                ],
+                derived_outputs=[
+                    str(item.name)
+                    for item in derived_sources
+                    if getattr(item, "name", None)
+                ],
+                logical_target_key=str(
+                    (req.context.mapping_intent or {}).get("logical_target_key")
+                    if isinstance(req.context.mapping_intent, dict)
+                    else ""
+                ) or None,
+                crm_family=str(
+                    (req.context.mapping_intent or {}).get("source_system_key")
+                    if isinstance(req.context.mapping_intent, dict)
+                    else ""
+                ) or None,
             )
 
             if req.context.omit_linked_precedent:

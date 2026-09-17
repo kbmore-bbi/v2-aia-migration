@@ -28,6 +28,10 @@ from app.schema.project import (
     MappingPrecedentLinkRecord,
     MappingPrecedentLinksUpdate,
     ProjectCreateRequest,
+    ProjectCreateFromTemplateRequest,
+    ProjectBootstrapResponse,
+    ProjectTemplateRecord,
+    ProjectTemplateTarget,
     ProjectAttributeCreateRequest,
     ProjectAttributeImportRequest,
     ProjectAttributeRecord,
@@ -692,6 +696,7 @@ class ProjectService:
         *,
         user_id: str | None,
         display_name: str | None = None,
+        emit_fir: bool = True,
     ) -> ProjectRecord:
         if payload.precedent_links:
             # Validate before inserting so a missing migration cannot leave an
@@ -739,18 +744,392 @@ class ProjectService:
             record = record.model_copy(
                 update={"linked_project_ids": [item.precedent_project_id for item in links]}
             )
-        self._record_fir(
-            event_type="project.created",
-            user_id=user_id,
-            session_id=None,
-            request_id=None,
-            page="projects",
-            surface="dashboard",
-            entity_type="project",
-            entity_ids=[record.project_id],
-            payload=record.model_dump(mode="json"),
-        )
+        if emit_fir:
+            self._record_fir(
+                event_type="project.created",
+                user_id=user_id,
+                session_id=None,
+                request_id=None,
+                page="projects",
+                surface="dashboard",
+                entity_type="project",
+                entity_ids=[record.project_id],
+                payload=record.model_dump(mode="json"),
+            )
         return record
+
+    def get_project_templates(
+        self,
+        *,
+        target_database: str | None = None,
+        target_schema: str | None = None,
+    ) -> list[ProjectTemplateRecord]:
+        database = str(
+            target_database
+            or self._settings.crm_target_database
+            or self._settings.snowflake_database
+        ).strip()
+        schema = str(
+            target_schema
+            or self._settings.crm_target_schema
+            or self._settings.snowflake_schema
+        ).strip()
+        approved, approved_columns = self._crm_target_contract()
+        physical: dict[str, int] = {}
+        if database and schema:
+            try:
+                rows = self._session.sql(
+                    "SHOW TABLES IN SCHEMA "
+                    f"{self._quote_identifier(database)}.{self._quote_identifier(schema)}"
+                ).collect()
+                for row in rows:
+                    data = row.as_dict()
+                    name = data.get("name") or data.get("NAME")
+                    if name:
+                        physical[str(name).upper()] = int(
+                            data.get("rows") or data.get("ROWS") or 0
+                        )
+            except Exception as exc:
+                logger.warning("CRM target schema discovery failed: %s", exc)
+        available = [name for name in approved if name in physical]
+        missing = [name for name in approved if name not in physical]
+        columns_by_table = self._discover_target_contract_columns(
+            database=database,
+            schema=schema,
+            table_names=available,
+        )
+
+        def target(name: str, present: bool) -> ProjectTemplateTarget:
+            physical_columns = columns_by_table.get(name, [])
+            contract_columns = approved_columns.get(name, [])
+            physical_by_name = {
+                str(column.get("name") or "").upper(): column
+                for column in physical_columns
+                if column.get("name")
+            }
+            if contract_columns:
+                columns = []
+                missing_columns = []
+                for contract_column in contract_columns:
+                    column_name = str(contract_column.get("name") or "").upper()
+                    physical_column = physical_by_name.get(column_name)
+                    if physical_column is None:
+                        missing_columns.append(column_name)
+                        continue
+                    columns.append({**physical_column, **contract_column, "name": column_name})
+            else:
+                columns = physical_columns
+                missing_columns = []
+            return ProjectTemplateTarget(
+                logical_target_key=f"CRM.{name}",
+                table_name=name,
+                physical_fqn=".".join(part for part in (database, schema, name) if part),
+                available=present,
+                column_count=len(columns),
+                columns=columns,
+                missing_columns=missing_columns,
+            )
+
+        discovered_targets = [target(name, True) for name in available]
+        ready_targets = [item for item in discovered_targets if not item.missing_columns]
+        unavailable_targets = [
+            item.model_copy(update={"available": False})
+            for item in discovered_targets
+            if item.missing_columns
+        ]
+        unavailable_targets.extend(target(name, False) for name in missing)
+        return [
+            ProjectTemplateRecord(
+                template_id="CRM_MIGRATION",
+                template_version="1.0",
+                label="CRM Migration",
+                source_systems=["REDTAIL", "WEALTHBOX", "HUBSPOT", "SALESFORCE", "OTHER"],
+                target_contract_id="CRM_COMMON_TARGET",
+                target_contract_version=self._settings.crm_target_contract_version,
+                target_database=database,
+                target_schema=schema,
+                available_targets=ready_targets,
+                missing_targets=unavailable_targets,
+                unexpected_tables=sorted(set(physical) - set(approved)),
+            )
+        ]
+
+    def _crm_target_contract(self) -> tuple[list[str], dict[str, list[dict[str, Any]]]]:
+        approved = [
+            value.strip().upper()
+            for value in self._settings.crm_target_tables.split(",")
+            if value.strip()
+        ]
+        raw = str(self._settings.crm_target_contract_json or "").strip()
+        if not raw:
+            return approved, {}
+        try:
+            payload = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise AppValidationError(
+                "CRM_TARGET_CONTRACT_JSON is not valid JSON."
+            ) from exc
+        tables = payload.get("tables") if isinstance(payload, dict) else None
+        if not isinstance(tables, dict) or not tables:
+            raise AppValidationError(
+                "CRM_TARGET_CONTRACT_JSON must contain a non-empty tables object."
+            )
+        columns_by_table: dict[str, list[dict[str, Any]]] = {}
+        for table_name, table_contract in tables.items():
+            name = str(table_name).strip().upper()
+            if not name:
+                continue
+            raw_columns = (
+                table_contract.get("columns", [])
+                if isinstance(table_contract, dict)
+                else table_contract
+            )
+            columns: list[dict[str, Any]] = []
+            if isinstance(raw_columns, list):
+                for item in raw_columns:
+                    column = {"name": item} if isinstance(item, str) else item
+                    if not isinstance(column, dict) or not column.get("name"):
+                        continue
+                    columns.append({
+                        **column,
+                        "name": str(column["name"]).strip().upper(),
+                        "logical_target_key": str(
+                            column.get("logical_target_key")
+                            or f"CRM.{name}.{str(column['name']).strip().upper()}"
+                        ),
+                    })
+            columns_by_table[name] = columns
+        return list(columns_by_table), columns_by_table
+
+    def _discover_target_contract_columns(
+        self,
+        *,
+        database: str,
+        schema: str,
+        table_names: list[str],
+    ) -> dict[str, list[dict[str, Any]]]:
+        if not database or not schema or not table_names:
+            return {}
+        table_values = ", ".join(self._quote_literal(name) for name in table_names)
+        try:
+            rows = self._session.sql(
+                f"""
+                SELECT c.TABLE_NAME, c.COLUMN_NAME, c.DATA_TYPE, c.IS_NULLABLE,
+                       c.ORDINAL_POSITION,
+                       IFF(pk.COLUMN_NAME IS NOT NULL, TRUE, FALSE) AS IS_PRIMARY_KEY
+                FROM {self._quote_identifier(database)}.INFORMATION_SCHEMA.COLUMNS c
+                LEFT JOIN (
+                    SELECT k.TABLE_NAME, k.COLUMN_NAME
+                    FROM {self._quote_identifier(database)}.INFORMATION_SCHEMA.TABLE_CONSTRAINTS t
+                    JOIN {self._quote_identifier(database)}.INFORMATION_SCHEMA.KEY_COLUMN_USAGE k
+                      ON t.CONSTRAINT_CATALOG = k.CONSTRAINT_CATALOG
+                     AND t.CONSTRAINT_SCHEMA = k.CONSTRAINT_SCHEMA
+                     AND t.CONSTRAINT_NAME = k.CONSTRAINT_NAME
+                    WHERE t.TABLE_SCHEMA = {self._quote_literal(schema)}
+                      AND t.CONSTRAINT_TYPE = 'PRIMARY KEY'
+                ) pk
+                  ON pk.TABLE_NAME = c.TABLE_NAME AND pk.COLUMN_NAME = c.COLUMN_NAME
+                WHERE c.TABLE_SCHEMA = {self._quote_literal(schema)}
+                  AND c.TABLE_NAME IN ({table_values})
+                ORDER BY c.TABLE_NAME, c.ORDINAL_POSITION
+                """
+            ).collect()
+        except Exception as exc:
+            logger.warning("CRM target column discovery failed: %s", exc)
+            return {}
+        result: dict[str, list[dict[str, Any]]] = {}
+        for row in rows:
+            data = row.as_dict()
+            table_name = str(data.get("TABLE_NAME") or data.get("table_name") or "").upper()
+            column_name = str(data.get("COLUMN_NAME") or data.get("column_name") or "")
+            if not table_name or not column_name:
+                continue
+            result.setdefault(table_name, []).append(
+                {
+                    "name": column_name,
+                    "type": str(data.get("DATA_TYPE") or data.get("data_type") or ""),
+                    "nullable": str(data.get("IS_NULLABLE") or data.get("is_nullable") or "YES").upper() == "YES",
+                    "primary_key": bool(data.get("IS_PRIMARY_KEY") or data.get("is_primary_key")),
+                    "logical_target_key": f"CRM.{table_name}.{column_name.upper()}",
+                }
+            )
+        return result
+
+    def create_project_from_template(
+        self,
+        payload: ProjectCreateFromTemplateRequest,
+        *,
+        user_id: str | None,
+        display_name: str | None = None,
+    ) -> ProjectBootstrapResponse:
+        self.ensure_storage_exists()
+        self._session.sql("BEGIN").collect()
+        try:
+            result = self._create_project_from_template(
+                payload,
+                user_id=user_id,
+                display_name=display_name,
+            )
+            self._session.sql("COMMIT").collect()
+            logger.info(
+                "project_template_bootstrap completed project_id=%s template=%s "
+                "source_system=%s mappings=%s idempotency_key=%s",
+                result.project.project_id,
+                result.template.template_id,
+                payload.source_system_key,
+                len(result.mappings),
+                payload.idempotency_key,
+            )
+            return result
+        except Exception:
+            try:
+                self._session.sql("ROLLBACK").collect()
+            except Exception:
+                logger.exception("Project-template bootstrap rollback failed")
+            raise
+
+    def _create_project_from_template(
+        self,
+        payload: ProjectCreateFromTemplateRequest,
+        *,
+        user_id: str | None,
+        display_name: str | None = None,
+    ) -> ProjectBootstrapResponse:
+        templates = self.get_project_templates(
+            target_database=payload.target_database,
+            target_schema=payload.target_schema,
+        )
+        template = next(
+            (item for item in templates if item.template_id == payload.template_id.upper()),
+            None,
+        )
+        if template is None:
+            raise AppValidationError(f"Unknown project template: {payload.template_id}")
+        if payload.bootstrap_mode == "AUTO" and not template.available_targets:
+            raise AppValidationError(
+                "No approved target tables are available in the configured target schema. "
+                "Choose Empty project or correct the CRM target binding."
+            )
+        source_system = payload.source_system_key.strip().upper()
+        if source_system not in template.source_systems:
+            raise AppValidationError(
+                f"Unsupported source CRM {payload.source_system_key!r}."
+            )
+        existing_project = next(
+            (
+                item
+                for item in self.list_projects()
+                if str(item.metadata.get("bootstrap_idempotency_key") or "")
+                == payload.idempotency_key
+            ),
+            None,
+        )
+        metadata = {
+            **payload.metadata,
+            "project_template_id": template.template_id,
+            "project_template_version": template.template_version,
+            "source_system_key": source_system,
+            "target_contract_id": template.target_contract_id,
+            "target_contract_version": template.target_contract_version,
+            "target_database": template.target_database,
+            "target_schema": template.target_schema,
+            "bootstrap_mode": payload.bootstrap_mode,
+            "bootstrap_status": "COMPLETE",
+            "bootstrap_idempotency_key": payload.idempotency_key,
+            "agent_external_key": f"project-template:{payload.idempotency_key}",
+        }
+        project = existing_project or self.create_project(
+            ProjectCreateRequest(
+                project_name=payload.project_name,
+                description=payload.description,
+                status=payload.status,
+                metadata=metadata,
+                precedent_links=payload.precedent_links,
+            ),
+            user_id=user_id,
+            display_name=display_name,
+            emit_fir=False,
+        )
+        mappings = self.list_sttms(project.project_id) if existing_project else []
+        existing_target_keys = {
+            str(item.metadata.get("logical_target_table_key") or "").upper()
+            for item in mappings
+        }
+        if payload.bootstrap_mode == "AUTO":
+            for target in template.available_targets:
+                if target.logical_target_key.upper() in existing_target_keys:
+                    continue
+                table_ref = TableRef(
+                    database=template.target_database,
+                    schema=template.target_schema,
+                    table=target.table_name,
+                )
+                mappings.append(
+                    self.create_sttm(
+                        project.project_id,
+                        STTMCreateRequest(
+                            sttm_name=f"{source_system.title()} → {target.table_name.title()}",
+                            description=f"Template mapping for {target.logical_target_key}",
+                            target_table=table_ref,
+                            workspace_snapshot={
+                                "page": "builder",
+                                "surface": "SOURCE_SELECTION",
+                                "project_id": project.project_id,
+                                "project_name": project.project_name,
+                                "target_table": table_ref.model_dump(mode="json"),
+                                "selected_columns_by_table": {
+                                    target.physical_fqn: [
+                                        str(column.get("name") or "")
+                                        for column in target.columns
+                                        if column.get("name")
+                                    ]
+                                },
+                                "mapping_rows": [
+                                    {
+                                        "id": f"bootstrap:{target.logical_target_key}:{column.get('name')}",
+                                        "target_column": str(column.get("name") or ""),
+                                        "target_type": str(column.get("type") or "") or None,
+                                        "source_columns": [],
+                                        "status": "UNMAPPED",
+                                        "provenance": "target_contract",
+                                    }
+                                    for column in target.columns
+                                    if column.get("name")
+                                ],
+                                "mapping_intent": {
+                                    "name": f"{source_system.title()} → {target.table_name.title()}",
+                                    "logical_target_key": target.logical_target_key,
+                                    "source_system_key": source_system,
+                                },
+                            },
+                            metadata={
+                                "bootstrap_origin": "project_template",
+                                "logical_target_table_key": target.logical_target_key,
+                                "physical_target_fqn": target.physical_fqn,
+                                "target_contract_id": template.target_contract_id,
+                                "target_contract_version": template.target_contract_version,
+                                "target_contract_columns": target.columns,
+                                "source_system_key": source_system,
+                                "bootstrap_idempotency_key": payload.idempotency_key,
+                                "agent_external_key": (
+                                    f"project-template:{payload.idempotency_key}:"
+                                    f"{target.logical_target_key.upper()}"
+                                ),
+                            },
+                        ),
+                        user_id=user_id,
+                        session_id=None,
+                        thread_id=None,
+                        emit_fir=False,
+                    )
+                )
+        return ProjectBootstrapResponse(
+            project=project,
+            mappings=mappings,
+            template=template,
+            bootstrap_status="COMPLETE",
+            unavailable_target_tables=[item.table_name for item in template.missing_targets],
+        )
 
     def list_projects(self) -> list[ProjectRecord]:
         self.ensure_storage_exists()
@@ -989,6 +1368,7 @@ class ProjectService:
         user_id: str | None,
         session_id: str | None,
         thread_id: str | None,
+        emit_fir: bool = True,
     ) -> STTMRecord:
         if payload.precedent_links:
             # Validate before inserting so a missing migration cannot leave an
@@ -1061,27 +1441,28 @@ class ProjectService:
             sttm = sttm.model_copy(
                 update={"linked_mapping_ids": [item.precedent_sttm_id for item in links]}
             )
-        self._record_fir(
-            event_type="mapping.created",
-            user_id=user_id,
-            session_id=session_id,
-            request_id=None,
-            page=str(snapshot.get("page") or "mappings"),
-            surface=str(snapshot.get("surface") or "new_mapping"),
-            entity_type="sttm",
-            entity_ids=[project_id, sttm.sttm_id],
-            payload={
-                "project_id": project_id,
-                "sttm_id": sttm.sttm_id,
-                "mapping_name": sttm_name,
-                "mapping_description": payload.description or "",
-                "target_table": target_fqn or None,
-                "metadata": payload.metadata,
-            },
-            context_key=str(snapshot.get("context_key") or ""),
-            snapshot_id=str(snapshot.get("snapshot_id") or ""),
-            milestone="mapping_created",
-        )
+        if emit_fir:
+            self._record_fir(
+                event_type="mapping.created",
+                user_id=user_id,
+                session_id=session_id,
+                request_id=None,
+                page=str(snapshot.get("page") or "mappings"),
+                surface=str(snapshot.get("surface") or "new_mapping"),
+                entity_type="sttm",
+                entity_ids=[project_id, sttm.sttm_id],
+                payload={
+                    "project_id": project_id,
+                    "sttm_id": sttm.sttm_id,
+                    "mapping_name": sttm_name,
+                    "mapping_description": payload.description or "",
+                    "target_table": target_fqn or None,
+                    "metadata": payload.metadata,
+                },
+                context_key=str(snapshot.get("context_key") or ""),
+                snapshot_id=str(snapshot.get("snapshot_id") or ""),
+                milestone="mapping_created",
+            )
         if snapshot:
             self.autosave_sttm(
                 sttm.sttm_id,
@@ -1391,6 +1772,22 @@ class ProjectService:
         if sttm is None:
             raise SnowflakeQueryError(f"STTM {sttm_id} was not found.")
         snapshot = self._snapshot_to_dict(payload.workspace_snapshot)
+        locked_target = str(sttm.metadata.get("physical_target_fqn") or "").strip()
+        snapshot_target = self._table_ref_to_fqn(snapshot.get("target_table"))
+        if locked_target and snapshot_target and (
+            locked_target.replace('"', "").upper()
+            != snapshot_target.replace('"', "").upper()
+        ):
+            raise AppValidationError(
+                message=(
+                    f"This mapping is locked to {locked_target}; "
+                    f"the submitted workspace targets {snapshot_target}."
+                ),
+                details=[{
+                    "field": "workspace_snapshot.target_table",
+                    "message": "Template mapping targets cannot be changed.",
+                }],
+            )
         self._validate_project_value_bindings(sttm.project_id, snapshot)
         validation_keys = [
             self._snapshot_hash(item)
@@ -1464,6 +1861,22 @@ class ProjectService:
             semantic_bundle_hash=semantic_bundle_hash,
             user_id=user_id,
         )
+        if payload.metadata:
+            merged_metadata = {
+                **sttm.metadata,
+                **self._normalize_json_value(payload.metadata),
+            }
+            self._update_existing_columns_bound(
+                self._sttm_table,
+                {
+                    "STTM_METADATA": (
+                        "PARSE_JSON(?)",
+                        [json.dumps(merged_metadata, default=str, allow_nan=False)],
+                    )
+                },
+                "TO_VARCHAR(STTM_ID) = ?",
+                where_params=[sttm_id],
+            )
         projection_payload = {
             "request": payload.model_dump(mode="json"),
             "snapshot": snapshot,
@@ -2958,8 +3371,17 @@ class ProjectService:
         asset_id = f"sttm_{sttm_id}_{snapshot_hash[:20]}"
         parsed_document = {
             "target_table": target_table,
+            "logical_target_key": str(
+                (snapshot.get("mapping_intent") or {}).get("logical_target_key")
+                if isinstance(snapshot.get("mapping_intent"), dict)
+                else ""
+            ) or None,
             "source_tables": source_tables,
-            "source_system": self._infer_source_vendor(source_tables),
+            "source_system": (
+                str((snapshot.get("mapping_intent") or {}).get("source_system_key") or "")
+                if isinstance(snapshot.get("mapping_intent"), dict)
+                else ""
+            ) or self._infer_source_vendor(source_tables),
             "entity_meaning": snapshot.get("mapping_intent"),
             "column_mappings": trusted_rows,
             "join_patterns": snapshot.get("relationships") or [],

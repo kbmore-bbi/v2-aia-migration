@@ -5,12 +5,14 @@
 # Placeholders are substituted at deploy time — no secrets in SQL files.
 #
 # Usage:
-#   ./infra/snowflake/scripts/deploy-fir-system.sh [--dry-run] [--schema-only] [--streams-only] [--procedures-only] [--materialize-derived-only] [--get-agent-recommendations-only] [--tasks-only] [--skip-tasks] [--resume-tasks] [--skip-grants]
+#   ./infra/snowflake/scripts/deploy-fir-system.sh [--dry-run] [--schema-only] [--streams-only] [--recreate-streams] [--procedures-only] [--materialize-derived-only] [--get-agent-recommendations-only] [--tasks-only] [--skip-tasks] [--resume-tasks] [--skip-grants]
 #
 # Options:
 #   --dry-run      Print rendered SQL to stdout instead of executing
 #   --schema-only  Deploy only the FIR 2.0 additive table schema
 #   --streams-only Deploy only FIR stream DDL
+#   --recreate-streams Replace all FIR streams and reset their offsets. Use only
+#                    after confirming tasks are suspended and streams are stale.
 #   --procedures-only Deploy only FIR stored procedures
 #   --materialize-derived-only Deploy only SP_FIR_MATERIALIZE_DERIVED_SOURCE
 #   --get-agent-recommendations-only Deploy only SP_FIR_GET_AGENT_RECOMMENDATIONS
@@ -29,6 +31,7 @@ ENV_FILE="${SCRIPT_DIR}/../../../services/sttm-builder/.env.local"
 DRY_RUN=false
 SCHEMA_ONLY=false
 STREAMS_ONLY=false
+RECREATE_STREAMS=false
 PROCEDURES_ONLY=false
 MATERIALIZE_DERIVED_ONLY=false
 GET_AGENT_RECOMMENDATIONS_ONLY=false
@@ -42,6 +45,7 @@ for arg in "$@"; do
     --dry-run)     DRY_RUN=true ;;
     --schema-only) SCHEMA_ONLY=true ;;
     --streams-only) STREAMS_ONLY=true ;;
+    --recreate-streams) RECREATE_STREAMS=true; STREAMS_ONLY=true ;;
     --procedures-only) PROCEDURES_ONLY=true ;;
     --materialize-derived-only) MATERIALIZE_DERIVED_ONLY=true ;;
     --get-agent-recommendations-only) GET_AGENT_RECOMMENDATIONS_ONLY=true ;;
@@ -118,6 +122,17 @@ fi
 render() {
   # Substitute __PLACEHOLDER__ tokens with env var values
   local file="$1"
+  if [[ "${RECREATE_STREAMS}" == "true" && "${file}" == *"/streams/fir_streams.sql" ]]; then
+    sed \
+      -e "s|__STTM_METADATA_NAMESPACE__|${NS}|g" \
+      -e "s|__WAREHOUSE_NAME__|${SNOWFLAKE_WAREHOUSE}|g" \
+      -e "s|__SERVICE_OWNER_ROLE__|${SNOWFLAKE_ROLE}|g" \
+      -e "s|__DATABASE__|${SNOWFLAKE_DATABASE}|g" \
+      -e "s|__SEMANTIC_REGISTRY_NAMESPACE__|${SEMANTIC_NS}|g" \
+      -e "s|^CREATE STREAM IF NOT EXISTS |CREATE OR REPLACE STREAM |" \
+      "${file}"
+    return
+  fi
   sed \
     -e "s|__STTM_METADATA_NAMESPACE__|${NS}|g" \
     -e "s|__WAREHOUSE_NAME__|${SNOWFLAKE_WAREHOUSE}|g" \

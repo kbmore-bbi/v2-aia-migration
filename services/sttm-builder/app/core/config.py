@@ -228,6 +228,25 @@ class Settings(BaseSettings):
     )
     snowflake_database: str = Field(default="", alias="SNOWFLAKE_DATABASE")
     snowflake_schema: str = Field(default="", alias="SNOWFLAKE_SCHEMA")
+    crm_target_database: str = Field(default="", alias="CRM_TARGET_DATABASE")
+    crm_target_schema: str = Field(default="", alias="CRM_TARGET_SCHEMA")
+    crm_target_tables: str = Field(
+        default="HOUSEHOLD,BUSINESS,ALERTS,CALLS",
+        alias="CRM_TARGET_TABLES",
+        description="Comma-separated allowlist of physical CRM target tables.",
+    )
+    crm_target_contract_json: str = Field(
+        default="",
+        alias="CRM_TARGET_CONTRACT_JSON",
+        description=(
+            "Optional versioned target contract JSON. Its tables mapping can "
+            "restrict approved columns and attach stable semantic metadata."
+        ),
+    )
+    crm_target_contract_version: str = Field(
+        default="1.0",
+        alias="CRM_TARGET_CONTRACT_VERSION",
+    )
 
     snowflake_sttm_builder_agent: str = Field(
         default="",

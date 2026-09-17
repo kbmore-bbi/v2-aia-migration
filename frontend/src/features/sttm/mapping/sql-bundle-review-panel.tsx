@@ -12,7 +12,9 @@ export type SqlUploadResult = {
   learning_job_id?: string | null;
   parsed_summary?: {
     source_tables?: string[];
+    source_datasets?: string[];
     target_table?: string | null;
+    target_tables?: string[];
     column_mappings?: Array<Record<string, unknown>>;
     join_patterns?: Array<Record<string, unknown>>;
     ctes?: Array<Record<string, unknown>>;
@@ -42,6 +44,16 @@ export type SqlUploadResult = {
     semantic_bundle_resolution?: string | null;
   };
   warnings?: string[];
+  learning_coverage?: {
+    parsed_mapping_rows: number;
+    resolved_mapping_rows: number;
+    target_columns_represented: string[];
+    deterministic_learnings_saved: number;
+    unresolved_rows: Array<Record<string, unknown>>;
+    skipped_rows: Array<Record<string, unknown>>;
+    semantic_enrichment: { status: string; learning_job_id?: string | null };
+    complete: boolean;
+  };
 };
 
 export type SqlProjectValueCandidate = {

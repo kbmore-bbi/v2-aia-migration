@@ -111,6 +111,38 @@ export type ProjectsSummary = {
   sttms: STTMRecord[];
 };
 
+export type ProjectTemplateTarget = {
+  logical_target_key: string;
+  table_name: string;
+  physical_fqn: string;
+  available: boolean;
+  column_count: number;
+  columns: Array<Record<string, unknown>>;
+  missing_columns: string[];
+};
+
+export type ProjectTemplateRecord = {
+  template_id: string;
+  template_version: string;
+  label: string;
+  source_systems: string[];
+  target_contract_id: string;
+  target_contract_version: string;
+  target_database: string;
+  target_schema: string;
+  available_targets: ProjectTemplateTarget[];
+  missing_targets: ProjectTemplateTarget[];
+  unexpected_tables: string[];
+};
+
+export type ProjectBootstrapResponse = {
+  project: ProjectRecord;
+  mappings: STTMRecord[];
+  template: ProjectTemplateRecord;
+  bootstrap_status: string;
+  unavailable_target_tables: string[];
+};
+
 export type ProjectAttributeRecord = {
   attribute_id: string;
   project_id: string;
@@ -385,6 +417,58 @@ export async function createProject(params: {
   );
   invalidateProjectMetadataCache();
   return project;
+}
+
+export async function listProjectTemplates(): Promise<ProjectTemplateRecord[]> {
+  return getApiData<ProjectTemplateRecord[]>(API_ROUTES.projects.templates, {
+    skipGlobalError: true,
+    timeout: 30000,
+  });
+}
+
+export async function createProjectFromTemplate(params: {
+  project_name: string;
+  description?: string | null;
+  theme_color_id?: string;
+  domain?: string | null;
+  intended_outcome?: string | null;
+  business_process?: string | null;
+  owner?: string | null;
+  linked_project_ids?: string[];
+  template_id: string;
+  source_system_key: string;
+  bootstrap_mode: "AUTO" | "EMPTY";
+  idempotency_key: string;
+}): Promise<ProjectBootstrapResponse> {
+  const result = await postEnvelopeData<ProjectBootstrapResponse>(
+    API_ROUTES.projects.createFromTemplate,
+    buildApiEnvelope("projects.create_from_template", {
+      project_name: params.project_name,
+      description: params.description ?? "",
+      template_id: params.template_id,
+      source_system_key: params.source_system_key,
+      bootstrap_mode: params.bootstrap_mode,
+      idempotency_key: params.idempotency_key,
+      metadata: {
+        theme_color_id: params.theme_color_id,
+        domain: params.domain,
+        intended_outcome: params.intended_outcome,
+        business_process: params.business_process,
+        owner: params.owner,
+      },
+      precedent_links: (params.linked_project_ids ?? []).map((projectId, index) => ({
+        precedent_project_id: projectId,
+        priority: Math.max(1, 100 - index),
+        knowledge_categories: [
+          "column_mapping", "relationship", "transformation", "query_shaping", "derived_lineage",
+        ],
+        allow_project_specific_values: false,
+      })),
+    }),
+    { timeout: 90000 },
+  );
+  invalidateProjectMetadataCache();
+  return result;
 }
 
 export async function listProjectSttms(projectId: string): Promise<STTMRecord[]> {

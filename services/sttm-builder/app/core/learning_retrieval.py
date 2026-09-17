@@ -355,6 +355,12 @@ class LearningRetrievalService:
         fir_epoch: str | None = None,
         milestone: str | None = None,
         target_agent: str = "AGT_SOURCE_MAPPING",
+        source_columns: list[str] | None = None,
+        source_column_profiles: list[dict[str, Any]] | None = None,
+        crm_family: str | None = None,
+        relationship_paths: list[str] | None = None,
+        derived_outputs: list[str] | None = None,
+        logical_target_key: str | None = None,
     ) -> LearningContext:
         """Retrieve all relevant learning context for a mapping operation.
 
@@ -388,6 +394,12 @@ class LearningRetrievalService:
             "fir_epoch": fir_epoch,
             "milestone": milestone,
             "target_agent": target_agent,
+            "source_columns": sorted(source_columns or []),
+            "source_column_profiles": source_column_profiles or [],
+            "crm_family": crm_family,
+            "relationship_paths": sorted(relationship_paths or []),
+            "derived_outputs": sorted(derived_outputs or []),
+            "logical_target_key": logical_target_key,
             "max_fir_learnings": max_fir_learnings,
             "max_similar_mappings": max_similar_mappings,
             "max_corrections": max_corrections,
@@ -492,14 +504,29 @@ class LearningRetrievalService:
             target_mapping_patterns: list[dict[str, Any]] = []
             if self._target_pattern_service is not None and target_table:
                 try:
+                    pattern_limit = min(
+                        max(len(target_columns) * 2, 20),
+                        40 if target_agent == "AGT_TRANSFORMATION_RULE" else 60,
+                    )
                     target_mapping_patterns = [
                         candidate.model_dump(mode="json")
                         for candidate in self._target_pattern_service.retrieve_candidates(
                             target_table=target_table,
                             target_columns=target_columns,
                             source_tables=source_tables,
+                            source_columns=source_columns,
+                            source_column_profiles=source_column_profiles,
+                            crm_family=crm_family,
+                            relationship_paths=relationship_paths,
+                            derived_outputs=derived_outputs,
+                            workspace_context_id=sttm_id,
                             project_id=project_id,
-                            limit=max(len(target_columns) * 5, 25),
+                            logical_target_key=(
+                                logical_target_key
+                                or str((mapping_intent or {}).get("logical_target_key") or "")
+                                or None
+                            ),
+                            limit=pattern_limit,
                         )
                     ]
                 except Exception as exc:
@@ -520,6 +547,37 @@ class LearningRetrievalService:
                 correction_history=correction_history,
                 semantic_version_learnings=semantic_version_learnings,
                 fir_recommendations=fir_recommendations,
+                retrieved_inference_ids=sorted({
+                    item.learning_id for item in fir_learnings if item.learning_id
+                }),
+                retrieved_recommendation_ids=sorted({
+                    str(item.get("recommendation_id") or item.get("RECOMMENDATION_ID") or "")
+                    for item in fir_recommendations
+                    if item.get("recommendation_id") or item.get("RECOMMENDATION_ID")
+                }),
+                retrieved_learning_ids=sorted({
+                    *(
+                        item.learning_id
+                        for item in fir_learnings
+                        if item.learning_id
+                    ),
+                    *(
+                        str(item.get("pattern", {}).get("pattern_id") or "")
+                        for item in target_mapping_patterns
+                        if item.get("pattern", {}).get("pattern_id")
+                    ),
+                    *(
+                        item.mapping_id
+                        for item in similar_mappings
+                        if item.mapping_id
+                    ),
+                    *(
+                        item.learning_id
+                        for item in semantic_learnings
+                        if item.learning_id
+                    ),
+                }),
+                used_learning_ids=[],
                 context_key=context_key,
                 retrieval_mode=(
                     str(fir_recommendations[0].get("retrieval_mode"))

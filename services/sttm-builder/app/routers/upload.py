@@ -18,7 +18,12 @@ from fastapi import (
     UploadFile,
 )
 
-from app.api.deps import get_semantic_context_service, get_snowflake_client
+from app.api.deps import (
+    get_agent_snowflake_client,
+    get_project_service,
+    get_semantic_context_service,
+    get_snowflake_client,
+)
 from app.core.config import Settings, get_settings
 from app.core.bundle_curation import BundleCurationService
 from app.core.cortex_completion import CortexCompletionUnavailable, complete_text
@@ -28,6 +33,7 @@ from app.core.fir_document_ingestion import (
     store_excel_asset,
     store_sql_asset,
 )
+from app.core.project_service import ProjectService
 from app.core.snowflake import SnowflakeClient
 from app.core.semantic_context import SemanticContextService
 from app.core.target_mapping_patterns import TargetMappingPatternService
@@ -43,6 +49,67 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/upload", tags=["Upload"])
 
 MAX_FILE_SIZE = 5 * 1024 * 1024  # 5MB
+
+
+def _learning_coverage(
+    parsed_document: dict[str, object],
+    *,
+    deterministic_saved: int,
+    learning_job_id: str | None,
+) -> dict[str, object]:
+    rows = [
+        item
+        for item in parsed_document.get("column_mappings") or []
+        if isinstance(item, dict)
+    ]
+    resolved: list[dict[str, object]] = []
+    unresolved: list[dict[str, object]] = []
+    target_columns: set[str] = set()
+    for index, row in enumerate(rows):
+        target_column = str(
+            row.get("target_column") or row.get("target_field") or ""
+        ).strip()
+        source_columns = row.get("source_columns") or row.get("source_field") or []
+        has_source = bool(source_columns)
+        has_expression = bool(
+            row.get("expression")
+            or row.get("constant_value") is not None
+            or row.get("preprocessing_rule")
+        )
+        unresolved_refs = row.get("unresolved_references") or []
+        item = {"row": index + 1, "target_column": target_column}
+        if target_column and (has_source or has_expression) and not unresolved_refs:
+            resolved.append(item)
+            target_columns.add(target_column.upper())
+        else:
+            unresolved.append(
+                {
+                    **item,
+                    "reason": (
+                        "unresolved_references"
+                        if unresolved_refs
+                        else "missing_target_or_source_expression"
+                    ),
+                }
+            )
+    warnings = [str(value) for value in parsed_document.get("parse_warnings") or []]
+    return {
+        "parsed_mapping_rows": len(rows),
+        "resolved_mapping_rows": len(resolved),
+        "target_columns_represented": sorted(target_columns),
+        "deterministic_learnings_saved": deterministic_saved,
+        "unresolved_rows": unresolved,
+        "skipped_rows": [
+            {"reason": warning, "source": "parser_warning"} for warning in warnings
+        ],
+        "semantic_enrichment": {
+            "status": "queued" if learning_job_id else "not_queued",
+            "learning_job_id": learning_job_id,
+        },
+        "complete": bool(rows)
+        and len(resolved) == len(rows)
+        and deterministic_saved >= len(resolved),
+    }
 
 
 def _json_object(value: object) -> dict[str, object]:
@@ -231,6 +298,50 @@ def _table_ref_from_fqn(value: str | None) -> TableRef | None:
     return TableRef(database=parts[0], schema=parts[1], table=parts[2])
 
 
+def _target_names_match(expected: str, actual: str) -> bool:
+    expected_parts = [part.strip().strip('"').upper() for part in expected.split(".") if part.strip()]
+    actual_parts = [part.strip().strip('"').upper() for part in actual.split(".") if part.strip()]
+    if not expected_parts or not actual_parts:
+        return False
+    if len(expected_parts) == 3 and len(actual_parts) == 3:
+        return expected_parts == actual_parts
+    return expected_parts[-1] == actual_parts[-1]
+
+
+def _resolve_existing_mapping_context(
+    project_service: ProjectService,
+    *,
+    sttm_id: str,
+    project_id: str,
+    expected_target_table: str,
+    logical_target_key: str,
+    source_system_key: str,
+) -> tuple[str, str, str]:
+    if not sttm_id:
+        return expected_target_table, logical_target_key, source_system_key
+    sttm = project_service.get_sttm_record(sttm_id)
+    if sttm is None:
+        raise HTTPException(404, f"Mapping {sttm_id} was not found.")
+    if str(sttm.project_id) != str(project_id):
+        raise HTTPException(409, f"Mapping {sttm_id} does not belong to project {project_id}.")
+    metadata = sttm.metadata or {}
+    locked_target = str(
+        metadata.get("physical_target_fqn") or sttm.target_table or ""
+    ).strip()
+    if expected_target_table and locked_target and not _target_names_match(
+        expected_target_table, locked_target
+    ):
+        raise HTTPException(
+            409,
+            f"Mapping {sttm_id} is locked to {locked_target}, not {expected_target_table}.",
+        )
+    return (
+        locked_target or expected_target_table,
+        str(metadata.get("logical_target_table_key") or logical_target_key or ""),
+        str(metadata.get("source_system_key") or source_system_key or ""),
+    )
+
+
 def _finish_sql_upload_enrichment(
     *,
     asset_id: str,
@@ -363,11 +474,13 @@ def _finish_sql_upload_enrichment(
 async def upload_sql(
     background_tasks: BackgroundTasks,
     client: Annotated[SnowflakeClient, Depends(get_snowflake_client)],
+    agent_client: Annotated[SnowflakeClient, Depends(get_agent_snowflake_client)],
     settings: Annotated[Settings, Depends(get_settings)],
     semantic_service: Annotated[
         SemanticContextService,
         Depends(get_semantic_context_service),
     ],
+    project_service: Annotated[ProjectService, Depends(get_project_service)],
     file: UploadFile = File(...),
     project_id: str = Form(...),
     mode: str = Form("auto_populate"),
@@ -375,6 +488,10 @@ async def upload_sql(
     target_table_hint: str = Form(""),
     workspace_context: str = Form(""),
     import_behavior: str = Form("preview"),
+    sttm_id: str = Form(""),
+    expected_target_table: str = Form(""),
+    logical_target_key: str = Form(""),
+    source_system_key: str = Form(""),
 ):
     """Upload a SQL file for parsing and FIR learning.
 
@@ -416,6 +533,29 @@ async def upload_sql(
         workspace_target=workspace_target,
         target_hint=target_table_hint,
     )
+    expected_target_table, logical_target_key, source_system_key = (
+        _resolve_existing_mapping_context(
+            project_service,
+            sttm_id=sttm_id,
+            project_id=project_id,
+            expected_target_table=expected_target_table,
+            logical_target_key=logical_target_key,
+            source_system_key=source_system_key,
+        )
+    )
+    if expected_target_table and not _target_names_match(
+        expected_target_table, str(parsed.target_table or "")
+    ):
+        raise HTTPException(
+            409,
+            f"Uploaded SQL targets {parsed.target_table or 'an unresolved table'}, "
+            f"but mapping {sttm_id or '<new>'} is locked to {expected_target_table}.",
+        )
+    parsed_document = parsed.to_dict()
+    if logical_target_key:
+        parsed_document["logical_target_key"] = logical_target_key
+    if source_system_key:
+        parsed_document["source_system"] = source_system_key
 
     session = client.session
     learning_job_id: str | None = None
@@ -506,7 +646,7 @@ async def upload_sql(
             patterns = pattern_service.extract_document_patterns(
                 asset_id=asset_id,
                 project_id=project_id,
-                parsed_document=parsed.to_dict(),
+                parsed_document=parsed_document,
                 evidence_class="unvalidated_authored_sql",
                 base_confidence=0.72,
             )
@@ -517,6 +657,7 @@ async def upload_sql(
                 patterns=patterns,
             )
             learning_job_id = job.learning_job_id
+            pattern_service = TargetMappingPatternService(agent_client.session, settings)
         except Exception as exc:
             # Deterministic upload remains available during a rolling deployment
             # where the V2 FIR tables may not have been bootstrapped yet.
@@ -649,15 +790,22 @@ async def upload_sql(
         if not parsed.target_table
         else "table_resolution_required"
     )
+    parsed_payload = parsed_document
+    learning_coverage = _learning_coverage(
+        parsed_payload,
+        deterministic_saved=extracted_pattern_count,
+        learning_job_id=learning_job_id,
+    )
     return {
         "status": "success",
         "asset_id": asset_id,
         "filename": file.filename,
         "mode": mode,
-        "parsed_summary": parsed.to_dict(),
+        "parsed_summary": parsed_payload,
         "table_references": classified_references,
         "learning_job_id": learning_job_id,
         "extracted_pattern_count": extracted_pattern_count,
+        "learning_coverage": learning_coverage,
         "import_preview": import_preview,
         "bundle_context": {
             "bundle_version_id": bundle_version_id,
@@ -769,13 +917,20 @@ def explain_sql_upload(
 
 @router.post("/excel")
 async def upload_excel(
+    background_tasks: BackgroundTasks,
     client: Annotated[SnowflakeClient, Depends(get_snowflake_client)],
+    agent_client: Annotated[SnowflakeClient, Depends(get_agent_snowflake_client)],
     settings: Annotated[Settings, Depends(get_settings)],
+    project_service: Annotated[ProjectService, Depends(get_project_service)],
     file: UploadFile = File(...),
     project_id: str = Form(...),
     mode: str = Form("auto_populate"),
     source_table_hints: str = Form(""),
     target_table_hint: str = Form(""),
+    sttm_id: str = Form(""),
+    expected_target_table: str = Form(""),
+    logical_target_key: str = Form(""),
+    source_system_key: str = Form(""),
 ):
     """Upload an Excel/CSV mapping file for parsing and FIR learning.
 
@@ -796,6 +951,29 @@ async def upload_excel(
         raise HTTPException(413, f"File exceeds {MAX_FILE_SIZE // (1024*1024)}MB limit")
 
     parsed = parse_excel_mapping(content, file.filename)
+    expected_target_table, logical_target_key, source_system_key = (
+        _resolve_existing_mapping_context(
+            project_service,
+            sttm_id=sttm_id,
+            project_id=project_id,
+            expected_target_table=expected_target_table,
+            logical_target_key=logical_target_key,
+            source_system_key=source_system_key,
+        )
+    )
+    if expected_target_table and not any(
+        _target_names_match(expected_target_table, value)
+        for value in parsed.target_tables
+    ):
+        raise HTTPException(
+            409,
+            f"Uploaded workbook does not target the mapping's locked table {expected_target_table}.",
+        )
+    parsed_document = parsed.to_dict()
+    if logical_target_key:
+        parsed_document["logical_target_key"] = logical_target_key
+    if source_system_key:
+        parsed_document["source_system"] = source_system_key
     asset_id = hashlib.sha256(content).hexdigest()[:32]
 
     session = client.session
@@ -835,7 +1013,7 @@ async def upload_excel(
             patterns = pattern_service.extract_document_patterns(
                 asset_id=asset_id,
                 project_id=project_id,
-                parsed_document=parsed.to_dict(),
+                parsed_document=parsed_document,
                 evidence_class="unvalidated_authored_mapping_workbook",
                 base_confidence=0.68,
             )
@@ -846,14 +1024,17 @@ async def upload_excel(
                 patterns=patterns,
             )
             learning_job_id = job.learning_job_id
+            pattern_service = TargetMappingPatternService(agent_client.session, settings)
             if (
                 settings.fir_process_uploads_immediately
                 and job.status not in {"completed", "failed"}
             ):
-                job = pattern_service.process_learning_job(
-                    job.learning_job_id,
+                background_tasks.add_task(
+                    _drain_fir_learning_job,
+                    pattern_service=pattern_service,
+                    learning_job_id=job.learning_job_id,
                     worker_id=f"upload:{asset_id}",
-                    max_items=settings.fir_agent_max_patterns_per_batch,
+                    settings=settings,
                 )
         except Exception:
             logger.exception("Per-target FIR extraction failed for mapping asset %s", asset_id)
@@ -861,15 +1042,22 @@ async def upload_excel(
                 "The document was stored, but target-column enrichment is pending."
             )
 
+    parsed_payload = parsed_document
+    learning_coverage = _learning_coverage(
+        parsed_payload,
+        deterministic_saved=extracted_pattern_count,
+        learning_job_id=learning_job_id,
+    )
     return {
         "status": "success",
         "asset_id": asset_id,
         "filename": file.filename,
         "mode": mode,
-        "parsed_summary": parsed.to_dict(),
+        "parsed_summary": parsed_payload,
         "table_references": references,
         "learning_job_id": learning_job_id,
         "extracted_pattern_count": extracted_pattern_count,
+        "learning_coverage": learning_coverage,
         "warnings": learning_warnings,
     }
 
@@ -878,6 +1066,7 @@ async def upload_excel(
 async def trigger_learning(
     background_tasks: BackgroundTasks,
     client: Annotated[SnowflakeClient, Depends(get_snowflake_client)],
+    agent_client: Annotated[SnowflakeClient, Depends(get_agent_snowflake_client)],
     settings: Annotated[Settings, Depends(get_settings)],
     asset_id: str = Form(...),
     project_id: str = Form(...),
@@ -926,7 +1115,7 @@ async def trigger_learning(
 
     learning_job = None
     if settings.fir_durable_jobs_v2:
-        pattern_service = TargetMappingPatternService(session, settings)
+        pattern_service = TargetMappingPatternService(agent_client.session, settings)
         learning_job = pattern_service.get_latest_job_for_asset(asset_id)
         if learning_job and learning_job.status not in {"completed", "failed"}:
             background_tasks.add_task(

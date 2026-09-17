@@ -27,6 +27,7 @@ export function SqlEditor({
   value,
   onChange,
   readOnly = false,
+  suggestions,
   title = 'SQL Preview',
   subtitle,
   toolbarActions,
@@ -146,7 +147,7 @@ export function SqlEditor({
         showLineNumbers={showLineNumbers}
         editorRef={editorRef}
         onSelectionChange={handleSelectionChange}
-        completionCandidates={completionCandidates}
+        completionCandidates={completionCandidates ?? suggestions}
       />
     </>
   );

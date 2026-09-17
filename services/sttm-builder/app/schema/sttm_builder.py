@@ -389,6 +389,7 @@ class LearningContext(BaseModel):
     retrieval_mode: str | None = None
     retrieved_inference_ids: list[str] = Field(default_factory=list)
     retrieved_recommendation_ids: list[str] = Field(default_factory=list)
+    retrieved_learning_ids: list[str] = Field(default_factory=list)
     used_inference_ids: list[str] = Field(default_factory=list)
     used_recommendation_ids: list[str] = Field(default_factory=list)
     used_learning_ids: list[str] = Field(
@@ -435,6 +436,7 @@ class AgentExecutionContextV2(BaseModel):
     exact_fir_recommendations: list[dict[str, Any]] = Field(default_factory=list)
     retrieved_inference_ids: list[str] = Field(default_factory=list)
     retrieved_recommendation_ids: list[str] = Field(default_factory=list)
+    retrieved_learning_ids: list[str] = Field(default_factory=list)
     confidence: float | None = Field(default=None, ge=0.0, le=1.0)
     evidence_ids: list[str] = Field(default_factory=list)
     linked_project_ids: list[str] = Field(default_factory=list)

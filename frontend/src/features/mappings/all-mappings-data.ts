@@ -15,6 +15,8 @@ export type AllMappingListItem = {
   };
   createdAt: string;
   relativeTime: string;
+  logicalTargetKey?: string;
+  sourceSystemKey?: string;
 };
 
 export type MappingSortOption = "latest-first" | "name-asc" | "status";

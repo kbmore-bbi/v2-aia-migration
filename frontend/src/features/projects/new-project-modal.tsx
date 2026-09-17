@@ -2,7 +2,7 @@
 import { AiaBox, AiaButton, AiaIconButton, AiaSelect, AiaStack, AiaInput } from '@/components/ui';
 import { AiaText } from '@/components/ui/aia-text';
 
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   CheckRoundedIcon,
   CloseOutlinedIcon,
@@ -16,6 +16,7 @@ import {
 } from "./project-color-options";
 import type { ProjectItem } from "./projects-data";
 import { createProjectItem } from "./project-utils";
+import { listProjectTemplates, type ProjectTemplateRecord } from "@/services/projectService";
 
 type NewProjectModalProps = {
   open: boolean;
@@ -55,6 +56,12 @@ const inputSx = {
   },
 } as const;
 
+function newBootstrapKey() {
+  return typeof crypto !== "undefined" && crypto.randomUUID
+    ? crypto.randomUUID()
+    : `project-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+}
+
 export default function NewProjectModal({ open, onClose, onCreate, availableProjects = [] }: NewProjectModalProps) {
   const [projectName, setProjectName] = useState("");
   const [description, setDescription] = useState("");
@@ -65,6 +72,29 @@ export default function NewProjectModal({ open, onClose, onCreate, availableProj
   const [linkedProjectIds, setLinkedProjectIds] = useState<string[]>([]);
   const [selectedColorId, setSelectedColorId] = useState(DEFAULT_PROJECT_COLOR_ID);
   const [isCreating, setIsCreating] = useState(false);
+  const [templates, setTemplates] = useState<ProjectTemplateRecord[]>([]);
+  const [templateId, setTemplateId] = useState("CRM_MIGRATION");
+  const [sourceSystemKey, setSourceSystemKey] = useState("");
+  const [bootstrapMode, setBootstrapMode] = useState<"AUTO" | "EMPTY">("AUTO");
+  const [bootstrapIdempotencyKey, setBootstrapIdempotencyKey] = useState(newBootstrapKey);
+
+  useEffect(() => {
+    if (!open) return;
+    let cancelled = false;
+    listProjectTemplates()
+      .then((items) => {
+        if (!cancelled) {
+          setTemplates(items);
+          if (items[0]) setTemplateId(items[0].template_id);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setTemplates([]);
+      });
+    return () => { cancelled = true; };
+  }, [open]);
+
+  const selectedTemplate = templates.find((item) => item.template_id === templateId);
 
   const resetForm = () => {
     setProjectName("");
@@ -75,6 +105,10 @@ export default function NewProjectModal({ open, onClose, onCreate, availableProj
     setOwner("");
     setLinkedProjectIds([]);
     setSelectedColorId(DEFAULT_PROJECT_COLOR_ID);
+    setTemplateId("CRM_MIGRATION");
+    setSourceSystemKey("");
+    setBootstrapMode("AUTO");
+    setBootstrapIdempotencyKey(newBootstrapKey());
   };
 
   const selectedColor = useMemo(
@@ -88,6 +122,8 @@ export default function NewProjectModal({ open, onClose, onCreate, availableProj
     && domain.trim()
     && intendedOutcome.trim()
     && businessProcess.trim()
+    && sourceSystemKey.trim()
+    && (bootstrapMode === "EMPTY" || Boolean(selectedTemplate?.available_targets.length))
   );
   const previewName = projectName.trim() || "Project Name";
   const previewDescription = description.trim() || "No description yet";
@@ -114,6 +150,10 @@ export default function NewProjectModal({ open, onClose, onCreate, availableProj
           businessProcess,
           owner,
           linkedProjectIds,
+          projectTemplateId: templateId,
+          sourceSystemKey,
+          bootstrapMode,
+          bootstrapIdempotencyKey,
         }),
       );
       onClose();
@@ -236,6 +276,50 @@ export default function NewProjectModal({ open, onClose, onCreate, availableProj
               placeholder="e.g. Customer 360 Migration"
               sx={inputSx}
             />
+          </AiaBox>
+
+          <AiaBox sx={{ display: "grid", gridTemplateColumns: { xs: "1fr", sm: "1fr 1fr" }, gap: 1.5, mb: 2 }}>
+            <AiaBox>
+              <AiaText sx={fieldLabelSx}>PROJECT TEMPLATE *</AiaText>
+              <AiaSelect
+                value={templateId}
+                options={templates.map((item) => ({ value: item.template_id, label: item.label }))}
+                placeholder="Select project template"
+                onChange={(value) => setTemplateId(String(value))}
+                disabled={!templates.length}
+              />
+            </AiaBox>
+            <AiaBox>
+              <AiaText sx={fieldLabelSx}>SOURCE CRM *</AiaText>
+              <AiaSelect
+                value={sourceSystemKey}
+                options={(selectedTemplate?.source_systems ?? []).map((value) => ({
+                  value,
+                  label: value.charAt(0) + value.slice(1).toLowerCase(),
+                }))}
+                placeholder="Select source CRM"
+                onChange={(value) => setSourceSystemKey(String(value))}
+                disabled={!selectedTemplate}
+              />
+            </AiaBox>
+          </AiaBox>
+
+          <AiaBox sx={{ mb: 2 }}>
+            <AiaText sx={fieldLabelSx}>PROJECT SETUP *</AiaText>
+            <AiaSelect
+              value={bootstrapMode}
+              options={[
+                { value: "AUTO", label: "Create target mappings automatically" },
+                { value: "EMPTY", label: "Create empty project" },
+              ]}
+              onChange={(value) => setBootstrapMode(String(value) as "AUTO" | "EMPTY")}
+            />
+            {selectedTemplate ? (
+              <AiaText sx={{ mt: 0.75, fontSize: 11, color: '#64748B', lineHeight: 1.45 }}>
+                {selectedTemplate.target_database}.{selectedTemplate.target_schema}: {selectedTemplate.available_targets.length} approved target table(s) available
+                {selectedTemplate.missing_targets.length ? `, ${selectedTemplate.missing_targets.length} missing` : ""}.
+              </AiaText>
+            ) : null}
           </AiaBox>
 
           <AiaBox sx={{ mb: 2 }}>

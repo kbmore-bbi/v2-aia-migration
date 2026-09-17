@@ -135,6 +135,8 @@ function mappingItemFromSttm(
     },
     createdAt: formatCreatedAt(record.updated_at ?? record.created_at),
     relativeTime: relativeTime(record.updated_at ?? record.created_at),
+    logicalTargetKey: typeof metadata.logical_target_table_key === "string" ? metadata.logical_target_table_key : undefined,
+    sourceSystemKey: typeof metadata.source_system_key === "string" ? metadata.source_system_key : undefined,
   };
 }
 
@@ -146,6 +148,10 @@ export default function AllMappingsPage() {
   const openSttmTargetPage = useAppSelector((s) => s.sttmBuilder.openSttmTargetPage);
   const [isOpening, setIsOpening] = useState(false);
   const [isNewMappingOpen, setIsNewMappingOpen] = useState(false);
+  const [mappingUpload, setMappingUpload] = useState<{
+    item: AllMappingListItem;
+    mode: "sql" | "excel";
+  } | null>(null);
   const [statusFilter, setStatusFilter] = useState<MappingStatusFilter>("all");
   const [projectFilter, setProjectFilter] = useState(() => {
     const projectParam = searchParams.get("project");
@@ -463,6 +469,8 @@ export default function AllMappingsPage() {
             <AllMappingsTable
               rows={paginatedRows}
               onOpen={handleOpenMapping}
+              onUploadSql={(item) => setMappingUpload({ item, mode: "sql" })}
+              onUploadExcel={(item) => setMappingUpload({ item, mode: "excel" })}
               isLoading={isLoadingMappings}
             />
 
@@ -528,6 +536,24 @@ export default function AllMappingsPage() {
             projectName: mapping.projectName,
           }))}
       />
+      {mappingUpload ? (
+        <NewMappingDialog
+          open
+          onClose={() => setMappingUpload(null)}
+          projectId={mappingUpload.item.projectId}
+          projectOptions={[{
+            value: mappingUpload.item.projectId,
+            label: mappingUpload.item.projectName,
+          }]}
+          existingSttmId={mappingUpload.item.id}
+          fixedTargetTable={mappingUpload.item.qualifiedName === "Target not selected"
+            ? undefined
+            : mappingUpload.item.qualifiedName}
+          logicalTargetKey={mappingUpload.item.logicalTargetKey}
+          sourceSystemKey={mappingUpload.item.sourceSystemKey}
+          initialMode={mappingUpload.mode}
+        />
+      ) : null}
     </AiaBox>
   );
 }

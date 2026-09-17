@@ -3915,6 +3915,12 @@ export const sttmBuilderSlice = createSlice({
 
     selectTarget: (state, action: PayloadAction<{ tableId: string }>) => {
       const { tableId } = action.payload;
+      const previousTargetId = state.targets.find((table) => table.isSelected)?.tableId
+        ?? state.targetDatabases.flatMap((database) => database.schemas)
+          .flatMap((schema) => schema.tables)
+          .find((table) => table.isSelected)?.tableId
+        ?? null;
+      const targetChanged = previousTargetId !== null && previousTargetId !== tableId;
       state.targets = state.targets.map((t) => ({
         ...t,
         isSelected: t.tableId === tableId,
@@ -3943,6 +3949,20 @@ export const sttmBuilderSlice = createSlice({
       state.datahubStatus = null;
       state.autoMapStatusMessage = null;
       state.pendingAiMappingReviews = [];
+      if (targetChanged) {
+        // A mapping row is defined by its target column. Keeping rows from the
+        // previous table creates invalid SQL and misleading autosuggestions.
+        state.targetAttributeGroup = null;
+        state.mappings = [];
+        state.selectedMappingIds = [];
+        state.mappingSuggestions = [];
+        state.mappingSql = "";
+        state.mappingPreviewSql = "";
+        state.mappingSqlVariant = null;
+        state.compiledMappingSql = "";
+        state.compiledMappingPreviewSql = "";
+        state.compiledMappingContextHash = null;
+      }
     },
 
     selectAllSources: (state) => {
