@@ -2977,6 +2977,37 @@ class STTMBuilderService:
                     for name in output_names
                 ],
             )
+            sql_text = str(enriched.get("sql_text") or "").strip()
+            outside_scope = cls._derived_sql_tables_outside_scope(
+                sql_text,
+                req.context.source_tables or [],
+                [
+                    *(req.context.selected_derived_sources or []),
+                    *[
+                        str(value)
+                        for item in (req.context.derived_source_lineage or [])
+                        if isinstance(item, dict)
+                        for key in (
+                            "derived_source_id",
+                            "derived_source_name",
+                            "physical_view_name",
+                            "qualified_name",
+                        )
+                        if (value := item.get(key))
+                    ],
+                ],
+            )
+            if outside_scope:
+                enriched["open_in_builder"] = False
+                enriched["scope_status"] = "outside_selection"
+                enriched["out_of_scope_tables"] = outside_scope
+                enriched["scope_detail"] = (
+                    "The generated SQL references table(s) outside the current source selection: "
+                    + ", ".join(outside_scope)
+                    + ". Add those tables to the source selection and generate again."
+                )
+            else:
+                enriched.setdefault("scope_status", "validated")
             return enriched
 
         if artifact_type == STTMArtifactType.ANALYST_ANSWER and artifact.get("sql_text"):
@@ -2993,6 +3024,79 @@ class STTMBuilderService:
                 enriched_artifact.setdefault("source_name_suggestion", suggestion)
             return artifact_type, enriched_artifact
         return artifact_type, artifact
+
+    @staticmethod
+    def _derived_sql_tables_outside_scope(
+        sql_text: str,
+        source_tables: list[TableRef],
+        additional_allowed_identifiers: list[str] | None = None,
+    ) -> list[str]:
+        """Return physical SQL tables that are not in the selected source graph.
+
+        CTE aliases are intentionally ignored. Fully-qualified, schema-qualified,
+        short, and semantic-model-style table identifiers for selected sources
+        are accepted so this guard does not reject valid Cortex Analyst SQL.
+        """
+        if not sql_text:
+            return []
+        try:
+            from sqlglot import exp, parse_one
+
+            statement = parse_one(sql_text, read="snowflake")
+        except Exception:
+            # SQL validation remains responsible for syntax errors. A parser
+            # failure must not invent an out-of-scope diagnosis.
+            return []
+
+        cte_names = {
+            str(cte.alias_or_name or "").replace('"', "").upper()
+            for cte in statement.find_all(exp.CTE)
+            if cte.alias_or_name
+        }
+        allowed: set[str] = set()
+        for table in source_tables:
+            database = str(table.database).replace('"', "").upper()
+            schema = str(table.schema).replace('"', "").upper()
+            name = str(table.table).replace('"', "").upper()
+            allowed.update(
+                {
+                    name,
+                    f"{schema}.{name}",
+                    f"{database}.{schema}.{name}",
+                    f"{schema}_{name}",
+                    f"{database}_{schema}_{name}",
+                }
+            )
+        for value in additional_allowed_identifiers or []:
+            normalized = str(value).replace('"', "").upper()
+            if not normalized:
+                continue
+            allowed.add(normalized)
+            allowed.add(normalized.rsplit(".", 1)[-1])
+
+        outside: list[str] = []
+        for table in statement.find_all(exp.Table):
+            short_name = str(table.name or "").replace('"', "").upper()
+            if not short_name or short_name in cte_names:
+                continue
+            parts = [
+                str(value).replace('"', "").upper()
+                for value in (table.catalog, table.db, table.name)
+                if value
+            ]
+            reference = ".".join(parts)
+            candidates = {short_name, reference}
+            if len(parts) >= 2:
+                candidates.add(".".join(parts[-2:]))
+            if candidates.isdisjoint(allowed):
+                display = ".".join(
+                    str(value).replace('"', "")
+                    for value in (table.catalog, table.db, table.name)
+                    if value
+                )
+                if display and display not in outside:
+                    outside.append(display)
+        return outside
 
     @staticmethod
     def _suggest_derived_source_name(message: str) -> str | None:

@@ -35,7 +35,7 @@ export type MappingSqlPreviewProps = {
   statusPanel?: ReactNode;
   editableSql?: string;
   onEditableSqlChange?: (sql: string) => void;
-  onReviewSqlChanges?: () => void;
+  onReviewSqlChanges?: () => void | boolean | Promise<void | boolean>;
   reviewSqlChangesLoading?: boolean;
 };
 
@@ -126,9 +126,7 @@ export function MappingSqlPreview({
                   variant="outlined"
                   size="small"
                   onClick={() => {
-                    if (editing) {
-                      onReviewSqlChanges?.();
-                    } else {
+                    if (!editing) {
                       // Seed a new draft from the one canonical query shown in
                       // the preview. Parsed imports and row edits use this same
                       // surface, so there is no second hidden SQL document.
@@ -138,26 +136,42 @@ export function MappingSqlPreview({
                       setEditing(true);
                     }
                   }}
-                  disabled={editing && (reviewSqlChangesLoading || !(editableSql ?? '').trim())}
+                  disabled={editing}
+                  customColor="#e2e8f0"
+                  customBorderColor="rgba(148,163,184,0.28)"
+                >
+                  {editing ? 'Editing SQL' : 'Edit SQL'}
+                </AiaButton>
+                <AiaButton
+                  variant="outlined"
+                  size="small"
+                  disabled={
+                    editing
+                      ? reviewSqlChangesLoading || !(editableSql ?? '').trim()
+                      : (validateDisabled ?? mappedCount === 0)
+                  }
+                  onClick={() => {
+                    if (editing) {
+                      void Promise.resolve(onReviewSqlChanges?.()).then((applied) => {
+                        if (applied !== false) setEditing(false);
+                      });
+                    } else {
+                      onValidate?.();
+                    }
+                  }}
+                  startIcon={
+                    validateLoading || reviewSqlChangesLoading
+                      ? <AiaCircularProgress size={14} color="inherit" />
+                      : undefined
+                  }
                   customColor="#e2e8f0"
                   customBorderColor="rgba(148,163,184,0.28)"
                 >
                   {editing
                     ? reviewSqlChangesLoading
-                      ? 'Parsing...'
-                      : 'Review Changes'
-                    : 'Edit SQL'}
-                </AiaButton>
-                <AiaButton
-                  variant="outlined"
-                  size="small"
-                  disabled={validateDisabled ?? mappedCount === 0}
-                  onClick={onValidate}
-                  startIcon={validateLoading ? <AiaCircularProgress size={14} color="inherit" /> : undefined}
-                  customColor="#e2e8f0"
-                  customBorderColor="rgba(148,163,184,0.28)"
-                >
-                  {validateLabel}
+                      ? 'Validating changes...'
+                      : 'Validate & Sync'
+                    : validateLabel}
                 </AiaButton>
                 {onOptimize ? (
                   <AiaButton

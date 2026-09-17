@@ -5052,7 +5052,11 @@ export const sttmBuilderSlice = createSlice({
             (resolved.artifact as Record<string, unknown> | null) ??
             state.semanticContextSummary;
         }
-        if (resolved.artifactType === "derived_source_draft" && resolved.artifact) {
+        if (
+          resolved.artifactType === "derived_source_draft"
+          && resolved.artifact
+          && resolved.artifact.open_in_builder !== false
+        ) {
           const artifact = resolved.artifact;
           if (typeof artifact.sql_text === "string") {
           const artifactSelectedColumns =
@@ -5109,10 +5113,32 @@ export const sttmBuilderSlice = createSlice({
           action.payload.response,
         );
         if (action.payload.messageId) {
-          const finalMessage = extractAssistantDisplayText(
+          let finalMessage = extractAssistantDisplayText(
             action.payload.response,
             pendingReviews,
           );
+          const delegation = action.payload.response.meta?.delegation;
+          if (
+            delegation
+            && typeof delegation === "object"
+            && (delegation as Record<string, unknown>).status === "unavailable"
+          ) {
+            const detail = String(
+              (delegation as Record<string, unknown>).detail
+              ?? "The requested semantic analysis is unavailable for the current source selection.",
+            );
+            finalMessage = `${finalMessage}\n\n⚠️ ${detail} Refresh semantic context or adjust the selected source tables, then retry.`.trim();
+          }
+          if (
+            resolved.artifactType === "derived_source_draft"
+            && resolved.artifact?.open_in_builder === false
+          ) {
+            const scopeDetail = String(
+              resolved.artifact.scope_detail
+              ?? "The generated SQL references tables outside the current source selection.",
+            );
+            finalMessage = `${finalMessage}\n\n⚠️ ${scopeDetail}`.trim();
+          }
           const message = state.chatMessages.find((item) => item.id === action.payload.messageId);
           if (message) {
             message.content = finalMessage;

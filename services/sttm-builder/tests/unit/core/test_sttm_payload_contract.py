@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from app.core.config import Settings
 from app.core.exceptions import SemanticRelationshipInvalidError
 from app.core.sttm_builder import STTMBuilderService
+from app.schema.common import TableRef
 from app.schema.semantic_context import SemanticBundleStatus, SemanticContextSummary, SemanticLevel
 from app.schema.semantic_context import SemanticRefreshStatus
 from app.schema.sttm_builder import (
@@ -27,6 +28,22 @@ from app.schema.workspace_context import WorkspaceBrowsingContext
 
 def _table(name: str = "SRC") -> dict:
     return {"database": "DB", "schema": "SCH", "table": name}
+
+
+def test_derived_sql_scope_rejects_unselected_physical_tables() -> None:
+    selected = [TableRef(database="DB", schema="SCH", table="CLIENTS")]
+    sql = "WITH base AS (SELECT * FROM DB.SCH.CLIENTS) SELECT * FROM DB.SCH.ADDRESSES"
+
+    outside = STTMBuilderService._derived_sql_tables_outside_scope(sql, selected)
+
+    assert outside == ["DB.SCH.ADDRESSES"]
+
+
+def test_derived_sql_scope_accepts_selected_tables_and_ctes() -> None:
+    selected = [TableRef(database="DB", schema="SCH", table="CLIENTS")]
+    sql = "WITH base AS (SELECT * FROM CLIENTS) SELECT * FROM base"
+
+    assert STTMBuilderService._derived_sql_tables_outside_scope(sql, selected) == []
 
 
 def test_browsing_context_normalizes_candidate_table_objects_to_fqns() -> None:

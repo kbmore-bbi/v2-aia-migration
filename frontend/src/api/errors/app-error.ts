@@ -40,6 +40,14 @@ function readEnvelopeError(data: unknown): ApiError | null {
     return envelopeError;
   }
 
+  const bareDetail = (data as { detail?: unknown }).detail;
+  if (typeof bareDetail === 'string' && bareDetail.trim()) {
+    return {
+      title: 'Request failed',
+      detail: bareDetail,
+    };
+  }
+
   return null;
 }
 

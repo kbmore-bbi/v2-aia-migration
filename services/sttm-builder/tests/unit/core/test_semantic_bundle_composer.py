@@ -5,7 +5,7 @@ from types import SimpleNamespace
 from app.core.semantic_context import SemanticContextService
 from app.schema.common import TableRef
 from app.schema.derived_source import DerivedSourcePreviewColumn
-from app.schema.semantic_context import SemanticLevel
+from app.schema.semantic_context import SemanticBundleStatus, SemanticLevel
 
 
 def test_analyst_readiness_requires_connected_verified_source_graph() -> None:
@@ -89,6 +89,71 @@ def test_bundle_artifact_persistence_binds_unicode_json_and_bundle_id() -> None:
     assert json.loads(session.params[0]) == artifact
     assert session.params[1] == "sem_'quoted"
     assert session.result.collected is True
+
+
+def test_bundle_persistence_binds_yaml_and_scalar_text() -> None:
+    session = _CapturedSession()
+    service = SemanticContextService.__new__(SemanticContextService)
+    service._session = session
+    service._bundle_table = "DB.META.TBL_SEMANTIC_BUNDLES"
+    yaml_text = 'description: "Client range \\u201353500"\n'
+
+    service._upsert_bundle(
+        bundle_id="bundle-1",
+        bundle_hash="hash-1",
+        selection_key="selection-1",
+        bundle_label="Client \\u201353500",
+        target_table=None,
+        source_tables=[TableRef(database="DB", schema="SRC", table="CLIENTS")],
+        derived_source_ids=[],
+        relationships=[],
+        semantic_level=SemanticLevel.L2_ANALYST_READY,
+        semantic_view_name="DB.SRC.SV_CLIENTS",
+        semantic_model_yaml=yaml_text,
+        analyst_tool_name="analyst",
+        status=SemanticBundleStatus.READY,
+        stale_reason=None,
+        datahub_context=None,
+    )
+
+    assert yaml_text not in session.query
+    assert "? AS SEMANTIC_MODEL_YAML" in session.query
+    assert session.params is not None
+    assert yaml_text in session.params
+    assert "Client \\u201353500" in session.params
+
+
+def test_yaml_table_quotes_mixed_case_physical_columns() -> None:
+    service = SemanticContextService.__new__(SemanticContextService)
+    service._attributes_for_table = lambda **_: [  # type: ignore[method-assign]
+        {
+            "name": 'Billing"City',
+            "data_type": "VARCHAR",
+            "semantic_role": "dimension",
+            "is_primary_key": False,
+            "is_foreign_key": False,
+        },
+        {
+            "name": "AnnualRevenue",
+            "data_type": "NUMBER",
+            "semantic_role": "metric",
+            "default_aggregation": "SUM",
+            "is_primary_key": False,
+            "is_foreign_key": False,
+        },
+    ]
+    service._table_description = lambda *_: "Clients"  # type: ignore[method-assign]
+
+    table = service._build_yaml_table(
+        logical_name="clients",
+        table=TableRef(database="DB", schema="SRC", table="Clients"),
+        table_record=None,
+        derived_record=None,
+    )
+
+    assert table["dimensions"][0]["expr"] == '"Billing""City"'
+    assert table["facts"][0]["expr"] == '"AnnualRevenue"'
+    assert table["metrics"][0]["expr"] == 'SUM("AnnualRevenue")'
 
 
 def _record(table: TableRef, *, primary_key: str, relationship=None):  # type: ignore[no-untyped-def]

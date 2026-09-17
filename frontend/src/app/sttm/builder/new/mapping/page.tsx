@@ -266,6 +266,10 @@ function MappingPageContent() {
   // pre-processing rule, auto-map, editing a row). Tracked so the user gets
   // feedback instead of the SQL silently going stale for a few seconds.
   const [isCompilingSql, setIsCompilingSql] = useState(false);
+  const [compileRequestVersion, setCompileRequestVersion] = useState(0);
+  const forceCompileRef = useRef(false);
+  const [authoredSqlContextHash, setAuthoredSqlContextHash] = useState<string | null>(null);
+  const previousMappingSqlRef = useRef('');
   const [sqlParseResult, setSqlParseResult] = useState<MappingSqlParseResponse | null>(null);
   const [sqlParseDialogOpen, setSqlParseDialogOpen] = useState(false);
   const [selectedPreviewRowIndex, setSelectedPreviewRowIndex] = useState(0);
@@ -738,12 +742,24 @@ function MappingPageContent() {
   );
 
   useEffect(() => {
+    if (mappingSql !== previousMappingSqlRef.current) {
+      previousMappingSqlRef.current = mappingSql;
+      setAuthoredSqlContextHash(mappingSql.trim() ? compilerContextHash : null);
+    }
+  }, [compilerContextHash, mappingSql]);
+
+  useEffect(() => {
     const activeMappings = mappings.filter((mapping) => mapping.status === 'MAPPED');
+    const forceCompile = forceCompileRef.current;
+    const authoredSqlMatchesCurrentGraph = Boolean(
+      mappingSql.trim()
+      && (authoredSqlContextHash === null || authoredSqlContextHash === compilerContextHash),
+    );
     if (
       mappingLoading
       || !activeMappings.length
       || !compilerRelationGraph.nodes.length
-      || mappingSql.trim()
+      || (authoredSqlMatchesCurrentGraph && !forceCompile)
     ) {
       setCompiledSql(null);
       setCompilerError(null);
@@ -753,6 +769,7 @@ function MappingPageContent() {
       compiledMappingContextHash === compilerContextHash
       && compiledMappingSql.trim()
       && compiledMappingPreviewSql.trim()
+      && !forceCompile
     ) {
       setCompiledSql(null);
       setCompilerError(null);
@@ -766,6 +783,8 @@ function MappingPageContent() {
     let cancelled = false;
     const startTime = Date.now();
     const timer = window.setTimeout(async () => {
+      forceCompileRef.current = false;
+      setIsCompilingSql(true);
       try {
         const response = await dbService.compileMappingSql({
           relation_graph: compilerRelationGraph,
@@ -810,13 +829,13 @@ function MappingPageContent() {
             previewSql: response.preview_sql,
             contextHash: compilerContextHash,
           });
-          // Show modal only if compilation took > 500ms, hide immediately when done
-          if (elapsedTime > 500) {
-            setIsCompilingSql(true);
-            // Schedule hide after a brief moment so user sees the completion
+          // Keep fast recompiles visible briefly so manual Compile has feedback.
+          if (elapsedTime <= 500) {
             setTimeout(() => {
               if (!cancelled) setIsCompilingSql(false);
             }, 200);
+          } else {
+            setIsCompilingSql(false);
           }
         }
       } catch (error) {
@@ -841,9 +860,11 @@ function MappingPageContent() {
     compiledMappingContextHash,
     compiledMappingPreviewSql,
     compiledMappingSql,
+    compileRequestVersion,
     drivingTableId,
     mappingLoading,
     mappingSql,
+    authoredSqlContextHash,
     mappings,
     selectedTargetTableRef,
     sourceFilterSql,
@@ -863,25 +884,25 @@ function MappingPageContent() {
     [resolvedSourceQuerySql, sourceFilterSql, sourceGroupBySql, sourceOrderBySql],
   );
 
-  // `mappingSql` is the immutable/imported mapping SQL. The SQL assembled
-  // from rows is useful as a live preview for brand-new mappings, but it must
-  // never replace the uploaded source text when a saved mapping is reopened.
+  // Keep imported/edited SQL until the mapping graph changes. Once rows,
+  // relationships, filters, or the target change, the compiler result becomes
+  // canonical so the mapping and SQL tabs stay synchronized.
   const canonicalOrGeneratedPreviewSql = useMemo(
-    () => (mappingSql.trim()
-      ? mappingSql
-      : compiledMappingContextHash === compilerContextHash && compiledMappingPreviewSql.trim()
+    () => (compiledMappingContextHash === compilerContextHash && compiledMappingPreviewSql.trim()
         ? compiledMappingPreviewSql
-        : compiledSql?.preview_sql ?? previewSql),
-    [compiledMappingContextHash, compiledMappingPreviewSql, compiledSql, compilerContextHash, mappingSql, previewSql],
+        : mappingSql.trim() && (authoredSqlContextHash === null || authoredSqlContextHash === compilerContextHash)
+          ? mappingSql
+          : compiledSql?.preview_sql ?? previewSql),
+    [authoredSqlContextHash, compiledMappingContextHash, compiledMappingPreviewSql, compiledSql, compilerContextHash, mappingSql, previewSql],
   );
 
   const canonicalOrGeneratedExecutionSql = useMemo(
-    () => (mappingSql.trim()
-      ? mappingSql
-      : compiledMappingContextHash === compilerContextHash && compiledMappingSql.trim()
+    () => (compiledMappingContextHash === compilerContextHash && compiledMappingSql.trim()
         ? compiledMappingSql
-        : compiledSql?.generated_sql ?? generatedInsertSql),
-    [compiledMappingContextHash, compiledMappingSql, compiledSql, compilerContextHash, generatedInsertSql, mappingSql],
+        : mappingSql.trim() && (authoredSqlContextHash === null || authoredSqlContextHash === compilerContextHash)
+          ? mappingSql
+          : compiledSql?.generated_sql ?? generatedInsertSql),
+    [authoredSqlContextHash, compiledMappingContextHash, compiledMappingSql, compiledSql, compilerContextHash, generatedInsertSql, mappingSql],
   );
 
   useEffect(() => {
@@ -909,9 +930,9 @@ function MappingPageContent() {
     return Array.from(refs.values());
   }, [fullData]);
 
-  const handleApplyParsedSql = useCallback(() => {
-    if (!sqlParseResult?.valid) return;
-    const workspace = sqlParseResult.parsed_workspace;
+  const applyParsedSqlResult = useCallback((parseResult: MappingSqlParseResponse) => {
+    if (!parseResult.valid) return;
+    const workspace = parseResult.parsed_workspace;
     const parsedMappings: MappingState[] = (workspace.mapping_rows ?? []).map((item, index) => {
       const targetColumn = String(item.target_column ?? item.target_alias ?? `COLUMN_${index + 1}`);
       const sourceColumns = Array.isArray(item.source_columns)
@@ -996,6 +1017,7 @@ function MappingPageContent() {
       sql: String(workspace.sql ?? editableSql),
     });
     setSqlParseDialogOpen(false);
+    setActiveTab('mapping');
     setReviewResult(null);
     setValidatedPreviewData(null);
     refreshAssistantSignals('sql.applied');
@@ -1003,9 +1025,12 @@ function MappingPageContent() {
     applyParsedSqlWorkspace,
     editableSql,
     refreshAssistantSignals,
-    sqlParseResult,
     targetAttributeGroup,
   ]);
+
+  const handleApplyParsedSql = useCallback(() => {
+    if (sqlParseResult) applyParsedSqlResult(sqlParseResult);
+  }, [applyParsedSqlResult, sqlParseResult]);
 
   const mappedMappings = useMemo(
     () =>
@@ -1070,7 +1095,7 @@ function MappingPageContent() {
   );
 
   const handleReviewSqlChanges = useCallback(async () => {
-    if (!editableSql.trim()) return;
+    if (!editableSql.trim()) return false;
     setSqlParseLoading(true);
     try {
       const result = await dbService.parseMappingSql({
@@ -1087,13 +1112,21 @@ function MappingPageContent() {
         },
       });
       setSqlParseResult(result);
+      if (result.valid) {
+        applyParsedSqlResult(result);
+        setReviewStage('Edited SQL validated and synchronized with the mapping workspace.');
+        return true;
+      }
       setSqlParseDialogOpen(true);
+      return false;
     } catch (error) {
       setPreviewError(error instanceof Error ? error.message : 'SQL parsing failed.');
+      return false;
     } finally {
       setSqlParseLoading(false);
     }
   }, [
+    applyParsedSqlResult,
     editableSql,
     knownSqlTables,
     mappedMappings,
@@ -1878,6 +1911,12 @@ function MappingPageContent() {
                   : canonicalOrGeneratedPreviewSql
               }
               suggestions={sqlCompletionCandidates}
+              onCompile={() => {
+                forceCompileRef.current = true;
+                setCompileRequestVersion((current) => current + 1);
+              }}
+              compileDisabled={mappedCount === 0 || !compilerRelationGraph.nodes.length}
+              compileLoading={isCompilingSql}
               onValidate={() => {
                 void handleValidateSql();
               }}

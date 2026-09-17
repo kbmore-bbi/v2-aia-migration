@@ -38,3 +38,8 @@ infra/snowflake/env/*.backup*
 # Local release archives can contain client-specific configuration and are too
 # large for source control. Build them from the tracked release scripts.
 release-packages/
+
+# Generated deploy artifacts and local SQL diagnostics.
+artifacts/client-spcs/*.yaml
+DELTA-INSTALL.txt
+tmp_*.sql

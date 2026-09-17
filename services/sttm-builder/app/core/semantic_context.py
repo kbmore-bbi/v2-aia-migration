@@ -2542,7 +2542,7 @@ class SemanticContextService:
             entity = {
                 "name": attribute["name"],
                 "description": entity_description,
-                "expr": attribute["name"],
+                "expr": _quoted_column_expr(attribute["name"]),
                 "data_type": attribute["data_type"],
             }
             synonyms = [str(value) for value in (attribute.get("synonyms") or []) if value]
@@ -2579,10 +2579,11 @@ class SemanticContextService:
                     "COUNT DISTINCT": "COUNT_DISTINCT",
                 }.get(default_aggregation)
                 if aggregate_function:
+                    quoted_column = _quoted_column_expr(attribute["name"])
                     metric_expr = (
-                        f"COUNT(DISTINCT {attribute['name']})"
+                        f"COUNT(DISTINCT {quoted_column})"
                         if aggregate_function == "COUNT_DISTINCT"
-                        else f"{aggregate_function}({attribute['name']})"
+                        else f"{aggregate_function}({quoted_column})"
                     )
                     generated_metrics.append({
                         "name": f"{aggregate_function.lower()}_{str(attribute['name']).lower()}",
@@ -3341,7 +3342,11 @@ class SemanticContextService:
         # Authoritative YAML assets can contain quotes, control characters and
         # large nested documents; binding keeps PARSE_JSON lossless and avoids
         # Snowflake reporting an "unterminated string" during bundle caching.
-        json_params = [
+        bundle_params = [
+            bundle_id,
+            bundle_hash,
+            selection_key,
+            bundle_label,
             json.dumps(
                 target_table.model_dump(mode="json") if target_table else None,
                 default=str,
@@ -3352,7 +3357,14 @@ class SemanticContextService:
             ),
             json.dumps(derived_source_ids, default=str),
             json.dumps(relationships, default=str),
+            semantic_level.value,
+            semantic_view_name or "",
+            semantic_model_yaml or "",
+            analyst_tool_name or "",
+            status.value,
+            stale_reason or "",
             json.dumps(datahub_context, default=str),
+            registry_version or "",
             json.dumps(raw_assets or [], default=str),
             json.dumps(derived_semantics or [], default=str),
             json.dumps(excluded_relationships or [], default=str),
@@ -3363,22 +3375,22 @@ class SemanticContextService:
             MERGE INTO {self._bundle_table} AS target
             USING (
               SELECT
-                {_quote_literal(bundle_id)} AS SEMANTIC_BUNDLE_ID,
-                {_quote_literal(bundle_hash)} AS BUNDLE_HASH,
-                {_quote_literal(selection_key)} AS SELECTION_KEY,
-                {_quote_literal(bundle_label)} AS BUNDLE_LABEL,
+                ? AS SEMANTIC_BUNDLE_ID,
+                ? AS BUNDLE_HASH,
+                ? AS SELECTION_KEY,
+                ? AS BUNDLE_LABEL,
                 PARSE_JSON(?) AS TARGET_TABLE,
                 PARSE_JSON(?) AS SOURCE_TABLES,
                 PARSE_JSON(?) AS DERIVED_SOURCE_IDS,
                 PARSE_JSON(?) AS RELATIONSHIPS,
-                {_quote_literal(semantic_level.value)} AS SEMANTIC_LEVEL,
-                {_quote_literal(semantic_view_name or "")} AS SEMANTIC_VIEW_NAME,
-                {_quote_literal(semantic_model_yaml or "")} AS SEMANTIC_MODEL_YAML,
-                {_quote_literal(analyst_tool_name or "")} AS ANALYST_TOOL_NAME,
-                {_quote_literal(status.value)} AS STATUS,
-                {_quote_literal(stale_reason or "")} AS STALE_REASON,
+                ? AS SEMANTIC_LEVEL,
+                ? AS SEMANTIC_VIEW_NAME,
+                ? AS SEMANTIC_MODEL_YAML,
+                ? AS ANALYST_TOOL_NAME,
+                ? AS STATUS,
+                ? AS STALE_REASON,
                 PARSE_JSON(?) AS DATAHUB_CONTEXT
-                ,{_quote_literal(registry_version or "")} AS REGISTRY_VERSION
+                ,? AS REGISTRY_VERSION
                 ,PARSE_JSON(?) AS RAW_ASSETS
                 ,PARSE_JSON(?) AS DERIVED_SEMANTICS
                 ,PARSE_JSON(?) AS EXCLUDED_RELATIONSHIPS
@@ -3458,7 +3470,7 @@ class SemanticContextService:
               CURRENT_TIMESTAMP()
             )
             """,
-            params=json_params,
+            params=bundle_params,
         ).collect()
 
     def _bundle_row_to_dict(self, row: dict[str, Any]) -> dict[str, Any]:
@@ -3709,6 +3721,12 @@ def _dedupe_tables(tables: Iterable[TableRef]) -> list[TableRef]:
 
 def _quote_literal(value: str) -> str:
     return "'" + value.replace("'", "''") + "'"
+
+
+def _quoted_column_expr(column_name: str) -> str:
+    """Return a Snowflake identifier that preserves physical column casing."""
+    escaped = str(column_name).replace('"', '""')
+    return f'"{escaped}"'
 
 
 def _variant_to_python(value: Any) -> Any:
