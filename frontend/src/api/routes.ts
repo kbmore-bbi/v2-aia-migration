@@ -55,6 +55,8 @@ export const API_ROUTES = {
   sttms: {
     get: (sttmId: string) => `/v1/sttms/${encodeURIComponent(sttmId)}`,
     autosave: (sttmId: string) => `/v1/sttms/${encodeURIComponent(sttmId)}/autosave`,
+    postSaveJob: (sttmId: string, jobId: string) =>
+      `/v1/sttms/${encodeURIComponent(sttmId)}/post-save-jobs/${encodeURIComponent(jobId)}`,
     publish: (sttmId: string) => `/v1/sttms/${encodeURIComponent(sttmId)}/publish`,
     precedentLinks: (sttmId: string) => `/v1/sttms/${encodeURIComponent(sttmId)}/precedent-links`,
   },
@@ -76,6 +78,9 @@ export const API_ROUTES = {
   },
   notifications: {
     pending: '/v1/notifications/pending',
+  },
+  diagnostics: {
+    readiness: '/v1/diagnostics/readiness',
   },
   workbench: {
     invoke: '/v1/workbench/invoke',

@@ -16,6 +16,7 @@ from app.schema.sttm_builder import (
     RelationGraphContext,
     RelationNode,
     RelationNodeKind,
+    SemanticContextItem,
     SourceMappingResult,
     STTMBuilderContext,
     STTMBuilderEnvelopeRequest,
@@ -25,6 +26,8 @@ from app.schema.sttm_builder import (
     STTMStatus,
     SubAgent,
     TargetAttributeItem,
+    TransformationResult,
+    TransformationRule,
 )
 
 
@@ -64,6 +67,26 @@ def _response(req: STTMBuilderEnvelopeRequest) -> STTMBuilderResponse:
         result=SourceMappingResult(mappings=mappings),
         message="ok",
         status=STTMStatus.COMPLETED,
+    )
+
+
+def _partial_response(
+    req: STTMBuilderEnvelopeRequest,
+    returned_targets: set[str],
+) -> STTMBuilderResponse:
+    response = _response(req)
+    result = SourceMappingResult(
+        mappings={
+            target: mapping
+            for target, mapping in response.result.mappings.items()
+            if target in returned_targets
+        }
+    )
+    return response.model_copy(
+        update={
+            "result": result,
+            "data": response.data.model_copy(update={"result": result}),
+        }
     )
 
 
@@ -152,6 +175,136 @@ def test_proxy_fans_out_two_batches_and_preserves_mapping_order(monkeypatch) -> 
     assert result.meta["auto_mapping_review"]["recommendations"] == []
     assert all(item["X-Workbench-OAuth-Access-Token"] == "oauth-secret-token" for item in captured_headers)
     assert all("oauth-secret-token" not in item for item in captured_payloads)
+
+
+def test_proxy_invokes_one_global_transformation_after_source_batches(monkeypatch) -> None:
+    settings = Settings(
+        _env_file=None,
+        AUTO_MAPPING_SERVICE_URL="http://worker.internal:8000",
+        AUTO_MAPPING_PROXY_BATCH_SIZE=2,
+        AUTO_MAPPING_PROXY_MAX_IN_FLIGHT=5,
+    )
+    proxy = AutoMappingProxyClient(settings)
+    envelope = _request(attribute_count=5)
+    transform_calls: list[STTMBuilderEnvelopeRequest] = []
+
+    def fake_invoke_batch(req, *, headers, batch_index):  # type: ignore[no-untyped-def]
+        if req.data.intent == Interface.TRANSFORM:
+            transform_calls.append(req)
+            rules = [
+                TransformationRule(
+                    target_attribute=item.target_attribute,
+                    rule=f"UPPER({item.target_attribute})",
+                    description="Normalize the value.",
+                )
+                for item in req.data.attributes or []
+            ]
+            return STTMBuilderResponse.from_invocation(
+                req,
+                thread_id="transform-thread",
+                parent_message_id=None,
+                agent=SubAgent.TRANSFORMATION_AGENT,
+                result=TransformationResult(rules=rules),
+                message="transformed",
+                status=STTMStatus.COMPLETED,
+            )
+        response = _response(req)
+        source_result = response.result
+        assert isinstance(source_result, SourceMappingResult)
+        complex_result = SourceMappingResult(
+            mappings={
+                target: mapping.model_copy(
+                    update={
+                        "transformation_classification": "complex",
+                        "preprocessing_rule_type": "Custom",
+                    }
+                )
+                for target, mapping in source_result.mappings.items()
+            }
+        )
+        return response.model_copy(
+            update={
+                "result": complex_result,
+                "data": response.data.model_copy(update={"result": complex_result}),
+            }
+        )
+
+    monkeypatch.setattr(proxy, "_invoke_batch", fake_invoke_batch)
+
+    response = proxy._invoke_with_headers(envelope, headers={})
+
+    assert len(transform_calls) == 1
+    assert len(transform_calls[0].data.attributes or []) == 5
+    assert response.meta["transformation_stage"]["invocation_count"] == 1
+    assert all(
+        mapping.preprocessing_rule_type == "Custom"
+        for mapping in response.result.mappings.values()
+    )
+def test_proxy_retries_only_targets_omitted_by_agent(monkeypatch) -> None:
+    settings = Settings(
+        _env_file=None,
+        AUTO_MAPPING_SERVICE_URL="http://worker.internal:8000",
+        AUTO_MAPPING_PROXY_BATCH_SIZE=6,
+        AUTO_MAPPING_SERVICE_RETRY_ATTEMPTS=2,
+    )
+    proxy = AutoMappingProxyClient(settings)
+    envelope = _request(attribute_count=6)
+    invoked_targets: list[list[str]] = []
+
+    def fake_invoke_batch(req, *, headers, batch_index):  # type: ignore[no-untyped-def]
+        targets = [item.target_attribute for item in req.data.attributes or []]
+        invoked_targets.append(targets)
+        if len(invoked_targets) == 1:
+            return _partial_response(req, set(targets[:4]))
+        return _response(req)
+
+    monkeypatch.setattr(proxy, "_invoke_batch", fake_invoke_batch)
+
+    response = proxy._invoke_with_headers(envelope, headers={})
+
+    assert invoked_targets == [
+        ["COL_0", "COL_1", "COL_2", "COL_3", "COL_4", "COL_5"],
+        ["COL_4", "COL_5"],
+    ]
+    assert {
+        AutoMappingProxyClient._normalized_target(target)
+        for target in response.result.mappings
+    } == {f"COL_{index}" for index in range(6)}
+
+
+def test_proxy_never_silently_completes_with_omitted_targets(monkeypatch) -> None:
+    settings = Settings(
+        _env_file=None,
+        AUTO_MAPPING_SERVICE_URL="http://worker.internal:8000",
+        AUTO_MAPPING_PROXY_BATCH_SIZE=6,
+        AUTO_MAPPING_SERVICE_RETRY_ATTEMPTS=2,
+    )
+    proxy = AutoMappingProxyClient(settings)
+    envelope = _request(attribute_count=6)
+
+    def fake_invoke_batch(req, *, headers, batch_index):  # type: ignore[no-untyped-def]
+        targets = [item.target_attribute for item in req.data.attributes or []]
+        return _partial_response(req, set(targets[:1]))
+
+    monkeypatch.setattr(proxy, "_invoke_batch", fake_invoke_batch)
+
+    response = proxy._invoke_with_headers(envelope, headers={})
+
+    assert list(response.result.mappings) == [f"COL_{index}" for index in range(6)]
+    assert response.data.status == STTMStatus.NEEDS_INPUT
+    assert response.meta["auto_mapping_coverage"] == {
+        "requested": 6,
+        "returned": 2,
+        "omitted_targets": ["COL_2", "COL_3", "COL_4", "COL_5"],
+    }
+    for target in ("COL_2", "COL_3", "COL_4", "COL_5"):
+        assert response.result.mappings[target].transformation_classification == "unresolved"
+    assert [warning.field for warning in response.warnings] == [
+        "COL_2",
+        "COL_3",
+        "COL_4",
+        "COL_5",
+    ]
 
 
 def test_inprocess_worker_adapter_uses_private_worker_contract(monkeypatch) -> None:
@@ -268,6 +421,45 @@ def test_worker_response_rejects_fabricated_precedent_claim_without_losing_mappi
         warning.code == "AUTO_MAPPING_PRECEDENT_DECISION_NORMALIZED"
         for warning in response.warnings
     )
+
+
+def test_worker_response_does_not_require_precedent_for_fresh_verified_mapping() -> None:
+    envelope = _request(attribute_count=1)
+    response = _response(envelope)
+    mapping = response.result.mappings["COL_0"]
+    mapping.precedent_decision = None
+    mapping.precedent_mapping_id = None
+
+    AutoMappingProxyClient._validate_worker_response(
+        response,
+        req=envelope,
+        batch_index=0,
+    )
+
+    assert mapping.source_attributes == ["DB.SRC.SOURCE.COL_0"]
+    assert mapping.precedent_decision is None
+    assert not any(
+        warning.code == "AUTO_MAPPING_PRECEDENT_DECISION_NORMALIZED"
+        for warning in response.warnings
+    )
+
+
+def test_mapping_review_counts_valid_binding_with_unverified_precedent_as_review() -> None:
+    mapping = AttributeMapping(
+        source_attributes=["DB.SCHEMA.ADDRESSES.CITY"],
+        confidence_score=0.95,
+        precedent_decision="unresolved",
+        confidence_reason="The source binding is verified but the precedent citation is not.",
+    )
+
+    message, review = AutoMappingProxyClient._build_mapping_review(
+        {"DB.TARGET.HOUSEHOLD.BILLINGCITY": mapping}
+    )
+
+    assert review["mapped_count"] == 1
+    assert review["action_required_count"] == 0
+    assert review["mapped_with_review_count"] == 1
+    assert "1/1 targets mapped" in message
 
 
 def test_worker_response_accepts_only_an_actual_linked_precedent_id() -> None:
@@ -396,6 +588,50 @@ def test_worker_response_leaves_absent_derived_output_unresolved() -> None:
         warning.code == "AUTO_MAPPING_DERIVED_OUTPUT_NOT_FOUND"
         for warning in response.warnings
     )
+
+
+def test_worker_response_keeps_verified_physical_source_when_derived_alias_is_absent() -> None:
+    envelope = _request(attribute_count=1)
+    envelope = envelope.model_copy(
+        update={
+            "context": envelope.context.model_copy(
+                update={
+                    "relation_graph": RelationGraphContext(
+                        nodes=[
+                            RelationNode(
+                                relation_id="derived_household",
+                                kind=RelationNodeKind.DERIVED_SOURCE,
+                                alias="derived_household_1",
+                                output_columns=[
+                                    {"name": "HOUSEHOLD_ID", "data_type": "NUMBER"}
+                                ],
+                            )
+                        ]
+                    )
+                }
+            )
+        }
+    )
+    response = _response(envelope)
+    mapping = response.result.mappings["COL_0"]
+    physical = "DB.SCHEMA.CONTACTS.LEGACY_HH_ID"
+    mapping.source_attributes = [physical, "derived_household.MISSING_FIELD"]
+    mapping.source_dependencies = [physical, "derived_household.MISSING_FIELD"]
+    mapping.preprocessing_rule = "derived_household.MISSING_FIELD"
+    mapping.preprocessing_rule_type = "Custom"
+
+    AutoMappingProxyClient._validate_worker_response(
+        response,
+        req=envelope,
+        batch_index=0,
+    )
+
+    assert mapping.source_attributes == [physical]
+    assert mapping.source_dependencies == [physical]
+    assert mapping.preprocessing_rule == "Direct"
+    assert mapping.preprocessing_rule_type == "Direct"
+    assert mapping.precedent_decision != "unresolved"
+    assert mapping.unmatched_reason is None
 
 
 def test_mapping_review_explains_missing_derived_outputs_and_next_action() -> None:
@@ -824,3 +1060,70 @@ def test_v2_job_state_round_trips_through_durable_store() -> None:
     assert any("SELECT JOB_STATE" in query for query, _params in session.queries)
     merge_params = next(params for query, params in session.queries if "MERGE INTO" in query)
     assert len(merge_params) == 9
+
+
+def test_durable_partial_omits_repeated_prepared_context() -> None:
+    envelope = _request(attribute_count=2)
+    envelope = envelope.model_copy(
+        update={
+            "context": envelope.context.model_copy(
+                update={
+                    "semantic_context": [
+                        {
+                            "table": {"database": "DB", "schema": "SRC", "table": "SOURCE"},
+                            "semantic_model": {"large": "semantic-yaml"},
+                        }
+                    ],
+                    "learning_context": {"fir_recommendations": [{"id": "fir-1"}]},
+                    "datahub_context": {"legacy": True},
+                }
+            )
+        }
+    )
+    response = _response(envelope)
+
+    compact = AutoMappingProxyClient._compact_partial_response(response)
+
+    assert compact.result == response.result
+    assert compact.context.semantic_context is None
+    assert compact.context.learning_context is None
+    assert compact.context.datahub_context is None
+
+
+def test_host_worker_transport_preserves_prepared_context_above_model_limit() -> None:
+    settings = Settings(
+        _env_file=None,
+        AGENT_OUTBOUND_MESSAGE_MAX_CHARS=60_000,
+        AGENT_OUTBOUND_MESSAGE_MAX_BYTES=65_536,
+        AGENT_CALLER_INLINE_FALLBACK_LIMIT_BYTES=1_048_576,
+        AUTO_MAPPING_SERVICE_URL="http://worker.internal:8000",
+    )
+    proxy = AutoMappingProxyClient(settings)
+    envelope = _request(attribute_count=2)
+    envelope = envelope.model_copy(
+        update={
+            "context": envelope.context.model_copy(
+                update={
+                    "semantic_bundle_id": "sem_prepared",
+                    "prepared_context_hash": "prepared-hash",
+                    "semantic_context": [
+                        SemanticContextItem(
+                            table=TableRef(database="DB", schema="SRC", table="SOURCE"),
+                            semantic_model={"yaml": "x" * 80_000},
+                        )
+                    ],
+                    "learning_context": LearningContext(
+                        fir_recommendations=[{"id": "fir-1"}]
+                    ),
+                }
+            )
+        }
+    )
+
+    budgeted, diagnostics = proxy._budget_batch_request(envelope)
+
+    assert budgeted.context.prepared_context_hash == "prepared-hash"
+    assert budgeted.context.semantic_context
+    assert budgeted.context.learning_context is not None
+    assert diagnostics["budget_scope"] == "host_to_worker_transport"
+    assert diagnostics["model_prompt_budget_applied_by_worker"] is True

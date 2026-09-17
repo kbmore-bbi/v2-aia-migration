@@ -921,7 +921,7 @@ class ConversationService:
                     "parent_message_id": req.context.parent_message_id,
                     "trace_id": req.context.trace_id,
                     "surface": req.context.surface or "SOURCE_SELECTION",
-                    "semantic_level_requested": req.context.semantic_level_requested or "L1_CONTEXT",
+                    "semantic_level_requested": req.context.semantic_level_requested or "FULL_REGISTRY",
                     "source_tables": [
                         item.model_dump(mode="json") if hasattr(item, "model_dump") else item
                         for item in (req.context.source_tables or [])

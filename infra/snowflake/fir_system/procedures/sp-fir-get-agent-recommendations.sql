@@ -125,12 +125,14 @@ def _build_query(agent_name: str, trigger_type: str, filters: dict, *, exact_onl
                 f" OR ARRAY_CONTAINS({_quote(filters['project_id'])}::VARIANT, r.APPLICABLE_PROJECTS))"
             )
         if filters.get('table_names'):
-            tables_array = "ARRAY_CONSTRUCT(" + ",".join(
-                _quote(str(table).upper()) for table in filters['table_names']
-            ) + ")"
+            table_matches = " OR ".join(
+                "ARRAY_CONTAINS(" + _quote(str(table).upper())
+                + "::VARIANT, r.APPLICABLE_TABLES)"
+                for table in filters['table_names']
+            )
             base_query += (
                 " AND (COALESCE(ARRAY_SIZE(r.APPLICABLE_TABLES), 0) = 0 OR "
-                f"ARRAYS_OVERLAP(ARRAY_TRANSFORM(r.APPLICABLE_TABLES, value -> UPPER(value::STRING)), {tables_array}))"
+                f"({table_matches}))"
             )
         if filters.get('column_names'):
             columns_array = "ARRAY_CONSTRUCT(" + ",".join(

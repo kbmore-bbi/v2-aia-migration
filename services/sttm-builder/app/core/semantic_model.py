@@ -107,7 +107,7 @@ class SemanticModelService:
         agent_client: SnowflakeAgentClient,
         tables: list[TableRef],
         force: bool = False,
-        semantic_level: SemanticLevel = SemanticLevel.L1_CONTEXT,
+        semantic_level: SemanticLevel = SemanticLevel.FULL_REGISTRY,
     ) -> dict[str, int]:
         generated = 0
         skipped = 0
@@ -661,7 +661,7 @@ class SemanticModelService:
                     schema,
                     "",
                     req.force,
-                    SemanticLevel.L1_CONTEXT,
+                    SemanticLevel.FULL_REGISTRY,
                 )
 
             for tbl in req.tables:
@@ -676,7 +676,7 @@ class SemanticModelService:
                     tbl.schema.upper(),
                     tbl.table.upper(),
                     req.force,
-                    SemanticLevel.L1_CONTEXT,
+                    SemanticLevel.FULL_REGISTRY,
                 )
 
             job.status = "completed"
@@ -1135,7 +1135,7 @@ def _build_table_notes(
         for item in columns
     ):
         notes.append("Contains potentially sensitive business identifiers or free-text review content; apply governance and masking controls before broad exposure.")
-    if semantic_level == SemanticLevel.L3_MAPPING_ENRICHED:
+    if semantic_level in {SemanticLevel.FULL_REGISTRY, SemanticLevel.L3_MAPPING_ENRICHED}:
         notes.append("Suitable for source-to-target mapping decisions, including direct, derived, and note-driven target fields.")
     return notes
 
@@ -1164,7 +1164,7 @@ def _build_attribute_notes(
         notes.append("Potentially sensitive attribute; validate governance and masking rules before exposing broadly.")
     if column_name.upper() == "NOTE_TEXT":
         notes.append("Free-text notes may contain sensitive customer, workflow, or reviewer details that need controlled access.")
-    if semantic_level == SemanticLevel.L3_MAPPING_ENRICHED and semantic_role in {"metric", "audit_attribute", "foreign_key"}:
+    if semantic_level in {SemanticLevel.FULL_REGISTRY, SemanticLevel.L3_MAPPING_ENRICHED} and semantic_role in {"metric", "audit_attribute", "foreign_key"}:
         notes.append("Candidate for derived or multi-source target mappings when business rules combine facts, notes, or audit context.")
     if not outgoing and not incoming and semantic_role == "identifier":
         notes.append("Identifier has no formal key relationship in metadata; business usage may still depend on application-level joins.")

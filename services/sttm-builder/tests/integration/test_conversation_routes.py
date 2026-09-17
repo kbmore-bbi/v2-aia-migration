@@ -1,6 +1,10 @@
 from fastapi.testclient import TestClient
 
-from app.api.deps import get_conversation_light_service, get_conversation_service
+from app.api.deps import (
+    get_conversation_light_service,
+    get_conversation_service,
+    get_prepared_workspace_context_service,
+)
 from app.auth.models import AppPersona, CurrentPrincipal, PermissionSet
 from app.main import app
 from app.schema.contracts import build_response_envelope
@@ -38,7 +42,6 @@ class _FakeConversationService:
                 citations=[],
             ),
         )
-
     def invoke_stream(self, req, *, governance_decision=None):  # type: ignore[no-untyped-def]
         self.captured_request = req
         self.captured_decision = governance_decision
@@ -71,6 +74,11 @@ class _FakeConversationService:
         )
 
 
+class _NoPreparedContext:
+    def hydrate(self, _context_id):  # type: ignore[no-untyped-def]
+        return None
+
+
 def _principal() -> CurrentPrincipal:
     return CurrentPrincipal(
         user_id=7,
@@ -87,6 +95,7 @@ def test_conversation_invoke_redacts_message_and_attaches_trace(monkeypatch) -> 
     client = TestClient(app)
     service = _FakeConversationService()
     app.dependency_overrides[get_conversation_service] = lambda: service
+    app.dependency_overrides[get_prepared_workspace_context_service] = lambda: _NoPreparedContext()
     monkeypatch.setattr("app.routers.conversation.get_current_principal", lambda *_: _principal())
 
     payload = {
@@ -146,6 +155,7 @@ def test_conversation_stream_route_returns_sse() -> None:
     client = TestClient(app)
     service = _FakeConversationService()
     app.dependency_overrides[get_conversation_service] = lambda: service
+    app.dependency_overrides[get_prepared_workspace_context_service] = lambda: _NoPreparedContext()
     from pytest import MonkeyPatch
 
     patcher = MonkeyPatch()

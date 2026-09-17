@@ -102,7 +102,7 @@ function normalizeSnapshotRelationships(
   relationLabels: Map<string, string> = new Map(),
 ): JoinConfig[] {
   if (!Array.isArray(value)) return [];
-  return value.flatMap((raw, index) => {
+  return deduplicateRelationships(value.flatMap((raw, index) => {
     if (!raw || typeof raw !== "object") return [];
     const item = raw as Record<string, unknown>;
     const rawLeft = item.left_table ?? item.leftTableId ?? item.left_relation_id;
@@ -143,7 +143,47 @@ function normalizeSnapshotRelationships(
       locked: Boolean(item.locked ?? false),
       conditions,
     }];
-  });
+  }));
+}
+
+function normalizedRelationshipSignature(relationship: JoinConfig): string {
+  const leftTable = String(relationship.leftTableId ?? "").trim().toUpperCase();
+  const rightTable = String(relationship.rightTableId ?? "").trim().toUpperCase();
+  const reverse = leftTable.localeCompare(rightTable) > 0;
+  const firstTable = reverse ? rightTable : leftTable;
+  const secondTable = reverse ? leftTable : rightTable;
+  const rawJoinType = String(relationship.joinType ?? "INNER").trim().toUpperCase();
+  const joinType = reverse
+    ? rawJoinType === "LEFT"
+      ? "RIGHT"
+      : rawJoinType === "RIGHT"
+        ? "LEFT"
+        : rawJoinType
+    : rawJoinType;
+  const conditions = (relationship.conditions ?? [])
+    .map((condition) => {
+      const leftColumn = String(condition.leftColumn ?? "").trim().toUpperCase();
+      const rightColumn = String(condition.rightColumn ?? "").trim().toUpperCase();
+      const firstColumn = reverse ? rightColumn : leftColumn;
+      const secondColumn = reverse ? leftColumn : rightColumn;
+      const operator = String(condition.operator ?? "=").trim().toUpperCase();
+      return `${firstTable}.${firstColumn}${operator}${secondTable}.${secondColumn}`;
+    })
+    .sort()
+    .join("&");
+  return `${firstTable}|${secondTable}|${joinType}|${conditions}`;
+}
+
+export function deduplicateRelationships(relationships: JoinConfig[]): JoinConfig[] {
+  const unique = new Map<string, JoinConfig>();
+  for (const relationship of relationships) {
+    const key = normalizedRelationshipSignature(relationship);
+    const current = unique.get(key);
+    if (!current || (relationship.source === "USER_DEFINED" && current.source !== "USER_DEFINED")) {
+      unique.set(key, relationship);
+    }
+  }
+  return [...unique.values()];
 }
 
 function cloneBranch(branch: DatabaseNode[]): DatabaseNode[] {
@@ -1329,7 +1369,6 @@ function applyMappingSuggestion(mapping: MappingState, suggestion: PendingAiMapp
   mapping.precedentMappingId = suggestion.precedentMappingId ?? null;
   mapping.overrideEvidence = suggestion.overrideEvidence ?? [];
   const requiresReview =
-    suggestion.precedentDecision === "unresolved" ||
     suggestion.transformationClassification === "unresolved";
   mapping.status =
     requiresReview
@@ -1364,11 +1403,8 @@ function applySemanticRefreshToState(
   state.semanticContextItems =
     normalizeSemanticContextItems(refresh.semantic_context) ?? state.semanticContextItems;
   state.semanticLineage = Array.isArray(refresh.lineage) ? refresh.lineage : state.semanticLineage;
-  state.semanticDatahubContext = refresh.datahub_context ?? state.semanticDatahubContext;
-  state.datahubStatus =
-    typeof refresh.datahub_context?.status === "string"
-      ? refresh.datahub_context.status
-      : state.datahubStatus;
+  state.semanticDatahubContext = null;
+  state.datahubStatus = null;
 }
 
 function extractSemanticViewNameFromStatus(
@@ -2318,9 +2354,10 @@ function applyAutoMapResponseToState(
     });
   }
 
-  if (response.message) {
-    state.chatMessages.push({ role: "assistant", content: response.message });
-  }
+  // Batch-level agent prose is not an authoritative completion summary and can
+  // contradict the merged terminal review (for example, one batch saying “all
+  // mapped” while another remains unresolved). runAutoMap.fulfilled emits the
+  // single merged review after every adaptive batch has completed.
 }
 
 function applyAssistantSignalsData(
@@ -3163,8 +3200,11 @@ export const sendChatMessage = createAsyncThunk(
           }))
         : null;
       const stream = useDirectWorkbenchStream
-        ? workbenchService.invokeStream({
+          ? workbenchService.invokeStream({
             interface: shouldUseStructuredTransformationIntent ? "TRANSFORM" : "CHAT",
+            operation: isDerivedSourcePrompt
+              ? "sttm.derived_sql.generate"
+              : undefined,
           thread_id: threadId,
           logical_conversation_id: state.agentLogicalConversationId,
           physical_thread_segment: state.agentPhysicalThreadSegment,
@@ -3769,7 +3809,7 @@ export const sttmBuilderSlice = createSlice({
       state.workspaceContextPendingSnapshotHash = null;
       state.workspaceContextStatus =
         prepared.status === "ready" ? "ready" : prepared.status;
-      state.workspaceContextCacheStatus = prepared.cache_status;
+      state.workspaceContextCacheStatus = prepared.cache_source ?? prepared.cache_status;
       state.workspaceContextError =
         prepared.status === "failed"
           ? (prepared.warnings ?? []).join("; ") || "AI context preparation failed."
@@ -4758,36 +4798,23 @@ export const sttmBuilderSlice = createSlice({
             locked: true,
           }));
         const reviewPayload = action.payload.filter((item) => !isAutoJoin(item));
-        const merged = new Map<string, JoinConfig>();
-        for (const relationship of [...state.relationships, ...activePayload].filter(
+        const merged = deduplicateRelationships([...state.relationships, ...activePayload].filter(
           (item) =>
             Boolean(item.leftTableId) &&
             Boolean(item.rightTableId) &&
             selectedTableIds.has(String(item.leftTableId).toUpperCase()) &&
             selectedTableIds.has(String(item.rightTableId).toUpperCase()),
-        )) {
-          const conditionKey = (relationship.conditions ?? [])
-            .map((condition) =>
-              `${condition.leftColumn ?? ""}${condition.operator ?? "="}${condition.rightColumn ?? ""}`,
-            )
-            .join("&");
-          const key = relationship.id ??
-            `${relationship.leftTableId}|${relationship.rightTableId}|${conditionKey}`;
-          const current = merged.get(key);
-          // Explicit/imported joins carry business SQL that a metadata lookup
-          // cannot safely replace with an empty or less specific relationship.
-          if (!current || current.source !== "USER_DEFINED") {
-            merged.set(key, relationship);
-          }
-        }
-        state.relationships = [...merged.values()];
-        state.relationshipCandidates = reviewPayload.filter(
+        ));
+        state.relationships = merged;
+        const activeSignatures = new Set(merged.map(normalizedRelationshipSignature));
+        state.relationshipCandidates = deduplicateRelationships(reviewPayload.filter(
           (item) =>
             Boolean(item.leftTableId) &&
             Boolean(item.rightTableId) &&
             selectedTableIds.has(String(item.leftTableId).toUpperCase()) &&
-            selectedTableIds.has(String(item.rightTableId).toUpperCase()),
-        );
+            selectedTableIds.has(String(item.rightTableId).toUpperCase()) &&
+            !activeSignatures.has(normalizedRelationshipSignature(item)),
+        ));
       })
       .addCase(fetchRelationships.rejected, (state, action) => {
         if (state.relationshipRequestId !== action.meta.requestId) return;
@@ -5174,6 +5201,44 @@ export const sttmBuilderSlice = createSlice({
 
       // ─── openSttmFromBackend ──────────────────────────────────────
       .addCase(openSttmFromBackend.pending, (state, action) => {
+        // Mapping state is an atomic STTM-scoped document. Clear it before the
+        // request starts so a slow response can never render on top of the
+        // previously opened STTM. Catalog branches remain warm and reusable.
+        state.sources = [];
+        state.targets = [];
+        state.sourceAttributeGroups = [];
+        state.targetAttributeGroup = null;
+        state.mappings = [];
+        state.relationships = [];
+        state.drivingTableId = null;
+        state.sourceFilterSql = "";
+        state.sourceFilterGroups = [];
+        state.sourceQuerySql = "";
+        state.sourceGroupBySql = "";
+        state.sourceOrderBySql = "";
+        state.mappingSql = "";
+        state.mappingPreviewSql = "";
+        state.mappingSqlVariant = null;
+        state.compiledMappingSql = "";
+        state.compiledMappingPreviewSql = "";
+        state.compiledMappingContextHash = null;
+        state.activeSnapshotId = null;
+        state.semanticBundleId = null;
+        state.semanticBundleHash = null;
+        state.semanticBundleLabel = null;
+        state.semanticLevel = null;
+        state.semanticStatus = null;
+        state.semanticViewName = null;
+        state.semanticContextSummary = null;
+        state.semanticContextItems = null;
+        state.semanticLineage = [];
+        state.pendingDerivedSourceDraft = null;
+        state.derivedSources = state.derivedSources.map((source) => ({
+          ...source,
+          isSelected: false,
+        }));
+        state.activeProjectId = action.meta.arg.projectId ?? null;
+        state.activeSttmId = action.meta.arg.sttmId;
         state.openSttmStatus = 'loading';
         state.openSttmTargetPage = null;
         state.openSttmErrorMessage = null;
@@ -5242,6 +5307,26 @@ export const sttmBuilderSlice = createSlice({
         const rawMappingRows = snapshotMappingRows.length
           ? snapshotMappingRows
           : detail.mapping_rows as Array<Record<string, unknown>>;
+        const snapshotDerivedSources = (
+          Array.isArray(snapshot?.derived_sources) ? snapshot.derived_sources : []
+        ).filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'));
+        const availableRelations = new Set<string>([
+          ...rawSources.map((ref) => `${ref.database}.${ref.schema}.${ref.table}`.toUpperCase()),
+          ...snapshotDerivedSources.flatMap((item, index) => {
+            const id = String(item.id ?? item.derived_source_id ?? `derived-${index}`);
+            const name = String(item.name ?? item.source_name ?? id);
+            return [id.toUpperCase(), name.toUpperCase(), `DERIVED.${name}`.toUpperCase()];
+          }),
+        ]);
+        const dependencyIsAvailable = (value: string): boolean => {
+          const normalized = value.trim().replace(/^"|"$/g, '').toUpperCase();
+          if (!normalized) return true;
+          const parts = normalized.split('.').map((part) => part.replace(/^"|"$/g, ''));
+          const relation = parts.length >= 2 ? parts.slice(0, -1).join('.') : normalized;
+          return Array.from(availableRelations).some(
+            (available) => available === relation || available.endsWith(`.${relation}`),
+          );
+        };
         state.mappings = rawMappingRows.map((row) => {
           const rawSourceColumns = row.source_columns ?? row.SOURCE_COLUMNS;
           const sourceColumns = Array.isArray(rawSourceColumns)
@@ -5249,9 +5334,18 @@ export const sttmBuilderSlice = createSlice({
             : typeof rawSourceColumns === 'string' && rawSourceColumns.trim()
               ? rawSourceColumns.split(',').map((value) => value.trim()).filter(Boolean)
               : [];
+          const rawDependencies = row.source_dependencies ?? row.SOURCE_DEPENDENCIES;
+          const sourceDependencies = Array.isArray(rawDependencies)
+            ? rawDependencies.map((value) => String(value)).filter(Boolean)
+            : typeof rawDependencies === 'string' && rawDependencies.trim()
+              ? rawDependencies.split(',').map((value) => value.trim()).filter(Boolean)
+              : sourceColumns;
           const ruleRaw = String(row.rule ?? row.preprocessing_rule ?? row.PREPROCESSING_RULE ?? 'Direct') || 'Direct';
           const statusRaw = String(row.status ?? row.STATUS ?? '').toUpperCase();
           const confidenceRaw = row.confidence ?? row.CONFIDENCE;
+          const missingSourceDependencies = sourceDependencies.filter(
+            (sourceColumn) => !dependencyIsAvailable(sourceColumn),
+          );
           const mappingModeRaw = String(row.mapping_mode ?? row.MAPPING_MODE ?? "source").toLowerCase();
           const mappingMode =
             mappingModeRaw === "constant"
@@ -5266,6 +5360,7 @@ export const sttmBuilderSlice = createSlice({
             sourceColumn: sourceColumns[0] ?? null,
             sourceType: null,
             sourceColumns,
+            sourceDependencies,
             mappingMode,
             constantValue:
               (row.constant_value ?? row.CONSTANT_VALUE ?? null) as string | null,
@@ -5276,12 +5371,19 @@ export const sttmBuilderSlice = createSlice({
                 ? null
                 : (row.expression ?? row.TRANSFORMATION_EXPR ?? row.TRANSFORMATION_LOGIC ?? null) as string | null,
             rule: ruleRaw as MappingRuleType,
-            status: (statusRaw === 'MAPPED' || statusRaw === 'ACCEPTED' ? 'MAPPED' : 'UNMAPPED') as MappingStatus,
+            status: (
+              (statusRaw === 'MAPPED' || statusRaw === 'ACCEPTED')
+              && missingSourceDependencies.length === 0
+                ? 'MAPPED'
+                : 'UNMAPPED'
+            ) as MappingStatus,
             nlRule: (row.natural_language_rule ?? row.NATURAL_LANGUAGE_RULE ?? null) as string | null,
             loadOrder: row.load_order != null ? String(row.load_order) : row.LOAD_ORDER != null ? String(row.LOAD_ORDER) : null,
             description: (row.description ?? row.DESCRIPTION ?? null) as string | null,
             confidenceScore: typeof confidenceRaw === 'number' ? confidenceRaw : null,
-            confidenceReason: (row.confidence_reason ?? row.CONFIDENCE_REASON ?? null) as string | null,
+            confidenceReason: missingSourceDependencies.length
+              ? `Needs source reconciliation: ${missingSourceDependencies.join(', ')}`
+              : (row.confidence_reason ?? row.CONFIDENCE_REASON ?? null) as string | null,
           } satisfies MappingState;
         });
 
@@ -5299,27 +5401,50 @@ export const sttmBuilderSlice = createSlice({
 
         const filters = (snapshot?.filters ?? {}) as Record<string, unknown>;
         state.sourceFilterSql = String(filters.filter_sql ?? "");
-        state.sourceQuerySql = String(filters.base_query_sql ?? "");
+        const savedSourceQuerySql = String(filters.base_query_sql ?? "");
+        const normalizedSavedQuery = savedSourceQuerySql.toUpperCase();
+        const sourceQueryMatchesWorkspace = !savedSourceQuerySql.trim() || rawSources.some((ref) => {
+          const qualified = `${ref.database}.${ref.schema}.${ref.table}`.toUpperCase();
+          const schemaQualified = `${ref.schema}.${ref.table}`.toUpperCase();
+          return normalizedSavedQuery.includes(qualified)
+            || normalizedSavedQuery.includes(schemaQualified)
+            || normalizedSavedQuery.includes(String(ref.table).toUpperCase());
+        });
+        state.sourceQuerySql = sourceQueryMatchesWorkspace ? savedSourceQuerySql : "";
         state.sourceGroupBySql = String(filters.group_by_sql ?? "");
         state.sourceOrderBySql = String(filters.order_by_sql ?? "");
         state.sourceFilterGroups = Array.isArray(filters.groups)
           ? (filters.groups as RuleGroup[])
           : [];
-        state.mappingSql = String(snapshot?.raw_mapping_sql ?? snapshot?.mapping_sql ?? "");
-        state.mappingPreviewSql = String(snapshot?.mapping_preview_sql ?? "");
-        state.mappingSqlVariant = state.mappingPreviewSql ? "original" : null;
-        state.compiledMappingSql = String(snapshot?.compiled_mapping_sql ?? "");
-        state.compiledMappingPreviewSql = String(snapshot?.compiled_mapping_preview_sql ?? "");
-        state.compiledMappingContextHash = String(snapshot?.compiled_mapping_context_hash ?? "") || null;
+        const savedMappingSql = String(snapshot?.raw_mapping_sql ?? snapshot?.mapping_sql ?? "");
+        const normalizedSavedMappingSql = savedMappingSql.toUpperCase();
+        const mappingSqlMatchesWorkspace = !savedMappingSql.trim() || rawSources.some((ref) => {
+          const qualified = `${ref.database}.${ref.schema}.${ref.table}`.toUpperCase();
+          const schemaQualified = `${ref.schema}.${ref.table}`.toUpperCase();
+          return normalizedSavedMappingSql.includes(qualified)
+            || normalizedSavedMappingSql.includes(schemaQualified)
+            || normalizedSavedMappingSql.includes(String(ref.table).toUpperCase());
+        });
+        state.mappingSql = mappingSqlMatchesWorkspace ? savedMappingSql : "";
+        state.mappingPreviewSql = mappingSqlMatchesWorkspace
+          ? String(snapshot?.mapping_preview_sql ?? "")
+          : "";
+        state.mappingSqlVariant = mappingSqlMatchesWorkspace && state.mappingPreviewSql ? "original" : null;
+        state.compiledMappingSql = mappingSqlMatchesWorkspace
+          ? String(snapshot?.compiled_mapping_sql ?? "")
+          : "";
+        state.compiledMappingPreviewSql = mappingSqlMatchesWorkspace
+          ? String(snapshot?.compiled_mapping_preview_sql ?? "")
+          : "";
+        state.compiledMappingContextHash = mappingSqlMatchesWorkspace
+          ? String(snapshot?.compiled_mapping_context_hash ?? "") || null
+          : null;
 
         const mappingIntent = snapshot?.mapping_intent;
         state.mappingIntent = mappingIntent && typeof mappingIntent === "object"
           ? (mappingIntent as MappingIntent)
           : null;
 
-        const snapshotDerivedSources = (
-          Array.isArray(snapshot?.derived_sources) ? snapshot.derived_sources : []
-        ).filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'));
         const existingDerivedById = new Map(state.derivedSources.map((source) => [source.id, source]));
         state.derivedSources = snapshotDerivedSources.map((item, index) => {
           const id = String(item.id ?? item.derived_source_id ?? `derived-${index}`);

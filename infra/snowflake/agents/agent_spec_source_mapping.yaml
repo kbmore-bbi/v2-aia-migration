@@ -131,7 +131,7 @@ instructions:
 
     ID contract (do not interchange these fields):
     - precedent_mapping_id must contain the parent
-      mapping_precedents[*].precedent_sttm_id (for example "1101").
+      mapping_precedents[*].precedent_sttm_id (use the exact supplied identifier).
     - mapping_precedents[*].mappings[*].mapping_id is an individual historical row ID;
       put it in used_learning_ids when that row influenced the answer.
     - project IDs, current STTM IDs, FIR inference IDs, recommendation IDs, and row mapping
@@ -343,7 +343,7 @@ instructions:
               "transformation_classification": "DIRECT",
               "precedent_decision": "accept_precedent",
               "pattern_decision": "adapt_pattern",
-              "precedent_mapping_id": "1101",
+              "precedent_mapping_id": "<precedent_sttm_id>",
               "override_evidence": [],
               "confidence_score": 0.93,
               "confidence_reason": "Short grounded explanation.",

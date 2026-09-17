@@ -99,6 +99,7 @@ def get_semantic_context(
             data=empty,
         )
 
+    artifact = record.get("bundle_artifact") or {}
     response = SemanticContextBundleResponse(
         bundle_id=record["bundle_id"],
         bundle_hash=record["bundle_hash"],
@@ -113,8 +114,12 @@ def get_semantic_context(
         derived_semantics=record.get("derived_semantics") or [],
         excluded_relationships=record.get("excluded_relationships") or [],
         composition_diagnostics=record.get("composition_diagnostics") or [],
+        analyst_ready=bool(artifact.get("analyst_ready")),
+        missing_assets=artifact.get("missing_assets") or [],
+        missing_relationships=artifact.get("missing_relationships") or [],
         cache_hit=True,
         cache_status="l2",
+        cache_source="durable",
         status=record["status"],
         promoted=bool(record["semantic_view_name"]),
         summary={

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import io
+import json
 import os
 import re
 from pathlib import Path
@@ -20,6 +21,8 @@ NAMESPACE_PLACEHOLDER = "__STTM_METADATA_NAMESPACE__"
 SEMANTIC_TABLE_OBJECT_PLACEHOLDER = "__SEMANTIC_TABLE_VIEWS_OBJECT__"
 SEMANTIC_COLUMN_OBJECT_PLACEHOLDER = "__SEMANTIC_COLUMN_VIEWS_OBJECT__"
 SEMANTIC_NATIVE_OBJECT_PLACEHOLDER = "__SEMANTIC_NATIVE_VIEWS_OBJECT__"
+METADATA_DATABASE_PLACEHOLDER = "__STTM_METADATA_DATABASE__"
+METADATA_SCHEMA_PLACEHOLDER = "__STTM_METADATA_SCHEMA__"
 SKILLS_STAGE_NAME = "STTM_AGENT_SKILLS"
 
 BASE_SQL_FILES = [
@@ -28,6 +31,7 @@ BASE_SQL_FILES = [
     / "infra/snowflake/migrations/20260723_warehouse_routing_conversation_artifacts.sql",
     ROOT_DIR / "infra/snowflake/migrations/20260731_project_attributes.sql",
     ROOT_DIR / "infra/snowflake/migrations/20260801_agent_artifact_jobs.sql",
+    ROOT_DIR / "infra/snowflake/migrations/20260911_full_registry_semantic_mode.sql",
     ROOT_DIR / "infra/snowflake/create-derived-sources-table.sql",
     ROOT_DIR / "infra/snowflake/agentic_tools/sp-get-table-ddl.sql",
     ROOT_DIR / "infra/snowflake/agentic_tools/sp-list-tables.sql",
@@ -48,6 +52,12 @@ BASE_SQL_FILES = [
     ROOT_DIR / "infra/snowflake/agentic_tools/sp-subagent-source-mapping.sql",
     ROOT_DIR / "infra/snowflake/agentic_tools/sp-subagent-transformation-rule.sql",
     ROOT_DIR / "infra/snowflake/agentic_tools/sp-dbt-repo-tools.sql",
+]
+
+SEMANTIC_V2_SQL_FILES = [
+    ROOT_DIR / "infra/snowflake/semantic_registry_v2/semantic-model-v2-infrastructure.sql",
+    ROOT_DIR / "infra/snowflake/semantic_registry_v2/latest_views.sql",
+    ROOT_DIR / "infra/snowflake/agentic_tools/semantic-model-v2-procedures.sql",
 ]
 
 FIR_SQL_FILES = [
@@ -107,10 +117,47 @@ AGENT_SPECS = [
     ("AGT_STTM_BUILDER", ROOT_DIR / "infra/snowflake/agents/agent_spec_sttm_builder.yaml"),
     ("AGT_DBT_CONVERSION", ROOT_DIR / "infra/snowflake/agents/agent_spec_dbt_conversion.yaml"),
     ("AGT_DBT_TEST_GENERATION", ROOT_DIR / "infra/snowflake/agents/agent_spec_test_case_generation.yaml"),
-    ("AGT_SEMANTIC_MODEL", ROOT_DIR / "infra/snowflake/agents/agent_spec_semantic_model.yaml"),
     ("AGT_WORKBENCH_CONVERSATION", ROOT_DIR / "infra/snowflake/agents/agent_spec_workbench_conversation.yaml"),
     ("AGT_FIR_SYSTEM", ROOT_DIR / "infra/snowflake/agents/agent_spec_fir_system.yaml"),
 ]
+
+SEMANTIC_V2_AGENT_SPEC = (
+    "AGT_SEMANTIC_MODEL_V2",
+    ROOT_DIR / "infra/snowflake/agents/agent_spec_semantic_model_v2.yaml",
+)
+
+SEMANTIC_V2_PROCEDURES = {
+    "LIST_TABLES",
+    "LIST_COLUMNS",
+    "GET_TABLE_DDL",
+    "GET_TABLE_STATS",
+    "GET_TABLE_RELATIONSHIPS",
+    "GET_SAMPLE_ROWS",
+    "GET_COLUMN_PROFILE",
+    "CHECK_TABLE_STALENESS",
+    "CHECK_COLUMN_STALENESS",
+    "GET_CACHED_SEMANTIC_VIEW",
+    "SAVE_SEMANTIC_VIEW",
+    "CREATE_SV_WITHOUT_AGENT",
+    "CREATE_SCHEMA_SEMANTIC_VIEWS",
+    "REFRESH_COLUMN_SEARCH_INDEX",
+    "GENERATE_SV_DIRECT_V2_TEST",
+    "CREATE_TABLE_SEMANTIC_VIEW",
+}
+
+SEMANTIC_V2_AGENT_TOOLS = {
+    "list_tables",
+    "list_columns",
+    "get_table_ddl",
+    "get_table_stats",
+    "GET_TABLE_RELATIONSHIPS",
+    "get_sample_rows",
+    "get_column_profile",
+    "CHECK_TABLE_STALENESS",
+    "CHECK_COLUMN_STALENESS",
+    "GET_CACHED_SEMANTIC_VIEW",
+    "SAVE_SEMANTIC_VIEW",
+}
 
 SKILL_DIRECTORIES = [
     ROOT_DIR / "infra/snowflake/skills/sttm_bundle_orchestration",
@@ -235,6 +282,9 @@ def render_sql(
 ) -> str:
     rendered = raw_sql.replace(NAMESPACE_PLACEHOLDER, namespace)
     rendered = rendered.replace(SOURCE_NAMESPACE, namespace)
+    metadata_database, metadata_schema = namespace.split(".", 1)
+    rendered = rendered.replace(METADATA_DATABASE_PLACEHOLDER, metadata_database)
+    rendered = rendered.replace(METADATA_SCHEMA_PLACEHOLDER, metadata_schema)
     rendered = rendered.replace("__WAREHOUSE_NAME__", warehouse)
     rendered = rendered.replace("__SERVICE_OWNER_ROLE__", role)
     rendered = rendered.replace("__DATABASE__", database)
@@ -422,9 +472,9 @@ def render_agent_statement(agent_name: str, spec_text: str, namespace: str) -> s
     )
 
 
-def apply_agents(connection, namespace: str) -> None:
+def apply_agents(connection, namespace: str, warehouse: str) -> None:
     for agent_name, path in AGENT_SPECS:
-        spec_text = render_sql(read_repository_text(path), namespace)
+        spec_text = render_sql(read_repository_text(path), namespace, warehouse=warehouse)
         statement = render_agent_statement(agent_name, spec_text, namespace)
         print(
             "[bootstrap-sttm-metadata] Creating agent "
@@ -432,6 +482,63 @@ def apply_agents(connection, namespace: str) -> None:
         )
         with connection.cursor() as cursor:
             cursor.execute(statement)
+
+
+def apply_semantic_v2_agent(connection, namespace: str, warehouse: str) -> None:
+    agent_name, path = SEMANTIC_V2_AGENT_SPEC
+    spec_text = render_sql(read_repository_text(path), namespace, warehouse=warehouse)
+    statement = render_agent_statement(agent_name, spec_text, namespace)
+    print(
+        "[bootstrap-sttm-metadata] Creating agent "
+        f"{namespace}.{agent_name} from {path.relative_to(ROOT_DIR)}"
+    )
+    with connection.cursor() as cursor:
+        cursor.execute(statement)
+
+
+def verify_semantic_v2_install(connection, database: str, schema: str) -> None:
+    with connection.cursor() as cursor:
+        cursor.execute(
+            f"""
+            SELECT PROCEDURE_NAME
+            FROM {database}.INFORMATION_SCHEMA.PROCEDURES
+            WHERE PROCEDURE_SCHEMA = %s
+              AND PROCEDURE_NAME IN ({','.join(['%s'] * len(SEMANTIC_V2_PROCEDURES))})
+            """,
+            (schema.upper(), *sorted(SEMANTIC_V2_PROCEDURES)),
+        )
+        installed = {str(row[0]).upper() for row in cursor.fetchall()}
+    missing = SEMANTIC_V2_PROCEDURES - installed
+    if missing:
+        raise RuntimeError(
+            "AGT_SEMANTIC_MODEL_V2 bootstrap is missing procedures: "
+            + ", ".join(sorted(missing))
+        )
+
+    agent_name = f"{database}.{schema}.AGT_SEMANTIC_MODEL_V2"
+    with connection.cursor() as cursor:
+        cursor.execute(f"DESCRIBE AGENT {agent_name}")
+        row = cursor.fetchone()
+        columns = [str(item[0]).lower() for item in cursor.description or []]
+    described = dict(zip(columns, row or []))
+    raw_spec = described.get("agent_spec") or described.get("specification")
+    spec = json.loads(raw_spec) if isinstance(raw_spec, str) else raw_spec
+    if not isinstance(spec, dict):
+        raise RuntimeError(f"{agent_name} did not expose a valid specification")
+    tool_names = {
+        str((item.get("tool_spec") or {}).get("name") or "")
+        for item in spec.get("tools") or []
+        if isinstance(item, dict)
+    }
+    missing_tools = SEMANTIC_V2_AGENT_TOOLS - tool_names
+    if missing_tools:
+        raise RuntimeError(
+            f"{agent_name} is missing tools: " + ", ".join(sorted(missing_tools))
+        )
+    print(
+        "[bootstrap-sttm-metadata] Verified AGT_SEMANTIC_MODEL_V2 with "
+        f"{len(installed)} procedures and {len(tool_names)} agent tools."
+    )
 
 
 def upload_skills(connection, database: str, schema: str) -> None:
@@ -629,6 +736,9 @@ def main() -> int:
             print(f"[bootstrap-sttm-metadata] Target namespace: {namespace}")
             return 0
         create_schema(connection, args.database, args.schema)
+        semantic_database, semantic_schema = semantic_namespace.split(".", 1)
+        if semantic_namespace.upper() != namespace.upper():
+            create_schema(connection, semantic_database, semantic_schema)
         create_stage(connection, args.database, args.schema, SKILLS_STAGE_NAME)
         create_stage(connection, args.database, args.schema, args.artifact_stage)
         upload_skills(connection, args.database, args.schema)
@@ -644,7 +754,23 @@ def main() -> int:
             semantic_column_object=args.semantic_column_object,
             semantic_native_object=args.semantic_native_object,
         )
-        apply_agents(connection, namespace)
+        # Install V2 last so its procedures replace any legacy procedures with
+        # the same names when both registries share one schema.
+        apply_sql_files(
+            connection,
+            SEMANTIC_V2_SQL_FILES,
+            namespace=semantic_namespace,
+            warehouse=args.warehouse,
+            role=args.role,
+            database=semantic_database,
+            semantic_namespace=semantic_namespace,
+            semantic_table_object=args.semantic_table_object,
+            semantic_column_object=args.semantic_column_object,
+            semantic_native_object=args.semantic_native_object,
+        )
+        apply_agents(connection, namespace, args.warehouse)
+        apply_semantic_v2_agent(connection, semantic_namespace, args.warehouse)
+        verify_semantic_v2_install(connection, semantic_database, semantic_schema)
         apply_sql_files(
             connection,
             POST_AGENT_SQL_FILES,

@@ -1816,7 +1816,17 @@ export default function AIAgentPanel({
                 : workspaceContextStatus === "failed"
                   ? "Failed"
                   : "Waiting for a selection"}
-          {workspaceContextCacheStatus ? ` · ${workspaceContextCacheStatus}` : ""}
+          {workspaceContextCacheStatus
+            ? ` · ${({
+                l1: "Memory cache",
+                l2: "Durable cache",
+                miss: "Fresh",
+                coalesced: "Reused",
+                memory: "Memory cache",
+                durable: "Durable cache",
+                fresh: "Fresh",
+              } as Record<string, string>)[workspaceContextCacheStatus.toLowerCase()] ?? workspaceContextCacheStatus}`
+            : ""}
         </AiaText>
         <AiaButton
           size="small"

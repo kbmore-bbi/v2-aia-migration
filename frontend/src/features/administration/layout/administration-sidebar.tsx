@@ -7,6 +7,7 @@ import { usePathname } from 'next/navigation';
 import {
   AdminPanelSettingsOutlinedIcon,
   AssignmentOutlinedIcon,
+  BoltIcon,
   EastRoundedIcon,
   KeyboardDoubleArrowLeftRoundedIcon,
   KeyboardDoubleArrowRightRoundedIcon,
@@ -31,6 +32,7 @@ const ADMIN_NAV_TOUR_TARGETS: Record<AdministrationNavItem, string> = {
   'Ownership Transfer': TOUR_TARGETS.adminNavOwnershipTransfer,
   'Mapping Locks': TOUR_TARGETS.adminNavMappingLocks,
   'Screen Permissions': TOUR_TARGETS.adminNavScreenPermissions,
+  Performance: TOUR_TARGETS.adminNavPerformance,
 };
 
 const navItems: Array<{
@@ -62,6 +64,11 @@ const navItems: Array<{
     label: 'Screen Permissions',
     href: ADMINISTRATION_NAV_ROUTES['Screen Permissions'],
     icon: VerifiedUserOutlinedIcon,
+  },
+  {
+    label: 'Performance',
+    href: ADMINISTRATION_NAV_ROUTES.Performance,
+    icon: BoltIcon,
   },
 ];
 

@@ -208,6 +208,20 @@ class STTMAutosaveResponse(BaseModel):
     post_save_job_status: str | None = None
 
 
+class STTMPostSaveJobStatusResponse(BaseModel):
+    job_id: str
+    snapshot_id: str
+    sttm_id: str
+    project_id: str
+    job_type: str
+    status: str
+    attempt_count: int = 0
+    error_details: dict[str, Any] | None = None
+    created_at: datetime | str | None = None
+    updated_at: datetime | str | None = None
+    completed_at: datetime | str | None = None
+
+
 class STTMPublishRequest(BaseModel):
     revision_note: str | None = None
     workspace_snapshot: WorkbenchContextSnapshotV1 | dict[str, Any] | None = None

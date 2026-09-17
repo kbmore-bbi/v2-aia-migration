@@ -3,7 +3,8 @@ export type AdministrationNavItem =
   | 'Audit Log'
   | 'Ownership Transfer'
   | 'Mapping Locks'
-  | 'Screen Permissions';
+  | 'Screen Permissions'
+  | 'Performance';
 
 export const ADMINISTRATION_NAV_ROUTES: Record<AdministrationNavItem, string> = {
   'User Management': '/administration/user-management',
@@ -11,6 +12,7 @@ export const ADMINISTRATION_NAV_ROUTES: Record<AdministrationNavItem, string> = 
   'Ownership Transfer': '/administration/ownership-transfer',
   'Mapping Locks': '/administration/mapping-locks',
   'Screen Permissions': '/administration/screen-permissions',
+  Performance: '/administration/performance',
 };
 
 export const ADMINISTRATION_DEFAULT_ROUTE = ADMINISTRATION_NAV_ROUTES['User Management'];

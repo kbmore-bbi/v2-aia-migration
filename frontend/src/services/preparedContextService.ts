@@ -23,6 +23,7 @@ export type PreparedWorkspaceContext = {
   artifact_refs?: Array<Record<string, unknown>>;
   status: PreparedContextStatus;
   cache_status: string;
+  cache_source?: "memory" | "durable" | "fresh" | "coalesced" | string;
   readiness?: Record<string, boolean>;
   stage_timings_ms?: Record<string, number>;
   warnings?: string[];

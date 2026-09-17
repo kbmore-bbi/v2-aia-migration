@@ -28,18 +28,24 @@ from app.schema.table_selection import (
 )
 
 _T = TypeVar("_T")
-_CACHE_TTL_SECONDS = 300.0
 _CACHE_LOCK = Lock()
-_CACHE: dict[str, tuple[float, object]] = {}
+_CACHE: dict[str, tuple[float, float, object]] = {}
 _CACHE_INFLIGHT: dict[str, threading.Event] = {}
 
 
-def _cached(key: str, loader: Callable[[], _T], *, ttl_seconds: float = _CACHE_TTL_SECONDS) -> _T:
+def _cached(
+    key: str,
+    loader: Callable[[], _T],
+    *,
+    ttl_seconds: float,
+    stale_if_error_seconds: float,
+) -> _T:
     now = time.monotonic()
     with _CACHE_LOCK:
         cached = _CACHE.get(key)
         if cached and cached[0] > now:
-            return cached[1]  # type: ignore[return-value]
+            increment("table_selection.cache.hit")
+            return cached[2]  # type: ignore[return-value]
         event = _CACHE_INFLIGHT.get(key)
         if event is None:
             event = threading.Event()
@@ -52,12 +58,23 @@ def _cached(key: str, loader: Callable[[], _T], *, ttl_seconds: float = _CACHE_T
         with _CACHE_LOCK:
             cached = _CACHE.get(key)
             if cached and cached[0] > time.monotonic():
-                return cached[1]  # type: ignore[return-value]
+                increment("table_selection.cache.coalesced")
+                return cached[2]  # type: ignore[return-value]
+    increment("table_selection.cache.miss")
     try:
         value = loader()
+        stored_at = time.monotonic()
         with _CACHE_LOCK:
-            _CACHE[key] = (time.monotonic() + ttl_seconds, value)
+            _CACHE[key] = (stored_at + max(1.0, ttl_seconds), stored_at, value)
         return value
+    except Exception:
+        with _CACHE_LOCK:
+            stale = _CACHE.get(key)
+        if stale and time.monotonic() - stale[1] <= max(0.0, stale_if_error_seconds):
+            increment("table_selection.cache.stale_fallback")
+            logger.warning("Serving stale authorized catalog metadata for cache key %s", key)
+            return stale[2]  # type: ignore[return-value]
+        raise
     finally:
         if owner:
             with _CACHE_LOCK:
@@ -71,6 +88,11 @@ class TableSelectionService:
         self._session = client.session
         self._settings = settings
         self._semantic_knowledge = SemanticKnowledgeResolver(settings)
+        self._cache_ttl_seconds = max(1.0, float(settings.table_selection_cache_seconds))
+        self._stale_if_error_seconds = max(
+            0.0,
+            float(settings.table_selection_stale_if_error_seconds),
+        )
         effective_scope = access_scope if access_scope != "default" else f"session:{id(client.session)}"
         self._cache_prefix = hashlib.sha256(effective_scope.encode("utf-8")).hexdigest()
 
@@ -95,7 +117,15 @@ class TableSelectionService:
         return None
 
     def list_databases(self) -> list[DatabaseItem]:
-        return _cached(self._cache_key("databases"), self._list_databases_uncached)
+        return self._cached_catalog("databases", self._list_databases_uncached)
+
+    def _cached_catalog(self, key: str, loader: Callable[[], _T]) -> _T:
+        return _cached(
+            self._cache_key(key),
+            loader,
+            ttl_seconds=self._cache_ttl_seconds,
+            stale_if_error_seconds=self._stale_if_error_seconds,
+        )
 
     def _list_databases_uncached(self) -> list[DatabaseItem]:
         try:
@@ -118,7 +148,10 @@ class TableSelectionService:
         return sorted(result, key=lambda item: item.database_name)
 
     def list_schemas(self, db_name: str) -> list[SchemaItem]:
-        return _cached(self._cache_key(f"schemas:{db_name.upper()}"), lambda: self._list_schemas_uncached(db_name))
+        return self._cached_catalog(
+            f"schemas:{db_name.upper()}",
+            lambda: self._list_schemas_uncached(db_name),
+        )
 
     def _list_schemas_uncached(self, db_name: str) -> list[SchemaItem]:
         try:
@@ -145,8 +178,8 @@ class TableSelectionService:
         return sorted(schemas, key=lambda item: item.schema_name)
 
     def list_tables(self, db_name: str, schema_name: str) -> list[TableItem]:
-        return _cached(
-            self._cache_key(f"tables:{db_name.upper()}.{schema_name.upper()}"),
+        return self._cached_catalog(
+            f"tables:{db_name.upper()}.{schema_name.upper()}",
             lambda: self._list_tables_uncached(db_name, schema_name),
         )
 
@@ -183,7 +216,10 @@ class TableSelectionService:
 
     def list_attributes_for_tables(self, qualified_names: list[str]) -> list[TableAttributes]:
         key = "attributes:" + "|".join(sorted(qn.upper() for qn in qualified_names))
-        return _cached(self._cache_key(key), lambda: self._list_attributes_for_tables_uncached(qualified_names))
+        return self._cached_catalog(
+            key,
+            lambda: self._list_attributes_for_tables_uncached(qualified_names),
+        )
 
     def _list_attributes_for_tables_uncached(self, qualified_names: list[str]) -> list[TableAttributes]:
         from app.core.exceptions import AppValidationError

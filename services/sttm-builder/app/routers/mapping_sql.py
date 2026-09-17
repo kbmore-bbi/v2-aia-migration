@@ -1,3 +1,4 @@
+import re
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -6,7 +7,7 @@ from app.api.deps import (
     get_mapping_sql_execution_service,
     get_mapping_sql_service,
 )
-from app.core.exceptions import SnowflakeQueryError
+from app.core.exceptions import AppValidationError, SnowflakeQueryError
 from app.core.mapping_sql import MappingSqlService
 from app.schema.contracts import ApiRequestEnvelope, ApiResponseEnvelope, ApiWarning, build_response_envelope
 from app.schema.mapping_sql import (
@@ -39,7 +40,37 @@ def compile_mapping_sql(
     try:
         result = service.compile(payload)
     except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+        message = str(exc)
+        field = "relation_graph"
+        error_type = "invalid_relation_graph"
+        if "dependency" in message.lower() or "mapping expression" in message.lower():
+            field = "mappings.source_dependencies"
+            error_type = "missing_mapping_dependency"
+        elif "placeholder" in message.lower() or "value binding" in message.lower():
+            field = "relation_graph.value_bindings"
+            error_type = "unresolved_value_binding"
+        elif "join" in message.lower() or "disconnected" in message.lower():
+            field = "relation_graph.edges"
+            error_type = "missing_or_disconnected_join"
+        target_match = re.search(r"\(target:\s*([^\)]+)\)", message, flags=re.IGNORECASE)
+        detail = {
+            "field": field,
+            "message": message,
+            "error_type": error_type,
+            "recommended_action": (
+                "Reconcile the affected mapping against the current selected relation graph."
+                if error_type == "missing_mapping_dependency"
+                else "Add or approve a verified relationship connecting the required relations."
+                if error_type == "missing_or_disconnected_join"
+                else "Resolve the reported compiler input before validating SQL."
+            ),
+        }
+        if target_match:
+            detail["affected_target_column"] = target_match.group(1).strip()
+        raise AppValidationError(
+            message,
+            details=[detail],
+        ) from exc
     return build_response_envelope(
         operation="mapping_sql.compile",
         request=request,

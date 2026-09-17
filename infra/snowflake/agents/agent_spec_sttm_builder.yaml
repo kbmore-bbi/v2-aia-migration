@@ -508,12 +508,12 @@ instructions:
           },
           "clarification_options": []
         },
-        "semantic_level_achieved": "L3_MAPPING_ENRICHED",
+        "semantic_level_achieved": "FULL_REGISTRY",
         "semantic_refresh_status": {
           "bundle_id": "...",
           "bundle_hash": "...",
-          "requested_level": "L3_MAPPING_ENRICHED",
-          "achieved_level": "L3_MAPPING_ENRICHED",
+          "requested_level": "FULL_REGISTRY",
+          "achieved_level": "FULL_REGISTRY",
           "status": "ready | refreshed | partial | failed",
           "semantic_view_name": null,
           "promoted": false,

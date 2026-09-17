@@ -1,6 +1,6 @@
 from fastapi.testclient import TestClient
 
-from app.api.deps import get_sttm_builder_service
+from app.api.deps import get_prepared_workspace_context_service, get_sttm_builder_service
 from app.auth.models import AppPersona, CurrentPrincipal, PermissionSet
 from app.main import app
 from app.schema.sttm_builder import STTMBuilderResponse, STTMStatus
@@ -25,6 +25,11 @@ class _FakeService:
         )
 
 
+class _NoPreparedContext:
+    def hydrate(self, _context_id):  # type: ignore[no-untyped-def]
+        return None
+
+
 def _principal() -> CurrentPrincipal:
     return CurrentPrincipal(
         user_id=7,
@@ -41,6 +46,7 @@ def test_workbench_invoke_redacts_free_text_and_strips_samples(monkeypatch) -> N
     client = TestClient(app)
     service = _FakeService()
     app.dependency_overrides[get_sttm_builder_service] = lambda: service
+    app.dependency_overrides[get_prepared_workspace_context_service] = lambda: _NoPreparedContext()
     monkeypatch.setattr("app.routers.sttm_builder.get_current_principal", lambda *_: _principal())
 
     payload = {

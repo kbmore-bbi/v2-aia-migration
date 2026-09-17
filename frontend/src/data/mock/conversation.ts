@@ -148,7 +148,7 @@ export function buildMockConversationInvokeResponse(
     semantic_context: payload.semantic_context ?? null,
     selected_columns_by_table: payload.selected_columns_by_table ?? null,
     surface: payload.surface ?? "SOURCE_SELECTION",
-    semantic_level_requested: payload.semantic_level_requested ?? "L1_CONTEXT",
+    semantic_level_requested: payload.semantic_level_requested ?? "FULL_REGISTRY",
     target_table: payload.target_table ?? null,
     selected_derived_sources: payload.selected_derived_sources ?? null,
     semantic_bundle_id: payload.semantic_bundle_id ?? null,

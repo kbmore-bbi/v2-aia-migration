@@ -163,10 +163,16 @@ class SemanticContextService:
             durable = self.get_bundle(selection_key=selection_key)
             artifact = durable.get("bundle_artifact") if durable else None
             updated_at = durable.get("updated_at") if durable else None
-            if isinstance(artifact, dict) and self._durable_cache_is_valid(updated_at):
+            readiness_fields_present = (
+                isinstance(artifact, dict)
+                and "analyst_ready" in artifact
+                and "missing_relationships" in artifact
+            )
+            if readiness_fields_present and self._durable_cache_is_valid(updated_at):
                 hit = SemanticContextBundleResponse.model_validate(artifact)
                 hit.cache_hit = True
                 hit.cache_status = "l2"
+                hit.cache_source = "durable"
                 with _BUNDLE_CACHE_LOCK:
                     _BUNDLE_CACHE[cache_key] = (time.monotonic(), hit.model_copy(deep=True))
                 return hit
@@ -189,6 +195,7 @@ class SemanticContextService:
             result = self._resolve_registry_bundle(normalized)
             result.cache_hit = False
             result.cache_status = "miss"
+            result.cache_source = "fresh"
             with _BUNDLE_CACHE_LOCK:
                 _BUNDLE_CACHE[cache_key] = (time.monotonic(), result.model_copy(deep=True))
             return result
@@ -214,6 +221,7 @@ class SemanticContextService:
             hit = response.model_copy(deep=True)
         hit.cache_hit = True
         hit.cache_status = "l1"
+        hit.cache_source = "memory"
         hit.cache_age_ms = int(age * 1000)
         return hit
 
@@ -342,6 +350,15 @@ class SemanticContextService:
                 ],
             )
 
+        # Explicit saved STTM joins win; registry relationships fill only
+        # uncovered table pairs. The YAML composer performs the final unique-key
+        # safety check and records every excluded candidate.
+        bundle_relationships = self._merge_registry_relationship_candidates(
+            explicit_relationships=normalized_relationships,
+            table_records=records,
+            selected_tables=all_tables,
+        )
+
         physical_views: list[str] = []
         for record in records:
             model = record.get("semantic_model")
@@ -369,7 +386,7 @@ class SemanticContextService:
                     semantic_view_name=inline_name,
                     selected_source_tables=all_tables,
                     derived_records=derived_records,
-                    relationships=normalized_relationships,
+                    relationships=bundle_relationships,
                     target_table=request.target_table,
                     semantic_level=request.requested_level,
                     excluded_relationships=excluded_relationships,
@@ -407,14 +424,22 @@ class SemanticContextService:
         semantic_context = self._build_semantic_context_items(
             selected_source_tables=all_tables,
             derived_records=derived_records,
-            relationships=normalized_relationships,
+            relationships=bundle_relationships,
             requested_level=achieved_level,
         )
         lineage = [self._lineage_from_record(record) for record in derived_records]
-        datahub_context = self._datahub.build_context(
-            source_tables=selected_source_tables,
-            derived_source_ids=selected_derived_ids,
+        # DataHub enrichment is intentionally outside the interactive request
+        # path. The configured native semantic registry is authoritative here.
+        datahub_context = None
+
+        analyst_ready, missing_relationships = self._analyst_relationship_readiness(
+            semantic_model_yaml=semantic_model_yaml,
+            selected_source_tables=selected_source_tables,
         )
+        if missing_relationships:
+            notes.append(
+                "The selected source graph is not fully connected by verified Analyst relationships"
+            )
 
         # Build reading instructions for FULL_REGISTRY level or any request
         # This helps agents understand how to interpret the semantic context
@@ -422,7 +447,7 @@ class SemanticContextService:
             selected_source_tables=selected_source_tables,
             derived_records=derived_records,
             target_table=request.target_table,
-            relationships=normalized_relationships,
+            relationships=bundle_relationships,
             table_records=records,
         )
 
@@ -437,7 +462,7 @@ class SemanticContextService:
                 target_table=request.target_table,
                 source_tables=selected_source_tables,
                 derived_source_ids=selected_derived_ids,
-                relationships=normalized_relationships,
+                relationships=bundle_relationships,
                 semantic_level=achieved_level,
                 semantic_view_name=semantic_view_name,
                 semantic_model_yaml=semantic_model_yaml,
@@ -461,7 +486,7 @@ class SemanticContextService:
             bundle_label=bundle_label,
             source_table_count=len(selected_source_tables),
             derived_source_count=len(derived_records),
-            relationship_count=len(normalized_relationships),
+            relationship_count=len(bundle_relationships),
             semantic_level=achieved_level,
             semantic_view_name=semantic_view_name,
             semantic_model_yaml=semantic_model_yaml,
@@ -489,6 +514,7 @@ class SemanticContextService:
             promoted=False,
             cache_hit=False,
             cache_status="miss",
+            cache_source="fresh",
             registry_version=registry_version,
             raw_assets=raw_assets,
             composed_yaml=semantic_model_yaml,
@@ -499,6 +525,9 @@ class SemanticContextService:
             lineage=lineage,
             semantic_context=[item.model_dump(mode="json") for item in semantic_context],
             excluded_relationships=excluded_relationships,
+            analyst_ready=analyst_ready,
+            missing_assets=[],
+            missing_relationships=missing_relationships,
             warnings=derived_semantic_warnings
             + [
                 str(item.get("reason") or "Relationship omitted from Cortex Analyst YAML")
@@ -526,7 +555,7 @@ class SemanticContextService:
             "target_table": request.target_table.model_dump(mode="json") if request.target_table else None,
             "source_tables": [item.model_dump(mode="json") for item in selected_source_tables],
             "derived_source_ids": selected_derived_ids,
-            "relationships": normalized_relationships,
+            "relationships": bundle_relationships,
             "semantic_level": SemanticLevel.FULL_REGISTRY,
             "semantic_view_name": semantic_view_name,
             "semantic_model_yaml": semantic_model_yaml,
@@ -546,6 +575,57 @@ class SemanticContextService:
                 copy.deepcopy(cached_record),
             )
         return response
+
+    @staticmethod
+    def _analyst_relationship_readiness(
+        *,
+        semantic_model_yaml: str | None,
+        selected_source_tables: list[TableRef],
+    ) -> tuple[bool, list[dict[str, Any]]]:
+        """Require a verified connected source graph before Analyst generation."""
+        selected = {table.qualified_name.upper() for table in selected_source_tables}
+        if len(selected) <= 1:
+            return bool(semantic_model_yaml), []
+        try:
+            payload = yaml.safe_load(semantic_model_yaml or "") or {}
+        except yaml.YAMLError:
+            return False, [{"reason": "composed semantic YAML is invalid"}]
+        logical_to_fqn: dict[str, str] = {}
+        for table in payload.get("tables") or []:
+            if not isinstance(table, dict):
+                continue
+            base = table.get("base_table") or {}
+            fqn = f"{base.get('database')}.{base.get('schema')}.{base.get('table')}".upper()
+            if fqn in selected:
+                logical_to_fqn[str(table.get("name") or "")] = fqn
+        adjacency = {fqn: set() for fqn in selected}
+        for relationship in payload.get("relationships") or []:
+            if not isinstance(relationship, dict):
+                continue
+            left = logical_to_fqn.get(str(relationship.get("left_table") or ""))
+            right = logical_to_fqn.get(str(relationship.get("right_table") or ""))
+            if left in adjacency and right in adjacency:
+                adjacency[left].add(right)
+                adjacency[right].add(left)
+        visited: set[str] = set()
+        stack = [next(iter(selected))]
+        while stack:
+            current = stack.pop()
+            if current in visited:
+                continue
+            visited.add(current)
+            stack.extend(adjacency[current] - visited)
+        disconnected = sorted(selected - visited)
+        if not disconnected:
+            return True, []
+        return False, [
+            {
+                "reason": "no verified relationship path to the selected source graph",
+                "table": table,
+                "connected_tables": sorted(visited),
+            }
+            for table in disconnected
+        ]
 
     def _persist_bundle_artifact(
         self,
@@ -1195,7 +1275,7 @@ class SemanticContextService:
                     table=table,
                     table_record=record,
                     relationships=relationships,
-                    requested_level=SemanticLevel.L3_MAPPING_ENRICHED,
+                    requested_level=SemanticLevel.FULL_REGISTRY,
                 )
             else:
                 projected = {"projection_profile": "missing_asset", "description": "Semantic asset is not available."}
@@ -1204,7 +1284,7 @@ class SemanticContextService:
             compact_tables.append(projected)
 
         derived_context = [
-            self._derived_source_semantic_projection(record=record, requested_level=SemanticLevel.L3_MAPPING_ENRICHED)
+            self._derived_source_semantic_projection(record=record, requested_level=SemanticLevel.FULL_REGISTRY)
             for record in derived_records
         ]
         base_payload: dict[str, Any] = {
@@ -1467,7 +1547,7 @@ class SemanticContextService:
         projection: dict[str, Any] = {
             "projection_profile": "agent_compact",
             "projection_source": semantic_model.get("_projection_source") or table_record.get("semantic_source") or "semantic_registry",
-            "semantic_level": "L3_MAPPING_ENRICHED",
+            "semantic_level": "FULL_REGISTRY",
             "table_role_hint": "source_or_target_resolved_by_bundle",
             "description": _first_non_empty(
                 semantic_model.get("description"),

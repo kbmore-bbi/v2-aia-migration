@@ -1001,6 +1001,7 @@ export function FilterConditions({
   }
   const editablePreviewSql = previewOverrides[previewMode] ?? resolvedPreviewSql;
   const hasPreviewOverride = previewOverrides[previewMode] !== undefined;
+  const hasPreviewChanges = hasPreviewOverride && editablePreviewSql !== resolvedPreviewSql;
 
   const autoPreviewHeight = useMemo(() => {
     const lineCount = editablePreviewSql ? editablePreviewSql.split("\n").length : 1;
@@ -1170,6 +1171,34 @@ export function FilterConditions({
         type: "success",
         message: result.message || `SQL is valid. The preview query returned ${rowCount} sample row${rowCount === 1 ? "" : "s"}.`,
       });
+      if (hasPreviewChanges && onApplySql) {
+        try {
+          setIsSyncingPreview(true);
+          const syncResult = await onApplySql(editablePreviewSql);
+          setPreviewOverrides((current) => {
+            const next = { ...current };
+            delete next[previewMode];
+            return next;
+          });
+          setPreviewValidation({
+            type: "success",
+            message:
+              syncResult?.message ??
+              "SQL is valid and the edited query is now synchronized to the visual builder.",
+          });
+        } catch (error) {
+          setPreviewValidation({
+            type: "error",
+            message: getApiErrorMessage(
+              error,
+              "The SQL is valid, but it could not be mapped to the visual builder.",
+            ),
+          });
+          return false;
+        } finally {
+          setIsSyncingPreview(false);
+        }
+      }
       return true;
     } catch (error) {
       setPreviewValidation({
@@ -1179,27 +1208,6 @@ export function FilterConditions({
       return false;
     } finally {
       setIsValidatingPreview(false);
-    }
-  };
-
-  const handleSyncPreviewSql = async () => {
-    if (!onApplySql) return;
-    const isValid = await handleValidatePreviewSql();
-    if (!isValid) return;
-    try {
-      setIsSyncingPreview(true);
-      const result = await onApplySql(editablePreviewSql);
-      setPreviewValidation({
-        type: "success",
-        message: result?.message ?? "SQL is valid and the visual builder is now synchronized.",
-      });
-    } catch (error) {
-      setPreviewValidation({
-        type: "error",
-        message: getApiErrorMessage(error, "The SQL is valid, but it could not be mapped to the visual builder."),
-      });
-    } finally {
-      setIsSyncingPreview(false);
     }
   };
 
@@ -1580,23 +1588,18 @@ export function FilterConditions({
                 <AiaButton
                   size="small"
                   variant="outlined"
-                  disabled={isValidatingPreview}
+                  disabled={isValidatingPreview || isSyncingPreview}
                   onClick={() => void handleValidatePreviewSql()}
                   sx={{ minHeight: 28, py: 0.25, whiteSpace: "nowrap" }}
                 >
-                  {isValidatingPreview ? "Validating…" : "Validate & Run"}
+                  {isValidatingPreview || isSyncingPreview
+                    ? isSyncingPreview
+                      ? "Syncing…"
+                      : "Validating…"
+                    : hasPreviewChanges && onApplySql
+                      ? "Validate & Sync"
+                      : "Validate & Run"}
                 </AiaButton>
-                {onApplySql ? (
-                  <AiaButton
-                    size="small"
-                    variant="contained"
-                    disabled={isValidatingPreview || isSyncingPreview}
-                    onClick={() => void handleSyncPreviewSql()}
-                    sx={{ minHeight: 28, py: 0.25, whiteSpace: "nowrap" }}
-                  >
-                    {isSyncingPreview ? "Syncing…" : "Sync to UI"}
-                  </AiaButton>
-                ) : null}
               </>
             )}
             emptyText="-- No query clauses defined"

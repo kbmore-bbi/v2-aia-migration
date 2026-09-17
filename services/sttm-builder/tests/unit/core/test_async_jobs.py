@@ -28,6 +28,17 @@ class _Session:
 
     def sql(self, statement, params=None):
         self.calls.append((statement, params or []))
+        if "SELECT JOB_ID, SNAPSHOT_ID" in statement:
+            return _Query(
+                [
+                    _Row(
+                        JOB_ID="job_existing",
+                        SNAPSHOT_ID="snapshot_1",
+                        STTM_ID="sttm_1",
+                        STATUS="completed",
+                    )
+                ]
+            )
         if "SELECT JOB_ID, STATUS" in statement:
             return _Query([_Row(JOB_ID="job_existing", STATUS="queued")])
         if "SELECT JOB_ID\n" in statement:
@@ -84,3 +95,14 @@ def test_claim_can_be_narrowed_to_the_published_snapshot():
     assert "AND SNAPSHOT_ID = ?" in select_sql
     assert params == ["snapshot_1"]
     assert job["JOB_ID"] == "job_existing"
+
+
+def test_status_is_scoped_to_sttm_and_uses_bound_parameters():
+    service, session = _service()
+
+    job = service.status(job_id="job_existing", sttm_id="sttm_1")
+
+    query, params = session.calls[0]
+    assert "TO_VARCHAR(STTM_ID) = ?" in query
+    assert params == ["job_existing", "sttm_1"]
+    assert job and job["STATUS"] == "completed"

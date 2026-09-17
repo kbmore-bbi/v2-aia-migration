@@ -249,6 +249,7 @@ type SemanticContextBundleResponse = {
   promoted?: boolean;
   cache_hit?: boolean;
   cache_status?: string;
+  cache_source?: string;
   cache_age_ms?: number | null;
   registry_version?: string | null;
   raw_assets?: Array<Record<string, unknown>>;
@@ -256,6 +257,9 @@ type SemanticContextBundleResponse = {
   derived_semantics?: Array<Record<string, unknown>>;
   excluded_relationships?: Array<Record<string, unknown>>;
   composition_diagnostics?: Array<Record<string, unknown>>;
+  analyst_ready?: boolean;
+  missing_assets?: string[];
+  missing_relationships?: Array<Record<string, unknown>>;
   stage_timings_ms?: Record<string, number>;
   summary: Record<string, unknown>;
   lineage?: Array<Record<string, unknown>>;
@@ -263,7 +267,8 @@ type SemanticContextBundleResponse = {
   datahub_context?: Record<string, unknown> | null;
 };
 
-const TABLE_METADATA_CACHE_TTL_MS = 10 * 60 * 1000;
+const TABLE_METADATA_CACHE_TTL_MS = Number.MAX_SAFE_INTEGER;
+const TABLE_METADATA_SESSION_PREFIX = "aia-workbench:catalog:v1:";
 
 type TimedCacheEntry<T> = {
   data: T;
@@ -280,6 +285,39 @@ const metadataRequests = new Map<string, Promise<unknown>>();
 const semanticBundleCache = new Map<string, TimedCacheEntry<SemanticContextBundleResponse>>();
 const semanticBundleRequests = new Map<string, Promise<SemanticContextBundleResponse>>();
 
+function readSessionMetadata<T>(key: string): T | null {
+  if (typeof window === "undefined") return null;
+  try {
+    const raw = window.sessionStorage.getItem(`${TABLE_METADATA_SESSION_PREFIX}${key}`);
+    return raw ? (JSON.parse(raw) as T) : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeSessionMetadata<T>(key: string, data: T) {
+  if (typeof window === "undefined") return;
+  try {
+    window.sessionStorage.setItem(`${TABLE_METADATA_SESSION_PREFIX}${key}`, JSON.stringify(data));
+  } catch {
+    // Session storage is a best-effort optimization; large catalogs may exceed quota.
+  }
+}
+
+export function invalidateDatabaseMetadataCache() {
+  attributeCache.clear();
+  relationshipCache.clear();
+  metadataCache.clear();
+  semanticBundleCache.clear();
+  if (typeof window === "undefined") return;
+  for (let index = window.sessionStorage.length - 1; index >= 0; index -= 1) {
+    const key = window.sessionStorage.key(index);
+    if (key?.startsWith(TABLE_METADATA_SESSION_PREFIX)) {
+      window.sessionStorage.removeItem(key);
+    }
+  }
+}
+
 function stableKey(value: unknown): string {
   if (Array.isArray(value)) return `[${value.map(stableKey).sort().join(",")}]`;
   if (value && typeof value === "object") {
@@ -294,6 +332,15 @@ function stableKey(value: unknown): string {
 async function cachedMetadata<T>(key: string, loader: () => Promise<T>): Promise<T> {
   const cached = metadataCache.get(key);
   if (cached && cached.expiresAt > Date.now()) return cached.data as T;
+  const sessionCached = readSessionMetadata<T>(key);
+  if (sessionCached !== null) {
+    metadataCache.set(key, {
+      data: sessionCached,
+      expiresAt: TABLE_METADATA_CACHE_TTL_MS,
+      schemaHash: key,
+    });
+    return sessionCached;
+  }
   const pending = metadataRequests.get(key);
   if (pending) return pending as Promise<T>;
   const request = loader()
@@ -303,6 +350,7 @@ async function cachedMetadata<T>(key: string, loader: () => Promise<T>): Promise
         expiresAt: Date.now() + TABLE_METADATA_CACHE_TTL_MS,
         schemaHash: key,
       });
+      writeSessionMetadata(key, data);
       return data;
     })
     .finally(() => metadataRequests.delete(key));

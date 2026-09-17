@@ -299,6 +299,9 @@ function MappingPageContent() {
     sessionHydrated,
     activeProjectId,
     activeSttmId,
+    activeSnapshotId,
+    workspacePersistenceStatus,
+    workspacePersistenceError,
     isPreProcessModalOpen,
     applySemanticRefresh,
     refreshAssistantSignals,
@@ -684,6 +687,9 @@ function MappingPageContent() {
   const compilerContextHash = useMemo(
     () =>
       JSON.stringify({
+        projectId: activeProjectId,
+        sttmId: activeSttmId,
+        snapshotId: activeSnapshotId,
         relationGraph: compilerRelationGraph,
         mappings: mappings.filter((mapping) => mapping.status === 'MAPPED').map((mapping) => ({
           targetColumn: mapping.targetColumn,
@@ -704,6 +710,9 @@ function MappingPageContent() {
         sourceOrderBySql,
       }),
     [
+      activeProjectId,
+      activeSnapshotId,
+      activeSttmId,
       compilerRelationGraph,
       drivingTableId,
       mappings,
@@ -735,8 +744,12 @@ function MappingPageContent() {
       setCompilerError(null);
       return;
     }
+    // Do not leave SQL compiled for the previous graph visible while the
+    // current graph is being compiled. A failed replacement compile must
+    // never fall back to a stale in-memory result.
+    setCompiledSql(null);
+    setCompilerError(null);
     let cancelled = false;
-    let showModalTimer: NodeJS.Timeout | null = null;
     const startTime = Date.now();
     const timer = window.setTimeout(async () => {
       try {
@@ -794,17 +807,16 @@ function MappingPageContent() {
         }
       } catch (error) {
         if (!cancelled) {
+          setCompiledSql(null);
           setCompilerError(error instanceof Error ? error.message : 'The relation graph could not be compiled.');
           setIsCompilingSql(false);
         }
       } finally {
-        if (showModalTimer) clearTimeout(showModalTimer);
       }
     }, 250);
     return () => {
       cancelled = true;
       window.clearTimeout(timer);
-      if (showModalTimer) clearTimeout(showModalTimer);
       // The debounced call may never have started; clear the flag either way so
       // a superseded compile cannot leave the indicator spinning.
       setIsCompilingSql(false);
@@ -1103,6 +1115,10 @@ function MappingPageContent() {
       selectedTargetQualifiedName,
     ],
   );
+  const currentSqlHasValidationReceipt = Boolean(
+    reviewResult?.execution_ready
+    && lastValidatedReviewContextRef.current === reviewContextSignature,
+  );
 
   useEffect(() => {
     if (reviewResult || validatedPreviewData) {
@@ -1213,34 +1229,9 @@ function MappingPageContent() {
   };
 
   const handleRunPreview = async () => {
-    if (!reviewResult) {
-      setPreviewLoading(true);
-      setPreviewError(null);
-      setReviewStage('Running the current SQL preview in Snowflake...');
-      try {
-        const result = await dbService.previewMappingSql({
-          ...mappingSqlRequestPayload,
-          chosen_variant: 'original',
-          approved_preview_sql: canonicalOrGeneratedPreviewSql,
-          approved_generated_sql: canonicalOrGeneratedExecutionSql,
-        });
-        setApprovedVariant('original');
-        setApprovedPreviewSql(result.executed_preview_sql || canonicalOrGeneratedPreviewSql);
-        setMappingPreviewSql(result.executed_preview_sql || canonicalOrGeneratedPreviewSql);
-        setMappingSqlVariant('original');
-        setValidatedPreviewData(result);
-        setActiveTab('data-preview');
-        setReviewStage(`SQL preview finished. ${result.preview_rows.length} sample row(s) were returned.`);
-      } catch (error) {
-        setPreviewError(
-          error instanceof Error ? error.message : 'Unable to run the current SQL preview.',
-        );
-        setValidatedPreviewData(null);
-        setActiveTab('sql-preview');
-        setReviewStage('Preview execution failed. Validate SQL to generate a reviewed repair.');
-      } finally {
-        setPreviewLoading(false);
-      }
+    if (!reviewResult || !currentSqlHasValidationReceipt) {
+      setPreviewError('Validate the current SQL before running a preview.');
+      setActiveTab('sql-preview');
       return;
     }
     const variant = reviewResult.requires_approval
@@ -1253,7 +1244,7 @@ function MappingPageContent() {
     await runValidatedPreview(variant, reviewResult);
   };
 
-  const handleValidateSql = async () => {
+  const handleValidateSql = async (requestOptimization = false) => {
     if (!mappedMappings.length) {
       setReviewError('Map at least one target attribute before validating SQL.');
       setActiveTab('sql-preview');
@@ -1267,9 +1258,11 @@ function MappingPageContent() {
     setReviewBannerDismissed(false);
     setApprovedVariant('original');
     setReviewStage(
-      semanticViewName
-        ? 'Checking the generated SQL with Cortex Analyst and Snowflake validation...'
-        : 'Preparing the semantic view before Cortex Analyst reviews the SQL...',
+      requestOptimization
+        ? 'Preparing the semantic model for Cortex Analyst optimization...'
+        : semanticViewName
+        ? 'Checking the generated SQL with Snowflake validation...'
+        : 'Preparing semantic context before Snowflake validates the SQL...',
     );
     refreshAssistantSignals("before_validation");
     try {
@@ -1295,11 +1288,16 @@ function MappingPageContent() {
         };
         setReviewStage(
           semanticRefresh.semantic_view_name || semanticRefresh.semantic_model_yaml
-            ? 'Semantic model ready. Cortex Analyst is reviewing the SQL...'
+            ? requestOptimization
+              ? 'Semantic model ready. Cortex Analyst is optimizing the SQL...'
+              : 'Semantic context ready. Snowflake is validating the SQL...'
             : 'No Analyst-ready semantic model was available. Running Snowflake validation only...',
         );
       }
-      const result = await dbService.reviewMappingSql(reviewPayload);
+      const result = await dbService.reviewMappingSql({
+        ...reviewPayload,
+        request_optimization: requestOptimization,
+      });
       lastValidatedReviewContextRef.current = reviewContextSignature;
       setReviewResult(result);
       setReviewSelectionVariant(result.requires_approval ? 'original' : null);
@@ -1726,6 +1724,20 @@ function MappingPageContent() {
         trailing={progressTrailing}
       />
 
+      {workspacePersistenceStatus === 'saving' || workspacePersistenceStatus === 'saving_details' ? (
+        <AiaBox sx={{ px: 2, py: 0.5, bgcolor: '#eff6ff', borderBottom: '1px solid #bfdbfe' }}>
+          <AiaText sx={{ fontSize: '0.75rem', color: '#1d4ed8', fontWeight: 700 }}>
+            {workspacePersistenceStatus === 'saving' ? 'Saving draft…' : 'Draft saved · Saving details…'}
+          </AiaText>
+        </AiaBox>
+      ) : workspacePersistenceStatus === 'error' ? (
+        <AiaBox sx={{ px: 2, py: 0.5, bgcolor: '#fff7ed', borderBottom: '1px solid #fed7aa' }}>
+          <AiaText sx={{ fontSize: '0.75rem', color: '#9a3412', fontWeight: 700 }}>
+            {workspacePersistenceError || 'The latest draft save needs attention.'}
+          </AiaText>
+        </AiaBox>
+      ) : null}
+
       <AiaDialog open={isCompilingSql && !isPreProcessModalOpen}>
         <AiaDialogContent sx={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 2, minWidth: 320, py: 3 }}>
           <AiaCircularProgress size={48} />
@@ -1834,7 +1846,13 @@ function MappingPageContent() {
             sx={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column' }}
           >
             <MappingSqlPreview
-              sqlTitle={mappingSql.trim() ? 'Imported SQL' : 'Generated SQL'}
+              sqlTitle={
+                compilerError
+                  ? 'Uncompiled draft'
+                  : mappingSql.trim()
+                    ? 'Imported SQL'
+                    : 'Generated SQL'
+              }
               targetLabel={selectedTargetQualifiedName?.split('.').pop() ?? null}
               mappedCount={mappedCount}
               tableCount={selectedInputCount}
@@ -1849,13 +1867,23 @@ function MappingPageContent() {
               onValidate={() => {
                 void handleValidateSql();
               }}
-              validateDisabled={reviewLoading || mappedCount === 0}
+              validateDisabled={reviewLoading || mappedCount === 0 || Boolean(compilerError)}
               validateLoading={reviewLoading}
               validateLabel={reviewLoading ? 'Reviewing SQL...' : 'Validate SQL'}
+              onOptimize={() => {
+                void handleValidateSql(true);
+              }}
+              optimizeDisabled={reviewLoading || mappedCount === 0 || Boolean(compilerError)}
+              optimizeLoading={reviewLoading}
               onRunPreview={() => {
                 void handleRunPreview();
               }}
-              runDisabled={previewLoading}
+              runDisabled={
+                previewLoading
+                || Boolean(compilerError)
+                || !currentSqlHasValidationReceipt
+                || (Boolean(reviewResult?.requires_approval) && !reviewSelectionVariant)
+              }
               runLoading={previewLoading}
               runLabel={previewLoading ? 'Running...' : 'Run Preview'}
               statusPanel={

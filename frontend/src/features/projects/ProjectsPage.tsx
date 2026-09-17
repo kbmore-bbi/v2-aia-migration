@@ -13,18 +13,27 @@ import { type ProjectItem } from "./projects-data";
 import { buildProjectsSummary } from "./project-utils";
 import { PROJECT_CARD_WIDTH } from "./projects-ui-styles";
 import { PROJECT_COLOR_OPTIONS } from "./project-color-options";
-import { createProject, getAllProjectsSummary, projectRecordToItem } from "@/services/projectService";
+import {
+  createProject,
+  getAllProjectsSummary,
+  getCachedProjectsSummary,
+  projectRecordToItem,
+} from "@/services/projectService";
 import { TOUR_TARGETS } from "@/features/tour/constants/tour-targets";
 
 export default function ProjectsPage() {
   const router = useRouter();
-  const [projects, setProjects] = useState<ProjectItem[]>([]);
-  const [isLoadingProjects, setIsLoadingProjects] = useState(true);
+  const [initialSummary] = useState(() => getCachedProjectsSummary());
+  const [projects, setProjects] = useState<ProjectItem[]>(() =>
+    (initialSummary?.projects ?? []).map(projectRecordToItem),
+  );
+  const [isLoadingProjects, setIsLoadingProjects] = useState(!initialSummary);
   const [isNewProjectOpen, setIsNewProjectOpen] = useState(false);
 
   const summary = useMemo(() => buildProjectsSummary(projects), [projects]);
 
   useEffect(() => {
+    if (initialSummary) return;
     let cancelled = false;
     setIsLoadingProjects(true);
 
@@ -50,7 +59,7 @@ export default function ProjectsPage() {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [initialSummary]);
 
   const handleCreateProject = async (project: ProjectItem) => {
     const color = PROJECT_COLOR_OPTIONS.find((option) => option.color === project.themeColor);

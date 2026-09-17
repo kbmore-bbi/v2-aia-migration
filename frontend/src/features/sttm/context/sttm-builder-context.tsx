@@ -66,7 +66,7 @@ import {
   preparedWorkspaceSnapshot,
   type PersistedSttmBuilderSession,
 } from "@/features/sttm/store/sttm-builder-slice";
-import { autosaveSttm } from "@/services/projectService";
+import { autosaveSttm, getPostSaveJobStatus } from "@/services/projectService";
 import {
   resolveSelectedSourceTables,
   resolveSelectedTargetTable,
@@ -275,11 +275,44 @@ export function SttmBuilderProvider({
   const selectionMetadataTimerRef = useRef<number | null>(null);
   const semanticPrefetchTimerRef = useRef<number | null>(null);
   const backendAutosaveInFlightRef = useRef(false);
+  const activePostSaveJobRef = useRef<string | null>(null);
+  const [workspacePersistenceStatus, setWorkspacePersistenceStatus] = useState<
+    "idle" | "saving" | "saving_details" | "saved" | "error"
+  >("idle");
+  const [workspacePersistenceError, setWorkspacePersistenceError] = useState<string | null>(null);
   const lastBackendAutosaveSignatureRef = useRef<string | null>(null);
   const pendingBackendAutosaveRef = useRef<{
     sttmId: string;
     payload: Parameters<typeof autosaveSttm>[1];
   } | null>(null);
+
+  const trackPostSaveJob = useCallback(async (sttmId: string, jobId: string) => {
+    activePostSaveJobRef.current = jobId;
+    setWorkspacePersistenceStatus("saving_details");
+    for (let attempt = 0; attempt < 8; attempt += 1) {
+      await new Promise<void>((resolve) => window.setTimeout(resolve, 1500));
+      if (activePostSaveJobRef.current !== jobId) return;
+      try {
+        const job = await getPostSaveJobStatus(sttmId, jobId);
+        if (activePostSaveJobRef.current !== jobId) return;
+        if (job.status === "completed") {
+          activePostSaveJobRef.current = null;
+          setWorkspacePersistenceStatus("saved");
+          return;
+        }
+        if (job.status === "failed") {
+          activePostSaveJobRef.current = null;
+          setWorkspacePersistenceStatus("error");
+          setWorkspacePersistenceError("Draft saved, but its background details need retry.");
+          return;
+        }
+      } catch {
+        if (attempt === 7 && activePostSaveJobRef.current === jobId) {
+          setWorkspacePersistenceStatus("saving_details");
+        }
+      }
+    }
+  }, []);
 
   const enqueueBackendAutosave = useCallback((
     sttmId: string,
@@ -289,6 +322,8 @@ export function SttmBuilderProvider({
     // a slower pre-join save can finish after the join save and erase the
     // newest relation graph from the durable snapshot.
     pendingBackendAutosaveRef.current = { sttmId, payload };
+    setWorkspacePersistenceStatus("saving");
+    setWorkspacePersistenceError(null);
     if (backendAutosaveInFlightRef.current) return;
     backendAutosaveInFlightRef.current = true;
     void (async () => {
@@ -296,16 +331,26 @@ export function SttmBuilderProvider({
         const pending = pendingBackendAutosaveRef.current;
         pendingBackendAutosaveRef.current = null;
         try {
-          await autosaveSttm(pending.sttmId, pending.payload);
+          const result = await autosaveSttm(pending.sttmId, pending.payload);
+          if (result.post_save_job_id && result.post_save_job_status !== "completed") {
+            void trackPostSaveJob(pending.sttmId, result.post_save_job_id);
+          } else if (!pendingBackendAutosaveRef.current) {
+            activePostSaveJobRef.current = null;
+            setWorkspacePersistenceStatus("saved");
+          }
         } catch (error) {
           lastBackendAutosaveSignatureRef.current = null;
+          setWorkspacePersistenceStatus("error");
+          setWorkspacePersistenceError(
+            error instanceof Error ? error.message : "Unable to save the draft workspace.",
+          );
           console.warn("Unable to autosave the active STTM workspace.", error);
         }
       }
     })().finally(() => {
       backendAutosaveInFlightRef.current = false;
     });
-  }, []);
+  }, [trackPostSaveJob]);
 
   const currentAssistantPage = useMemo(
     () => getSttmBuilderAssistantPage(pathname),
@@ -479,6 +524,9 @@ export function SttmBuilderProvider({
     const attributesComplete = !missingSourceNames.length && !missingTargetNames.length;
     const relationshipsComplete =
       selectedSourceNames.length < 2
+      // A durable STTM's saved relation graph is authoritative. Reopening it
+      // must not silently merge newly discovered joins back into user work.
+      || Boolean(state.activeSttmId && state.openSttmStatus === "success")
       || relationshipHydrationSignatureRef.current === relationshipSignature;
 
     if (attributesComplete && relationshipsComplete) {
@@ -538,6 +586,7 @@ export function SttmBuilderProvider({
     dispatch,
     isInSttmBuilder,
     sessionHydrated,
+    state.activeSttmId,
     state.openSttmStatus,
     state.sourceAttributeGroups,
     state.sources,
@@ -1356,6 +1405,8 @@ export function SttmBuilderProvider({
       activeProjectName: state.activeProjectName,
       activeSttmName: state.activeSttmName,
       activeSnapshotId: state.activeSnapshotId,
+      workspacePersistenceStatus,
+      workspacePersistenceError,
       openSttmStatus: state.openSttmStatus,
       openSttmTargetPage: state.openSttmTargetPage,
       openSttmErrorMessage: state.openSttmErrorMessage,
@@ -1520,7 +1571,7 @@ export function SttmBuilderProvider({
                 })),
               }];
           }),
-          requested_level: (selectedTargetTable ? "L3_MAPPING_ENRICHED" : "L2_ANALYST_READY") as SemanticLevel,
+          requested_level: "FULL_REGISTRY" as SemanticLevel,
           force: false,
         };
         const signature = JSON.stringify(payload);
@@ -1732,6 +1783,8 @@ export function SttmBuilderProvider({
     refreshPreparedWorkspaceContext,
     flushWorkspace,
     getWorkspaceSnapshot,
+    workspacePersistenceError,
+    workspacePersistenceStatus,
   ]);
 
   return (

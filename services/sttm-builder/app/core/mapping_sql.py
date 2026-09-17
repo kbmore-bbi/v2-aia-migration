@@ -3,15 +3,17 @@ from __future__ import annotations
 import json
 import logging
 import re
+import time
 from dataclasses import dataclass
 from typing import Any, Literal
 
 from snowflake.snowpark import Session
-from sqlglot import exp, parse_one
+from sqlglot import exp, parse, parse_one
 
 from app.core.exceptions import SnowflakeAgentError
 from app.core.config import Settings
 from app.core.snowflake_analyst import SnowflakeAnalystClient
+from app.core.performance import measured, observe
 from app.schema.mapping_sql import (
     MappingSqlCompileRequest,
     MappingSqlCompileResponse,
@@ -62,6 +64,7 @@ class MappingSqlService:
         self._analyst = analyst_client
         self._settings = settings
 
+    @measured("mapping_sql.review.total")
     def review(self, body: MappingSqlReviewRequest) -> MappingSqlReviewResponse:
         preview_sql = self._normalize_sql(body.preview_sql)
         generated_sql = self._normalize_sql(body.generated_sql)
@@ -74,6 +77,7 @@ class MappingSqlService:
         syntax_valid = False
         execution_ready = False
         validation_error: str | None = None
+        validation_started = time.perf_counter()
         try:
             syntax_valid = self._validate_preview_sql(preview_sql)
             execution_ready = syntax_valid
@@ -81,6 +85,11 @@ class MappingSqlService:
             validation_error = self._summarize_sql_error(exc)
             warnings.append(
                 "The original SQL did not pass Snowflake validation. A suggested repair will be attempted if an analyst review is available."
+            )
+        finally:
+            observe(
+                "mapping_sql.review.snowflake_validation",
+                (time.perf_counter() - validation_started) * 1000,
             )
 
         optimized_preview_sql: str | None = None
@@ -94,8 +103,13 @@ class MappingSqlService:
         optimized = False
         review_kind: Literal["none", "optimization", "repair"] = "none"
 
-        if body.semantic_view_name or body.semantic_model_yaml:
+        should_ask_analyst = bool(
+            (body.semantic_view_name or body.semantic_model_yaml)
+            and (validation_error or body.attempt_ai_repair or body.request_optimization)
+        )
+        if should_ask_analyst:
             try:
+                analyst_started = time.perf_counter()
                 analyst_response = self._analyst.ask(
                     question=self._build_review_prompt(body, preview_sql, validation_error=validation_error),
                     semantic_view=body.semantic_view_name,
@@ -131,17 +145,24 @@ class MappingSqlService:
                         warnings.append(
                             "Cortex Analyst suggested an alternative SQL shape, but it did not pass validation, so the original SQL was kept."
                         )
+                observe(
+                    "mapping_sql.review.analyst",
+                    (time.perf_counter() - analyst_started) * 1000,
+                    cache_source=analyst_response.response_metadata.get("cache_source", "unknown"),
+                )
             except SnowflakeAgentError as exc:
                 review_agent = "SNOWFLAKE_EXECUTOR"
                 warnings.append(f"Cortex Analyst review was skipped: {exc}")
             except Exception as exc:  # pragma: no cover - defensive
                 review_agent = "SNOWFLAKE_EXECUTOR"
                 warnings.append(f"Cortex Analyst review failed: {exc}")
-        else:
+        elif not (body.semantic_view_name or body.semantic_model_yaml):
             review_agent = "SNOWFLAKE_EXECUTOR"
             warnings.append(
                 "No semantic view was available, so SQL review used Snowflake execution checks only."
             )
+        else:
+            review_agent = "SNOWFLAKE_EXECUTOR"
 
         if validation_error and not optimized_preview_sql:
             repaired_preview_sql, repair_summary = self._attempt_sql_repair(
@@ -215,6 +236,7 @@ class MappingSqlService:
             repair_options=repair_options,
         )
 
+    @measured("mapping_sql.compile.total")
     def compile(self, body: MappingSqlCompileRequest) -> MappingSqlCompileResponse:
         """Compile the UI/agent relation graph into a single query namespace."""
         # Linked precedent is evidence for agent mapping decisions only. Never
@@ -227,6 +249,24 @@ class MappingSqlService:
             raise ValueError("The relation graph has no source nodes.")
         if len(nodes) != len(graph.nodes):
             raise ValueError("Relation IDs must be unique.")
+        nodes_by_upper_id = {relation_id.upper(): relation_id for relation_id in nodes}
+        if len(nodes_by_upper_id) != len(nodes):
+            raise ValueError("Relation IDs must be unique case-insensitively.")
+        normalized_edges: list[RelationEdge] = []
+        for edge in graph.edges:
+            left_id = nodes_by_upper_id.get(edge.left_relation_id.upper())
+            right_id = nodes_by_upper_id.get(edge.right_relation_id.upper())
+            if left_id is None or right_id is None:
+                missing = edge.left_relation_id if left_id is None else edge.right_relation_id
+                raise ValueError(
+                    f"Join edge {edge.edge_id} references an undefined relation: {missing}"
+                )
+            normalized_edges.append(
+                edge.model_copy(
+                    update={"left_relation_id": left_id, "right_relation_id": right_id}
+                )
+            )
+        graph = graph.model_copy(update={"edges": normalized_edges})
 
         aliases: dict[str, str] = {}
         alias_to_id: dict[str, str] = {}
@@ -270,9 +310,17 @@ class MappingSqlService:
             target = self._safe_sql_identifier(mapping.target_column, label="target column")
             dependencies = mapping.source_dependencies or mapping.source_columns
             for dependency in dependencies:
-                relation_id = self._resolve_dependency_relation(dependency, nodes, alias_to_id)
+                relation_id = self._resolve_dependency_relation(
+                    dependency,
+                    nodes,
+                    alias_to_id,
+                    nodes_by_upper_id=nodes_by_upper_id,
+                )
                 if relation_id is None:
-                    raise ValueError(f"Undefined relation or alias in dependency: {dependency}")
+                    raise ValueError(
+                        f"Undefined relation or alias in dependency: {dependency} "
+                        f"(target: {mapping.target_column})"
+                    )
                 required_relation_ids.add(relation_id)
 
             for binding_id in mapping.value_binding_ids:
@@ -314,8 +362,10 @@ class MappingSqlService:
             target_columns.append(target)
 
         driving_id = body.driving_relation_id
-        if driving_id and driving_id not in nodes:
-            raise ValueError(f"Driving relation does not exist: {driving_id}")
+        if driving_id:
+            driving_id = nodes_by_upper_id.get(driving_id.upper())
+        if body.driving_relation_id and not driving_id:
+            raise ValueError(f"Driving relation does not exist: {body.driving_relation_id}")
         if not driving_id:
             driving_id = next(iter(required_relation_ids), graph.nodes[0].relation_id)
         required_relation_ids.add(driving_id)
@@ -386,6 +436,8 @@ class MappingSqlService:
             left_joined = edge.left_relation_id in joined
             attach_id = edge.right_relation_id if left_joined else edge.left_relation_id
             join_type = self._normalize_join_type(edge.join_type)
+            if not left_joined:
+                join_type = self._reverse_join_type(join_type)
             predicates: list[str] = []
             for condition in edge.conditions:
                 left_alias = aliases[edge.left_relation_id]
@@ -641,6 +693,8 @@ class MappingSqlService:
         dependency: str,
         nodes: dict[str, RelationNode],
         alias_to_id: dict[str, str],
+        *,
+        nodes_by_upper_id: dict[str, str] | None = None,
     ) -> str | None:
         qualifier, separator, _ = str(dependency).strip().rpartition(".")
         if not separator:
@@ -650,6 +704,9 @@ class MappingSqlService:
         if qualifier in nodes:
             return qualifier
         qualifier_upper = qualifier.upper()
+        resolved_node_id = (nodes_by_upper_id or {}).get(qualifier_upper)
+        if resolved_node_id is not None:
+            return resolved_node_id
         for relation_id, node in nodes.items():
             if node.table and node.table.qualified_name.upper() == qualifier_upper:
                 return relation_id
@@ -767,6 +824,16 @@ class MappingSqlService:
         if token not in allowed:
             raise ValueError(f"Unsupported join type: {value}")
         return token
+
+    @staticmethod
+    def _reverse_join_type(value: str) -> str:
+        """Preserve outer-join semantics when traversal attaches the left endpoint."""
+        return {
+            "LEFT": "RIGHT",
+            "LEFT OUTER": "RIGHT OUTER",
+            "RIGHT": "LEFT",
+            "RIGHT OUTER": "LEFT OUTER",
+        }.get(value, value)
 
     @staticmethod
     def _connected_join_plan(driving_id: str, required_ids: set[str], edges: list[Any]) -> tuple[set[str], list[Any]]:
@@ -1170,11 +1237,7 @@ class MappingSqlService:
                     f"Reason: {self._summarize_sql_error(exc)}"
                 )
                 source_rows = _QueryExecutionResult(columns=[], rows=[])
-        elif re.search(
-            r"(?:SQL\s+COMPILATION\s+ERROR.*(?:SYNTAX|UNEXPECTED)|SYNTAX\s+ERROR|UNEXPECTED\s+['\"])",
-            validation_error,
-            flags=re.IGNORECASE,
-        ):
+        else:
             source_rows = _QueryExecutionResult(columns=[], rows=[])
 
         return MappingSqlPreviewResponse(
@@ -1198,6 +1261,7 @@ class MappingSqlService:
         normalized = self._normalize_sql(sql_text)
         if not normalized:
             raise ValueError("Preview SQL is empty.")
+        self._assert_read_only_query(normalized)
         self._session.sql(f"EXPLAIN USING TEXT {normalized}").collect()
 
     def _candidate_sql_is_valid(self, sql_text: str) -> bool:
@@ -1209,6 +1273,7 @@ class MappingSqlService:
 
     def _execute_preview_sql(self, sql_text: str, *, limit: int) -> _QueryExecutionResult:
         normalized_sql = self._normalize_sql(sql_text)
+        self._assert_read_only_query(normalized_sql)
         preview_query = (
             "SELECT * FROM (\n"
             f"{normalized_sql}\n"
@@ -1227,6 +1292,27 @@ class MappingSqlService:
             for row in rows
         ]
         return _QueryExecutionResult(columns=columns, rows=serialized_rows)
+
+    @staticmethod
+    def _assert_read_only_query(sql_text: str) -> None:
+        try:
+            statements = parse(sql_text, read="snowflake")
+        except Exception as exc:
+            raise ValueError(f"SQL syntax validation failed: {exc}") from exc
+        if len(statements) != 1 or not isinstance(statements[0], exp.Query):
+            raise ValueError("Only one SELECT or WITH query may be validated or previewed.")
+        forbidden = (
+            exp.Insert,
+            exp.Update,
+            exp.Delete,
+            exp.Merge,
+            exp.Create,
+            exp.Alter,
+            exp.Drop,
+            exp.Command,
+        )
+        if any(isinstance(node, forbidden) for node in statements[0].walk()):
+            raise ValueError("DDL, DML, CALL, and command SQL are not allowed in preview.")
 
     def _execute_source_value_preview(
         self,
@@ -1250,6 +1336,7 @@ class MappingSqlService:
             f"{foundation_sql}\n"
             f"LIMIT {limit}"
         )
+        self._assert_read_only_query(preview_query)
         dataframe = self._session.sql(preview_query)
         rows = dataframe.collect()
         columns = [

@@ -437,7 +437,7 @@ async def direct_auto_map(
                         for rel in (body.relationships or [])
                     ],
                     selected_columns_by_table=body.selected_columns_by_table or {},
-                    requested_level=SemanticLevel.L3_MAPPING_ENRICHED,
+                    requested_level=SemanticLevel.FULL_REGISTRY,
                     force=False,
                 )
             )
@@ -715,7 +715,7 @@ async def direct_auto_map_stream(
                             for rel in (body_copy.relationships or [])
                         ],
                         selected_columns_by_table=body_copy.selected_columns_by_table or {},
-                        requested_level=SemanticLevel.L3_MAPPING_ENRICHED,
+                        requested_level=SemanticLevel.FULL_REGISTRY,
                         force=False,
                     )
                 )

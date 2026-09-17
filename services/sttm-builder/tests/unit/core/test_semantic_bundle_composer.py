@@ -8,6 +8,36 @@ from app.schema.derived_source import DerivedSourcePreviewColumn
 from app.schema.semantic_context import SemanticLevel
 
 
+def test_analyst_readiness_requires_connected_verified_source_graph() -> None:
+    contacts = TableRef(database="DB", schema="SRC", table="CONTACTS")
+    members = TableRef(database="DB", schema="SRC", table="CONTACT_FAMILY_MEMBERS")
+    connected_yaml = yaml.safe_dump(
+        {
+            "tables": [
+                {"name": "CONTACTS", "base_table": {"database": "DB", "schema": "SRC", "table": "CONTACTS"}},
+                {"name": "MEMBERS", "base_table": {"database": "DB", "schema": "SRC", "table": "CONTACT_FAMILY_MEMBERS"}},
+            ],
+            "relationships": [
+                {"left_table": "CONTACTS", "right_table": "MEMBERS", "relationship_columns": [{"left_column": "ID", "right_column": "CONTACT_ID"}]}
+            ],
+        }
+    )
+
+    ready, missing = SemanticContextService._analyst_relationship_readiness(
+        semantic_model_yaml=connected_yaml,
+        selected_source_tables=[contacts, members],
+    )
+    assert ready is True
+    assert missing == []
+
+    ready, missing = SemanticContextService._analyst_relationship_readiness(
+        semantic_model_yaml=yaml.safe_dump({"tables": yaml.safe_load(connected_yaml)["tables"]}),
+        selected_source_tables=[contacts, members],
+    )
+    assert ready is False
+    assert len(missing) == 1
+
+
 class _SemanticModels:
     def __init__(self, records):  # type: ignore[no-untyped-def]
         self.records = records

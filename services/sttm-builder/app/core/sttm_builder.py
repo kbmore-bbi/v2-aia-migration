@@ -44,6 +44,7 @@ from app.core.snowflake_analyst import SnowflakeAnalystClient, SnowflakeAnalystR
 
 
 _ANALYST_RESPONSE_CACHE_TTL_SECONDS = 120.0
+_ANALYST_DERIVED_DRAFT_CACHE_TTL_SECONDS = 900.0
 _ANALYST_RESPONSE_CACHE_LOCK = threading.Lock()
 _ANALYST_RESPONSE_CACHE: dict[str, tuple[float, "STTMBuilderResponse"]] = {}
 from app.schema.contracts import ApiError, ApiWarning
@@ -71,14 +72,6 @@ from app.schema.sttm_builder import (
 
 logger = logging.getLogger(__name__)
 _local_chat_threads: dict[str, list[dict[str, Any]]] = {}
-_SEMANTIC_LEVEL_ORDER = {
-    SemanticLevel.L0_RELATIONSHIP: 0,
-    SemanticLevel.L1_CONTEXT: 1,
-    SemanticLevel.L2_ANALYST_READY: 2,
-    SemanticLevel.L3_MAPPING_ENRICHED: 3,
-    SemanticLevel.FULL_REGISTRY: 4,  # Highest level - full semantic views
-}
-
 _INTENT_ROUTE_DIRECT = "direct_answer"
 _INTENT_ROUTE_RAG = "rag_answer"
 _INTENT_ROUTE_ANALYST = "analyst_sql_or_derived_source"
@@ -275,10 +268,20 @@ class STTMBuilderService:
         req = self._sanitize_request_semantic_context(req)
         decision = governance_decision or self._build_governance_decision(req)
         started_at = time.perf_counter()
+        semantic_started = time.perf_counter()
         req, semantic_refresh = self._with_semantic_context(req)
-        req = attach_agent_execution_context(req, self._conversation_memory)
+        semantic_retrieval_ms = (time.perf_counter() - semantic_started) * 1000
+        prepared_execution = bool(
+            req.context.prepared_context_hash
+            and req.context.execution_context is not None
+        )
+        if not prepared_execution:
+            req = attach_agent_execution_context(req, self._conversation_memory)
+        learning_started = time.perf_counter()
         req = self._with_learning_context(req)
-        req = attach_agent_execution_context(req, self._conversation_memory)
+        learning_retrieval_ms = (time.perf_counter() - learning_started) * 1000
+        if not prepared_execution:
+            req = attach_agent_execution_context(req, self._conversation_memory)
         req = self._govern_request_for_model(req, decision)
         semantic_context_ms = (time.perf_counter() - started_at) * 1000
 
@@ -296,6 +299,8 @@ class STTMBuilderService:
                 {
                     "timings_ms": {
                         "semantic_context": round(semantic_context_ms, 1),
+                        "semantic_retrieval": round(semantic_retrieval_ms, 1),
+                        "fir_retrieval": round(learning_retrieval_ms, 1),
                         "total": round((time.perf_counter() - started_at) * 1000, 1),
                     },
                     "routing": {
@@ -304,7 +309,9 @@ class STTMBuilderService:
                     },
                 },
             )
+            artifact_started = time.perf_counter()
             artifact_id = self._persist_response_artifact(req, response)
+            artifact_persistence_ms = (time.perf_counter() - artifact_started) * 1000
             self._attach_response_artifact_descriptor(
                 response,
                 artifact_id=artifact_id,
@@ -313,6 +320,15 @@ class STTMBuilderService:
                     if response.data is not None
                     else "analyst_answer"
                 ),
+            )
+            response.meta = self._merge_agent_meta(
+                response.meta,
+                {
+                    "timings_ms": {
+                        "artifact_persistence": round(artifact_persistence_ms, 1),
+                        "total": round((time.perf_counter() - started_at) * 1000, 1),
+                    }
+                },
             )
             return response
 
@@ -348,14 +364,27 @@ class STTMBuilderService:
         parent_message_id_to_use = None if thread_id_to_use is None else req.context.parent_message_id
 
         agent_started_at = time.perf_counter()
+        resolved_agent_name = self._resolved_agent_name(req)
         try:
             raw_text, thread_id, raw_payload = self._agent.run_detailed(
                 messages,
-                agent=self._resolved_agent_name(req),
+                agent=resolved_agent_name,
                 thread_id=thread_id_to_use,
                 parent_message_id=parent_message_id_to_use,
             )
+            observe(
+                "agent.invoke",
+                (time.perf_counter() - agent_started_at) * 1000,
+                agent=resolved_agent_name,
+                route=req.context.routing_hint or "unknown",
+            )
         except SnowflakeAgentError as exc:
+            observe(
+                "agent.invoke.failed",
+                (time.perf_counter() - agent_started_at) * 1000,
+                agent=resolved_agent_name,
+                route=req.context.routing_hint or "unknown",
+            )
             if (
                 self._settings.agent_oversize_retry_v1
                 and self._is_agent_oversize_error(exc)
@@ -769,6 +798,15 @@ class STTMBuilderService:
             req,
             governance_decision=governance_decision,
         )
+        if req.meta.get("auto_map_defer_complex_transformation"):
+            response.meta = {
+                **(response.meta or {}),
+                "auto_mapping_worker": {
+                    **((response.meta or {}).get("auto_mapping_worker") or {}),
+                    "complex_transformation_deferred": True,
+                },
+            }
+            return response
         transformation_started = time.perf_counter()
         response = await self._apply_complex_transformation_stage(
             req,
@@ -1799,12 +1837,20 @@ class STTMBuilderService:
                 semantic_refresh=semantic_refresh,
             )
             analyst_delegation = self._analyst_delegation(response)
-            if analyst_delegation is not None:
+            analyst_fallback = self._needs_analyst_derived_fallback(
+                req_with_context,
+                response,
+            )
+            if analyst_delegation is not None or analyst_fallback:
                 yield emit(
                     out_event("status", "tool.started"),
                     self._status_event(
                         phase="analyst_execution",
-                        message="Querying the selected data with Cortex Analyst.",
+                        message=(
+                            "Generating executable derived SQL with Cortex Analyst."
+                            if analyst_fallback
+                            else "Querying the selected data with Cortex Analyst."
+                        ),
                     ),
                 )
                 response = self._execute_requested_analyst_delegation(
@@ -1817,7 +1863,11 @@ class STTMBuilderService:
                     out_event("status", "tool.completed"),
                     self._status_event(
                         phase="analyst_execution",
-                        message="Cortex Analyst returned the data result.",
+                        message=(
+                            "Cortex Analyst returned SQL ready for the derived-source builder."
+                            if analyst_fallback
+                            else "Cortex Analyst returned the data result."
+                        ),
                     ),
                 )
             response = self._postflight_guard.finalize_sttm_response(response, decision)
@@ -2088,7 +2138,17 @@ class STTMBuilderService:
             else ""
         ) or ""
         bundle_label = req.context.semantic_bundle_label
-        if not req.context.semantic_view_name:
+        # Prepared worker requests already carry the complete validated semantic
+        # projection and content hash. A composed registry bundle commonly has
+        # no physical view name; loading its YAML again here added one durable
+        # Snowflake read to every concurrent Auto-map batch.
+        if (
+            not req.context.semantic_view_name
+            and not (
+                req.context.prepared_context_hash
+                and req.context.semantic_context
+            )
+        ):
             bundle = self._semantic_context_service.get_bundle(bundle_id=req.context.semantic_bundle_id)
             if bundle:
                 candidate_yaml = bundle.get("semantic_model_yaml")
@@ -2139,6 +2199,27 @@ class STTMBuilderService:
         self,
         req: STTMBuilderEnvelopeRequest,
     ) -> STTMBuilderEnvelopeRequest:
+        # The public host already resolved, validated, and hashed Auto-map
+        # context before handing batches to the private worker. Re-reading the
+        # durable bundle here adds one Snowflake round trip per concurrent batch.
+        # Only reuse a complete prepared payload; ordinary/public chat requests
+        # continue through the authoritative registry lookup below.
+        if (
+            req.data.intent in {Interface.AUTO_MAP, Interface.TRANSFORM}
+            and req.context.prepared_context_hash
+            and req.context.semantic_bundle_id
+            and req.context.semantic_context
+            and req.context.learning_context is not None
+        ):
+            if req.context.datahub_context is None:
+                return req
+            return req.model_copy(
+                update={
+                    "context": req.context.model_copy(
+                        update={"datahub_context": None}
+                    )
+                }
+            )
         resolved_bundle_id, resolved_view_name = self.resolve_usable_semantic_context(
             semantic_bundle_id=req.context.semantic_bundle_id,
             semantic_view_name=req.context.semantic_view_name,
@@ -2151,6 +2232,7 @@ class STTMBuilderService:
         if (
             resolved_bundle_id == req.context.semantic_bundle_id
             and resolved_view_name == req.context.semantic_view_name
+            and req.context.datahub_context is None
             and normalized_semantic_context == [
                 item.model_dump(mode="json") if hasattr(item, "model_dump") else item
                 for item in (req.context.semantic_context or [])
@@ -2167,6 +2249,7 @@ class STTMBuilderService:
                             SemanticContextItem.model_validate(item)
                             for item in normalized_semantic_context
                         ],
+                        "datahub_context": None,
                     }
                 )
             }
@@ -2235,16 +2318,7 @@ class STTMBuilderService:
             Interface.TRANSFORM,
         }:
             return False
-        requested_level = req.context.semantic_level_requested or SemanticLevel.FULL_REGISTRY
-        minimum_level = (
-            SemanticLevel.L3_MAPPING_ENRICHED
-            if req.context.surface == SemanticSurface.MAPPING
-            else SemanticLevel.L2_ANALYST_READY
-        )
-        return _SEMANTIC_LEVEL_ORDER.get(requested_level, 0) >= _SEMANTIC_LEVEL_ORDER.get(
-            minimum_level,
-            0,
-        )
+        return req.context.semantic_level_requested == SemanticLevel.FULL_REGISTRY
 
     @staticmethod
     def _should_bypass_semantic_refresh(req: STTMBuilderEnvelopeRequest) -> bool:
@@ -2741,25 +2815,7 @@ class STTMBuilderService:
         # high-context asset. Runtime bundle composition is a read-only merge of
         # those assets, so any selected-table bundle should be treated as the
         # richest available semantic context rather than promoted through levels.
-        if (
-            req.context.source_tables
-            or req.context.target_table is not None
-            or req.context.selected_derived_sources
-        ):
-            return SemanticLevel.L3_MAPPING_ENRICHED
-        requested = req.context.semantic_level_requested
-        if requested != SemanticLevel.L1_CONTEXT:
-            return requested
-        if req.context.surface == SemanticSurface.MAPPING:
-            return SemanticLevel.L3_MAPPING_ENRICHED
-        text = (req.data.message or "").lower()
-        if req.context.surface == SemanticSurface.DERIVED_SOURCE:
-            return SemanticLevel.L2_ANALYST_READY
-        if STTMBuilderService._is_derived_source_generation_text(text):
-            return SemanticLevel.L2_ANALYST_READY
-        if STTMBuilderService._is_analyst_sql_text(text):
-            return SemanticLevel.L2_ANALYST_READY
-        return SemanticLevel.L1_CONTEXT
+        return SemanticLevel.FULL_REGISTRY
 
     @staticmethod
     def _is_analyst_sql_text(text: str) -> bool:
@@ -3023,17 +3079,22 @@ class STTMBuilderService:
         """
         if req.data.intent != Interface.CHAT or semantic_refresh is None:
             return False
-        if semantic_refresh.achieved_level not in {
-            SemanticLevel.L2_ANALYST_READY,
-            SemanticLevel.L3_MAPPING_ENRICHED,
-            SemanticLevel.FULL_REGISTRY,
-        }:
+        if semantic_refresh.achieved_level != SemanticLevel.FULL_REGISTRY:
             return False
         if not (
             semantic_refresh.semantic_view_name
             or getattr(semantic_refresh, "semantic_model_yaml", None)
         ):
             return False
+        # Explicit derived-source generation has a deterministic specialist
+        # route: compose/verify the registry bundle, then call Analyst directly.
+        if req.operation == STTMOperation.DERIVED_SQL_GENERATE:
+            return True
+        if req.context.surface in {
+            SemanticSurface.SOURCE_SELECTION,
+            SemanticSurface.DERIVED_SOURCE,
+        } and STTMBuilderService._is_derived_source_request(req):
+            return True
         return bool(req.meta.get("allow_direct_analyst_bypass"))
 
     @staticmethod
@@ -3075,6 +3136,17 @@ class STTMBuilderService:
         decision: GovernanceDecision,
     ) -> STTMBuilderResponse:
         delegation = self._analyst_delegation(response)
+        if delegation is None and self._needs_analyst_derived_fallback(req, response):
+            delegation = {
+                "tool": "CORTEX_ANALYST",
+                "requires_actual_rows": True,
+                "question": (req.data.message or "").strip(),
+                "reason": (
+                    "The user requested generated CTE/derived-source SQL, but the "
+                    "orchestrator response did not contain executable SQL."
+                ),
+                "fallback": "derived_source_contract",
+            }
         if delegation is None:
             return response
 
@@ -3124,6 +3196,31 @@ class STTMBuilderService:
         )
         return analyst_response
 
+    @classmethod
+    def _needs_analyst_derived_fallback(
+        cls,
+        req: STTMBuilderEnvelopeRequest,
+        response: STTMBuilderResponse,
+    ) -> bool:
+        """Guarantee an executable derived-source result for explicit generation asks.
+
+        AGT_STTM_BUILDER remains the first-hop orchestrator. If it returns only prose
+        for an explicit CTE/derived-source generation request, the governed host uses
+        the already-prepared semantic bundle with Cortex Analyst instead of silently
+        finishing without SQL or an Open-in-Builder action.
+        """
+        if not cls._is_derived_source_request(req):
+            return False
+        data = response.data
+        if data is None:
+            return True
+        artifact = data.artifact if isinstance(data.artifact, dict) else {}
+        return not (
+            data.artifact_type == STTMArtifactType.DERIVED_SOURCE_DRAFT
+            and isinstance(artifact.get("sql_text"), str)
+            and artifact["sql_text"].strip()
+        )
+
     def _invoke_analyst(
         self,
         req: STTMBuilderEnvelopeRequest,
@@ -3133,6 +3230,30 @@ class STTMBuilderService:
         analyst_response_override: SnowflakeAnalystResponse | None = None,
     ) -> STTMBuilderResponse:
         effective_decision = decision or self._build_governance_decision(req)
+        if self._is_derived_source_request(req) and not bool(
+            getattr(semantic_refresh, "analyst_ready", True)
+        ):
+            missing_assets = list(getattr(semantic_refresh, "missing_assets", []) or [])
+            missing_relationships = list(
+                getattr(semantic_refresh, "missing_relationships", []) or []
+            )
+            raise SemanticRelationshipInvalidError(
+                "The complete semantic bundle is not Analyst-ready. Verify the missing "
+                "relationship paths before generating derived SQL.",
+                details=[
+                    *[
+                        {"field": "semantic_asset", "message": str(asset)}
+                        for asset in missing_assets
+                    ],
+                    *[
+                        {
+                            "field": "semantic_relationship",
+                            "message": json.dumps(item, sort_keys=True, default=str),
+                        }
+                        for item in missing_relationships
+                    ],
+                ],
+            )
         self._model_guard.assert_model_target_allowed(
             operation=req.operation.value,
             target="analyst",
@@ -3146,6 +3267,17 @@ class STTMBuilderService:
                     "bundle_id": getattr(semantic_refresh, "bundle_id", None),
                     "bundle_hash": getattr(semantic_refresh, "bundle_hash", None),
                     "semantic_view": getattr(semantic_refresh, "semantic_view_name", None),
+                    "relationship_hash": hashlib.sha256(
+                        json.dumps(
+                            req.context.relation_graph.model_dump(mode="json")
+                            if req.context.relation_graph is not None
+                            else [item.model_dump(mode="json") for item in (req.context.relationships or [])],
+                            sort_keys=True,
+                            default=str,
+                        ).encode("utf-8")
+                    ).hexdigest(),
+                    "selected_columns": req.context.selected_columns_by_table or {},
+                    "learning_context_hash": req.context.learning_context_hash,
                     "question": " ".join(analyst_question.lower().split()),
                 },
                 sort_keys=True,
@@ -3153,35 +3285,40 @@ class STTMBuilderService:
                 default=str,
             ).encode("utf-8")
         ).hexdigest()
-        if not self._is_derived_source_request(req):
-            with _ANALYST_RESPONSE_CACHE_LOCK:
-                cached = _ANALYST_RESPONSE_CACHE.get(cache_key)
-                if cached and time.monotonic() - cached[0] <= _ANALYST_RESPONSE_CACHE_TTL_SECONDS:
-                    cached_response = cached[1].model_copy(deep=True)
-                    thread_id = req.context.thread_id or cached_response.thread_id
-                    cached_meta = dict(cached_response.meta)
-                    cached_meta["analyst_cache"] = {
-                        "status": "hit",
-                        "age_ms": round((time.monotonic() - cached[0]) * 1000, 1),
+        cache_ttl = (
+            _ANALYST_DERIVED_DRAFT_CACHE_TTL_SECONDS
+            if self._is_derived_source_request(req)
+            else _ANALYST_RESPONSE_CACHE_TTL_SECONDS
+        )
+        with _ANALYST_RESPONSE_CACHE_LOCK:
+            cached = _ANALYST_RESPONSE_CACHE.get(cache_key)
+            if cached and time.monotonic() - cached[0] <= cache_ttl:
+                cached_response = cached[1].model_copy(deep=True)
+                thread_id = req.context.thread_id or cached_response.thread_id
+                cached_meta = dict(cached_response.meta)
+                cached_meta["analyst_cache"] = {
+                    "status": "hit",
+                    "age_ms": round((time.monotonic() - cached[0]) * 1000, 1),
+                }
+                return cached_response.model_copy(
+                    update={
+                        "request_id": req.request_id,
+                        "operation": req.operation,
+                        "actor": req.actor,
+                        "context": req.context.model_copy(
+                            update={
+                                "thread_id": thread_id,
+                                "parent_message_id": req.context.parent_message_id,
+                            }
+                        ),
+                        "thread_id": thread_id,
+                        "parent_message_id": req.context.parent_message_id,
+                        "meta": cached_meta,
                     }
-                    return cached_response.model_copy(
-                        update={
-                            "request_id": req.request_id,
-                            "operation": req.operation,
-                            "actor": req.actor,
-                            "context": req.context.model_copy(
-                                update={
-                                    "thread_id": thread_id,
-                                    "parent_message_id": req.context.parent_message_id,
-                                }
-                            ),
-                            "thread_id": thread_id,
-                            "parent_message_id": req.context.parent_message_id,
-                            "meta": cached_meta,
-                        }
-                    )
-                if cached:
-                    _ANALYST_RESPONSE_CACHE.pop(cache_key, None)
+                )
+            if cached:
+                _ANALYST_RESPONSE_CACHE.pop(cache_key, None)
+        analyst_started = time.perf_counter()
         analyst_response = analyst_response_override or self._analyst.ask(
             question=analyst_question,
             semantic_view=semantic_refresh.semantic_view_name,
@@ -3191,12 +3328,28 @@ class STTMBuilderService:
                 else getattr(semantic_refresh, "semantic_model_yaml", None)
             ),
         )
+        analyst_ms = (time.perf_counter() - analyst_started) * 1000
+        observe(
+            "analyst.invoke",
+            analyst_ms,
+            operation=req.operation.value,
+            model_source=(
+                "physical_semantic_view"
+                if semantic_refresh.semantic_view_name
+                else "composed_registry_yaml"
+            ),
+        )
         self._model_guard.guard_sql(analyst_response.sql, effective_decision)
+        preview_started = time.perf_counter()
         preview_rows = (
             []
-            if any(warning.code == "UNSAFE_SQL_ARTIFACT" for warning in effective_decision.warnings)
+            if self._is_derived_source_request(req)
+            or any(warning.code == "UNSAFE_SQL_ARTIFACT" for warning in effective_decision.warnings)
             else self._preview_sql_rows(analyst_response.sql)
         )
+        preview_ms = (time.perf_counter() - preview_started) * 1000
+        if not self._is_derived_source_request(req):
+            observe("analyst.preview", preview_ms, operation=req.operation.value)
         warnings = [
             ApiWarning(code="ANALYST_WARNING", message=warning.get("message", "Cortex Analyst warning"))
             for warning in analyst_response.warnings
@@ -3239,7 +3392,33 @@ class STTMBuilderService:
             "analyst": {
                 "request_id": analyst_response.request_id,
                 "response_metadata": analyst_response.response_metadata,
-            }
+            },
+            "derived_sql_generation": {
+                "operation": STTMOperation.DERIVED_SQL_GENERATE.value,
+                "executed_by": "CORTEX_ANALYST",
+                "model_source": (
+                    "physical_semantic_view"
+                    if semantic_refresh.semantic_view_name
+                    else "composed_registry_yaml"
+                ),
+                "bundle_id": semantic_refresh.bundle_id,
+                "bundle_hash": semantic_refresh.bundle_hash,
+                "analyst_ready": getattr(semantic_refresh, "analyst_ready", True),
+                "missing_assets": getattr(semantic_refresh, "missing_assets", []),
+                "missing_relationships": getattr(semantic_refresh, "missing_relationships", []),
+                "excluded_relationships": getattr(semantic_refresh, "excluded_relationships", []),
+                "open_in_builder": artifact_type == STTMArtifactType.DERIVED_SOURCE_DRAFT,
+            },
+            "timings_ms": {
+                **{
+                    str(key): round(float(value), 1)
+                    for key, value in (
+                        getattr(semantic_refresh, "stage_timings_ms", {}) or {}
+                    ).items()
+                },
+                "analyst": round(analyst_ms, 1),
+                "preview": round(preview_ms, 1),
+            },
         }
         thread_id = req.context.thread_id or f"analyst-{uuid.uuid4()}"
         error = None
@@ -3278,13 +3457,13 @@ class STTMBuilderService:
             meta=meta,
         )
         finalized = self._postflight_guard.finalize_sttm_response(response, effective_decision)
-        if not self._is_derived_source_request(req) and finalized.error is None:
+        if finalized.error is None:
             with _ANALYST_RESPONSE_CACHE_LOCK:
                 if len(_ANALYST_RESPONSE_CACHE) >= 256:
                     expired = [
                         key
                         for key, (created_at, _response) in _ANALYST_RESPONSE_CACHE.items()
-                        if time.monotonic() - created_at > _ANALYST_RESPONSE_CACHE_TTL_SECONDS
+                        if time.monotonic() - created_at > _ANALYST_DERIVED_DRAFT_CACHE_TTL_SECONDS
                     ]
                     for key in expired:
                         _ANALYST_RESPONSE_CACHE.pop(key, None)
@@ -3357,8 +3536,27 @@ class STTMBuilderService:
                     history.append(f"{role.upper()}: {content}")
         if history and history[-1].startswith("USER:") and history[-1][5:].strip() == current:
             history.pop()
+        learning = req.context.learning_context
+        evidence_payload: dict[str, Any] = {}
+        if learning is not None:
+            evidence_payload = {
+                "curated_relationships": list(learning.curated_relationships)[:12],
+                "target_mapping_patterns": list(learning.target_mapping_patterns)[:12],
+                "linked_project_patterns": list(learning.linked_project_patterns)[:8],
+                "used_inference_ids": list(learning.used_inference_ids)[:20],
+                "used_recommendation_ids": list(learning.used_recommendation_ids)[:20],
+            }
+            evidence_payload = {
+                key: value for key, value in evidence_payload.items() if value
+            }
+        evidence = (
+            "\n\nVerified Workbench/FIR evidence (use as precedent; do not invent joins):\n"
+            + json.dumps(evidence_payload, sort_keys=True, default=str)
+            if evidence_payload
+            else ""
+        )
         if not history:
-            return current
+            return current + evidence
         return (
             "Continue the existing STTM conversation. Resolve pronouns such as 'this' or "
             "'those' from the recent turns. Use the current semantic model and only columns "
@@ -3370,6 +3568,7 @@ class STTMBuilderService:
             "Recent conversation:\n"
             + "\n".join(history)
             + f"\n\nCURRENT USER REQUEST: {current}"
+            + evidence
         )
 
     @staticmethod
@@ -4254,7 +4453,7 @@ class STTMBuilderService:
                 parsed[6],
                 STTMArtifactType.ANALYST_ANSWER,
                 analyst_artifact,
-                SemanticLevel.L2_ANALYST_READY,
+                SemanticLevel.FULL_REGISTRY,
                 None,
             )
         except SnowflakeAgentError:
@@ -4271,7 +4470,7 @@ class STTMBuilderService:
                     STTMStatus.COMPLETED,
                     STTMArtifactType.ANALYST_ANSWER,
                     analyst_artifact,
-                    SemanticLevel.L2_ANALYST_READY,
+                    SemanticLevel.FULL_REGISTRY,
                     None,
                 )
             return None, None, text or None, [], None, {}, STTMStatus.COMPLETED, None, None, None, None
@@ -4433,7 +4632,11 @@ class STTMBuilderService:
     ) -> dict[str, Any]:
         merged = dict(meta or {})
         if extra_meta:
-            merged.update(extra_meta)
+            for key, value in extra_meta.items():
+                if isinstance(value, dict) and isinstance(merged.get(key), dict):
+                    merged[key] = {**merged[key], **value}
+                else:
+                    merged[key] = value
         if raw_payload and "agent_run" not in merged:
             merged["agent_run"] = {
                 "status": raw_payload.get("status"),

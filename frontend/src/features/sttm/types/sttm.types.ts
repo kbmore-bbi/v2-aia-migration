@@ -380,6 +380,8 @@ export type SttmBuilderContextValue = {
   activeProjectName: string | null;
   activeSttmName: string | null;
   activeSnapshotId: string | null;
+  workspacePersistenceStatus: "idle" | "saving" | "saving_details" | "saved" | "error";
+  workspacePersistenceError: string | null;
 
   // Saved-workspace hydration lifecycle. Navigation and autosave stay disabled
   // until the backend snapshot and its attributes have finished loading.

@@ -23,6 +23,9 @@ export type MappingSqlPreviewProps = {
   validateDisabled?: boolean;
   validateLoading?: boolean;
   validateLabel?: string;
+  onOptimize?: () => void;
+  optimizeDisabled?: boolean;
+  optimizeLoading?: boolean;
   onRunPreview?: () => void;
   runDisabled?: boolean;
   runLoading?: boolean;
@@ -49,6 +52,9 @@ export function MappingSqlPreview({
   validateDisabled,
   validateLoading = false,
   validateLabel = 'Validate SQL',
+  onOptimize,
+  optimizeDisabled,
+  optimizeLoading = false,
   onRunPreview,
   runDisabled = true,
   runLoading = false,
@@ -138,6 +144,19 @@ export function MappingSqlPreview({
                 >
                   {validateLabel}
                 </AiaButton>
+                {onOptimize ? (
+                  <AiaButton
+                    variant="outlined"
+                    size="small"
+                    disabled={optimizeDisabled}
+                    onClick={onOptimize}
+                    startIcon={optimizeLoading ? <AiaCircularProgress size={14} color="inherit" /> : undefined}
+                    customColor="#e2e8f0"
+                    customBorderColor="rgba(148,163,184,0.28)"
+                  >
+                    {optimizeLoading ? 'Optimizing...' : 'Optimize SQL'}
+                  </AiaButton>
+                ) : null}
                 <AiaButton
                   variant="outlined"
                   size="small"

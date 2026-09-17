@@ -116,6 +116,7 @@ export type WorkbenchRequest = {
   sttm_id?: string | null;
   workspace_context?: Record<string, unknown> | null;
   relation_graph?: RelationGraphContext | null;
+  operation?: STTMOperation;
 };
 
 export type AutoMapJobPartial = {
@@ -155,7 +156,7 @@ function nullableNonEmptyArray<T>(items?: T[] | null): T[] | null {
 
 function toEnvelope(payload: WorkbenchRequest): STTMBuilderEnvelopeRequest {
   return buildApiEnvelope(
-    operationByIntent[payload.interface],
+    payload.operation ?? operationByIntent[payload.interface],
     {
       intent: payload.interface,
       attributes: nullableNonEmptyArray(payload.attributes),

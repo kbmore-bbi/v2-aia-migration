@@ -1584,6 +1584,27 @@ class LearningRetrievalService:
                 import json
                 result = json.loads(result)
 
+            # Some client accounts still run an older V2 procedure body that
+            # uses ARRAY_TRANSFORM, which is not available in every Snowflake
+            # runtime. Preserve the exact source/target hashes and retry without
+            # the redundant table-array predicate.
+            errors = [str(value) for value in result.get("errors", [])]
+            if (
+                result.get("status") != "success"
+                and context_with_max.get("table_names")
+                and any("ARRAY_TRANSFORM" in value.upper() for value in errors)
+            ):
+                increment("fir.recommendations.array_transform_compatibility_retry")
+                compatible_context = {**context_with_max, "table_names": []}
+                result = self._session.call(
+                    proc_name,
+                    agent_name,
+                    trigger_type,
+                    compatible_context,
+                )
+                if isinstance(result, str):
+                    result = json.loads(result)
+
             if result.get("status") == "success":
                 recommendations = result.get("recommendations", [])
                 retrieval_mode = result.get("retrieval_mode")

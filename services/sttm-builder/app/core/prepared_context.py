@@ -258,6 +258,7 @@ class PreparedWorkspaceContextService:
                 and durable.workspace_context_hash == workspace_context_hash
             ):
                 durable.cache_status = "l2"
+                durable.cache_source = "durable"
                 durable.cache_persisted = True
                 increment("prepared_context.cache.l2_hit")
                 with _CACHE_LOCK:
@@ -285,6 +286,7 @@ class PreparedWorkspaceContextService:
             hit = self._l1(cache_key)
             if hit is not None:
                 hit.cache_status = "coalesced"
+                hit.cache_source = "coalesced"
                 return hit
             increment("prepared_context.singleflight.timeout")
 
@@ -342,6 +344,7 @@ class PreparedWorkspaceContextService:
             _CACHE[key] = (time.monotonic(), value)
             result = value.model_copy(deep=True)
         result.cache_status = "l1"
+        result.cache_source = "memory"
         return result
 
     def _build(
@@ -483,6 +486,7 @@ class PreparedWorkspaceContextService:
             artifact_refs=workspace.mapping_artifacts,
             status=status,
             cache_status="miss",
+            cache_source="fresh",
             dependency_fingerprint=workspace_context_hash,
             readiness=readiness,
             stage_timings_ms=timings,
@@ -518,6 +522,7 @@ class PreparedWorkspaceContextService:
                             prepared
                         )
                         result.cache_status = "l1"
+                        result.cache_source = "memory"
                         return result
                 else:
                     _HYDRATED_CACHE.pop(hydrated_key, None)

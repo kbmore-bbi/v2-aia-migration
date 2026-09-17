@@ -96,6 +96,13 @@ def _build_gateway_services(
     settings = get_settings()
     principal = get_current_principal(websocket)  # type: ignore[arg-type]
     websocket.state.current_principal = principal
+    access_scope = "|".join(
+        [
+            str(principal.user_id),
+            str(principal.app_persona.value),
+            str(principal.snowflake_role or ""),
+        ]
+    )
 
     control_generator = get_snowflake_client(websocket, settings)  # type: ignore[arg-type]
     client = next(control_generator)
@@ -105,7 +112,7 @@ def _build_gateway_services(
     analyst_client = get_snowflake_analyst_client(websocket, agent_session_client, settings)  # type: ignore[arg-type]
     semantic_model_service = get_semantic_model_service(settings)
     datahub_adapter = get_datahub_adapter(settings)
-    table_selection_service = TableSelectionService(client, settings)
+    table_selection_service = TableSelectionService(client, settings, access_scope)
     derived_source_service = DerivedSourceService(client.session, settings)
     semantic_context_service = SemanticContextService(
         session=client.session,
@@ -114,6 +121,7 @@ def _build_gateway_services(
         table_selection_service=table_selection_service,
         derived_source_service=derived_source_service,
         datahub_adapter=datahub_adapter,
+        access_scope=access_scope,
     )
     service = STTMBuilderService(
         agent_client,

@@ -47,6 +47,7 @@ export const TOUR_TARGETS = {
   adminNavOwnershipTransfer: "admin-nav-ownership-transfer",
   adminNavMappingLocks: "admin-nav-mapping-locks",
   adminNavScreenPermissions: "admin-nav-screen-permissions",
+  adminNavPerformance: "admin-nav-performance",
   adminPageHeader: "admin-page-header",
   adminAddUser: "admin-add-user",
   adminUsersTable: "admin-users-table",

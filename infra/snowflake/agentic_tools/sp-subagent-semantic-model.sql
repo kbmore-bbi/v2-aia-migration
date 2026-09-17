@@ -20,8 +20,8 @@ def _semantic_model_table(session):
 
 
 def _semantic_agent_path(session):
-    current_database, current_schema = _current_namespace(session)
-    return f"/api/v2/databases/{current_database}/schemas/{current_schema}/agents/AGT_SEMANTIC_MODEL:run"
+    semantic_database, semantic_schema = "__SEMANTIC_REGISTRY_NAMESPACE__".split(".", 1)
+    return f"/api/v2/databases/{semantic_database}/schemas/{semantic_schema}/agents/AGT_SEMANTIC_MODEL_V2:run"
 
 
 def _safe_json_loads(value):

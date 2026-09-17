@@ -167,3 +167,18 @@ class AsyncJobService:
             return 0
         row = rows[0].as_dict() if hasattr(rows[0], "as_dict") else dict(rows[0])
         return int(row.get("INCOMPLETE_COUNT") or 0)
+
+    def status(self, *, job_id: str, sttm_id: str) -> dict[str, Any] | None:
+        rows = self._session.sql(
+            f"""
+            SELECT JOB_ID, SNAPSHOT_ID, STTM_ID, PROJECT_ID, JOB_TYPE, STATUS,
+                   ATTEMPT_COUNT, ERROR_DETAILS, CREATED_AT, UPDATED_AT, COMPLETED_AT
+            FROM {self._table}
+            WHERE JOB_ID = ? AND TO_VARCHAR(STTM_ID) = ?
+            LIMIT 1
+            """,
+            params=[job_id, sttm_id],
+        ).collect()
+        if not rows:
+            return None
+        return rows[0].as_dict() if hasattr(rows[0], "as_dict") else dict(rows[0])

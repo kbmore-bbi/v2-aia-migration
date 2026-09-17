@@ -71,6 +71,7 @@ class MappingSqlReviewRequest(BaseModel):
     mappings: list[MappingSqlMappingItem] = Field(default_factory=list)
     preview_limit: int = Field(default=5, ge=1, le=20)
     attempt_ai_repair: bool = False
+    request_optimization: bool = False
 
 
 class MappingSqlPreviewRequest(MappingSqlReviewRequest):

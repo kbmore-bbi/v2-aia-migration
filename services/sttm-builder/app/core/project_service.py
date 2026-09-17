@@ -1341,7 +1341,13 @@ class ProjectService:
         counts = self._mapping_counts_by_sttm().get(sttm_id, {})
         return self._sttm_from_row(rows[0].as_dict(), mapping_counts=counts)
 
-    def get_sttm_detail(self, sttm_id: str) -> STTMDetailResponse | None:
+    def get_sttm_detail(
+        self,
+        sttm_id: str,
+        *,
+        include_history: bool = False,
+    ) -> STTMDetailResponse | None:
+        """Load the interactive workspace, deferring heavyweight audit history by default."""
         sttm = self.get_sttm_record(sttm_id)
         if sttm is None:
             return None
@@ -1368,8 +1374,8 @@ class ProjectService:
             latest_snapshot=self._latest_snapshot(sttm_id),
             sources=self._list_sources(sttm_id),
             mapping_rows=self._list_mapping_rows(sttm_id),
-            versions=self._list_versions(sttm_id),
-            agent_artifacts=self._list_artifacts(sttm_id),
+            versions=self._list_versions(sttm_id) if include_history else [],
+            agent_artifacts=self._list_artifacts(sttm_id) if include_history else [],
         )
 
     @_serialize_autosave
@@ -1648,6 +1654,17 @@ class ProjectService:
                     worker_id=worker_id,
                 )
         return processed
+
+    def get_postsave_job_status(
+        self,
+        *,
+        sttm_id: str,
+        job_id: str,
+    ) -> dict[str, Any] | None:
+        # Apply the normal STTM visibility check before returning job metadata.
+        if self.get_sttm_record(sttm_id) is None:
+            return None
+        return self._async_jobs.status(job_id=job_id, sttm_id=sttm_id)
 
     def _validate_project_value_bindings(
         self,
@@ -2326,6 +2343,18 @@ class ProjectService:
             self._session.sql(
                 f"DELETE FROM {self._attributes_table} WHERE STTM_ID = {self._quote_literal(sttm_id)}"
             ).collect()
+        if self._settings.sttm_mapping_bulk_write_v1:
+            return self._insert_mapping_rows_bulk(
+                project_id=project_id,
+                sttm_id=sttm_id,
+                rows=rows,
+                snapshot=snapshot,
+                session_id=session_id,
+                semantic_bundle_id=semantic_bundle_id,
+                semantic_bundle_hash=semantic_bundle_hash,
+                user_id=user_id,
+                attribute_columns=attribute_columns,
+            )
         for item in rows:
             if not isinstance(item, dict):
                 continue
@@ -2402,6 +2431,131 @@ class ProjectService:
                 },
             )
         return len([item for item in rows if isinstance(item, dict)])
+
+    def _insert_mapping_rows_bulk(
+        self,
+        *,
+        project_id: str,
+        sttm_id: str,
+        rows: list[Any],
+        snapshot: dict[str, Any],
+        session_id: str | None,
+        semantic_bundle_id: str | None,
+        semantic_bundle_hash: str | None,
+        user_id: str | None,
+        attribute_columns: set[str],
+    ) -> int:
+        """Persist a mapping revision with one bound, set-based Snowflake insert."""
+
+        normalized: list[dict[str, Any]] = []
+        source_column_type = self._column_type(self._attributes_table, "SOURCE_COLUMN")
+        size_match = re.search(r"(?:VAR)?CHAR\s*\(\s*(\d+)\s*\)", source_column_type)
+        source_column_limit = int(size_match.group(1)) if size_match else None
+        target_table = self._table_ref_to_fqn(snapshot.get("target_table"))
+        for item in rows:
+            if not isinstance(item, dict):
+                continue
+            source_columns = item.get("source_columns") or []
+            if isinstance(source_columns, list):
+                source_column_text = ", ".join(str(value) for value in source_columns if value)
+            else:
+                source_column_text = str(source_columns or "")
+            if source_column_limit is not None:
+                source_column_text = source_column_text[:source_column_limit]
+            mapping_mode_raw = str(item.get("mapping_mode") or "source").lower()
+            mapping_mode = mapping_mode_raw if mapping_mode_raw in {"constant", "attribute"} else "source"
+            constant_value = item.get("constant_value")
+            transformation_logic = (
+                item.get("expression")
+                or item.get("transformation_expr")
+                or item.get("natural_language_rule")
+                or item.get("rule")
+                or item.get("preprocessing_rule")
+                or (
+                    f"CONSTANT({json.dumps(constant_value)})"
+                    if mapping_mode in {"constant", "attribute"}
+                    else ""
+                )
+                or ""
+            )
+            normalized.append(
+                {
+                    "sttm_id": sttm_id,
+                    "attribute_name": str(item.get("target_column") or ""),
+                    "attribute_type": "TRANSFORMED" if transformation_logic else "RAW",
+                    "source_column": source_column_text,
+                    "data_type": str(item.get("target_type") or item.get("target_data_type") or ""),
+                    "transformation_logic": str(transformation_logic),
+                    "description": str(item.get("description") or ""),
+                    "condition": {
+                        "mapping_row_id": str(item.get("id") or item.get("mapping_row_id") or uuid.uuid4()),
+                        "project_id": project_id,
+                        "session_id": session_id or "",
+                        "target_table": target_table,
+                        "source_columns": source_columns,
+                        "source_expressions": item.get("source_expressions") or [],
+                        "mapping_mode": mapping_mode,
+                        "constant_value": constant_value,
+                        "attribute_name": item.get("attribute_name"),
+                        "preprocessing_rule": item.get("rule") or item.get("preprocessing_rule") or "",
+                        "natural_language_rule": item.get("natural_language_rule") or "",
+                        "load_order": item.get("load_order"),
+                        "status": item.get("status") or "draft",
+                        "confidence": item.get("confidence"),
+                        "confidence_reason": item.get("confidence_reason") or "",
+                        "alternatives": item.get("alternatives") or [],
+                        "agent_artifact_id": item.get("agent_artifact_id") or "",
+                        "semantic_bundle_id": semantic_bundle_id or "",
+                        "semantic_bundle_hash": semantic_bundle_hash or "",
+                        "fir_context_key": item.get("fir_context_key") or "",
+                    },
+                    "calculation": item.get("calculation") or {},
+                    "measure": item.get("measure") or {},
+                    "aggregation": item.get("aggregation") or {},
+                    "is_draft": True,
+                    "actor_user_id": str(user_id or ""),
+                }
+            )
+        if not normalized:
+            increment("autosave.mappings.bulk_statement", amount=1)
+            return 0
+
+        expressions = {
+            "STTM_ID": "f.value:sttm_id::STRING",
+            "ATTRIBUTE_NAME": "f.value:attribute_name::STRING",
+            "ATTRIBUTE_TYPE": "f.value:attribute_type::STRING",
+            "SOURCE_COLUMN": "f.value:source_column::STRING",
+            "DATA_TYPE": "f.value:data_type::STRING",
+            "TRANSFORMATION_LOGIC": "f.value:transformation_logic::STRING",
+            "DESCRIPTION": "f.value:description::STRING",
+            "CONDITION": "f.value:condition",
+            "CALCULATION": "f.value:calculation",
+            "MEASURE": "f.value:measure",
+            "AGGREGATION": "f.value:aggregation",
+            "IS_DRAFT": "COALESCE(f.value:is_draft::BOOLEAN, TRUE)",
+            "ACTOR_USER_ID": "f.value:actor_user_id::STRING",
+        }
+        actor_type = self._column_type(self._attributes_table, "LAST_MODIFIED_BY")
+        expressions["LAST_MODIFIED_BY"] = (
+            "TRY_TO_NUMBER(f.value:actor_user_id::STRING)"
+            if actor_type.startswith(("NUMBER", "DECIMAL", "NUMERIC", "INT"))
+            else "f.value:actor_user_id::STRING"
+        )
+        writable_columns = [
+            column for column in expressions if not attribute_columns or column in attribute_columns
+        ]
+        payload_json = json.dumps(
+            self._normalize_json_value(normalized), default=str, allow_nan=False
+        )
+        self._session.sql(
+            f"INSERT INTO {self._attributes_table} ({', '.join(writable_columns)}) "
+            f"SELECT {', '.join(expressions[column] for column in writable_columns)} "
+            "FROM TABLE(FLATTEN(INPUT => PARSE_JSON(?))) f",
+            params=[payload_json],
+        ).collect()
+        increment("autosave.mappings.bulk_statement", amount=2)
+        observe("autosave.mappings.bulk_payload.bytes", len(payload_json.encode("utf-8")))
+        return len(normalized)
 
     def _record_agent_artifacts(
         self,

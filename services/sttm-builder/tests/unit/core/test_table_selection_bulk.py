@@ -1,7 +1,9 @@
 import json
+import uuid
+from datetime import UTC, datetime
 from unittest.mock import MagicMock
 
-from app.core.table_selection import TableSelectionService
+from app.core.table_selection import TableSelectionService, _cached
 from app.schema.common import TableRef
 
 
@@ -11,6 +13,8 @@ def _service() -> tuple[TableSelectionService, MagicMock]:
     settings = MagicMock()
     settings.resolved_semantic_views_table = "REGISTRY.DB.LATEST_TABLES"
     settings.resolved_relationships_procedure = ""
+    settings.table_selection_cache_seconds = 3600
+    settings.table_selection_stale_if_error_seconds = 86400
     return TableSelectionService(client, settings), session
 
 
@@ -201,3 +205,41 @@ def test_single_table_column_lookup_used_by_derived_validation() -> None:
     assert result[0].column_name == "ID"
     assert result[0].is_primary_key is True
     dataframe.filter.assert_called_once()
+
+
+def test_catalog_metadata_is_reused_within_configured_ttl() -> None:
+    service, session = _service()
+    service._cache_prefix = f"test-{uuid.uuid4()}"
+    query = MagicMock()
+    query.collect.return_value = [{"name": "DB", "created_on": datetime.now(UTC)}]
+    session.sql.return_value = query
+
+    first = service.list_databases()
+    second = service.list_databases()
+
+    assert first == second
+    assert session.sql.call_count == 1
+
+
+def test_expired_catalog_can_fall_back_when_snowflake_is_unavailable(monkeypatch) -> None:
+    clock = [10.0]
+    monkeypatch.setattr("app.core.table_selection.time.monotonic", lambda: clock[0])
+    key = f"stale-{uuid.uuid4()}"
+
+    assert _cached(
+        key,
+        lambda: ["DB"],
+        ttl_seconds=1,
+        stale_if_error_seconds=60,
+    ) == ["DB"]
+    clock[0] = 12.0
+
+    def unavailable() -> list[str]:
+        raise RuntimeError("Snowflake unavailable")
+
+    assert _cached(
+        key,
+        unavailable,
+        ttl_seconds=1,
+        stale_if_error_seconds=60,
+    ) == ["DB"]

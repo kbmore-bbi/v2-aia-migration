@@ -75,6 +75,26 @@ export type STTMAutosavePayload = {
   metadata?: JsonRecord;
 };
 
+export type STTMAutosaveResult = {
+  project_id: string;
+  sttm_id: string;
+  snapshot_id: string;
+  post_save_job_id?: string | null;
+  post_save_job_status?: string | null;
+  [key: string]: unknown;
+};
+
+export type STTMPostSaveJobStatus = {
+  job_id: string;
+  snapshot_id: string;
+  sttm_id: string;
+  project_id: string;
+  job_type: string;
+  status: string;
+  attempt_count: number;
+  error_details?: JsonRecord | null;
+};
+
 export type STTMPublishPayload = {
   revision_note?: string | null;
   workspace_snapshot?: JsonRecord | null;
@@ -108,9 +128,14 @@ export type ProjectAttributeRecord = {
   updated_at?: string | null;
 };
 
-const PROJECT_METADATA_CACHE_TTL_MS = 30_000;
+// Keep project lists, summaries, and immutable STTM snapshot pointers warm across
+// normal page navigation and same-tab refreshes. Mutations explicitly invalidate
+// the affected entries, so a short polling-style TTL only caused unnecessary
+// Snowflake round trips without improving correctness.
+const PROJECT_METADATA_CACHE_TTL_MS = Number.MAX_SAFE_INTEGER;
 const PROJECTS_SESSION_CACHE_KEY = "aia-workbench:projects:list:v2";
 const PROJECT_SUMMARY_SESSION_CACHE_KEY = "aia-workbench:projects:summary:v2";
+const STTM_DETAIL_SESSION_PREFIX = "aia-workbench:sttm:detail:v2:";
 
 let projectsCache: { data: ProjectRecord[]; expiresAt: number } | null = null;
 let projectsInFlight: Promise<ProjectRecord[]> | null = null;
@@ -162,6 +187,12 @@ function clearSessionProjectCaches() {
   }
   window.sessionStorage.removeItem(PROJECTS_SESSION_CACHE_KEY);
   window.sessionStorage.removeItem(PROJECT_SUMMARY_SESSION_CACHE_KEY);
+  for (let index = window.sessionStorage.length - 1; index >= 0; index -= 1) {
+    const key = window.sessionStorage.key(index);
+    if (key?.startsWith(STTM_DETAIL_SESSION_PREFIX)) {
+      window.sessionStorage.removeItem(key);
+    }
+  }
 }
 
 export function invalidateProjectMetadataCache() {
@@ -169,7 +200,27 @@ export function invalidateProjectMetadataCache() {
   projectsInFlight = null;
   summaryCache = null;
   summaryInFlight = null;
+  sttmDetailBySnapshotId.clear();
+  sttmLatestPointers.clear();
+  sttmDetailRequests.clear();
   clearSessionProjectCaches();
+}
+
+/** Return the already-loaded project/STTM summary without starting a request. */
+export function getCachedProjectsSummary(): ProjectsSummary | null {
+  if (isFresh(summaryCache)) {
+    return summaryCache.data;
+  }
+  const cachedSummary = readSessionCache<ProjectsSummary>(PROJECT_SUMMARY_SESSION_CACHE_KEY);
+  if (!isFresh(cachedSummary)) {
+    return null;
+  }
+  summaryCache = cachedSummary;
+  projectsCache = {
+    data: cachedSummary.data.projects,
+    expiresAt: cachedSummary.expiresAt,
+  };
+  return cachedSummary.data;
 }
 
 function initialsFor(name?: string | null) {
@@ -410,18 +461,8 @@ export async function importProjectAttributes(
  * The caller groups STTMs by project_id client-side.
  */
 export async function getAllProjectsSummary(): Promise<ProjectsSummary> {
-  if (isFresh(summaryCache)) {
-    return summaryCache.data;
-  }
-  const cachedSummary = readSessionCache<ProjectsSummary>(PROJECT_SUMMARY_SESSION_CACHE_KEY);
-  if (isFresh(cachedSummary)) {
-    summaryCache = cachedSummary;
-    projectsCache = {
-      data: cachedSummary.data.projects,
-      expiresAt: cachedSummary.expiresAt,
-    };
-    return cachedSummary.data;
-  }
+  const cachedSummary = getCachedProjectsSummary();
+  if (cachedSummary) return cachedSummary;
   if (summaryInFlight) {
     return summaryInFlight;
   }
@@ -468,6 +509,16 @@ export async function getSttm(sttmId: string): Promise<STTMDetail> {
     const immutableSnapshot = sttmDetailBySnapshotId.get(pointer.snapshotId);
     if (immutableSnapshot) return immutableSnapshot;
   }
+  const sessionDetail = readSessionCache<STTMDetail>(`${STTM_DETAIL_SESSION_PREFIX}${sttmId}`);
+  if (isFresh(sessionDetail)) {
+    const snapshot = sessionDetail.data.latest_snapshot ?? {};
+    const snapshotId = String(
+      sessionDetail.data.sttm.last_snapshot_id ?? snapshot.snapshot_id ?? `draft:${sttmId}`,
+    );
+    sttmDetailBySnapshotId.set(snapshotId, sessionDetail.data);
+    sttmLatestPointers.set(sttmId, { snapshotId, expiresAt: sessionDetail.expiresAt });
+    return sessionDetail.data;
+  }
   const pending = sttmDetailRequests.get(sttmId);
   if (pending) return pending;
   const request = getApiData<STTMDetail>(API_ROUTES.sttms.get(sttmId))
@@ -480,6 +531,10 @@ export async function getSttm(sttmId: string): Promise<STTMDetail> {
       sttmLatestPointers.set(sttmId, {
         snapshotId,
         expiresAt: Date.now() + PROJECT_METADATA_CACHE_TTL_MS,
+      });
+      writeSessionCache(`${STTM_DETAIL_SESSION_PREFIX}${sttmId}`, {
+        data: detail,
+        expiresAt: PROJECT_METADATA_CACHE_TTL_MS,
       });
       if (sttmDetailBySnapshotId.size > 50) {
         const oldestSnapshotId = sttmDetailBySnapshotId.keys().next().value;
@@ -495,8 +550,8 @@ export async function getSttm(sttmId: string): Promise<STTMDetail> {
 export async function autosaveSttm(
   sttmId: string,
   payload: STTMAutosavePayload,
-): Promise<JsonRecord> {
-  const result = await postEnvelopeData<JsonRecord>(
+): Promise<STTMAutosaveResult> {
+  const result = await postEnvelopeData<STTMAutosaveResult>(
     API_ROUTES.sttms.autosave(sttmId),
     buildApiEnvelope("sttms.autosave", payload, { sttm_id: sttmId }),
     // Snowflake-backed autosaves update the durable snapshot plus normalized
@@ -507,6 +562,13 @@ export async function autosaveSttm(
   invalidateProjectMetadataCache();
   sttmLatestPointers.delete(sttmId);
   return result;
+}
+
+export async function getPostSaveJobStatus(
+  sttmId: string,
+  jobId: string,
+): Promise<STTMPostSaveJobStatus> {
+  return getApiData<STTMPostSaveJobStatus>(API_ROUTES.sttms.postSaveJob(sttmId, jobId));
 }
 
 export async function publishSttm(

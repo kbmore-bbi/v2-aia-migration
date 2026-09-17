@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Annotated
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request
 
 from app.api.deps import get_project_service
 from app.auth.dependencies import get_current_principal
@@ -25,6 +25,7 @@ from app.schema.project import (
     ProjectsSummaryResponse,
     STTMAutosaveRequest,
     STTMAutosaveResponse,
+    STTMPostSaveJobStatusResponse,
     STTMCreateRequest,
     STTMDetailResponse,
     STTMPublishRequest,
@@ -404,9 +405,34 @@ def get_sttm(
     request: Request,
     sttm_id: str,
     service: Annotated[ProjectService, Depends(get_project_service)],
+    settings: Annotated[Settings, Depends(get_settings)],
+    include_history: Annotated[
+        bool,
+        Query(
+            description=(
+                "Include published versions and full agent artifacts. Disabled by default "
+                "so the mapping workspace becomes interactive without downloading audit history."
+            )
+        ),
+    ] = False,
 ) -> ApiResponseEnvelope[STTMDetailResponse]:
-    get_current_principal(request)
-    detail = service.get_sttm_detail(sttm_id)
+    principal = get_current_principal(request)
+    if settings.backend_read_cache_v1 and not include_history:
+        cache_key = (
+            "projects:sttm-detail:"
+            f"{principal.snowflake_user or principal.user_id}:"
+            f"{principal.snowflake_role or ''}:{sttm_id}"
+        )
+        detail = read_through(
+            cache_key,
+            ttl_seconds=settings.backend_project_summary_cache_seconds,
+            loader=lambda: service.get_sttm_detail(sttm_id, include_history=False),
+            sliding=True,
+        )
+    else:
+        # Full audit history can be tens of megabytes, so it is always fetched on
+        # demand and never retained in the process cache.
+        detail = service.get_sttm_detail(sttm_id, include_history=include_history)
     if detail is None:
         raise HTTPException(status_code=404, detail=f"STTM {sttm_id} was not found.")
     return build_response_envelope(
@@ -444,6 +470,41 @@ def autosave_sttm(
         request_id=getattr(body, "request_id", None),
         actor=_actor_from_request(request),
         context={"sttm_id": sttm_id},
+        data=data,
+    )
+
+
+@router.get(
+    "/sttms/{sttm_id}/post-save-jobs/{job_id}",
+    response_model=ApiResponseEnvelope[STTMPostSaveJobStatusResponse],
+)
+def get_sttm_post_save_job(
+    request: Request,
+    sttm_id: str,
+    job_id: str,
+    service: Annotated[ProjectService, Depends(get_project_service)],
+) -> ApiResponseEnvelope[STTMPostSaveJobStatusResponse]:
+    row = service.get_postsave_job_status(sttm_id=sttm_id, job_id=job_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail="Post-save job was not found.")
+    data = STTMPostSaveJobStatusResponse(
+        job_id=str(row.get("JOB_ID") or ""),
+        snapshot_id=str(row.get("SNAPSHOT_ID") or ""),
+        sttm_id=str(row.get("STTM_ID") or ""),
+        project_id=str(row.get("PROJECT_ID") or ""),
+        job_type=str(row.get("JOB_TYPE") or ""),
+        status=str(row.get("STATUS") or "queued"),
+        attempt_count=int(row.get("ATTEMPT_COUNT") or 0),
+        error_details=service._coerce_json(row.get("ERROR_DETAILS"), {}) or None,
+        created_at=row.get("CREATED_AT"),
+        updated_at=row.get("UPDATED_AT"),
+        completed_at=row.get("COMPLETED_AT"),
+    )
+    return build_response_envelope(
+        operation="sttms.post_save_job.get",
+        request=request,
+        actor=_actor_from_request(request),
+        context={"sttm_id": sttm_id, "job_id": job_id},
         data=data,
     )
 

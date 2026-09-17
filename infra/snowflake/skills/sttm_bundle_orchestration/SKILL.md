@@ -28,7 +28,7 @@ instructions: |
   - Reuse a promoted bundle before creating a new semantic view when possible.
 
   Tool usage rules:
-  - Use `AGT_SEMANTIC_MODEL` first when semantic context is missing, stale, or insufficient.
+  - Use `AGT_SEMANTIC_MODEL_V2` first when semantic context is missing, stale, or insufficient.
   - Use an `ANALYST_*` tool only after a semantic view exists for the current bundle.
   - If multiple `ANALYST_*` tools exist, choose the one whose semantic view matches `context.semantic_view_name`.
   - For mapping corrections or source-target mapping asks, route to `AGT_SOURCE_MAPPING`.

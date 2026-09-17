@@ -6,6 +6,7 @@ from app.core.config import Settings
 from app.core.exceptions import SemanticRelationshipInvalidError
 from app.core.sttm_builder import STTMBuilderService
 from app.schema.semantic_context import SemanticBundleStatus, SemanticContextSummary, SemanticLevel
+from app.schema.semantic_context import SemanticRefreshStatus
 from app.schema.sttm_builder import (
     Interface,
     LearningContext,
@@ -366,7 +367,115 @@ def test_with_semantic_context_updates_workspace_snapshot_from_pydantic_summary(
     assert updated.context.workspace_context.semantic.asset_versions == {"DB.SCH.SRC": "v1"}
 
 
-def test_full_registry_derived_source_stays_with_orchestrator() -> None:
+def test_prepared_auto_map_context_does_not_reload_durable_semantic_bundle() -> None:
+    service = STTMBuilderService.__new__(STTMBuilderService)
+    calls = 0
+
+    def resolve_usable_semantic_context(**_kwargs):
+        nonlocal calls
+        calls += 1
+        return "unexpected", "unexpected"
+
+    service.resolve_usable_semantic_context = resolve_usable_semantic_context
+    envelope = STTMBuilderEnvelopeRequest.model_validate(
+        {
+            "contract_version": "1.0",
+            "operation": "sttm.auto_map",
+            "context": {
+                "source_tables": [_table("SRC")],
+                "target_table": _table("TGT"),
+                "semantic_bundle_id": "sem_prepared",
+                "prepared_context_hash": "prepared-hash",
+                "semantic_context": [
+                    {
+                        "table": _table("SRC"),
+                        "semantic_model": {"tables": [{"name": "SRC"}]},
+                    }
+                ],
+                "learning_context": {},
+                "datahub_context": {"legacy": True},
+            },
+            "data": {
+                "intent": "AUTO_MAP",
+                "attributes": [
+                    {
+                        "target_table": _table("TGT"),
+                        "target_attribute": "TARGET_ID",
+                    }
+                ],
+            },
+        }
+    )
+
+    sanitized = service._sanitize_request_semantic_context(envelope)
+
+    assert calls == 0
+    assert sanitized.context.semantic_bundle_id == "sem_prepared"
+    assert sanitized.context.datahub_context is None
+
+
+def test_legacy_agent_semantic_progress_label_normalizes_to_full_registry() -> None:
+    status = SemanticRefreshStatus.model_validate(
+        {
+            "bundle_id": "sem_legacy",
+            "requested_level": "L2_TRANSFORMATION_GENERATED",
+            "achieved_level": "L2_TRANSFORMATION_GENERATED",
+            "status": "ready",
+        }
+    )
+
+    assert status.requested_level == SemanticLevel.FULL_REGISTRY
+    assert status.achieved_level == SemanticLevel.FULL_REGISTRY
+    assert SemanticLevel("L2_TRANSFORMATION_GENERATED") == SemanticLevel.FULL_REGISTRY
+
+
+def test_prefetched_worker_status_does_not_reload_composed_bundle() -> None:
+    service = STTMBuilderService.__new__(STTMBuilderService)
+    calls = 0
+
+    class _SemanticContextService:
+        def get_bundle(self, **_kwargs):
+            nonlocal calls
+            calls += 1
+            return {"semantic_model_yaml": "name: should-not-be-read"}
+
+    service._semantic_context_service = _SemanticContextService()
+    envelope = STTMBuilderEnvelopeRequest.model_validate(
+        {
+            "contract_version": "1.0",
+            "operation": "sttm.auto_map",
+            "context": {
+                "source_tables": [_table("SRC")],
+                "target_table": _table("TGT"),
+                "semantic_bundle_id": "sem_prepared",
+                "prepared_context_hash": "prepared-hash",
+                "semantic_context": [
+                    {
+                        "table": _table("SRC"),
+                        "semantic_model": {"tables": [{"name": "SRC"}]},
+                    }
+                ],
+            },
+            "data": {
+                "intent": "AUTO_MAP",
+                "attributes": [
+                    {
+                        "target_table": _table("TGT"),
+                        "target_attribute": "TARGET_ID",
+                    }
+                ],
+            },
+        }
+    )
+
+    refresh = service._prefetched_semantic_refresh(envelope)
+
+    assert calls == 0
+    assert refresh.bundle_id == "sem_prepared"
+    assert refresh.semantic_model_yaml is None
+
+
+def test_full_registry_derived_source_routes_directly_to_analyst() -> None:
     envelope = STTMBuilderEnvelopeRequest.model_validate(
         {
             "contract_version": "1.0",
@@ -388,7 +497,40 @@ def test_full_registry_derived_source_stays_with_orchestrator() -> None:
         semantic_model_yaml="name: INLINE_TEST\ntables: []\n",
     )
 
-    assert STTMBuilderService._should_use_analyst(envelope, semantic_refresh) is False
+    assert STTMBuilderService._should_use_analyst(envelope, semantic_refresh) is True
+
+
+def test_legacy_semantic_level_is_normalized_to_full_registry() -> None:
+    envelope = STTMBuilderEnvelopeRequest.model_validate(
+        {
+            "contract_version": "1.0",
+            "operation": "sttm.chat",
+            "context": {
+                "surface": "SOURCE_SELECTION",
+                "semantic_level_requested": "L1_CONTEXT",
+                "source_tables": [_table("SRC")],
+            },
+            "data": {"intent": "CHAT", "message": "Explain the selection."},
+        }
+    )
+
+    assert envelope.context.semantic_level_requested == SemanticLevel.FULL_REGISTRY
+
+
+def test_typed_derived_sql_operation_is_accepted_for_chat_intent() -> None:
+    envelope = STTMBuilderEnvelopeRequest.model_validate(
+        {
+            "contract_version": "1.0",
+            "operation": "sttm.derived_sql.generate",
+            "context": {
+                "surface": "SOURCE_SELECTION",
+                "source_tables": [_table("SRC")],
+            },
+            "data": {"intent": "CHAT", "message": "Generate a CTE."},
+        }
+    )
+
+    assert envelope.operation == STTMOperation.DERIVED_SQL_GENERATE
 
 
 def test_direct_analyst_bypass_requires_explicit_internal_authorization() -> None:
@@ -548,6 +690,52 @@ def test_derived_source_recommendation_stays_learning_backed_until_generation() 
 
     assert STTMBuilderService._is_derived_source_request(envelope) is False
     assert STTMBuilderService._should_use_analyst(envelope, semantic_refresh) is False
+
+
+def test_explicit_cte_generation_falls_back_to_analyst_when_orchestrator_returns_only_prose() -> None:
+    envelope = STTMBuilderEnvelopeRequest.model_validate(
+        {
+            "contract_version": "1.0",
+            "operation": "sttm.chat",
+            "context": {"surface": "SOURCE_SELECTION", "source_tables": [_table("SRC")]},
+            "data": {"intent": "CHAT", "message": "Generate the household CTE SQL."},
+        }
+    )
+    response = STTMBuilderResponse.from_invocation(
+        envelope,
+        thread_id="thread-orchestrator",
+        parent_message_id=4,
+        agent=None,
+        result=None,
+        message="I recommend creating a household CTE.",
+        status=STTMStatus.COMPLETED,
+    )
+
+    assert STTMBuilderService._needs_analyst_derived_fallback(envelope, response) is True
+
+
+def test_valid_derived_source_draft_does_not_invoke_analyst_fallback() -> None:
+    envelope = STTMBuilderEnvelopeRequest.model_validate(
+        {
+            "contract_version": "1.0",
+            "operation": "sttm.chat",
+            "context": {"surface": "SOURCE_SELECTION", "source_tables": [_table("SRC")]},
+            "data": {"intent": "CHAT", "message": "Generate the household CTE SQL."},
+        }
+    )
+    response = STTMBuilderResponse.from_invocation(
+        envelope,
+        thread_id="thread-orchestrator",
+        parent_message_id=4,
+        agent=None,
+        result=None,
+        message="The SQL is ready.",
+        status=STTMStatus.COMPLETED,
+        artifact_type=STTMArtifactType.DERIVED_SOURCE_DRAFT,
+        artifact={"sql_text": "WITH HOUSEHOLDS AS (SELECT 1 AS ID) SELECT * FROM HOUSEHOLDS"},
+    )
+
+    assert STTMBuilderService._needs_analyst_derived_fallback(envelope, response) is False
     assert STTMBuilderService._is_derived_source_generation_text(
         "any advice on what derived source should be created for this mapping"
     ) is False

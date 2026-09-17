@@ -519,6 +519,10 @@ class Settings(BaseSettings):
         default=True,
         alias="STTM_SOURCE_BULK_WRITE_V1",
     )
+    sttm_mapping_bulk_write_v1: bool = Field(
+        default=True,
+        alias="STTM_MAPPING_BULK_WRITE_V1",
+    )
     assistant_streaming_v2: bool = Field(
         default=True,
         alias="ASSISTANT_STREAMING_V2",
@@ -689,6 +693,22 @@ class Settings(BaseSettings):
         default=15,
         alias="BACKEND_RECOMMENDATION_CACHE_SECONDS",
     )
+    table_selection_cache_seconds: int = Field(
+        default=3600,
+        alias="TABLE_SELECTION_CACHE_SECONDS",
+        description=(
+            "Per-authorized-user catalog cache lifetime. The cache is shared by UI and "
+            "agent context services inside each SPCS backend instance."
+        ),
+    )
+    table_selection_stale_if_error_seconds: int = Field(
+        default=86400,
+        alias="TABLE_SELECTION_STALE_IF_ERROR_SECONDS",
+        description=(
+            "Maximum age of a previously authorized catalog entry that may be served "
+            "when Snowflake metadata refresh is temporarily unavailable."
+        ),
+    )
     agent_thread_rollover_ratio: float = Field(
         default=0.65,
         alias="AGENT_THREAD_ROLLOVER_RATIO",
@@ -780,11 +800,11 @@ class Settings(BaseSettings):
         alias="AUTO_MAPPING_WORKER_MAX_CONCURRENCY",
     )
     auto_mapping_proxy_batch_size: int = Field(
-        default=17,
+        default=16,
         alias="AUTO_MAPPING_PROXY_BATCH_SIZE",
     )
     auto_mapping_proxy_max_in_flight: int = Field(
-        default=2,
+        default=5,
         alias="AUTO_MAPPING_PROXY_MAX_IN_FLIGHT",
     )
     auto_map_pipeline_v2: bool = Field(
@@ -1027,10 +1047,15 @@ class Settings(BaseSettings):
 
     @property
     def resolved_semantic_model_agent(self) -> str:
+        if not self.snowflake_semantic_model_agent.strip():
+            database = (self.snowflake_semantic_views_database or "").strip()
+            schema = (self.snowflake_semantic_views_schema or "").strip()
+            if database and schema:
+                return f"{database}.{schema}.AGT_SEMANTIC_MODEL_V2"
         return self._resolve_agent_name(
             self.snowflake_semantic_model_agent,
             legacy_object_name="SEMANTIC_MODEL_AGENT",
-            default_object_name="AGT_SEMANTIC_MODEL",
+            default_object_name="AGT_SEMANTIC_MODEL_V2",
         )
 
     @property

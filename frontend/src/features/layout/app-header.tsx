@@ -1,8 +1,9 @@
 "use client";
-import { AiaAvatar, AiaBox, AiaButton, AiaMenu, AiaMenuItem, AiaSwitch } from '@/components/ui';
+import { AiaAvatar, AiaBox, AiaButton, AiaIconButton, AiaMenu, AiaMenuItem, AiaSwitch, AiaTooltip } from '@/components/ui';
 import { AiaText } from '@/components/ui/aia-text';
 import { useEffect, useMemo, useState } from "react";
 import Image from "next/image";
+import RefreshRoundedIcon from "@mui/icons-material/RefreshRounded";
 import {
   KeyboardArrowDownRoundedIcon,
   LogoutRoundedIcon,
@@ -43,6 +44,7 @@ import {
   buildWorkbenchContextSnapshot,
   tableRefFromQualifiedName,
 } from "@/features/sttm/context/workbench-context";
+import { refreshAllWorkbenchData } from "@/services/workbenchCacheService";
 
 type AppHeaderProps = {
   userName?: string;
@@ -541,6 +543,26 @@ export default function AppHeader({
           </AiaIconButton>
         </AiaTooltip>
         */}
+
+        <AiaTooltip title="Refresh all Workbench data">
+          <AiaIconButton
+            aria-label="Refresh all Workbench data"
+            onClick={() => {
+              refreshAllWorkbenchData();
+              window.location.reload();
+            }}
+            sx={{
+              width: 34,
+              height: 34,
+              borderRadius: "6px",
+              color: "inherit",
+              border: "1px solid rgba(255,255,255,0.28)",
+              "&:hover": { backgroundColor: "rgba(255,255,255,0.08)" },
+            }}
+          >
+            <RefreshRoundedIcon sx={{ fontSize: 19 }} />
+          </AiaIconButton>
+        </AiaTooltip>
 
         <AiaButton
           variant="outlined"

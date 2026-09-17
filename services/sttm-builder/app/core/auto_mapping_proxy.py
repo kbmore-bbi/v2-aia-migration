@@ -18,6 +18,7 @@ from app.core.config import Settings
 from app.core.exceptions import SnowflakeAgentError
 from app.core.snowflake import SnowflakeClient
 from app.schema.contracts import ApiWarning
+from app.schema.common import AttributeRef, TableRef
 from app.schema.sttm_builder import (
     AttributeMapping,
     Interface,
@@ -25,7 +26,9 @@ from app.schema.sttm_builder import (
     STTMBuilderEnvelopeRequest,
     STTMBuilderResponse,
     STTMStatus,
+    STTMOperation,
     SubAgent,
+    TransformationResult,
 )
 
 logger = logging.getLogger(__name__)
@@ -33,6 +36,8 @@ logger = logging.getLogger(__name__)
 _AUTO_MAP_JOBS: dict[str, dict[str, Any]] = {}
 _AUTO_MAP_JOBS_LOCK = threading.Lock()
 _AUTO_MAP_ACTIVE_RUNNERS: set[str] = set()
+_AUTO_MAP_TENANT_SEMAPHORES_LOCK = threading.Lock()
+_AUTO_MAP_TENANT_SEMAPHORES: dict[str, threading.BoundedSemaphore] = {}
 _AUTO_MAP_JOB_TTL_SECONDS = 60 * 60
 _AUTO_MAP_LEASE_SECONDS = 210
 
@@ -78,8 +83,7 @@ class AutoMappingProxyClient:
 
         for target, mapping in mappings.items():
             is_unresolved = (
-                mapping.precedent_decision == "unresolved"
-                or mapping.transformation_classification == "unresolved"
+                mapping.transformation_classification == "unresolved"
                 or (
                     mapping.mapping_mode not in {"constant", "attribute"}
                     and not mapping.source_attributes
@@ -175,6 +179,25 @@ class AutoMappingProxyClient:
                         "recommended_action": (
                             "Compare the proposed source and preprocessing rule with the target's "
                             "business meaning and sample data before accepting it."
+                        ),
+                        "candidate_sources": candidate_sources,
+                        "evidence_ids": evidence_ids,
+                    }
+                )
+
+            if mapping.precedent_decision == "unresolved":
+                recommendations.append(
+                    {
+                        "target_attribute": target,
+                        "category": "precedent_unverified",
+                        "severity": "review",
+                        "title": "Review mapping without a verified precedent",
+                        "detail": mapping.confidence_reason or (
+                            "The current source binding is structurally valid, but its "
+                            "historical precedent claim could not be verified."
+                        ),
+                        "recommended_action": (
+                            "Review the current source binding and evidence before publishing."
                         ),
                         "candidate_sources": candidate_sources,
                         "evidence_ids": evidence_ids,
@@ -522,12 +545,26 @@ class AutoMappingProxyClient:
         headers = self._forward_headers(request)
         record = None
         if self._settings.auto_map_pipeline_v2:
-            record = self._load_persisted_job(
-                job_id,
-                owner=owner,
-                headers=headers,
-                session=session,
-            )
+            try:
+                record = self._load_persisted_job(
+                    job_id,
+                    owner=owner,
+                    headers=headers,
+                    session=session,
+                )
+            except HTTPException:
+                # A transient Snowflake response truncation must not make an
+                # active job disappear on the replica that owns its runner.
+                # Durable state remains authoritative whenever it is readable.
+                with _AUTO_MAP_JOBS_LOCK:
+                    record = _AUTO_MAP_JOBS.get(job_id)
+                if record is None:
+                    raise
+                logger.warning(
+                    "Serving Auto-map job %s from replica memory after a transient "
+                    "durable-state read failure",
+                    job_id,
+                )
             if record is not None:
                 with _AUTO_MAP_JOBS_LOCK:
                     _AUTO_MAP_JOBS[job_id] = record
@@ -658,6 +695,7 @@ class AutoMappingProxyClient:
                 for item in partials
                 if int(item.get("batch_index", -1)) != batch_index
             ]
+            durable_response = self._compact_partial_response(response)
             partials.append(
                 {
                     "batch_index": batch_index,
@@ -666,7 +704,7 @@ class AutoMappingProxyClient:
                         getattr(attribute, "target_attribute", None)
                         for attribute in batch_attributes
                     ],
-                    "response": response.model_dump(mode="json"),
+                    "response": durable_response.model_dump(mode="json"),
                     "completed_at": datetime.now(UTC).isoformat(),
                 }
             )
@@ -694,6 +732,30 @@ class AutoMappingProxyClient:
                 session=session,
                 required=False,
             )
+
+    @staticmethod
+    def _compact_partial_response(
+        response: STTMBuilderResponse,
+    ) -> STTMBuilderResponse:
+        """Strip immutable prepared context from one durable batch result.
+
+        The full request envelope already lives once on the job row. Persisting
+        semantic YAML, FIR context, the workspace snapshot, and relation graph
+        again for every partial caused cumulative Snowflake payload growth.
+        """
+        compact_context = response.context.model_copy(
+            update={
+                "semantic_context": None,
+                "learning_context": None,
+                "workspace_context": None,
+                "execution_context": None,
+                "relation_graph": None,
+                "datahub_context": None,
+                "derived_source_lineage": None,
+                "artifact_refs": [],
+            }
+        )
+        return response.model_copy(update={"context": compact_context})
 
     def _open_job_client(self, headers: dict[str, str]) -> SnowflakeClient:
         token = (
@@ -893,7 +955,7 @@ class AutoMappingProxyClient:
         if len(batches) == 1:
             if 0 in resumed_responses:
                 return resumed_responses[0]
-            response = self._invoke_batch(req, headers=headers, batch_index=0)
+            response = self._invoke_complete_batch(req, headers=headers, batch_index=0)
             if progress_callback is not None:
                 progress_callback(0, attributes, response)
             return response
@@ -919,11 +981,15 @@ class AutoMappingProxyClient:
         ) as executor:
             futures = {
                 executor.submit(
-                    self._invoke_batch,
+                    self._invoke_complete_batch,
                     req.model_copy(
                         update={
                             "data": req.data.model_copy(update={"attributes": batch}),
-                            "meta": {**req.meta, "auto_mapping_batch_index": index},
+                            "meta": {
+                                **req.meta,
+                                "auto_mapping_batch_index": index,
+                                "auto_map_defer_complex_transformation": True,
+                            },
                         }
                     ),
                     headers=headers,
@@ -993,8 +1059,11 @@ class AutoMappingProxyClient:
                 "message": review_message,
             }
         ) if first.data else None
-        return first.model_copy(
+        merged_response = first.model_copy(
             update={
+                # Resumable partials intentionally omit the large immutable
+                # prepared context. Reattach its authoritative single copy.
+                "context": req.context,
                 "data": merged_data,
                 "result": merged_result,
                 "message": review_message,
@@ -1015,6 +1084,270 @@ class AutoMappingProxyClient:
                 },
             }
         )
+        return self._apply_global_complex_transform(
+            req,
+            merged_response,
+            headers=headers,
+        )
+
+    def _apply_global_complex_transform(
+        self,
+        req: STTMBuilderEnvelopeRequest,
+        response: STTMBuilderResponse,
+        *,
+        headers: dict[str, str],
+    ) -> STTMBuilderResponse:
+        """Invoke AGT_TRANSFORMATION_RULE once after all source batches merge."""
+        result = response.data.result if response.data else response.result
+        if not isinstance(result, SourceMappingResult):
+            return response
+        attributes_by_target = {
+            self._normalized_target(item.target_attribute): item
+            for item in (req.data.attributes or [])
+        }
+        complex_targets = [
+            target
+            for target, mapping in result.mappings.items()
+            if mapping.precedent_decision in {"override_precedent", "unresolved", None}
+            and (
+                mapping.transformation_classification == "complex"
+                or str(mapping.preprocessing_rule_type or "").upper() == "CUSTOM"
+            )
+        ]
+        transform_attributes = []
+        for target in complex_targets:
+            original = attributes_by_target.get(self._normalized_target(target))
+            if original is None:
+                continue
+            refs: list[AttributeRef] = []
+            for source in result.mappings[target].source_attributes:
+                parts = source.split(".")
+                if len(parts) == 4:
+                    refs.append(
+                        AttributeRef(
+                            table=TableRef(database=parts[0], schema=parts[1], table=parts[2]),
+                            attribute=parts[3],
+                        )
+                    )
+            transform_attributes.append(
+                original.model_copy(update={"source_mappings": refs or None})
+            )
+        if not transform_attributes:
+            return response
+        transform_req = req.model_copy(
+            update={
+                "operation": STTMOperation.TRANSFORM,
+                "data": req.data.model_copy(
+                    update={
+                        "intent": Interface.TRANSFORM,
+                        "intent_route": "transformation_rule",
+                        "attributes": transform_attributes,
+                        "message": (
+                            "Generate only attribute-level expressions for the merged complex "
+                            "mappings. Preserve compiler-owned joins."
+                        ),
+                    }
+                ),
+                "context": req.context.model_copy(
+                    update={"routing_hint": "transformation_rule"}
+                ),
+                "meta": {
+                    **req.meta,
+                    "auto_map_stage": "global_complex_transformation",
+                },
+            }
+        )
+        started = time.perf_counter()
+        transformed = self._invoke_batch(
+            transform_req,
+            headers=headers,
+            batch_index=len(self._build_batches(req)),
+        )
+        transform_result = transformed.data.result if transformed.data else transformed.result
+        if not isinstance(transform_result, TransformationResult):
+            return response.model_copy(
+                update={
+                    "warnings": [
+                        *response.warnings,
+                        ApiWarning(
+                            code="AUTO_MAP_TRANSFORMATION_STAGE_SKIPPED",
+                            message="The global complex transformation stage returned no validated rules.",
+                        ),
+                    ]
+                }
+            )
+        rules = {
+            self._normalized_target(rule.target_attribute): rule
+            for rule in transform_result.rules
+        }
+        mappings = dict(result.mappings)
+        for target in complex_targets:
+            rule = rules.get(self._normalized_target(target))
+            if rule is None:
+                continue
+            current = mappings[target]
+            mappings[target] = current.model_copy(
+                update={
+                    "preprocessing_rule": rule.rule,
+                    "preprocessing_rule_type": "Custom",
+                    "preprocessing_nl_rule": rule.description,
+                    "transformation_classification": "complex",
+                    "used_inference_ids": sorted({*current.used_inference_ids, *rule.used_inference_ids}),
+                    "used_recommendation_ids": sorted({*current.used_recommendation_ids, *rule.used_recommendation_ids}),
+                }
+            )
+        merged_result = SourceMappingResult(mappings=mappings)
+        merged_data = response.data.model_copy(update={"result": merged_result}) if response.data else None
+        return response.model_copy(
+            update={
+                "data": merged_data,
+                "result": merged_result,
+                "warnings": [*response.warnings, *transformed.warnings],
+                "meta": {
+                    **response.meta,
+                    "transformation_stage": {
+                        "agent": "AGT_TRANSFORMATION_RULE",
+                        "invocation_count": 1,
+                        "target_count": len(transform_attributes),
+                        "duration_ms": round((time.perf_counter() - started) * 1000, 1),
+                    },
+                },
+            }
+        )
+
+    @staticmethod
+    def _normalized_target(value: Any) -> str:
+        return str(value or "").rsplit(".", 1)[-1].strip().upper()
+
+    @classmethod
+    def _missing_batch_attributes(
+        cls,
+        req: STTMBuilderEnvelopeRequest,
+        response: STTMBuilderResponse,
+    ) -> list[Any]:
+        result = response.data.result if response.data else None
+        if not isinstance(result, SourceMappingResult):
+            result = response.result
+        returned = {
+            cls._normalized_target(target)
+            for target in (result.mappings if isinstance(result, SourceMappingResult) else {})
+        }
+        return [
+            attribute
+            for attribute in (req.data.attributes or [])
+            if cls._normalized_target(attribute.target_attribute) not in returned
+        ]
+
+    @staticmethod
+    def _merge_batch_responses(
+        base: STTMBuilderResponse,
+        addition: STTMBuilderResponse,
+    ) -> STTMBuilderResponse:
+        base_result = base.data.result if base.data else base.result
+        addition_result = addition.data.result if addition.data else addition.result
+        if not isinstance(base_result, SourceMappingResult):
+            return addition
+        if not isinstance(addition_result, SourceMappingResult):
+            return base
+        merged_result = SourceMappingResult(
+            mappings={**base_result.mappings, **addition_result.mappings}
+        )
+        merged_data = (
+            base.data.model_copy(update={"result": merged_result})
+            if base.data is not None
+            else None
+        )
+        return base.model_copy(
+            update={
+                "data": merged_data,
+                "result": merged_result,
+                "warnings": [*base.warnings, *addition.warnings],
+            }
+        )
+
+    def _invoke_complete_batch(
+        self,
+        req: STTMBuilderEnvelopeRequest,
+        *,
+        headers: dict[str, str],
+        batch_index: int,
+    ) -> STTMBuilderResponse:
+        """Repair a successful-but-truncated agent batch before returning it."""
+        pending_req = req
+        merged: STTMBuilderResponse | None = None
+        for _attempt in range(max(1, self._retry_attempts)):
+            response = self._invoke_batch(
+                pending_req,
+                headers=headers,
+                batch_index=batch_index,
+            )
+            merged = response if merged is None else self._merge_batch_responses(merged, response)
+            missing = self._missing_batch_attributes(req, merged)
+            if not missing:
+                return merged
+            pending_req = req.model_copy(
+                update={
+                    "data": req.data.model_copy(update={"attributes": missing}),
+                    "meta": {
+                        **req.meta,
+                        "auto_mapping_repair": True,
+                        "auto_mapping_repair_target_count": len(missing),
+                    },
+                }
+            )
+
+        assert merged is not None
+        missing = self._missing_batch_attributes(req, merged)
+        result = merged.data.result if merged.data else merged.result
+        if isinstance(result, SourceMappingResult) and missing:
+            repaired_mappings = dict(result.mappings)
+            warnings = list(merged.warnings)
+            for attribute in missing:
+                target = str(attribute.target_attribute)
+                repaired_mappings[target] = AttributeMapping(
+                    source_attributes=[],
+                    confidence_score=0.0,
+                    transformation_classification="unresolved",
+                    unmatched_reason=(
+                        "AGT_SOURCE_MAPPING omitted this target after a bounded repair retry."
+                    ),
+                )
+                warnings.append(
+                    ApiWarning(
+                        code="AUTO_MAPPING_TARGET_OMITTED",
+                        message=(
+                            "The mapping agent omitted this target after retry; it remains "
+                            "unmapped for review instead of being silently dropped."
+                        ),
+                        field=target,
+                    )
+                )
+            repaired_result = SourceMappingResult(mappings=repaired_mappings)
+            repaired_data = (
+                merged.data.model_copy(
+                    update={"result": repaired_result, "status": STTMStatus.NEEDS_INPUT}
+                )
+                if merged.data is not None
+                else None
+            )
+            merged = merged.model_copy(
+                update={
+                    "data": repaired_data,
+                    "result": repaired_result,
+                    "warnings": warnings,
+                    "meta": {
+                        **merged.meta,
+                        "auto_mapping_coverage": {
+                            "requested": len(req.data.attributes or []),
+                            "returned": len(req.data.attributes or []) - len(missing),
+                            "omitted_targets": [
+                                str(attribute.target_attribute) for attribute in missing
+                            ],
+                        },
+                    },
+                }
+            )
+        return merged
 
     def _build_batches(self, req: STTMBuilderEnvelopeRequest) -> list[list[Any]]:
         attributes = list(req.data.attributes or [])
@@ -1065,10 +1398,20 @@ class AutoMappingProxyClient:
             )
             candidate_fits = True
             try:
-                _budgeted, diagnostics = self._budget_batch_request(candidate_req)
+                # Plan batches against the target-specific Cortex prompt that
+                # the worker will build, not against the larger internal
+                # host-to-worker transport envelope.
+                model_projection = budget_agent_payload(
+                    candidate_req.model_dump(mode="json", exclude_none=True),
+                    max_chars=self._settings.agent_outbound_message_max_chars,
+                    max_bytes=self._settings.agent_outbound_message_max_bytes,
+                    enabled=self._settings.auto_mapping_payload_budget_v1,
+                )
                 candidate_fits = (
-                    diagnostics["final_chars"] <= self._settings.agent_outbound_message_max_chars
-                    and diagnostics["final_bytes"] <= self._settings.agent_outbound_message_max_bytes
+                    model_projection.diagnostics["final_chars"]
+                    <= self._settings.agent_outbound_message_max_chars
+                    and model_projection.diagnostics["final_bytes"]
+                    <= self._settings.agent_outbound_message_max_bytes
                 )
             except Exception:
                 candidate_fits = False
@@ -1095,14 +1438,24 @@ class AutoMappingProxyClient:
         self,
         req: STTMBuilderEnvelopeRequest,
     ) -> tuple[STTMBuilderEnvelopeRequest, dict[str, Any]]:
+        # This payload travels only between the public host and the private
+        # Auto-map worker. It is not the Cortex model prompt. Preserve the
+        # prepared semantic/FIR context across that hop; the worker applies the
+        # smaller, target-specific model budget in _build_agent_payload().
+        transport_limit = max(
+            self._settings.agent_caller_inline_fallback_limit_bytes,
+            self._settings.agent_outbound_message_max_bytes,
+        )
         raw = req.model_dump(mode="json", exclude_none=True)
         result = budget_agent_payload(
             raw,
-            max_chars=self._settings.agent_outbound_message_max_chars,
-            max_bytes=self._settings.agent_outbound_message_max_bytes,
+            max_chars=transport_limit,
+            max_bytes=transport_limit,
             enabled=self._settings.auto_mapping_payload_budget_v1,
         )
         budgeted = STTMBuilderEnvelopeRequest.model_validate(result.payload)
+        result.diagnostics["budget_scope"] = "host_to_worker_transport"
+        result.diagnostics["model_prompt_budget_applied_by_worker"] = True
         return budgeted, result.diagnostics
 
     @staticmethod
@@ -1269,6 +1622,44 @@ class AutoMappingProxyClient:
         )
 
     def _invoke_batch(
+        self,
+        req: STTMBuilderEnvelopeRequest,
+        *,
+        headers: dict[str, str],
+        batch_index: int,
+    ) -> STTMBuilderResponse:
+        tenant_key = "|".join(
+            (
+                str(headers.get("X-Workbench-OAuth-Role") or "default-role").upper(),
+                str(
+                    headers.get("X-Workbench-OAuth-User")
+                    or headers.get("Sf-Context-Current-User")
+                    or "default-user"
+                ).upper(),
+            )
+        )
+        with _AUTO_MAP_TENANT_SEMAPHORES_LOCK:
+            semaphore = _AUTO_MAP_TENANT_SEMAPHORES.get(tenant_key)
+            if semaphore is None:
+                semaphore = threading.BoundedSemaphore(
+                    max(1, self._settings.auto_mapping_worker_max_concurrency)
+                )
+                _AUTO_MAP_TENANT_SEMAPHORES[tenant_key] = semaphore
+        acquired = semaphore.acquire(timeout=max(1.0, self._timeout))
+        if not acquired:
+            raise SnowflakeAgentError(
+                "Auto-mapping concurrency is busy for this delegated user and role."
+            )
+        try:
+            return self._invoke_batch_unlimited(
+                req,
+                headers=headers,
+                batch_index=batch_index,
+            )
+        finally:
+            semaphore.release()
+
+    def _invoke_batch_unlimited(
         self,
         req: STTMBuilderEnvelopeRequest,
         *,
@@ -1451,6 +1842,14 @@ class AutoMappingProxyClient:
                 f"Auto-map batch {batch_index + 1} returned a failed response envelope."
             )
         result = response_data.result
+        if req.data.intent == Interface.TRANSFORM:
+            if not isinstance(result, TransformationResult):
+                result = response.result
+            if not isinstance(result, TransformationResult) or not result.rules:
+                raise SnowflakeAgentError(
+                    "The global Auto-map transformation stage returned no rules."
+                )
+            return
         if not isinstance(result, SourceMappingResult):
             result = response.result
         if not isinstance(result, SourceMappingResult) or not result.mappings:
@@ -1532,8 +1931,10 @@ class AutoMappingProxyClient:
             invalid_override = decision == "override_precedent" and (
                 not valid_link or not mapping.override_evidence
             )
-            missing_decision = decision is None
-            if not (invalid_accept or invalid_override or missing_decision):
+            # Precedent metadata is optional. A verified source binding must not
+            # become unresolved merely because the specialist made a fresh
+            # decision and therefore did not cite/override historical work.
+            if not (invalid_accept or invalid_override):
                 continue
             mapping.precedent_decision = "unresolved"
             mapping.precedent_mapping_id = None
@@ -1604,28 +2005,67 @@ class AutoMappingProxyClient:
             for target, mapping in result.mappings.items():
                 if mapping.mapping_mode == "constant":
                     continue
-                values = [
-                    *mapping.source_attributes,
-                    *mapping.source_dependencies,
-                    str(mapping.preprocessing_rule or ""),
+                original_source_attributes = list(mapping.source_attributes)
+                original_source_dependencies = list(mapping.source_dependencies)
+                valid_source_attributes = [
+                    value
+                    for value in original_source_attributes
+                    if invalid_derived_reference(str(value)) is None
+                ]
+                valid_source_dependencies = [
+                    value
+                    for value in original_source_dependencies
+                    if invalid_derived_reference(str(value)) is None
+                ]
+                invalid_values = [
+                    value
+                    for value in [
+                        *original_source_attributes,
+                        *original_source_dependencies,
+                        str(mapping.preprocessing_rule or ""),
+                    ]
+                    if invalid_derived_reference(str(value)) is not None
                 ]
                 invalid_reference = next(
                     (
-                        invalid
-                        for value in values
-                        if (invalid := invalid_derived_reference(str(value))) is not None
+                        invalid_derived_reference(str(value))
+                        for value in invalid_values
+                        if invalid_derived_reference(str(value)) is not None
                     ),
                     None,
                 )
                 if invalid_reference is None:
                     continue
                 original_sources = [
-                    *mapping.source_attributes,
-                    *mapping.source_dependencies,
+                    *original_source_attributes,
+                    *original_source_dependencies,
                 ]
                 mapping.candidate_source_attributes = list(
                     dict.fromkeys([*mapping.candidate_source_attributes, *original_sources])
                 )[:6]
+                # Agents sometimes return both a verified physical column and a
+                # stale/imagined derived alias for the same target.  Do not throw
+                # away the verified binding merely because the optional alias is
+                # absent from the selected derived-source contract.
+                if valid_source_attributes or valid_source_dependencies:
+                    mapping.source_attributes = valid_source_attributes
+                    mapping.source_dependencies = valid_source_dependencies
+                    if invalid_derived_reference(str(mapping.preprocessing_rule or "")):
+                        mapping.preprocessing_rule = (
+                            "Direct" if len(valid_source_attributes) == 1 else None
+                        )
+                        mapping.preprocessing_rule_type = (
+                            "Direct" if len(valid_source_attributes) == 1 else None
+                        )
+                    if mapping.precedent_decision == "unresolved":
+                        mapping.precedent_decision = None
+                    if (
+                        mapping.transformation_classification == "unresolved"
+                        and len(valid_source_attributes) == 1
+                    ):
+                        mapping.transformation_classification = "direct"
+                    mapping.unmatched_reason = None
+                    continue
                 mapping.source_attributes = []
                 mapping.source_dependencies = []
                 mapping.preprocessing_rule = None

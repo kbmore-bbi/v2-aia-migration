@@ -14,6 +14,7 @@ _MODEL_TARGETS: dict[str, set[str]] = {
     "sttm.auto_map": {"agent"},
     "sttm.transform": {"agent"},
     "sttm.chat": {"agent", "analyst"},
+    "sttm.derived_sql.generate": {"analyst"},
 }
 
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the EverNest V2 Auto-map acceptance flow through the backend ASGI API.
+"""Run the V2 Auto-map acceptance flow through the backend ASGI API.
 
 This is intentionally non-publishing. It uses the latest saved workspace snapshot,
 the same semantic refresh and durable job endpoints as the browser, and never edits
@@ -21,10 +21,6 @@ from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 APP_ROOT = REPO_ROOT / "services" / "sttm-builder"
-CANONICAL_SQL = REPO_ROOT / "docs" / "01-EverNest-HHs-reference.sql"
-TARGET_FQN = "FFP_HDP_CRM_MIG_DB_DEV.SCH_REDTAIL_EVERNEST_TARGET.EVERNEST_HH"
-
-
 def _configure_environment() -> None:
     env_file = APP_ROOT / ".env.local"
     if env_file.exists():
@@ -212,6 +208,8 @@ def _result_signature(session: Any, query: str) -> dict[str, Any]:
 
 def run(
     *,
+    sttm_id: str,
+    canonical_sql_path: Path | None,
     shadow: bool,
     timeout_seconds: int,
     show_sql: bool,
@@ -231,10 +229,15 @@ def run(
     }
     started_at = time.perf_counter()
     with TestClient(app) as client:
-        detail = _response_data(client.get("/api/v1/sttms/1401", headers=headers))
+        detail = _response_data(client.get(f"/api/v1/sttms/{sttm_id}", headers=headers))
+        sttm_record = detail.get("sttm") or {}
+        project_id = str(sttm_record.get("project_id") or "")
         snapshot = detail.get("latest_snapshot") or {}
         source_tables = snapshot.get("source_tables") or []
         target_table = snapshot.get("target_table")
+        target_fqn = _table_fqn(target_table)
+        if not target_fqn:
+            raise RuntimeError(f"STTM {sttm_id} has no selected target table")
         relation_graph = snapshot.get("relation_graph") or {}
         derived_ids = [
             item.get("id")
@@ -245,7 +248,7 @@ def run(
             client.get(
                 "/api/v1/table-selection/attributes",
                 headers=headers,
-                params=[("tables", TARGET_FQN)],
+                params=[("tables", target_fqn)],
             )
         )[0]["columns"]
         if target_limit is not None:
@@ -267,7 +270,7 @@ def run(
             )
         )
         semantic_context = semantic.get("semantic_context") or []
-        descriptions = _semantic_descriptions(semantic_context, TARGET_FQN)
+        descriptions = _semantic_descriptions(semantic_context, target_fqn)
         snapshot = {
             **snapshot,
             "action": "auto_map.requested",
@@ -311,8 +314,8 @@ def run(
                 "derived_source_lineage": semantic.get("lineage") or [],
                 "datahub_context": semantic.get("datahub_context"),
                 "mapping_intent": snapshot.get("mapping_intent"),
-                "project_id": "1101",
-                "sttm_id": "1401",
+                "project_id": project_id,
+                "sttm_id": sttm_id,
                 "workspace_context": snapshot,
                 "relation_graph": relation_graph,
                 "omit_linked_precedent": shadow,
@@ -382,8 +385,12 @@ def run(
         except Exception as exc:
             compile_error = str(exc)
 
-        canonical_text = CANONICAL_SQL.read_text()
-        if accepted_precedent_id and compile_result:
+        canonical_text = (
+            canonical_sql_path.read_text()
+            if canonical_sql_path is not None and canonical_sql_path.exists()
+            else ""
+        )
+        if accepted_precedent_id and compile_result and canonical_text:
             bound_graph = {
                 **relation_graph,
                 "value_bindings": _canonical_value_bindings(canonical_text),
@@ -432,7 +439,11 @@ def run(
                 finally:
                     snowflake.close()
 
-    canonical = CANONICAL_SQL.read_bytes()
+    canonical = (
+        canonical_sql_path.read_bytes()
+        if canonical_sql_path is not None and canonical_sql_path.exists()
+        else b""
+    )
     decisions: dict[str, int] = {}
     classifications: dict[str, int] = {}
     value_count = 0
@@ -502,21 +513,10 @@ def run(
         if generated_sql
         else None,
         "canonical_sql_bytes": len(canonical),
-        "canonical_sql_sha256": hashlib.sha256(canonical).hexdigest(),
-        "canonical_business_rules_restored": {
-            "udf_pivots": all(
-                token in generated_sql
-                for token in ("Drinks AS", "PetName AS", "PrefContactMethod AS")
-            ),
-            "mapper_lookups": all(
-                token in generated_sql
-                for token in ("UserMaster AS", "HHMaster AS", "ReferralMaster AS")
-            ),
-            "household_exceptions": "FamilyHOH AS" in generated_sql
-            and "included_in_household" in generated_sql,
-            "deduplication": "QUALIFY ROW_NUMBER()" in generated_sql,
-            "review_frequency": "review_frequency" in generated_sql,
-        },
+        "canonical_sql_sha256": hashlib.sha256(canonical).hexdigest() if canonical else None,
+        # Reference SQL is an explicit, caller-supplied comparison fixture. The
+        # runner deliberately makes no assumptions about its business domain.
+        "canonical_reference_supplied": bool(canonical),
     }
     if show_sql:
         report["generated_sql"] = generated_sql
@@ -526,6 +526,15 @@ def run(
 
 def main() -> None:
     parser = argparse.ArgumentParser()
+    parser.add_argument("--sttm-id", required=True, help="Saved STTM snapshot to exercise.")
+    parser.add_argument(
+        "--canonical-sql",
+        type=Path,
+        help=(
+            "Optional reference SQL used only for result/signature comparison. "
+            "No environment-specific reference is selected implicitly."
+        ),
+    )
     parser.add_argument("--shadow", action="store_true")
     parser.add_argument("--timeout-seconds", type=int, default=1200)
     parser.add_argument("--show-sql", action="store_true")
@@ -535,6 +544,8 @@ def main() -> None:
     print(
         json.dumps(
             run(
+                sttm_id=args.sttm_id,
+                canonical_sql_path=args.canonical_sql,
                 shadow=args.shadow,
                 timeout_seconds=args.timeout_seconds,
                 show_sql=args.show_sql,

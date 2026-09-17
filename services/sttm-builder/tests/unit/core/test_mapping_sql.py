@@ -1,3 +1,5 @@
+from types import SimpleNamespace
+
 import pytest
 
 from app.core.mapping_sql import MappingSqlService
@@ -7,6 +9,7 @@ from app.schema.mapping_sql import (
     MappingSqlCompileRequest,
     MappingSqlMappingItem,
     MappingSqlParseRequest,
+    MappingSqlPreviewRequest,
     MappingSqlReviewRequest,
 )
 from app.schema.sttm_builder import (
@@ -27,6 +30,55 @@ class _Query:
 class _Session:
     def sql(self, _query):
         return _Query()
+
+
+class _PreviewQuery:
+    schema = SimpleNamespace(fields=[])
+
+    def collect(self):
+        return []
+
+
+class _PreviewSession:
+    def sql(self, _query, params=None):
+        return _PreviewQuery()
+
+
+def test_preview_without_source_alias_comparison_returns_rows_contract() -> None:
+    service = MappingSqlService(session=_PreviewSession(), analyst_client=_Analyst())
+
+    response = service.preview(
+        MappingSqlPreviewRequest(
+            source_query_sql="SELECT 1",
+            preview_sql="SELECT 1 AS VALUE",
+            generated_sql="SELECT 1 AS VALUE",
+        )
+    )
+
+    assert response.valid is True
+    assert response.preview_rows == []
+    assert response.source_sample_rows == []
+
+
+@pytest.mark.parametrize(
+    "sql_text",
+    [
+        "SELECT 1; SELECT 2",
+        "DELETE FROM DB.SCHEMA.TARGET",
+        "CALL DB.SCHEMA.DO_WORK()",
+    ],
+)
+def test_preview_rejects_multiple_statements_and_non_query_sql(sql_text: str) -> None:
+    service = MappingSqlService(session=_PreviewSession(), analyst_client=_Analyst())
+
+    with pytest.raises(ValueError, match="SELECT|WITH|DDL|DML|CALL|command"):
+        service.preview(
+            MappingSqlPreviewRequest(
+                source_query_sql="SELECT 1",
+                preview_sql=sql_text,
+                generated_sql=sql_text,
+            )
+        )
 
 
 class _FailingQuery:
@@ -169,6 +221,7 @@ def test_review_uses_inline_semantic_yaml_when_view_is_not_promoted() -> None:
         preview_sql="SELECT SRC.ID AS ID FROM DB.SCHEMA.SRC",
         generated_sql="INSERT INTO DB.SCHEMA.TGT (ID) SELECT SRC.ID FROM DB.SCHEMA.SRC",
         semantic_model_yaml="name: INLINE_TEST\ntables: []\n",
+        request_optimization=True,
     )
 
     response = service.review(request)
@@ -176,6 +229,24 @@ def test_review_uses_inline_semantic_yaml_when_view_is_not_promoted() -> None:
     assert response.review_agent == "CORTEX_ANALYST"
     assert analyst.calls[0]["semantic_view"] is None
     assert analyst.calls[0]["semantic_model_yaml"] == request.semantic_model_yaml
+
+
+def test_review_skips_analyst_for_valid_sql_without_optimization_request() -> None:
+    analyst = _Analyst()
+    service = MappingSqlService(session=_Session(), analyst_client=analyst)
+
+    response = service.review(
+        MappingSqlReviewRequest(
+            source_query_sql="SELECT * FROM DB.SCHEMA.SRC",
+            preview_sql="SELECT SRC.ID AS ID FROM DB.SCHEMA.SRC AS SRC",
+            generated_sql="SELECT SRC.ID AS ID FROM DB.SCHEMA.SRC AS SRC",
+            semantic_model_yaml="name: INLINE_TEST\ntables: []\n",
+        )
+    )
+
+    assert response.execution_ready is True
+    assert response.review_agent == "SNOWFLAKE_EXECUTOR"
+    assert analyst.calls == []
 
 
 def test_review_prompt_includes_derived_output_contract_and_saved_sql() -> None:
@@ -186,6 +257,7 @@ def test_review_prompt_includes_derived_output_contract_and_saved_sql() -> None:
         preview_sql="SELECT household_1.HOUSEHOLD_ID AS ID FROM household_1",
         generated_sql="SELECT household_1.HOUSEHOLD_ID AS ID FROM household_1",
         semantic_model_yaml="name: INLINE_TEST\ntables: []\n",
+        request_optimization=True,
         relation_graph=RelationGraphContext(
             nodes=[
                 RelationNode(
@@ -950,3 +1022,136 @@ def test_compile_does_not_inherit_a_join_when_the_parent_key_was_dropped() -> No
                 ],
             )
         )
+
+
+def test_compile_resolves_dependency_relation_id_case_insensitively() -> None:
+    service = MappingSqlService(session=_Session(), analyst_client=_Analyst())
+    graph = RelationGraphContext(
+        nodes=[
+            RelationNode(
+                relation_id="DB.CRM.CONTACTS",
+                kind=RelationNodeKind.PHYSICAL_TABLE,
+                alias="contacts_1",
+                table=TableRef(database="DB", schema="CRM", table="CONTACTS"),
+            )
+        ]
+    )
+
+    response = service.compile(
+        MappingSqlCompileRequest(
+            relation_graph=graph,
+            validate_with_explain=False,
+            mappings=[
+                MappingSqlMappingItem(
+                    target_column="OWNER_ID",
+                    source_dependencies=["db.crm.contacts.ID"],
+                    status="MAPPED",
+                )
+            ],
+        )
+    )
+
+    assert response.ready is True
+    assert "contacts_1.ID AS OWNER_ID" in response.preview_sql
+
+
+def test_compile_reverses_left_join_when_driving_from_right_endpoint() -> None:
+    service = MappingSqlService(session=_Session(), analyst_client=_Analyst())
+    graph = RelationGraphContext(
+        nodes=[
+            RelationNode(
+                relation_id="DB.CRM.PARENT",
+                kind=RelationNodeKind.PHYSICAL_TABLE,
+                alias="parent_1",
+                table=TableRef(database="DB", schema="CRM", table="PARENT"),
+            ),
+            RelationNode(
+                relation_id="DB.CRM.CHILD",
+                kind=RelationNodeKind.PHYSICAL_TABLE,
+                alias="child_2",
+                table=TableRef(database="DB", schema="CRM", table="CHILD"),
+            ),
+        ],
+        edges=[
+            RelationEdge(
+                edge_id="parent-child",
+                left_relation_id="DB.CRM.PARENT",
+                right_relation_id="DB.CRM.CHILD",
+                join_type="LEFT",
+                conditions=[
+                    RelationshipConditionItem(
+                        left_column="ID",
+                        right_column="PARENT_ID",
+                        operator="=",
+                    )
+                ],
+            )
+        ],
+    )
+
+    response = service.compile(
+        MappingSqlCompileRequest(
+            relation_graph=graph,
+            driving_relation_id="DB.CRM.CHILD",
+            validate_with_explain=False,
+            mappings=[
+                MappingSqlMappingItem(
+                    target_column="PARENT_ID",
+                    source_dependencies=["DB.CRM.PARENT.ID"],
+                    status="MAPPED",
+                )
+            ],
+        )
+    )
+
+    assert "FROM DB.CRM.CHILD AS child_2" in response.preview_sql
+    assert "RIGHT JOIN DB.CRM.PARENT AS parent_1" in response.preview_sql
+
+
+def test_compile_normalizes_driving_and_edge_relation_ids_case_insensitively() -> None:
+    service = MappingSqlService(session=_Session(), analyst_client=_Analyst())
+    graph = RelationGraphContext(
+        nodes=[
+            RelationNode(
+                relation_id="DB.CRM.PARENT",
+                kind=RelationNodeKind.PHYSICAL_TABLE,
+                alias="parent_1",
+                table=TableRef(database="DB", schema="CRM", table="PARENT"),
+            ),
+            RelationNode(
+                relation_id="DB.CRM.CHILD",
+                kind=RelationNodeKind.PHYSICAL_TABLE,
+                alias="child_2",
+                table=TableRef(database="DB", schema="CRM", table="CHILD"),
+            ),
+        ],
+        edges=[
+            RelationEdge(
+                edge_id="parent-child",
+                left_relation_id="db.crm.parent",
+                right_relation_id="db.crm.child",
+                join_type="INNER",
+                conditions=[
+                    RelationshipConditionItem(left_column="ID", right_column="PARENT_ID")
+                ],
+            )
+        ],
+    )
+
+    response = service.compile(
+        MappingSqlCompileRequest(
+            relation_graph=graph,
+            driving_relation_id="db.crm.child",
+            validate_with_explain=False,
+            mappings=[
+                MappingSqlMappingItem(
+                    target_column="PARENT_ID",
+                    source_dependencies=["db.crm.parent.ID"],
+                    status="MAPPED",
+                )
+            ],
+        )
+    )
+
+    assert response.ready is True
+    assert "JOIN DB.CRM.PARENT AS parent_1" in response.preview_sql

@@ -1,7 +1,7 @@
 from enum import Enum
 from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from app.schema.common import TableRef
 
@@ -22,6 +22,19 @@ class SemanticLevel(str, Enum):
     L1_CONTEXT = "L1_CONTEXT"  # Deprecated: basic context
     L2_ANALYST_READY = "L2_ANALYST_READY"  # Deprecated: analyst-ready
     L3_MAPPING_ENRICHED = "L3_MAPPING_ENRICHED"  # Deprecated: full mapping enrichment
+
+    @classmethod
+    def _missing_(cls, value: object) -> "SemanticLevel | None":
+        """Normalize semantic-depth labels emitted by legacy deployed agents.
+
+        A few pre-FULL_REGISTRY specs used action-oriented values such as
+        L2_TRANSFORMATION_GENERATED. They describe workflow progress, not a
+        different registry payload, and must not fail an otherwise valid result.
+        """
+        normalized = str(value or "").strip().upper()
+        if normalized.startswith(("L0_", "L1_", "L2_", "L3_")):
+            return cls.FULL_REGISTRY
+        return None
 
 
 class SemanticSurface(str, Enum):
@@ -68,6 +81,13 @@ class SemanticRefreshStatus(BaseModel):
     cache_hit: bool = False
     stale_reason: str | None = None
 
+    @field_validator("requested_level", "achieved_level", mode="before")
+    @classmethod
+    def _normalize_runtime_level(cls, value: Any) -> SemanticLevel:
+        # FULL_REGISTRY is the only active runtime mode. This validator keeps
+        # one compatibility release tolerant of older agent response labels.
+        return SemanticLevel.FULL_REGISTRY
+
 
 class SemanticContextSummary(BaseModel):
     bundle_id: str
@@ -95,6 +115,12 @@ class SemanticContextRefreshRequest(BaseModel):
     selected_columns_by_table: dict[str, list[str]] = Field(default_factory=dict)
     requested_level: SemanticLevel = SemanticLevel.FULL_REGISTRY
     force: bool = False
+
+    @field_validator("requested_level", mode="before")
+    @classmethod
+    def _normalize_legacy_level(cls, value: Any) -> SemanticLevel:
+        """Accept legacy clients while emitting one semantic runtime mode."""
+        return SemanticLevel.FULL_REGISTRY
 
 
 class SemanticReadingInstructions(BaseModel):
@@ -141,6 +167,7 @@ class SemanticContextBundleResponse(BaseModel):
     promoted: bool = False
     cache_hit: bool = False
     cache_status: str = "miss"
+    cache_source: str = "fresh"
     cache_age_ms: int | None = None
     registry_version: str | None = None
     raw_assets: list[dict[str, Any]] = Field(default_factory=list)
@@ -155,6 +182,9 @@ class SemanticContextBundleResponse(BaseModel):
         default_factory=list,
         description="Relationships retained for mapping/FIR context but omitted from Cortex Analyst YAML.",
     )
+    analyst_ready: bool = False
+    missing_assets: list[str] = Field(default_factory=list)
+    missing_relationships: list[dict[str, Any]] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
     datahub_context: dict[str, Any] | None = None
     reading_instructions: SemanticReadingInstructions | None = Field(

@@ -24,6 +24,7 @@ class STTMOperation(str, Enum):
     AUTO_MAP = "sttm.auto_map"
     CHAT = "sttm.chat"
     TRANSFORM = "sttm.transform"
+    DERIVED_SQL_GENERATE = "sttm.derived_sql.generate"
 
 
 class STTMStatus(str, Enum):
@@ -590,7 +591,7 @@ class STTMBuilderContext(OperationContext):
     semantic_context: list[SemanticContextItem] | None = None
     selected_columns_by_table: dict[str, list[str]] | None = None
     surface: SemanticSurface = SemanticSurface.SOURCE_SELECTION
-    semantic_level_requested: SemanticLevel = SemanticLevel.L1_CONTEXT
+    semantic_level_requested: SemanticLevel = SemanticLevel.FULL_REGISTRY
     target_table: TableRef | None = None
     selected_derived_sources: list[str] | None = None
     semantic_bundle_id: str | None = None
@@ -643,6 +644,7 @@ class STTMBuilderContext(OperationContext):
     def _normalize_empty_source_tables(cls, data: Any) -> Any:
         if isinstance(data, dict):
             normalized = dict(data)
+            normalized["semantic_level_requested"] = SemanticLevel.FULL_REGISTRY
             workspace = normalized.get("workspace_context")
             if isinstance(workspace, dict):
                 normalized.setdefault("source_tables", workspace.get("source_tables") or None)
@@ -701,7 +703,7 @@ class STTMAgentContext(BaseModel):
     semantic_context: list[SemanticContextItem] | None = None
     selected_columns_by_table: dict[str, list[str]] | None = None
     surface: SemanticSurface = SemanticSurface.SOURCE_SELECTION
-    semantic_level_requested: SemanticLevel = SemanticLevel.L1_CONTEXT
+    semantic_level_requested: SemanticLevel = SemanticLevel.FULL_REGISTRY
     target_table: TableRef | None = None
     selected_derived_sources: list[str] | None = None
     semantic_bundle_id: str | None = None
@@ -792,7 +794,10 @@ class STTMBuilderEnvelopeRequest(BaseModel):
     @model_validator(mode="after")
     def _validate_operation_matches_intent(self) -> "STTMBuilderEnvelopeRequest":
         expected = _INTERFACE_TO_OPERATION[self.data.intent]
-        if self.operation != expected:
+        valid_operations = {expected}
+        if self.data.intent == Interface.CHAT:
+            valid_operations.add(STTMOperation.DERIVED_SQL_GENERATE)
+        if self.operation not in valid_operations:
             raise ValueError(
                 f"operation must be {expected.value!r} when data.intent is {self.data.intent.value!r}"
             )

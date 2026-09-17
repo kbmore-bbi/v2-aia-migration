@@ -114,7 +114,7 @@ export type RelationGraphContext = {
 };
 
 export type STTMIntent = "AUTO_MAP" | "CHAT" | "TRANSFORM";
-export type STTMOperation = "sttm.auto_map" | "sttm.chat" | "sttm.transform";
+export type STTMOperation = "sttm.auto_map" | "sttm.chat" | "sttm.transform" | "sttm.derived_sql.generate";
 export type STTMStatus = "completed" | "needs_input" | "failed";
 export type STTMAgent = "SOURCE_MAPPING_AGENT" | "TRANSFORMATION_AGENT";
 export type SemanticSurface = "SOURCE_SELECTION" | "DERIVED_SOURCE" | "MAPPING";
@@ -143,6 +143,12 @@ export type SemanticRefreshStatus = {
   semantic_model_yaml?: string | null;
   promoted?: boolean;
   cache_hit?: boolean;
+  cache_status?: string;
+  cache_source?: "memory" | "durable" | "fresh" | "coalesced" | string;
+  analyst_ready?: boolean;
+  missing_assets?: string[];
+  missing_relationships?: Array<Record<string, unknown>>;
+  excluded_relationships?: Array<Record<string, unknown>>;
   stale_reason?: string | null;
 };
 
@@ -157,6 +163,12 @@ export type SemanticContextBundleResponse = {
   status: "ready" | "refreshed" | "promoted" | "partial" | "failed";
   promoted?: boolean;
   cache_hit?: boolean;
+  cache_status?: string;
+  cache_source?: "memory" | "durable" | "fresh" | "coalesced" | string;
+  analyst_ready?: boolean;
+  missing_assets?: string[];
+  missing_relationships?: Array<Record<string, unknown>>;
+  excluded_relationships?: Array<Record<string, unknown>>;
   summary: Record<string, unknown>;
   lineage?: Array<Record<string, unknown>>;
   semantic_context?: Array<Record<string, unknown>>;
@@ -660,6 +672,7 @@ export type MappingSqlReviewRequest = {
   mappings: MappingSqlMappingItem[];
   preview_limit?: number;
   attempt_ai_repair?: boolean;
+  request_optimization?: boolean;
 };
 
 export type MappingSqlReviewResponse = {
