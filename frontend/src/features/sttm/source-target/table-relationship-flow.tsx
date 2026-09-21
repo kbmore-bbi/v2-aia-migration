@@ -962,54 +962,62 @@ export default function SttmTableRelationshipFlow({
     { label: "CTE", bg: "#16a34a" },
   ];
 
-  const joinCount = currentJoins.length;
-  const joinBadgeLabel = joinCount === 1 ? "1 join" : `${joinCount} joins`;
-
   const selectedDerivedSources = useMemo(
     () => (derivedSources ?? []).filter((source) => source.isSelected),
     [derivedSources],
   );
 
-  /** Workspace joins plus internal joins from selected CTEs (for Join Definitions). */
-  const joinDefinitionJoins = useMemo(() => {
-    const workspaceJoins = joinFilterPair ? joinFilterPair.joins : currentJoins;
-    if (joinFilterPair) {
-      return workspaceJoins;
-    }
-
-    const seen = new Set(
-      workspaceJoins.map(
-        (join) =>
-          join.id ??
-          `${join.leftTableId ?? ""}->${join.rightTableId ?? ""}:${join.joinType ?? "INNER"}`,
-      ),
-    );
-    const fromCtes: JoinConfig[] = [];
+  /**
+   * Internal joins of the selected CTEs, listed read-only in Join Definitions.
+   * The display id is scoped to its CTE: library join ids repeat across CTEs
+   * built on the same tables, and an unscoped id makes two distinct joins look
+   * like one.
+   */
+  const cteDefinitionJoins = useMemo(() => {
+    const entries: Array<{ join: JoinConfig; sourceName: string }> = [];
 
     for (const source of selectedDerivedSources) {
-      for (const join of source.joins ?? []) {
-        const id =
-          join.id ||
-          `cte-internal:${source.id}:${join.leftTableId}->${join.rightTableId}:${join.joinType}`;
-        if (seen.has(id)) continue;
-        seen.add(id);
-        fromCtes.push({
-          id,
-          joinType: join.joinType,
-          leftTableId: join.leftTableId,
-          rightTableId: join.rightTableId,
-          source: "USER_DEFINED",
-          conditions: (join.conditions ?? []).map((condition) => ({
-            leftColumn: condition.leftColumn,
-            operator: condition.operator,
-            rightColumn: condition.rightColumn,
-          })),
+      (source.joins ?? []).forEach((join, index) => {
+        entries.push({
+          sourceName: source.sourceName,
+          join: {
+            id: `cte:${source.id}:${join.id || index}`,
+            joinType: join.joinType,
+            leftTableId: join.leftTableId,
+            rightTableId: join.rightTableId,
+            source: "USER_DEFINED",
+            conditions: (join.conditions ?? []).map((condition) => ({
+              leftColumn: condition.leftColumn,
+              operator: condition.operator,
+              rightColumn: condition.rightColumn,
+            })),
+          },
         });
-      }
+      });
     }
 
-    return [...workspaceJoins, ...fromCtes];
-  }, [currentJoins, joinFilterPair, selectedDerivedSources]);
+    return entries;
+  }, [selectedDerivedSources]);
+
+  const cteJoinOriginById = useMemo(
+    () =>
+      Object.fromEntries(
+        cteDefinitionJoins.map((entry) => [entry.join.id as string, entry.sourceName]),
+      ),
+    [cteDefinitionJoins],
+  );
+
+  /** Workspace joins plus internal joins from selected CTEs (for Join Definitions). */
+  const allJoinDefinitionJoins = useMemo(
+    () => [...currentJoins, ...cteDefinitionJoins.map((entry) => entry.join)],
+    [cteDefinitionJoins, currentJoins],
+  );
+
+  const joinDefinitionJoins = joinFilterPair ? joinFilterPair.joins : allJoinDefinitionJoins;
+
+  // The badge counts the joins the canvas draws, which are the workspace joins.
+  const joinCount = currentJoins.length;
+  const joinBadgeLabel = joinCount === 1 ? "1 join" : `${joinCount} joins`;
 
   /** Tables for join UI: workspace tables + physical catalog (for CTE-internal endpoints).
    * Library-only CTEs (not in CTE Sources) are excluded from create/edit dropdowns. */
@@ -1031,7 +1039,7 @@ export default function SttmTableRelationshipFlow({
       }
       byId.set(tableId, table);
     }
-    for (const join of joinDefinitionJoins) {
+    for (const join of allJoinDefinitionJoins) {
       for (const tableId of [join.leftTableId, join.rightTableId]) {
         if (!tableId || byId.has(tableId)) continue;
         const parts = tableId.split(".");
@@ -1046,32 +1054,15 @@ export default function SttmTableRelationshipFlow({
       }
     }
     return Array.from(byId.values());
-  }, [activeTables, derivedSources, joinDefinitionJoins, selectedDerivedSources, sqlCatalogTables]);
+  }, [activeTables, allJoinDefinitionJoins, derivedSources, selectedDerivedSources, sqlCatalogTables]);
 
+  // CTE-internal joins are read-only here: they belong to the shared CTE and are
+  // removed in the CTE editor, which also rewrites its SQL and saves it.
   const removeJoinDefinition = useCallback(
     (joinId: string) => {
-      if (currentJoins.some((join) => join.id === joinId)) {
-        setJoinState((prev) => prev.filter((item) => item.id !== joinId));
-        return;
-      }
-
-      for (const source of selectedDerivedSources) {
-        const nextJoins = (source.joins ?? []).filter((join) => {
-          const resolvedId =
-            join.id ||
-            `cte-internal:${source.id}:${join.leftTableId}->${join.rightTableId}:${join.joinType}`;
-          return resolvedId !== joinId && join.id !== joinId;
-        });
-        if (nextJoins.length !== (source.joins ?? []).length) {
-          updateDerivedSource({
-            ...source,
-            joins: nextJoins,
-          });
-          return;
-        }
-      }
+      setJoinState((prev) => prev.filter((item) => item.id !== joinId));
     },
-    [currentJoins, selectedDerivedSources, setJoinState, updateDerivedSource],
+    [setJoinState],
   );
 
   const relationshipQueryPreviewSql = useMemo(() => {
@@ -1295,6 +1286,8 @@ export default function SttmTableRelationshipFlow({
         filterLabel={joinFilterPair ? joinPairLabel(joinFilterPair) : undefined}
         onClearFilter={joinFilterPair ? () => setJoinFilterPair(null) : undefined}
         tables={joinDefinitionTables}
+        cteOriginById={cteJoinOriginById}
+        drivingTableId={effectiveDrivingTableId}
         recommendations={relationshipCandidates}
         onCreateJoin={() => {
           setEditingJoin(null);
@@ -1344,46 +1337,6 @@ export default function SttmTableRelationshipFlow({
           && !joinDefinitionJoins.some((item) => item.id === editingJoin.id)
         }
           onConfirm={(join: JoinConfig) => {
-            const cteOwner = selectedDerivedSources.find((source) => {
-              if (!editingJoin?.id) return false;
-              const matchesInternal = (source.joins ?? []).some((item) => {
-                const resolvedId =
-                  item.id ||
-                  `cte-internal:${source.id}:${item.leftTableId}->${item.rightTableId}:${item.joinType}`;
-                return resolvedId === editingJoin.id || item.id === editingJoin.id;
-              });
-              return matchesInternal;
-            });
-
-            if (cteOwner) {
-              const nextJoins = (cteOwner.joins ?? []).map((item) => {
-                const resolvedId =
-                  item.id ||
-                  `cte-internal:${cteOwner.id}:${item.leftTableId}->${item.rightTableId}:${item.joinType}`;
-                if (resolvedId !== editingJoin?.id && item.id !== editingJoin?.id) {
-                  return item;
-                }
-                return {
-                  id: join.id ?? item.id,
-                  joinType: join.joinType ?? item.joinType,
-                  leftTableId: join.leftTableId ?? item.leftTableId,
-                  rightTableId: join.rightTableId ?? item.rightTableId,
-                  conditions: (join.conditions ?? item.conditions ?? []).map((condition, index) => ({
-                    id: `cond-${index + 1}`,
-                    leftColumn: condition.leftColumn ?? "",
-                    operator: condition.operator ?? "=",
-                    rightColumn: condition.rightColumn ?? "",
-                  })),
-                };
-              });
-              updateDerivedSource({
-                ...cteOwner,
-                joins: nextJoins,
-              });
-              window.setTimeout(() => refreshAssistantSignals("join_completed"), 0);
-              return;
-            }
-
             setJoinState((prev) => {
               const next = prev.filter((item) => item.id !== join.id);
               return [

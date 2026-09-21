@@ -45,6 +45,7 @@ export {
   AiaAlert,
   AiaLinearProgress,
   AiaCircularProgress,
+  AiaSnackbar,
 } from './aia-feedback';
 export { AiaLoadingOverlay } from './aia-loading-overlay';
 
