@@ -2036,6 +2036,7 @@ export function AddDerivedModal({
         onClose={() => setIsJoinDefinitionsOpen(false)}
         joins={joins}
         tables={selectedTables}
+        drivingTableId={drivingTable}
         recommendations={relationshipCandidates}
         onCreateJoin={() => {
           setEditingJoin(null);
