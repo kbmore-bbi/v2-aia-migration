@@ -73,6 +73,7 @@ import {
   resolveSelectedTargetTable,
 } from "@/features/sttm/shared/sttm-selection-utils";
 import type {
+  AutoMapCompletionNotice,
   DerivedSource,
   RuleGroup,
   SelectionSide,
@@ -226,6 +227,16 @@ export function SttmBuilderProvider({
   const lastSemanticRefreshSignatureRef = useRef<string | null>(null);
   const backendHydrationAttemptRef = useRef<string | null>(null);
   const [sessionHydrated, setSessionHydrated] = useState(false);
+  // Held here rather than in the slice so it is never persisted with the
+  // workspace, and outlives the mapping page if the user navigates away.
+  const [autoMapCompletionNotice, setAutoMapCompletionNotice] =
+    useState<AutoMapCompletionNotice | null>(null);
+  const showAutoMapCompletionNotice = useCallback(
+    (severity: AutoMapCompletionNotice["severity"], message: string) => {
+      setAutoMapCompletionNotice({ id: Date.now(), severity, message });
+    },
+    [],
+  );
   // Track last persisted state signatures to avoid redundant writes
   const lastCriticalStateSignatureRef = useRef<string | null>(null);
   const lastNonCriticalStateSignatureRef = useRef<string | null>(null);
@@ -1362,6 +1373,7 @@ export function SttmBuilderProvider({
       autoMapStatusMessage: state.autoMapStatusMessage,
       autoMapProcessingIds: state.autoMapProcessingIds,
       autoMapGroupingEnabled: state.autoMapGroupingEnabled,
+      autoMapCompletionNotice,
 
       // Chat
       chatMessages: state.chatMessages,
@@ -1486,7 +1498,25 @@ export function SttmBuilderProvider({
             candidateAction: "run_auto_map",
           }),
         );
-        void dispatch(runAutoMapThunk()).finally(() => {
+        void dispatch(runAutoMapThunk()).then((action) => {
+          if (runAutoMapThunk.rejected.match(action)) {
+            showAutoMapCompletionNotice(
+              "error",
+              `Auto-Mapping failed: ${(action.payload as string | undefined) ?? "Unknown error."}`,
+            );
+            return;
+          }
+          const result = action.payload;
+          // A null result means auto-map was skipped (no sources/target selected).
+          if (!result) return;
+          const issueCount = result.failedTargets.length;
+          showAutoMapCompletionNotice(
+            issueCount > 0 ? "warning" : "success",
+            issueCount > 0
+              ? `Auto-Mapping completed for ${result.totalCount} target column(s); ${issueCount} need review.`
+              : `Auto-Mapping completed for ${result.totalCount} target column(s).`,
+          );
+        }).finally(() => {
           void dispatch(
             evaluateFirRecommendations({
               checkpoint: "on_auto_map_review",
@@ -1498,6 +1528,7 @@ export function SttmBuilderProvider({
           );
         });
       },
+      dismissAutoMapCompletionNotice: () => setAutoMapCompletionNotice(null),
       sendChatMessage: (message: string) => {
         dispatch(sendChatMessageThunk(message));
       },
@@ -1790,6 +1821,8 @@ export function SttmBuilderProvider({
     getWorkspaceSnapshot,
     workspacePersistenceError,
     workspacePersistenceStatus,
+    autoMapCompletionNotice,
+    showAutoMapCompletionNotice
   ]);
 
   return (

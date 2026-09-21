@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useMemo, useState } from "react";
-import { AiaBox } from "@/components/ui";
+import { AiaBox, AiaTooltip } from "@/components/ui";
 import { AiaButton } from "@/components/ui/aia-button";
 import { AiaChip } from "@/components/ui/aia-chip";
 import { AiaText } from "@/components/ui/aia-text";
@@ -16,7 +16,7 @@ import {
 import { WorkspaceRemoveConfirmDialog } from "./workspace-remove-confirm-dialog";
 
 type JoinType = NonNullable<JoinConfig["joinType"]>;
-type JoinDefinitionsTab = "joins" | "recommendations";
+type JoinDefinitionsTab = "driving" | "joins" | "recommendations";
 type RecommendationBand = "HIGH" | "MEDIUM" | "LOW";
 
 type JoinDefinitionsModalProps = {
@@ -33,6 +33,14 @@ type JoinDefinitionsModalProps = {
   /** Names the table pair when opened from a bundled canvas edge. */
   filterLabel?: string;
   onClearFilter?: () => void;
+  /**
+   * Join id → CTE name for joins that live inside a CTE. Those joins belong to
+   * the shared CTE library, so they are listed read-only here and stay editable
+   * in the CTE editor, which also rewrites the CTE SQL and saves it.
+   */
+  cteOriginById?: Record<string, string>;
+  /** Splits the list: joins that touch this table are listed under Driving Joins. */
+  drivingTableId?: string | null;
 };
 
 const JOIN_TYPE_COLORS: Record<JoinType, { bg: string; fg: string }> = {
@@ -287,6 +295,7 @@ function JoinRelationCard({
   onAdd,
   showAddInsteadOfDelete = false,
   isAdded = false,
+  cteSourceName,
 }: {
   join: JoinConfig;
   index: number;
@@ -296,18 +305,31 @@ function JoinRelationCard({
   onAdd?: (join: JoinConfig) => void;
   showAddInsteadOfDelete?: boolean;
   isAdded?: boolean;
+  cteSourceName?: string;
 }) {
   const joinType = (join.joinType ?? "INNER") as JoinType;
   const palette = JOIN_TYPE_COLORS[joinType];
   const leftLabel = resolveTableLabel(tables, join.leftTableId);
   const rightLabel = resolveTableLabel(tables, join.rightTableId);
-  const actionsDisabled = showAddInsteadOfDelete && isAdded;
+  // A CTE owns its joins: editing one here would leave the CTE SQL and the
+  // shared library copy behind, so the card is read-only and points at the CTE.
+  const isFromCte = Boolean(cteSourceName);
+  const actionsDisabled = (showAddInsteadOfDelete && isAdded) || isFromCte;
   const isFromRecommendation = join.source === "SEMANTIC_VIEW";
-  // Origin chips use fixed palettes so every User Created / AI Suggested chip matches.
-  const originLabel = isFromRecommendation ? "AI Suggested" : "User Created";
-  const originPalette = isFromRecommendation
-    ? { bg: "#ede9fe", fg: "#5b21b6" }
-    : { bg: "#e0f2fe", fg: "#0369a1" };
+  // Origin chips use fixed palettes so every chip of a kind matches. The CTE
+  // chip also carries the read-only story, which is why these rows need no
+  // extra lock marker.
+  const originLabel = isFromCte
+    ? "Defined inside CTE"
+    : isFromRecommendation
+      ? "AI Suggested"
+      : "User Created";
+  const originPalette = isFromCte
+    ? { bg: "#dcfce3", fg: "#166534" }
+    : isFromRecommendation
+      ? { bg: "#ede9fe", fg: "#5b21b6" }
+      : { bg: "#e0f2fe", fg: "#0369a1" };
+  const readOnlyHint = `This join is defined inside the CTE "${cteSourceName}". Open the CTE to edit or delete it.`;
 
   return (
     <AiaBox
@@ -320,9 +342,9 @@ function JoinRelationCard({
         pl: 1.5,
         pr: 2,
         py: 1.25,
-        border: "1px solid #e5e7eb",
+        border: `1px solid ${isFromCte ? "#d7f0e1" : "#e5e7eb"}`,
         borderRadius: "12px",
-        bgcolor: actionsDisabled ? "#f8fafc" : "#fff",
+        bgcolor: isFromCte ? "#fbfefc" : actionsDisabled ? "#f8fafc" : "#fff",
         cursor: actionsDisabled ? "default" : "pointer",
         ...(actionsDisabled
           ? {}
@@ -417,21 +439,29 @@ function JoinRelationCard({
           </AiaBox>
         ) : null}
         {!showAddInsteadOfDelete ? (
-          <AiaBox
-            sx={{
-              px: 1,
-              py: 0.2,
-              borderRadius: 999,
-              bgcolor: originPalette.bg,
-              color: originPalette.fg,
-              fontSize: 12,
-              fontWeight: 500,
-              letterSpacing: "0.05em",
-              whiteSpace: "nowrap",
-            }}
+          <AiaTooltip
+            title={isFromCte ? readOnlyHint : ""}
+            placement="top"
+            disableHoverListener={!isFromCte}
           >
-            {originLabel}
-          </AiaBox>
+            <AiaBox
+              aria-label={isFromCte ? readOnlyHint : undefined}
+              sx={{
+                px: 1,
+                py: 0.2,
+                borderRadius: 999,
+                bgcolor: originPalette.bg,
+                color: originPalette.fg,
+                fontSize: 12,
+                fontWeight: 500,
+                letterSpacing: "0.05em",
+                whiteSpace: "nowrap",
+                cursor: isFromCte ? "help" : "inherit",
+              }}
+            >
+              {originLabel}
+            </AiaBox>
+          </AiaTooltip>
         ) : null}
       </AiaBox>
       <AiaBox sx={tableColumnBlockSx}>
@@ -444,7 +474,7 @@ function JoinRelationCard({
           sx={{ display: "flex", alignItems: "center", gap: 0.75, flexShrink: 0, ml: 1.5 }}
           onClick={(event) => event.stopPropagation()}
         >
-          {showAddInsteadOfDelete ? (
+          {isFromCte ? null : showAddInsteadOfDelete ? (
             actionsDisabled ? null : (
               <>
                 <AiaButton
@@ -514,20 +544,25 @@ export function JoinDefinitionsModal({
   onAcceptRecommendation,
   filterLabel,
   onClearFilter,
+  cteOriginById,
+  drivingTableId,
 }: JoinDefinitionsModalProps) {
-  const [activeTab, setActiveTab] = useState<JoinDefinitionsTab>("joins");
+  const [activeTab, setActiveTab] = useState<JoinDefinitionsTab>("driving");
   const [selectedJoinType, setSelectedJoinType] = useState<JoinType | "ALL">("ALL");
   const [localRecommendations, setLocalRecommendations] = useState<JoinConfig[]>([]);
   const [pendingDeleteJoinId, setPendingDeleteJoinId] = useState<string | null>(null);
 
   useEffect(() => {
     if (!isOpen) return;
-    setActiveTab("joins");
-    setSelectedJoinType("ALL");
-    setPendingDeleteJoinId(null);
-    const seed =
-      recommendations.length > 0 ? recommendations : buildMockRecommendations(tables);
-    setLocalRecommendations(seed);
+    const resetTimer = window.setTimeout(() => {
+      setActiveTab("driving");
+      setSelectedJoinType("ALL");
+      setPendingDeleteJoinId(null);
+      const seed =
+        recommendations.length > 0 ? recommendations : buildMockRecommendations(tables);
+      setLocalRecommendations(seed);
+    }, 0);
+    return () => window.clearTimeout(resetTimer);
   }, [isOpen, recommendations, tables]);
 
   const visibleRecommendations = localRecommendations;
@@ -544,25 +579,47 @@ export function JoinDefinitionsModal({
     return groups;
   }, [visibleRecommendations]);
 
+  // Joins that touch the driving table lead the FROM clause, so they get their
+  // own tab. Every other join stays in Joins, and nothing is listed twice.
+  const { drivingJoins, otherJoins } = useMemo(() => {
+    if (!drivingTableId) {
+      return { drivingJoins: [] as JoinConfig[], otherJoins: joins };
+    }
+    const driving: JoinConfig[] = [];
+    const others: JoinConfig[] = [];
+    for (const join of joins) {
+      if (join.leftTableId === drivingTableId || join.rightTableId === drivingTableId) {
+        driving.push(join);
+      } else {
+        others.push(join);
+      }
+    }
+    return { drivingJoins: driving, otherJoins: others };
+  }, [drivingTableId, joins]);
+
+  const tabJoins = activeTab === "driving" ? drivingJoins : otherJoins;
+
   const filteredJoins = useMemo(() => {
-    if (selectedJoinType === "ALL") return joins;
-    return joins.filter((join) => (join.joinType ?? "INNER") === selectedJoinType);
-  }, [joins, selectedJoinType]);
+    if (selectedJoinType === "ALL") return tabJoins;
+    return tabJoins.filter((join) => (join.joinType ?? "INNER") === selectedJoinType);
+  }, [selectedJoinType, tabJoins]);
 
   if (!isOpen) return null;
+
+  const isJoinListTab = activeTab === "driving" || activeTab === "joins";
+  const drivingTableLabel = resolveTableLabel(tables, drivingTableId ?? undefined);
 
   const subtitle =
     joins.length === 1
       ? "1 join configured across source tables and CTEs"
       : `${joins.length} joins configured across source tables and CTEs`;
-  const totalLabel =
-    activeTab === "joins"
-      ? joins.length === 1
-        ? "1 join total"
-        : `${joins.length} joins total`
-      : visibleRecommendations.length === 1
-        ? "1 AI recommendation"
-        : `${visibleRecommendations.length} AI recommendations`;
+  const totalLabel = isJoinListTab
+    ? tabJoins.length === 1
+      ? "1 join total"
+      : `${tabJoins.length} joins total`
+    : visibleRecommendations.length === 1
+      ? "1 AI recommendation"
+      : `${visibleRecommendations.length} AI recommendations`;
 
   const isRecommendationAdded = (recommendation: JoinConfig) =>
     joins.some((join) => isSameJoin(join, recommendation));
@@ -673,10 +730,18 @@ export function JoinDefinitionsModal({
             <AiaButton
               variant="text"
               size="medium"
+              onClick={() => setActiveTab("driving")}
+              sx={tabButtonSx(activeTab === "driving")}
+            >
+              Driving Joins ({drivingJoins.length})
+            </AiaButton>
+            <AiaButton
+              variant="text"
+              size="medium"
               onClick={() => setActiveTab("joins")}
               sx={tabButtonSx(activeTab === "joins")}
             >
-              Joins ({joins.length})
+              Additional Joins ({otherJoins.length})
             </AiaButton>
             <AiaButton
               variant="text"
@@ -694,7 +759,7 @@ export function JoinDefinitionsModal({
             px: 3,
             py: 1.5,
             minHeight: 56,
-            bgcolor: activeTab === "joins" ? "#f8fafc" : "#f8fafc",
+            bgcolor: "#f8fafc",
             borderBottom: "1px solid #eef2f7",
             display: "flex",
             alignItems: "center",
@@ -703,7 +768,7 @@ export function JoinDefinitionsModal({
             flexShrink: 0,
           }}
         >
-          {activeTab === "joins" ? (
+          {isJoinListTab ? (
             <>
               {filterLabel ? (
                 <AiaChip
@@ -711,6 +776,16 @@ export function JoinDefinitionsModal({
                   size="small"
                   color="primary"
                   onDelete={onClearFilter}
+                  sx={{ mr: 0.5 }}
+                />
+              ) : null}
+              {activeTab === "driving" && drivingTableId ? (
+                <AiaChip
+                  label={`Driving: ${drivingTableLabel}`}
+                  size="small"
+                  customBackgroundColor="#fef3c7"
+                  customColor="#854d0e"
+                  customBorderColor="#fde68a"
                   sx={{ mr: 0.5 }}
                 />
               ) : null}
@@ -787,13 +862,17 @@ export function JoinDefinitionsModal({
             overflowY: "auto",
           }}
         >
-          {activeTab === "joins" ? (
+          {isJoinListTab ? (
             filteredJoins.length === 0 ? (
               <AiaBox sx={{ py: 6, textAlign: "center", minHeight: "100%", display: "flex", alignItems: "center", justifyContent: "center" }}>
                 <AiaText sx={{ ...textStyleCssVars("secondaryText") }}>
-                  {joins.length === 0
-                    ? "No joins configured yet. Click Create Join to add one."
-                    : "No joins match the selected join type."}
+                  {tabJoins.length > 0
+                    ? "No joins match the selected join type."
+                    : activeTab === "driving"
+                      ? drivingTableId
+                        ? `No joins use the driving table ${drivingTableLabel} yet. Click Create Join to add one.`
+                        : "No driving table selected yet. Pick one on the canvas to see its joins here."
+                      : "No joins configured yet. Click Create Join to add one."}
                 </AiaText>
               </AiaBox>
             ) : (
@@ -806,6 +885,7 @@ export function JoinDefinitionsModal({
                     tables={tables}
                     onEdit={onEditJoin}
                     onDelete={handleRequestDeleteJoin}
+                    cteSourceName={join.id ? cteOriginById?.[join.id] : undefined}
                   />
                 ))}
               </AiaBox>
@@ -887,7 +967,7 @@ export function JoinDefinitionsModal({
           }}
         >
           <AiaText sx={{ ...textStyleCssVars("secondaryText") }}>{totalLabel}</AiaText>
-          {activeTab === "joins" ? (
+          {isJoinListTab ? (
             <AiaButton
               variant="contained"
               size="large"

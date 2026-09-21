@@ -977,7 +977,6 @@ export default function SttmTableRelationshipFlow({
 
   const joinCount = currentJoins.length;
   const joinBadgeLabel = joinCount === 1 ? "1 join" : `${joinCount} joins`;
-
   const relationshipQueryPreviewSql = useMemo(() => {
     return buildRelationshipQuery(activeTables, currentJoins, effectiveDrivingTableId);
   }, [activeTables, currentJoins, effectiveDrivingTableId]);
@@ -1198,6 +1197,7 @@ export default function SttmTableRelationshipFlow({
         filterLabel={joinFilterPair ? joinPairLabel(joinFilterPair) : undefined}
         onClearFilter={joinFilterPair ? () => setJoinFilterPair(null) : undefined}
         tables={activeTables}
+        drivingTableId={effectiveDrivingTableId}
         recommendations={relationshipCandidates}
         onCreateJoin={() => {
           setEditingJoin(null);

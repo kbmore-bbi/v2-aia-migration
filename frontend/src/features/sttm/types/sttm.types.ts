@@ -316,6 +316,12 @@ export type SttmBuilderData = {
   targets: DatabaseNode[];
 };
 
+export type AutoMapCompletionNotice = {
+  id: number;
+  severity: "success" | "warning" | "error";
+  message: string;
+};
+
 export type SttmBuilderContextValue = {
   // Tree data
   fullData: SttmBuilderData | null;
@@ -336,6 +342,8 @@ export type SttmBuilderContextValue = {
   autoMapStatusMessage: string | null;
   autoMapProcessingIds: string[];
   autoMapGroupingEnabled: boolean;
+  /** Set when an Auto-Mapping run settles; cleared when the user dismisses it. */
+  autoMapCompletionNotice: AutoMapCompletionNotice | null;
 
   // Chat
   chatMessages: ChatMessage[];
@@ -409,6 +417,7 @@ export type SttmBuilderContextValue = {
 
   // Actions — AI
   runAutoMap: () => void;
+  dismissAutoMapCompletionNotice: () => void;
   sendChatMessage: (message: string) => void;
   resetChatSession: () => void;
   restoreChatSession: (payload: { messages: ChatMessage[] }) => void;
