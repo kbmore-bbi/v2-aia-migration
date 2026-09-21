@@ -51,6 +51,26 @@ _BUNDLE_RECORD_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
 _BUNDLE_INFLIGHT: dict[str, threading.Event] = {}
 
 
+def _strip_identifier_quotes(value: str) -> str:
+    text = str(value).strip()
+    if len(text) >= 2 and text.startswith('"') and text.endswith('"'):
+        return text[1:-1].replace('""', '"')
+    return text
+
+
+def _normalize_logical_names(node: Any) -> None:
+    """Force semantic logical names to Cortex Analyst bare identifiers."""
+    if isinstance(node, dict):
+        for key, value in node.items():
+            if key == "name" and isinstance(value, str):
+                node[key] = _strip_identifier_quotes(value)
+            else:
+                _normalize_logical_names(value)
+    elif isinstance(node, list):
+        for item in node:
+            _normalize_logical_names(item)
+
+
 def invalidate_semantic_bundle_cache() -> None:
     """Invalidate prepared bundles after workspace semantic inputs mutate."""
     with _BUNDLE_CACHE_LOCK:
@@ -2018,6 +2038,7 @@ class SemanticContextService:
                         diagnostics,
                     )
 
+        _normalize_logical_names(payload)
         rendered = yaml.safe_dump(payload, sort_keys=False, allow_unicode=False)
         if len(rendered.encode("utf-8")) > 8_000_000:
             raise ValueError(

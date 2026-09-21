@@ -20,10 +20,6 @@ export type MappingSqlPreviewProps = {
   compileDisabled?: boolean;
   compileLoading?: boolean;
   onCopyGeneratedSql?: () => void | Promise<void>;
-  onValidate?: () => void;
-  validateDisabled?: boolean;
-  validateLoading?: boolean;
-  validateLabel?: string;
   onOptimize?: () => void;
   optimizeDisabled?: boolean;
   optimizeLoading?: boolean;
@@ -52,10 +48,6 @@ export function MappingSqlPreview({
   compileDisabled = false,
   compileLoading = false,
   onCopyGeneratedSql,
-  onValidate,
-  validateDisabled,
-  validateLoading = false,
-  validateLabel = 'Validate SQL',
   onOptimize,
   optimizeDisabled,
   optimizeLoading = false,
@@ -114,17 +106,6 @@ export function MappingSqlPreview({
                 <AiaButton
                   variant="outlined"
                   size="small"
-                  disabled={compileDisabled || compileLoading}
-                  onClick={onCompile}
-                  startIcon={compileLoading ? <AiaCircularProgress size={14} color="inherit" /> : undefined}
-                  customColor="#e2e8f0"
-                  customBorderColor="rgba(148,163,184,0.28)"
-                >
-                  {compileLoading ? 'Compiling...' : 'Compile SQL'}
-                </AiaButton>
-                <AiaButton
-                  variant="outlined"
-                  size="small"
                   onClick={() => {
                     if (!editing) {
                       // Seed a new draft from the one canonical query shown in
@@ -148,7 +129,7 @@ export function MappingSqlPreview({
                   disabled={
                     editing
                       ? reviewSqlChangesLoading || !(editableSql ?? '').trim()
-                      : (validateDisabled ?? mappedCount === 0)
+                      : compileDisabled || compileLoading
                   }
                   onClick={() => {
                     if (editing) {
@@ -156,11 +137,11 @@ export function MappingSqlPreview({
                         if (applied !== false) setEditing(false);
                       });
                     } else {
-                      onValidate?.();
+                      onCompile?.();
                     }
                   }}
                   startIcon={
-                    validateLoading || reviewSqlChangesLoading
+                    compileLoading || reviewSqlChangesLoading
                       ? <AiaCircularProgress size={14} color="inherit" />
                       : undefined
                   }
@@ -169,9 +150,11 @@ export function MappingSqlPreview({
                 >
                   {editing
                     ? reviewSqlChangesLoading
-                      ? 'Validating changes...'
-                      : 'Validate & Sync'
-                    : validateLabel}
+                      ? 'Compiling & validating...'
+                      : 'Compile, Validate & Sync'
+                    : compileLoading
+                      ? 'Compiling & validating...'
+                      : 'Compile & Validate'}
                 </AiaButton>
                 {onOptimize ? (
                   <AiaButton

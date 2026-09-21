@@ -32,6 +32,7 @@ import {
 import { resolveSelectedSourceTables } from "@/features/sttm/shared/sttm-selection-utils";
 import type { Column, DerivedSource, JoinConfig, TableMeta } from "@/features/sttm/types/sttm.types";
 import { TOUR_TARGETS } from "@/features/tour/constants/tour-targets";
+import { relationAliasFor } from "@/features/sttm/mapping/relation-alias";
 
 import { FilterConditions } from "./filter-conditions";
 import { hydrateBuilderFromSql } from "./sql-hydration";
@@ -58,11 +59,18 @@ function renderSqlTableReference(table: TableMeta) {
   return `${table.database ?? ""}.${table.schema ?? ""}.${table.name ?? ""}`.replace(/\.+/g, ".");
 }
 
+type RelationReference = { source: string; alias: string };
+
+function defaultRelationReference(table: TableMeta): RelationReference {
+  const source = renderSqlTableReference(table);
+  return { source, alias: relationAliasFor(source) };
+}
+
 function buildRelationshipQuery(
   tables: TableMeta[],
   joins: JoinConfig[],
   drivingTableId: string | null | undefined,
-  tableReference: (table: TableMeta) => string = renderSqlTableReference,
+  relationReference: (table: TableMeta) => RelationReference = defaultRelationReference,
 ) {
   if (!tables.length) return "";
   const tableById = new Map(tables.map((table) => [table.id as string, table]));
@@ -71,8 +79,13 @@ function buildRelationshipQuery(
     (joins[0]?.leftTableId ? tableById.get(joins[0].leftTableId) : undefined) ??
     tables[0];
   if (!seedTable) return "";
-  const columnReference = (table: TableMeta, column: string) => `${tableReference(table)}.${column}`;
-  const lines = ["SELECT", "  *", `FROM ${tableReference(seedTable)}`];
+  const renderFrom = (table: TableMeta) => {
+    const { source, alias } = relationReference(table);
+    return source === alias ? source : `${source} AS ${alias}`;
+  };
+  const columnReference = (table: TableMeta, column: string) =>
+    `${relationReference(table).alias}.${column}`;
+  const lines = ["SELECT", "  *", `FROM ${renderFrom(seedTable)}`];
   const visited = new Set<string>([seedTable.id as string]);
   const remaining = [...joins];
   while (remaining.length > 0) {
@@ -92,7 +105,7 @@ function buildRelationshipQuery(
       (condition) => condition.leftColumn && condition.rightColumn,
     );
     if (!validConditions.length) continue;
-    lines.push(`${join.joinType ?? "INNER"} JOIN ${tableReference(attachingTable)}`);
+    lines.push(`${join.joinType ?? "INNER"} JOIN ${renderFrom(attachingTable)}`);
     lines.push(
       `  ON ${validConditions.map((condition) =>
         `${columnReference(leftTable, condition.leftColumn as string)} ${condition.operator ?? "="} ${columnReference(rightTable, condition.rightColumn as string)}`,
@@ -335,9 +348,9 @@ export default function SttmTableRelationshipFlow({
     const derivedTables = (derivedSources ?? []).map((source) => ({
       id: source.id,
       name: source.sourceName,
-      schema: "CTE",
-      database: "CTE",
-      tag: "CTE",
+      schema: "DERIVED",
+      database: "DERIVED",
+      tag: "Derived",
       columns: normalizeColumns(source.columns, source.id, source.sourceName),
     }));
     return [...allPhysicalTables, ...derivedTables];
@@ -379,17 +392,17 @@ export default function SttmTableRelationshipFlow({
     const derived: TableMeta[] = (derivedSources || [])
       .filter((source) => source.isSelected)
       .map((source) => {
-        const chip = tagChipPalette("CTE");
+        const chip = tagChipPalette("Derived");
         const columns = normalizeColumns(source.columns, source.id, source.sourceName);
         return {
           id: source.id,
           name: source.sourceName,
-          schema: "CTE",
-          database: "CTE",
+          schema: "DERIVED",
+          database: "DERIVED",
           rowCount: "—",
           colCount: columns.length,
           columns,
-          tag: "CTE",
+          tag: "Derived",
           tagBg: chip.tagBg,
           tagFg: chip.tagFg,
         };
@@ -685,7 +698,7 @@ export default function SttmTableRelationshipFlow({
       // (blue) card, derived sources amber, the rest cycle the source accents.
       const cardKind = isDriving
         ? "target"
-        : table.schema === "CTE"
+        : table.schema === "DERIVED"
           ? "derived"
           : "source";
       const cardTheme = getTableCardTheme(
@@ -900,8 +913,8 @@ export default function SttmTableRelationshipFlow({
             target: source.id,
             type: "tableEdge",
             data: {
-              joinType: "CTE",
-              label: tableId === source.drivingTableId ? "DRIVING → CTE" : "SOURCE → CTE",
+              joinType: "DERIVED",
+              label: tableId === source.drivingTableId ? "DRIVING → DERIVED" : "SOURCE → DERIVED",
               readOnly: true,
               muted: !touchesInspected(tableId, source.id),
               conditionCount: 1,
@@ -959,120 +972,11 @@ export default function SttmTableRelationshipFlow({
     { label: "LEFT JOIN", bg: "#1e40af" },
     { label: "RIGHT JOIN", bg: "#0d9488" },
     { label: "FULL JOIN", bg: "#9333ea" },
-    { label: "CTE", bg: "#16a34a" },
+    { label: "DERIVED", bg: "#16a34a" },
   ];
 
   const joinCount = currentJoins.length;
   const joinBadgeLabel = joinCount === 1 ? "1 join" : `${joinCount} joins`;
-
-  const selectedDerivedSources = useMemo(
-    () => (derivedSources ?? []).filter((source) => source.isSelected),
-    [derivedSources],
-  );
-
-  /** Workspace joins plus internal joins from selected CTEs (for Join Definitions). */
-  const joinDefinitionJoins = useMemo(() => {
-    const workspaceJoins = joinFilterPair ? joinFilterPair.joins : currentJoins;
-    if (joinFilterPair) {
-      return workspaceJoins;
-    }
-
-    const seen = new Set(
-      workspaceJoins.map(
-        (join) =>
-          join.id ??
-          `${join.leftTableId ?? ""}->${join.rightTableId ?? ""}:${join.joinType ?? "INNER"}`,
-      ),
-    );
-    const fromCtes: JoinConfig[] = [];
-
-    for (const source of selectedDerivedSources) {
-      for (const join of source.joins ?? []) {
-        const id =
-          join.id ||
-          `cte-internal:${source.id}:${join.leftTableId}->${join.rightTableId}:${join.joinType}`;
-        if (seen.has(id)) continue;
-        seen.add(id);
-        fromCtes.push({
-          id,
-          joinType: join.joinType,
-          leftTableId: join.leftTableId,
-          rightTableId: join.rightTableId,
-          source: "USER_DEFINED",
-          conditions: (join.conditions ?? []).map((condition) => ({
-            leftColumn: condition.leftColumn,
-            operator: condition.operator,
-            rightColumn: condition.rightColumn,
-          })),
-        });
-      }
-    }
-
-    return [...workspaceJoins, ...fromCtes];
-  }, [currentJoins, joinFilterPair, selectedDerivedSources]);
-
-  /** Tables for join UI: workspace tables + physical catalog (for CTE-internal endpoints).
-   * Library-only CTEs (not in CTE Sources) are excluded from create/edit dropdowns. */
-  const joinDefinitionTables = useMemo(() => {
-    const byId = new Map<string, TableMeta>();
-    for (const table of activeTables) {
-      byId.set(table.id as string, table);
-    }
-    const selectedDerivedIds = new Set(selectedDerivedSources.map((source) => source.id));
-    for (const table of sqlCatalogTables) {
-      const tableId = table.id as string;
-      if (byId.has(tableId)) continue;
-      const isDerived =
-        table.tag === "Derived"
-        || table.database === "DERIVED"
-        || (derivedSources ?? []).some((source) => source.id === tableId);
-      if (isDerived && !selectedDerivedIds.has(tableId)) {
-        continue;
-      }
-      byId.set(tableId, table);
-    }
-    for (const join of joinDefinitionJoins) {
-      for (const tableId of [join.leftTableId, join.rightTableId]) {
-        if (!tableId || byId.has(tableId)) continue;
-        const parts = tableId.split(".");
-        byId.set(tableId, {
-          id: tableId,
-          name: parts.at(-1) ?? tableId,
-          schema: parts.length >= 2 ? (parts.at(-2) ?? "") : "",
-          database: parts.length >= 3 ? (parts[0] ?? "") : "",
-          columns: [],
-          tag: "Source",
-        });
-      }
-    }
-    return Array.from(byId.values());
-  }, [activeTables, derivedSources, joinDefinitionJoins, selectedDerivedSources, sqlCatalogTables]);
-
-  const removeJoinDefinition = useCallback(
-    (joinId: string) => {
-      if (currentJoins.some((join) => join.id === joinId)) {
-        setJoinState((prev) => prev.filter((item) => item.id !== joinId));
-        return;
-      }
-
-      for (const source of selectedDerivedSources) {
-        const nextJoins = (source.joins ?? []).filter((join) => {
-          const resolvedId =
-            join.id ||
-            `cte-internal:${source.id}:${join.leftTableId}->${join.rightTableId}:${join.joinType}`;
-          return resolvedId !== joinId && join.id !== joinId;
-        });
-        if (nextJoins.length !== (source.joins ?? []).length) {
-          updateDerivedSource({
-            ...source,
-            joins: nextJoins,
-          });
-          return;
-        }
-      }
-    },
-    [currentJoins, selectedDerivedSources, setJoinState, updateDerivedSource],
-  );
 
   const relationshipQueryPreviewSql = useMemo(() => {
     return buildRelationshipQuery(activeTables, currentJoins, effectiveDrivingTableId);
@@ -1084,20 +988,19 @@ export default function SttmTableRelationshipFlow({
     );
     if (!selectedDerived.length) return null;
     const aliases = new Map<string, string>();
-    const used = new Set<string>();
     for (const source of selectedDerived) {
-      const base = `derived_${(source.sourceName || source.id).replace(/[^a-zA-Z0-9_]/g, "_").replace(/^([^a-zA-Z_])/, "_$1")}`;
-      let alias = base;
-      let suffix = 2;
-      while (used.has(alias.toLowerCase())) alias = `${base}_${suffix++}`;
-      used.add(alias.toLowerCase());
-      aliases.set(source.id, alias);
+      aliases.set(source.id, relationAliasFor(source.id, source.sourceName));
     }
     const query = buildRelationshipQuery(
       activeTables,
       currentJoins,
       effectiveDrivingTableId,
-      (table) => aliases.get(table.id as string) ?? renderSqlTableReference(table),
+      (table) => {
+        const derivedAlias = aliases.get(table.id as string);
+        if (derivedAlias) return { source: derivedAlias, alias: derivedAlias };
+        const source = renderSqlTableReference(table);
+        return { source, alias: relationAliasFor(source) };
+      },
     );
     const ctes = selectedDerived.map((source) => {
       const sql = (source.sqlText ?? "").trim().replace(/;\s*$/, "");
@@ -1291,10 +1194,10 @@ export default function SttmTableRelationshipFlow({
           setIsJoinDefinitionsOpen(false);
           setJoinFilterPair(null);
         }}
-        joins={joinDefinitionJoins}
+        joins={joinFilterPair ? joinFilterPair.joins : currentJoins}
         filterLabel={joinFilterPair ? joinPairLabel(joinFilterPair) : undefined}
         onClearFilter={joinFilterPair ? () => setJoinFilterPair(null) : undefined}
-        tables={joinDefinitionTables}
+        tables={activeTables}
         recommendations={relationshipCandidates}
         onCreateJoin={() => {
           setEditingJoin(null);
@@ -1304,7 +1207,9 @@ export default function SttmTableRelationshipFlow({
           setEditingJoin(join);
           setIsJoinModalOpen(true);
         }}
-        onDeleteJoin={removeJoinDefinition}
+        onDeleteJoin={(joinId) => {
+          setJoinState((prev) => prev.filter((item) => item.id !== joinId));
+        }}
         onAcceptRecommendation={(join) => {
           setJoinState((prev) => {
             const next = prev.filter((item) => item.id !== join.id);
@@ -1336,54 +1241,14 @@ export default function SttmTableRelationshipFlow({
           setEditingJoin(null);
           setIsJoinDefinitionsOpen(true);
         }}
-        tables={joinDefinitionTables}
+        tables={activeTables}
         drivingTableIdOverride={effectiveDrivingTableId}
         editingJoin={editingJoin}
         confirmAddsJoin={
           !!editingJoin
-          && !joinDefinitionJoins.some((item) => item.id === editingJoin.id)
+          && !currentJoins.some((item) => item.id === editingJoin.id)
         }
           onConfirm={(join: JoinConfig) => {
-            const cteOwner = selectedDerivedSources.find((source) => {
-              if (!editingJoin?.id) return false;
-              const matchesInternal = (source.joins ?? []).some((item) => {
-                const resolvedId =
-                  item.id ||
-                  `cte-internal:${source.id}:${item.leftTableId}->${item.rightTableId}:${item.joinType}`;
-                return resolvedId === editingJoin.id || item.id === editingJoin.id;
-              });
-              return matchesInternal;
-            });
-
-            if (cteOwner) {
-              const nextJoins = (cteOwner.joins ?? []).map((item) => {
-                const resolvedId =
-                  item.id ||
-                  `cte-internal:${cteOwner.id}:${item.leftTableId}->${item.rightTableId}:${item.joinType}`;
-                if (resolvedId !== editingJoin?.id && item.id !== editingJoin?.id) {
-                  return item;
-                }
-                return {
-                  id: join.id ?? item.id,
-                  joinType: join.joinType ?? item.joinType,
-                  leftTableId: join.leftTableId ?? item.leftTableId,
-                  rightTableId: join.rightTableId ?? item.rightTableId,
-                  conditions: (join.conditions ?? item.conditions ?? []).map((condition, index) => ({
-                    id: `cond-${index + 1}`,
-                    leftColumn: condition.leftColumn ?? "",
-                    operator: condition.operator ?? "=",
-                    rightColumn: condition.rightColumn ?? "",
-                  })),
-                };
-              });
-              updateDerivedSource({
-                ...cteOwner,
-                joins: nextJoins,
-              });
-              window.setTimeout(() => refreshAssistantSignals("join_completed"), 0);
-              return;
-            }
-
             setJoinState((prev) => {
               const next = prev.filter((item) => item.id !== join.id);
               return [

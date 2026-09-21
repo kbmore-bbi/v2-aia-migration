@@ -724,6 +724,13 @@ class AutoMappingProxyClient:
                     else []
                 )
             ) else "source_mapping"
+            expected_attributes = int(record.get("attribute_count") or 0)
+            if (
+                expected_attributes
+                and int(record.get("completed_attribute_count") or 0)
+                >= expected_attributes
+            ):
+                record["stage"] = "finalizing"
             snapshot = dict(record)
         if self._settings.auto_map_pipeline_v2 and snapshot is not None:
             self._persist_job(

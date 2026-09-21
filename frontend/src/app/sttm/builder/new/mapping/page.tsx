@@ -104,6 +104,24 @@ function qualifiedNameToTableRef(qualifiedName: string): TableRef | null {
   return { database, schema, table };
 }
 
+function buildEditedInsertSql(
+  previewSql: string,
+  targetQualifiedName: string | null,
+  mappings: MappingState[],
+): string {
+  const targetColumns = mappings
+    .filter((mapping) => mapping.status === 'MAPPED')
+    .map((mapping) => `  ${mapping.targetColumn}`);
+  if (!targetQualifiedName || !targetColumns.length) return previewSql;
+  return [
+    `INSERT INTO ${targetQualifiedName} (`,
+    targetColumns.join(',\n'),
+    ')',
+    previewSql.trim().replace(/;\s*$/, ''),
+    ';',
+  ].join('\n');
+}
+
 function stringifyPreviewValue(value: unknown): string {
   if (value === null || value === undefined || value === '') {
     return '—';
@@ -262,12 +280,10 @@ function MappingPageContent() {
   const [validatedPreviewData, setValidatedPreviewData] = useState<MappingSqlPreviewResponse | null>(null);
   const [editableSql, setEditableSql] = useState('');
   const [sqlParseLoading, setSqlParseLoading] = useState(false);
-  // Recompilation runs in the background whenever mappings change (applying a
-  // pre-processing rule, auto-map, editing a row). Tracked so the user gets
-  // feedback instead of the SQL silently going stale for a few seconds.
+  // Auto-map compiles once when it finishes. Later row/relationship edits mark
+  // the generated SQL stale and are compiled only by explicit user action.
   const [isCompilingSql, setIsCompilingSql] = useState(false);
-  const [compileRequestVersion, setCompileRequestVersion] = useState(0);
-  const forceCompileRef = useRef(false);
+  const autoMapWasRunningRef = useRef(false);
   const [authoredSqlContextHash, setAuthoredSqlContextHash] = useState<string | null>(null);
   const previousMappingSqlRef = useRef('');
   const [sqlParseResult, setSqlParseResult] = useState<MappingSqlParseResponse | null>(null);
@@ -306,7 +322,8 @@ function MappingPageContent() {
     activeSnapshotId,
     workspacePersistenceStatus,
     workspacePersistenceError,
-    isPreProcessModalOpen,
+    pendingSourceReconciliation,
+    acknowledgeSourceReconciliation,
     applySemanticRefresh,
     refreshAssistantSignals,
     setMappingPreviewSql,
@@ -700,7 +717,6 @@ function MappingPageContent() {
     }),
     [mappings, relationships, selectedDerivedSourceRecords, selectedSourceTables, sourceAttributeGroups],
   );
-  const [compiledSql, setCompiledSql] = useState<MappingSqlCompileResponse | null>(null);
   const [compilerError, setCompilerError] = useState<string | null>(null);
   const compilerContextHash = useMemo(
     () =>
@@ -748,123 +764,63 @@ function MappingPageContent() {
     }
   }, [compilerContextHash, mappingSql]);
 
-  useEffect(() => {
+  const compileCurrentMappingSql = useCallback(async (): Promise<MappingSqlCompileResponse | null> => {
     const activeMappings = mappings.filter((mapping) => mapping.status === 'MAPPED');
-    const forceCompile = forceCompileRef.current;
-    const authoredSqlMatchesCurrentGraph = Boolean(
-      mappingSql.trim()
-      && (authoredSqlContextHash === null || authoredSqlContextHash === compilerContextHash),
-    );
-    if (
-      mappingLoading
-      || !activeMappings.length
-      || !compilerRelationGraph.nodes.length
-      || (authoredSqlMatchesCurrentGraph && !forceCompile)
-    ) {
-      setCompiledSql(null);
-      setCompilerError(null);
-      return;
+    if (!activeMappings.length || !compilerRelationGraph.nodes.length) {
+      setCompilerError('Map at least one target attribute before compiling SQL.');
+      return null;
     }
-    if (
-      compiledMappingContextHash === compilerContextHash
-      && compiledMappingSql.trim()
-      && compiledMappingPreviewSql.trim()
-      && !forceCompile
-    ) {
-      setCompiledSql(null);
-      setCompilerError(null);
-      return;
-    }
-    // Do not leave SQL compiled for the previous graph visible while the
-    // current graph is being compiled. A failed replacement compile must
-    // never fall back to a stale in-memory result.
-    setCompiledSql(null);
+    setIsCompilingSql(true);
     setCompilerError(null);
-    let cancelled = false;
-    const startTime = Date.now();
-    const timer = window.setTimeout(async () => {
-      forceCompileRef.current = false;
-      setIsCompilingSql(true);
-      try {
-        const response = await dbService.compileMappingSql({
-          relation_graph: compilerRelationGraph,
-          mappings: activeMappings.map((mapping) => ({
-            target_column: mapping.targetColumn,
-            target_type: mapping.targetType,
-            source_column: mapping.sourceColumn,
-            source_columns: mapping.sourceColumns ?? parseSourceColumns(mapping.sourceColumn),
-            mapping_mode: mapping.mappingMode ?? 'source',
-            constant_value: mapping.constantValue ?? null,
-            attribute_name: mapping.attributeName ?? null,
-            expression: mapping.expression,
-            rule: mapping.rule,
-            status: mapping.status,
-            nl_rule: mapping.nlRule,
-            description: mapping.description,
-            source_dependencies: mapping.sourceDependencies ?? mapping.sourceColumns ?? parseSourceColumns(mapping.sourceColumn),
-            value_binding_ids: mapping.mappingMode === 'constant' || mapping.mappingMode === 'attribute'
-              ? (mapping.valueBindingIds?.length ? mapping.valueBindingIds : [mapping.id])
-              : [],
-            precedent_decision: mapping.precedentDecision,
-            precedent_mapping_id: mapping.precedentMappingId,
-          })),
-          target_table: selectedTargetTableRef,
-          driving_relation_id: drivingTableId || compilerRelationGraph.nodes[0]?.relation_id || null,
-          where_predicates: sourceFilterSql?.trim() ? [sourceFilterSql.trim()] : [],
-          group_by_expressions: sourceGroupBySql?.trim() ? [sourceGroupBySql.trim()] : [],
-          order_by_expressions: sourceOrderBySql?.trim() ? [sourceOrderBySql.trim()] : [],
-          self_contained_derived: true,
-          validate_with_explain: false,
-          allow_unresolved_placeholders: true,
-          // Linked mappings guide the agents, but current SQL is always compiled
-          // from the current relation graph and current mapping expressions.
-          accepted_precedent_sttm_id: null,
-        });
-        const elapsedTime = Date.now() - startTime;
-        if (!cancelled) {
-          setCompiledSql(response);
-          setCompilerError(null);
-          setCompiledMappingResult({
-            generatedSql: response.generated_sql,
-            previewSql: response.preview_sql,
-            contextHash: compilerContextHash,
-          });
-          // Keep fast recompiles visible briefly so manual Compile has feedback.
-          if (elapsedTime <= 500) {
-            setTimeout(() => {
-              if (!cancelled) setIsCompilingSql(false);
-            }, 200);
-          } else {
-            setIsCompilingSql(false);
-          }
-        }
-      } catch (error) {
-        if (!cancelled) {
-          setCompiledSql(null);
-          setCompilerError(error instanceof Error ? error.message : 'The relation graph could not be compiled.');
-          setIsCompilingSql(false);
-        }
-      } finally {
-      }
-    }, 250);
-    return () => {
-      cancelled = true;
-      window.clearTimeout(timer);
-      // The debounced call may never have started; clear the flag either way so
-      // a superseded compile cannot leave the indicator spinning.
+    try {
+      const response = await dbService.compileMappingSql({
+        relation_graph: compilerRelationGraph,
+        mappings: activeMappings.map((mapping) => ({
+          target_column: mapping.targetColumn,
+          target_type: mapping.targetType,
+          source_column: mapping.sourceColumn,
+          source_columns: mapping.sourceColumns ?? parseSourceColumns(mapping.sourceColumn),
+          mapping_mode: mapping.mappingMode ?? 'source',
+          constant_value: mapping.constantValue ?? null,
+          attribute_name: mapping.attributeName ?? null,
+          expression: mapping.expression,
+          rule: mapping.rule,
+          status: mapping.status,
+          nl_rule: mapping.nlRule,
+          description: mapping.description,
+          source_dependencies: mapping.sourceDependencies ?? mapping.sourceColumns ?? parseSourceColumns(mapping.sourceColumn),
+          value_binding_ids: mapping.mappingMode === 'constant' || mapping.mappingMode === 'attribute'
+            ? (mapping.valueBindingIds?.length ? mapping.valueBindingIds : [mapping.id])
+            : [],
+          precedent_decision: mapping.precedentDecision,
+          precedent_mapping_id: mapping.precedentMappingId,
+        })),
+        target_table: selectedTargetTableRef,
+        driving_relation_id: drivingTableId || compilerRelationGraph.nodes[0]?.relation_id || null,
+        where_predicates: sourceFilterSql?.trim() ? [sourceFilterSql.trim()] : [],
+        group_by_expressions: sourceGroupBySql?.trim() ? [sourceGroupBySql.trim()] : [],
+        order_by_expressions: sourceOrderBySql?.trim() ? [sourceOrderBySql.trim()] : [],
+        self_contained_derived: true,
+        validate_with_explain: false,
+        allow_unresolved_placeholders: true,
+        accepted_precedent_sttm_id: null,
+      });
+      setCompiledMappingResult({
+        generatedSql: response.generated_sql,
+        previewSql: response.preview_sql,
+        contextHash: compilerContextHash,
+      });
+      return response;
+    } catch (error) {
+      setCompilerError(error instanceof Error ? error.message : 'The relation graph could not be compiled.');
+      return null;
+    } finally {
       setIsCompilingSql(false);
-    };
+    }
   }, [
     compilerRelationGraph,
     compilerContextHash,
-    compiledMappingContextHash,
-    compiledMappingPreviewSql,
-    compiledMappingSql,
-    compileRequestVersion,
     drivingTableId,
-    mappingLoading,
-    mappingSql,
-    authoredSqlContextHash,
     mappings,
     selectedTargetTableRef,
     sourceFilterSql,
@@ -872,6 +828,24 @@ function MappingPageContent() {
     sourceOrderBySql,
     setCompiledMappingResult,
   ]);
+
+  useEffect(() => {
+    if (mappingLoading) {
+      autoMapWasRunningRef.current = true;
+      return;
+    }
+    if (!autoMapWasRunningRef.current) return;
+    autoMapWasRunningRef.current = false;
+    if (mappings.some((mapping) => mapping.status === 'MAPPED')) {
+      void compileCurrentMappingSql();
+    }
+  }, [compileCurrentMappingSql, mappingLoading, mappings]);
+
+  useEffect(() => {
+    // Editing the graph invalidates compiler errors from the previous graph,
+    // but does not launch another compile or block the mapping UI.
+    setCompilerError(null);
+  }, [compilerContextHash]);
 
   const sourceQueryPreviewSql = useMemo(
     () =>
@@ -892,8 +866,8 @@ function MappingPageContent() {
         ? compiledMappingPreviewSql
         : mappingSql.trim() && (authoredSqlContextHash === null || authoredSqlContextHash === compilerContextHash)
           ? mappingSql
-          : compiledSql?.preview_sql ?? previewSql),
-    [authoredSqlContextHash, compiledMappingContextHash, compiledMappingPreviewSql, compiledSql, compilerContextHash, mappingSql, previewSql],
+          : previewSql),
+    [authoredSqlContextHash, compiledMappingContextHash, compiledMappingPreviewSql, compilerContextHash, mappingSql, previewSql],
   );
 
   const canonicalOrGeneratedExecutionSql = useMemo(
@@ -901,8 +875,8 @@ function MappingPageContent() {
         ? compiledMappingSql
         : mappingSql.trim() && (authoredSqlContextHash === null || authoredSqlContextHash === compilerContextHash)
           ? mappingSql
-          : compiledSql?.generated_sql ?? generatedInsertSql),
-    [authoredSqlContextHash, compiledMappingContextHash, compiledMappingSql, compiledSql, compilerContextHash, generatedInsertSql, mappingSql],
+          : generatedInsertSql),
+    [authoredSqlContextHash, compiledMappingContextHash, compiledMappingSql, compilerContextHash, generatedInsertSql, mappingSql],
   );
 
   useEffect(() => {
@@ -930,8 +904,12 @@ function MappingPageContent() {
     return Array.from(refs.values());
   }, [fullData]);
 
-  const applyParsedSqlResult = useCallback((parseResult: MappingSqlParseResponse) => {
-    if (!parseResult.valid) return;
+  const applyParsedSqlResult = useCallback((
+    parseResult: MappingSqlParseResponse,
+    commit = true,
+    preserveReview = false,
+  ) => {
+    if (!parseResult.valid) return null;
     const workspace = parseResult.parsed_workspace;
     const parsedMappings: MappingState[] = (workspace.mapping_rows ?? []).map((item, index) => {
       const targetColumn = String(item.target_column ?? item.target_alias ?? `COLUMN_${index + 1}`);
@@ -998,7 +976,7 @@ function MappingPageContent() {
           : [],
       };
     });
-    applyParsedSqlWorkspace({
+    const parsedWorkspace = {
       sourceTableFqns: workspace.source_tables ?? [],
       targetTableFqn: workspace.target_table ?? null,
       relationships: parsedRelationships,
@@ -1015,12 +993,18 @@ function MappingPageContent() {
         .filter(Boolean)
         .join('\n'),
       sql: String(workspace.sql ?? editableSql),
-    });
-    setSqlParseDialogOpen(false);
-    setActiveTab('mapping');
-    setReviewResult(null);
-    setValidatedPreviewData(null);
-    refreshAssistantSignals('sql.applied');
+    };
+    if (commit) {
+      applyParsedSqlWorkspace(parsedWorkspace);
+      setSqlParseDialogOpen(false);
+      setActiveTab('mapping');
+      if (!preserveReview) {
+        setReviewResult(null);
+        setValidatedPreviewData(null);
+      }
+      refreshAssistantSignals('sql.applied');
+    }
+    return { parsedMappings, parsedRelationships };
   }, [
     applyParsedSqlWorkspace,
     editableSql,
@@ -1094,48 +1078,6 @@ function MappingPageContent() {
     ],
   );
 
-  const handleReviewSqlChanges = useCallback(async () => {
-    if (!editableSql.trim()) return false;
-    setSqlParseLoading(true);
-    try {
-      const result = await dbService.parseMappingSql({
-        sql: editableSql,
-        known_tables: knownSqlTables,
-        current_workspace: {
-          source_tables: selectedSourceTables.map(
-            (table) => `${table.database}.${table.schema}.${table.table}`,
-          ),
-          target_table: selectedTargetQualifiedName,
-          mapping_rows: mappedMappings,
-          relationships: relationshipPayload,
-          filters: sourceFilterSql ? [{ sql_fragment: sourceFilterSql }] : [],
-        },
-      });
-      setSqlParseResult(result);
-      if (result.valid) {
-        applyParsedSqlResult(result);
-        setReviewStage('Edited SQL validated and synchronized with the mapping workspace.');
-        return true;
-      }
-      setSqlParseDialogOpen(true);
-      return false;
-    } catch (error) {
-      setPreviewError(error instanceof Error ? error.message : 'SQL parsing failed.');
-      return false;
-    } finally {
-      setSqlParseLoading(false);
-    }
-  }, [
-    applyParsedSqlResult,
-    editableSql,
-    knownSqlTables,
-    mappedMappings,
-    relationshipPayload,
-    selectedSourceTables,
-    selectedTargetQualifiedName,
-    sourceFilterSql,
-  ]);
-
   const reviewContextSignature = useMemo(
     () =>
       JSON.stringify({
@@ -1164,7 +1106,8 @@ function MappingPageContent() {
   );
   const currentSqlHasValidationReceipt = Boolean(
     reviewResult?.execution_ready
-    && lastValidatedReviewContextRef.current === reviewContextSignature,
+    && reviewResult.original_preview_sql.trim().replace(/;\s*$/, '')
+      === canonicalOrGeneratedPreviewSql.trim().replace(/;\s*$/, ''),
   );
 
   useEffect(() => {
@@ -1192,6 +1135,10 @@ function MappingPageContent() {
     if ((!reviewResult && !validatedPreviewData) || !lastValidatedReviewContextRef.current) {
       return;
     }
+    if (currentSqlHasValidationReceipt) {
+      lastValidatedReviewContextRef.current = reviewContextSignature;
+      return;
+    }
     if (reviewContextSignature === lastValidatedReviewContextRef.current) {
       return;
     }
@@ -1212,6 +1159,7 @@ function MappingPageContent() {
     setMappingSqlVariant('original');
   }, [
     generatedInsertSql,
+    currentSqlHasValidationReceipt,
     previewLoading,
     previewSql,
     reviewContextSignature,
@@ -1291,11 +1239,16 @@ function MappingPageContent() {
     await runValidatedPreview(variant, reviewResult);
   };
 
-  const handleValidateSql = async (requestOptimization = false) => {
-    if (!mappedMappings.length) {
+  const handleValidateSql = async (
+    requestOptimization = false,
+    payloadOverride?: MappingSqlReviewRequest,
+    validationSignature = reviewContextSignature,
+  ): Promise<MappingSqlReviewResponse | null> => {
+    const baseReviewPayload = payloadOverride ?? mappingSqlRequestPayload;
+    if (!baseReviewPayload.mappings.length) {
       setReviewError('Map at least one target attribute before validating SQL.');
       setActiveTab('sql-preview');
-      return;
+      return null;
     }
     setReviewLoading(true);
     setReviewError(null);
@@ -1313,23 +1266,21 @@ function MappingPageContent() {
     );
     refreshAssistantSignals("before_validation");
     try {
-      let reviewPayload: MappingSqlReviewRequest = mappingSqlRequestPayload;
-      if (!semanticViewName) {
+      let reviewPayload: MappingSqlReviewRequest = baseReviewPayload;
+      if (!baseReviewPayload.semantic_view_name) {
         const semanticRefresh = await dbService.refreshSemanticContext({
-          selected_source_tables: selectedSourceTables,
-          selected_derived_sources: derivedSources
-            .filter((source) => source.isSelected)
-            .map((source) => source.id),
-          target_table: selectedTargetTableRef,
-          relationships: relationshipPayload as Array<Record<string, unknown>>,
+          selected_source_tables: baseReviewPayload.source_tables,
+          selected_derived_sources: baseReviewPayload.selected_derived_sources ?? [],
+          target_table: baseReviewPayload.target_table ?? null,
+          relationships: (baseReviewPayload.relationships ?? []) as Array<Record<string, unknown>>,
           requested_level: 'FULL_REGISTRY',
           force: false,
         });
         applySemanticRefresh(semanticRefresh);
         reviewPayload = {
-          ...mappingSqlRequestPayload,
-          semantic_bundle_id: semanticRefresh.bundle_id ?? mappingSqlRequestPayload.semantic_bundle_id,
-          semantic_bundle_label: semanticRefresh.bundle_label ?? mappingSqlRequestPayload.semantic_bundle_label,
+          ...baseReviewPayload,
+          semantic_bundle_id: semanticRefresh.bundle_id ?? baseReviewPayload.semantic_bundle_id,
+          semantic_bundle_label: semanticRefresh.bundle_label ?? baseReviewPayload.semantic_bundle_label,
           semantic_view_name: semanticRefresh.semantic_view_name ?? null,
           semantic_model_yaml: semanticRefresh.semantic_model_yaml ?? null,
         };
@@ -1345,7 +1296,7 @@ function MappingPageContent() {
         ...reviewPayload,
         request_optimization: requestOptimization,
       });
-      lastValidatedReviewContextRef.current = reviewContextSignature;
+      lastValidatedReviewContextRef.current = validationSignature;
       setReviewResult(result);
       setReviewSelectionVariant(result.requires_approval ? 'original' : null);
       const defaultPreviewSql =
@@ -1378,14 +1329,92 @@ function MappingPageContent() {
         setReviewDialogOpen(true);
       }
       refreshAssistantSignals("after_validation");
+      return result;
     } catch (error) {
       refreshAssistantSignals("after_validation");
       setReviewError(
         error instanceof Error ? error.message : 'Unable to validate the generated SQL.',
       );
       setReviewStage('SQL review failed. Fix the issue and try validation again.');
+      return null;
     } finally {
       setReviewLoading(false);
+    }
+  };
+
+  const handleCompileAndValidate = async (requestOptimization = false) => {
+    const compiled = await compileCurrentMappingSql();
+    if (!compiled) return;
+    await handleValidateSql(requestOptimization, {
+      ...mappingSqlRequestPayload,
+      preview_sql: compiled.preview_sql,
+      generated_sql: compiled.generated_sql,
+    });
+  };
+
+  const handleReviewSqlChanges = async () => {
+    if (!editableSql.trim()) return false;
+    setSqlParseLoading(true);
+    setPreviewError(null);
+    try {
+      const result = await dbService.parseMappingSql({
+        sql: editableSql,
+        known_tables: knownSqlTables,
+        current_workspace: {
+          source_tables: selectedSourceTables.map(
+            (table) => `${table.database}.${table.schema}.${table.table}`,
+          ),
+          target_table: selectedTargetQualifiedName,
+          mapping_rows: mappedMappings,
+          relationships: relationshipPayload,
+          filters: sourceFilterSql ? [{ sql_fragment: sourceFilterSql }] : [],
+        },
+      });
+      setSqlParseResult(result);
+      if (!result.valid) {
+        setSqlParseDialogOpen(true);
+        return false;
+      }
+
+      const parsed = applyParsedSqlResult(result, false);
+      if (!parsed) return false;
+      const parsedTargetName = result.parsed_workspace.target_table ?? selectedTargetQualifiedName;
+      const parsedTarget = parsedTargetName ? qualifiedNameToTableRef(parsedTargetName) : null;
+      const parsedSources = (result.parsed_workspace.source_tables ?? [])
+        .map(qualifiedNameToTableRef)
+        .filter((table): table is TableRef => Boolean(table));
+      const parsedReviewMappings = parsed.parsedMappings.map((mapping) => ({
+        target_column: mapping.targetColumn,
+        target_type: mapping.targetType,
+        source_column: mapping.sourceColumn,
+        source_columns: mapping.sourceColumns ?? parseSourceColumns(mapping.sourceColumn),
+        mapping_mode: mapping.mappingMode ?? 'source',
+        constant_value: mapping.constantValue ?? null,
+        attribute_name: mapping.attributeName ?? null,
+        expression: mapping.expression,
+        rule: mapping.rule,
+        status: mapping.status,
+        nl_rule: mapping.nlRule,
+        description: mapping.description,
+      }));
+      const review = await handleValidateSql(false, {
+        ...mappingSqlRequestPayload,
+        source_tables: parsedSources.length ? parsedSources : mappingSqlRequestPayload.source_tables,
+        target_table: parsedTarget ?? mappingSqlRequestPayload.target_table,
+        preview_sql: editableSql,
+        generated_sql: buildEditedInsertSql(editableSql, parsedTargetName, parsed.parsedMappings),
+        mappings: parsedReviewMappings,
+      });
+      if (!review?.execution_ready) return false;
+      applyParsedSqlResult(result, true, true);
+      setReviewStage('Edited SQL compiled, validated, and synchronized with the mapping workspace.');
+      setActiveTab('mapping');
+      return true;
+    } catch (error) {
+      setPreviewError(error instanceof Error ? error.message : 'SQL parsing failed.');
+      return false;
+    } finally {
+      setSqlParseLoading(false);
     }
   };
 
@@ -1785,14 +1814,30 @@ function MappingPageContent() {
         </AiaBox>
       ) : null}
 
-      <AiaDialog open={isCompilingSql && !isPreProcessModalOpen}>
-        <AiaDialogContent sx={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 2, minWidth: 320, py: 3 }}>
-          <AiaCircularProgress size={48} />
-          <AiaText sx={{ fontSize: '1rem', fontWeight: 500, textAlign: 'center', color: '#1f2937' }}>
-            Recompiling mapping SQL…
+      {pendingSourceReconciliation.length > 0 ? (
+        <AiaAlert
+          severity="warning"
+          sx={{ borderRadius: 0 }}
+          action={(
+            <AiaButton size="small" variant="outlined" onClick={acknowledgeSourceReconciliation}>
+              Acknowledge
+            </AiaButton>
+          )}
+        >
+          <AiaText sx={{ fontSize: '0.8rem', fontWeight: 800 }}>
+            {pendingSourceReconciliation.length} mapped{' '}
+            {pendingSourceReconciliation.length === 1 ? 'row references' : 'rows reference'} an unresolved source
           </AiaText>
-        </AiaDialogContent>
-      </AiaDialog>
+          <AiaText sx={{ mt: 0.35, fontSize: '0.76rem', lineHeight: 1.5, overflowWrap: 'anywhere' }}>
+            These targets point at source relations that are not resolvable in the current workspace:{' '}
+            {pendingSourceReconciliation.slice(0, 8).join(', ')}
+            {pendingSourceReconciliation.length > 8
+              ? ` and ${pendingSourceReconciliation.length - 8} more`
+              : ''}
+            . They remain mapped and your saved work is unchanged, but SQL compilation may fail until the missing source is re-added.
+          </AiaText>
+        </AiaAlert>
+      ) : null}
 
       <AiaBox
         sx={{
@@ -1912,19 +1957,12 @@ function MappingPageContent() {
               }
               suggestions={sqlCompletionCandidates}
               onCompile={() => {
-                forceCompileRef.current = true;
-                setCompileRequestVersion((current) => current + 1);
+                void handleCompileAndValidate();
               }}
-              compileDisabled={mappedCount === 0 || !compilerRelationGraph.nodes.length}
-              compileLoading={isCompilingSql}
-              onValidate={() => {
-                void handleValidateSql();
-              }}
-              validateDisabled={reviewLoading || mappedCount === 0 || Boolean(compilerError)}
-              validateLoading={reviewLoading}
-              validateLabel={reviewLoading ? 'Reviewing SQL...' : 'Validate SQL'}
+              compileDisabled={reviewLoading || mappedCount === 0 || !compilerRelationGraph.nodes.length}
+              compileLoading={isCompilingSql || reviewLoading}
               onOptimize={() => {
-                void handleValidateSql(true);
+                void handleCompileAndValidate(true);
               }}
               optimizeDisabled={reviewLoading || mappedCount === 0 || Boolean(compilerError)}
               optimizeLoading={reviewLoading}
@@ -1959,10 +1997,8 @@ function MappingPageContent() {
               }
               editableSql={editableSql}
               onEditableSqlChange={setEditableSql}
-              onReviewSqlChanges={() => {
-                void handleReviewSqlChanges();
-              }}
-              reviewSqlChangesLoading={sqlParseLoading}
+              onReviewSqlChanges={handleReviewSqlChanges}
+              reviewSqlChangesLoading={sqlParseLoading || reviewLoading}
             />
           </AiaBox>
                   ) : null}

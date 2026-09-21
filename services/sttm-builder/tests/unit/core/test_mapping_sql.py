@@ -165,6 +165,95 @@ def test_compile_uses_current_graph_even_when_all_rows_accept_precedent() -> Non
     assert "UserMaster" not in response.preview_sql
 
 
+def test_compile_resolves_a_dependency_saved_under_the_positional_alias_scheme() -> None:
+    service = MappingSqlService(session=_Session(), analyst_client=_Analyst())
+    graph = RelationGraphContext(
+        nodes=[
+            RelationNode(
+                relation_id="DB.CRM.SERVICING_ADVISORS",
+                kind=RelationNodeKind.PHYSICAL_TABLE,
+                alias="servicing_advisors_kc2ar1",
+                table=TableRef(
+                    database="DB", schema="CRM", table="SERVICING_ADVISORS"
+                ),
+            )
+        ]
+    )
+
+    response = service.compile(
+        MappingSqlCompileRequest(
+            relation_graph=graph,
+            validate_with_explain=False,
+            mappings=[
+                MappingSqlMappingItem(
+                    target_column="ADVISOR_ID",
+                    source_dependencies=["servicing_advisors_15.ID"],
+                    expression="TRIM(servicing_advisors_15.ID)",
+                    status="MAPPED",
+                )
+            ],
+        )
+    )
+
+    assert response.ready is True
+    assert "TRIM(servicing_advisors_kc2ar1.ID) AS ADVISOR_ID" in response.preview_sql
+
+
+def test_compile_rejects_a_legacy_alias_that_matches_more_than_one_relation() -> None:
+    service = MappingSqlService(session=_Session(), analyst_client=_Analyst())
+    graph = RelationGraphContext(
+        nodes=[
+            RelationNode(
+                relation_id="DB.CRM.SERVICING_ADVISORS",
+                kind=RelationNodeKind.PHYSICAL_TABLE,
+                alias="servicing_advisors_kc2ar1",
+                table=TableRef(database="DB", schema="CRM", table="SERVICING_ADVISORS"),
+            ),
+            RelationNode(
+                relation_id="DB.ARCHIVE.SERVICING_ADVISORS",
+                kind=RelationNodeKind.PHYSICAL_TABLE,
+                alias="servicing_advisors_x8z991",
+                table=TableRef(database="DB", schema="ARCHIVE", table="SERVICING_ADVISORS"),
+            ),
+        ]
+    )
+
+    with pytest.raises(ValueError, match="Undefined relation or alias"):
+        service.compile(
+            MappingSqlCompileRequest(
+                relation_graph=graph,
+                validate_with_explain=False,
+                mappings=[
+                    MappingSqlMappingItem(
+                        target_column="ADVISOR_ID",
+                        source_dependencies=["servicing_advisors_15.ID"],
+                        status="MAPPED",
+                    )
+                ],
+            )
+        )
+
+
+def test_legacy_alias_resolution_prefers_an_exact_suffix_shaped_table_name() -> None:
+    relation_id = "DB.CRM.CONTACT_UDF_FIELDS"
+    nodes = {
+        relation_id: RelationNode(
+            relation_id=relation_id,
+            kind=RelationNodeKind.PHYSICAL_TABLE,
+            alias="contact_udf_fields_a1b2c3",
+            table=TableRef(database="DB", schema="CRM", table="CONTACT_UDF_FIELDS"),
+        )
+    }
+
+    resolved = MappingSqlService._resolve_legacy_alias_relation(
+        "CONTACT_UDF_FIELDS",
+        nodes,
+        {"CONTACT_UDF_FIELDS_A1B2C3": relation_id},
+    )
+
+    assert resolved == relation_id
+
+
 def test_compile_resolves_project_value_binding_without_exposing_placeholder() -> None:
     service = MappingSqlService(session=_Session(), analyst_client=_Analyst())
 

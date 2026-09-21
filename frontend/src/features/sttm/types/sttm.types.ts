@@ -433,6 +433,7 @@ export type SttmBuilderContextValue = {
   openPendingDerivedSourceDraft: () => void;
   acknowledgePendingDerivedSourceDraft: () => void;
   dismissPendingDerivedSourceDraft: () => void;
+  acknowledgeSourceReconciliation: () => void;
   applyPendingAiMappingReview: () => void;
   skipPendingAiMappingReview: () => void;
   applySemanticRefresh: (payload: SemanticContextBundleResponse) => void;
@@ -482,6 +483,7 @@ export type SttmBuilderContextValue = {
   isPreProcessModalOpen: boolean;
   activeMappingId: string | null;
   pendingAiMappingReviews: PendingAiMappingReview[];
+  pendingSourceReconciliation: string[];
   
   // Mapping actions
   initializeMappings: (mappings: MappingState[]) => void;

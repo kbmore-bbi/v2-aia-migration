@@ -14,6 +14,7 @@ import type {
   RuleGroup,
   TableNode,
 } from "@/features/sttm/types/sttm.types";
+import { relationAliasFor } from "@/features/sttm/mapping/relation-alias";
 
 export type WorkbenchCheckpoint =
   | "project.created"
@@ -169,14 +170,6 @@ function relationshipItems(relationships: JoinConfig[] = []): RelationshipContex
   });
 }
 
-function stableRelationAlias(seed: string, index: number): string {
-  const normalized = seed.split(".").pop()
-    ?.replace(/[^A-Za-z0-9_]/g, "_")
-    .replace(/^_+|_+$/g, "")
-    .toLowerCase();
-  return `${normalized || "source"}_${index + 1}`;
-}
-
 function relationGraph(
   sourceTables: TableNode[],
   derivedSources: DerivedSource[],
@@ -191,10 +184,10 @@ function relationGraph(
   const normalizeRelationId = (value?: string | null) =>
     (value && derivedIdByUiId.get(value)) || value || "";
   const nodes: RelationGraphContext["nodes"] = [
-    ...sourceTables.map((table, index) => ({
+    ...sourceTables.map((table) => ({
       relation_id: table.qualifiedName,
       kind: "PHYSICAL_TABLE" as const,
-      alias: stableRelationAlias(table.qualifiedName, index),
+      alias: relationAliasFor(table.qualifiedName),
       table: tableRefFromQualifiedName(table.qualifiedName),
       output_columns: table.columnItems?.map((column) => ({
         name: column.name,
@@ -202,10 +195,10 @@ function relationGraph(
         is_primary_key: column.isPrimaryKey,
       })) ?? [],
     })),
-    ...derivedSources.map((source, index) => ({
+    ...derivedSources.map((source) => ({
       relation_id: source.id,
       kind: "DERIVED_SOURCE" as const,
-      alias: source.alias || stableRelationAlias(source.sourceName || source.id, sourceTables.length + index),
+      alias: relationAliasFor(source.id, source.sourceName),
       derived_source_id: source.id,
       physical_view_name: source.physicalViewName ?? null,
       sql_text: source.sqlText ?? null,

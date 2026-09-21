@@ -1,6 +1,7 @@
 import type { ColumnGroup, DerivedSource, MappingMode, MappingState } from '@/features/sttm/types/sttm.types';
 import type { RelationGraphContext, RelationshipContextItem, TableRef } from '@/types/api-contract';
 import type { JoinConfig } from '@/features/sttm/types/sttm.types';
+import { relationAliasFor } from '@/features/sttm/mapping/relation-alias';
 
 export type SourceColumnOption = {
   label: string;
@@ -13,11 +14,6 @@ export function tableAlias(tableName: string) {
   return tableName.toLowerCase();
 }
 
-function compilerRelationAlias(seed: string, index: number) {
-  const suffix = seed.split('.').pop()?.replace(/[^A-Za-z0-9_]/g, '_').toLowerCase();
-  return `${suffix || 'source'}_${index + 1}`;
-}
-
 export function buildCompilerRelationGraph(params: {
   sourceTables: TableRef[];
   sourceColumnsByTable?: Record<string, Array<{ name?: string | null; type?: string | null }>>;
@@ -28,12 +24,12 @@ export function buildCompilerRelationGraph(params: {
   const { sourceTables, sourceColumnsByTable = {}, derivedSources, relationships, mappings } = params;
   const selectedDerived = derivedSources.filter((source) => source.isSelected);
   const nodes: RelationGraphContext['nodes'] = [
-    ...sourceTables.map((table, index) => {
+    ...sourceTables.map((table) => {
       const relationId = qualifiedTableName(table);
       return {
         relation_id: relationId,
         kind: 'PHYSICAL_TABLE' as const,
-        alias: compilerRelationAlias(relationId, index),
+        alias: relationAliasFor(relationId),
         table,
         output_columns: (sourceColumnsByTable[relationId] ?? []).map((column) => ({
           name: column.name,
@@ -41,10 +37,10 @@ export function buildCompilerRelationGraph(params: {
         })),
       };
     }),
-    ...selectedDerived.map((source, index) => ({
+    ...selectedDerived.map((source) => ({
       relation_id: source.id,
       kind: 'DERIVED_SOURCE' as const,
-      alias: source.alias || compilerRelationAlias(source.sourceName || source.id, sourceTables.length + index),
+      alias: relationAliasFor(source.id, source.sourceName),
       derived_source_id: source.id,
       physical_view_name: source.physicalViewName ?? null,
       sql_text: source.sqlText ?? null,
@@ -102,10 +98,6 @@ export function buildCompilerRelationGraph(params: {
 
 function qualifiedTableName(table: TableRef) {
   return `${table.database}.${table.schema}.${table.table}`.replace(/\.+/g, '.');
-}
-
-function qualifiedColumnName(table: TableRef, columnName: string) {
-  return `${qualifiedTableName(table)}.${columnName}`.replace(/\.+/g, '.');
 }
 
 function escapeRegExp(value: string) {
@@ -455,10 +447,79 @@ export function parseSourceColumns(value: string | null | undefined): string[] {
     .filter(Boolean);
 }
 
-function normalizeBaseQuerySql(baseSql: string) {
-  const trimmed = baseSql.trim().replace(/;+\s*$/, '');
-  if (!trimmed) return '';
-  return trimmed.replace(/^SELECT\s+\*\s+/i, '');
+function findTopLevelKeyword(sql: string, keyword: string, startIndex = 0): number {
+  const upper = sql.toUpperCase();
+  const target = keyword.toUpperCase();
+  let depth = 0;
+  let index = startIndex;
+  while (index < sql.length) {
+    const character = sql[index];
+    if (character === "'" || character === '"') {
+      const quote = character;
+      index += 1;
+      while (index < sql.length) {
+        if (sql[index] === quote) {
+          if (sql[index + 1] === quote) {
+            index += 2;
+            continue;
+          }
+          index += 1;
+          break;
+        }
+        index += 1;
+      }
+      continue;
+    }
+    if (character === '-' && sql[index + 1] === '-') {
+      const newline = sql.indexOf('\n', index);
+      index = newline === -1 ? sql.length : newline + 1;
+      continue;
+    }
+    if (character === '/' && sql[index + 1] === '*') {
+      const end = sql.indexOf('*/', index + 2);
+      index = end === -1 ? sql.length : end + 2;
+      continue;
+    }
+    if (character === '(') {
+      depth += 1;
+      index += 1;
+      continue;
+    }
+    if (character === ')') {
+      depth -= 1;
+      index += 1;
+      continue;
+    }
+    if (depth === 0 && upper.startsWith(target, index)) {
+      const before = index === 0 ? '' : sql[index - 1];
+      const after = sql[index + target.length] ?? '';
+      if (!/[A-Za-z0-9_$]/.test(before) && !/[A-Za-z0-9_$]/.test(after)) {
+        return index;
+      }
+    }
+    index += 1;
+  }
+  return -1;
+}
+
+function splitBaseQuerySql(baseSql: string): { withBlock: string; fromTail: string } {
+  const trimmed = String(baseSql ?? '').trim().replace(/;+\s*$/, '');
+  if (!trimmed) return { withBlock: '', fromTail: '' };
+
+  let withBlock = '';
+  let remainder = trimmed;
+  if (/^WITH\b/i.test(trimmed)) {
+    const selectIndex = findTopLevelKeyword(trimmed, 'SELECT');
+    if (selectIndex > 0) {
+      withBlock = trimmed.slice(0, selectIndex).trimEnd();
+      remainder = trimmed.slice(selectIndex);
+    }
+  }
+  if (!/^SELECT\b/i.test(remainder)) {
+    return { withBlock, fromTail: remainder };
+  }
+  const fromIndex = findTopLevelKeyword(remainder, 'FROM');
+  return { withBlock, fromTail: fromIndex === -1 ? '' : remainder.slice(fromIndex) };
 }
 
 function buildSourceAliasLookup(params: {
@@ -469,12 +530,18 @@ function buildSourceAliasLookup(params: {
   const lookup = new Map<string, string>();
 
   for (const table of sourceTables) {
-    lookup.set(tableAlias(table.table), qualifiedTableName(table));
+    const qualified = qualifiedTableName(table);
+    const alias = relationAliasFor(qualified);
+    lookup.set(qualified, alias);
+    lookup.set(tableAlias(table.table), alias);
   }
 
   for (const source of derivedSources.filter((item) => item.isSelected !== false)) {
-    const aliasSeed = source.alias || source.sourceName || source.id;
-    lookup.set(tableAlias(String(aliasSeed).replace(/\s+/g, '_')), String(aliasSeed));
+    const alias = relationAliasFor(source.id, source.sourceName);
+    for (const seed of [source.alias, source.sourceName, source.id]) {
+      if (!seed) continue;
+      lookup.set(tableAlias(String(seed).replace(/\s+/g, '_')), alias);
+    }
   }
 
   return lookup;
@@ -490,8 +557,11 @@ function normalizeSourceExpression(
   let normalized = expression;
   const aliasLookup = buildSourceAliasLookup(params);
 
-  for (const [alias, qualified] of aliasLookup.entries()) {
-    if (!qualified || qualified === alias) {
+  const entries = [...aliasLookup.entries()].sort(
+    ([left], [right]) => right.length - left.length,
+  );
+  for (const [alias, resolved] of entries) {
+    if (!resolved || resolved === alias) {
       continue;
     }
     const pattern = new RegExp(
@@ -499,7 +569,7 @@ function normalizeSourceExpression(
       'gi',
     );
     normalized = normalized.replace(pattern, (_, prefix: string, _alias: string, column: string) =>
-      `${prefix}${qualified}.${column}`,
+      `${prefix}${resolved}.${column}`,
     );
   }
 
@@ -587,12 +657,11 @@ export function buildFallbackSourceQuerySql(params: {
   if (!sourceTables.length && selectedDerivedSources.length === 1) {
     const derivedSql = selectedDerivedSources[0].sqlText?.trim().replace(/;+\s*$/, '');
     if (derivedSql) {
-      const aliasSeed =
-        selectedDerivedSources[0].alias ||
-        selectedDerivedSources[0].sourceName ||
-        selectedDerivedSources[0].id;
-      const alias = tableAlias(String(aliasSeed).replace(/\s+/g, '_'));
-      return `FROM (\n${derivedSql}\n) ${alias}`;
+      const alias = relationAliasFor(
+        selectedDerivedSources[0].id,
+        selectedDerivedSources[0].sourceName,
+      );
+      return `FROM (\n${derivedSql}\n) AS ${alias}`;
     }
   }
 
@@ -610,7 +679,10 @@ export function buildFallbackSourceQuerySql(params: {
     return '';
   }
 
-  const lines = [`FROM ${qualifiedTableName(seedTable)}`];
+  const sourceAlias = (table: TableRef) => relationAliasFor(qualifiedTableName(table));
+  const lines = [
+    `FROM ${qualifiedTableName(seedTable)} AS ${sourceAlias(seedTable)}`,
+  ];
   const visited = new Set<string>([qualifiedTableName(seedTable).toUpperCase()]);
   const pending = relationships.filter(
     (relationship) =>
@@ -643,12 +715,14 @@ export function buildFallbackSourceQuerySql(params: {
         continue;
       }
 
-      lines.push(`${joinType} JOIN ${qualifiedTableName(attachingTable)}`);
+      lines.push(
+        `${joinType} JOIN ${qualifiedTableName(attachingTable)} AS ${sourceAlias(attachingTable)}`,
+      );
       lines.push(
         `  ON ${validConditions
           .map(
             (condition) =>
-              `${qualifiedColumnName(relationship.left_table, condition.left_column)} ${condition.operator ?? '='} ${qualifiedColumnName(relationship.right_table, condition.right_column)}`,
+              `${sourceAlias(relationship.left_table)}.${condition.left_column} ${condition.operator ?? '='} ${sourceAlias(relationship.right_table)}.${condition.right_column}`,
           )
           .join('\n  AND ')}`,
       );
@@ -677,12 +751,14 @@ export function buildSourceQueryPreviewSql(params: {
   sourceOrderBySql?: string;
 }) {
   const { sourceQuerySql, sourceFilterSql, sourceGroupBySql, sourceOrderBySql } = params;
-  const fromClause = normalizeBaseQuerySql(sourceQuerySql);
-  if (!fromClause) {
+  const { withBlock, fromTail } = splitBaseQuerySql(sourceQuerySql);
+  if (!fromTail) {
     return '-- Select source tables and relationships in Step 1 to generate SQL.';
   }
 
-  const lines = ['SELECT', '  *', fromClause];
+  const lines = withBlock
+    ? [withBlock, 'SELECT', '  *', fromTail]
+    : ['SELECT', '  *', fromTail];
 
   if (sourceFilterSql?.trim()) {
     lines.push(`WHERE\n${sourceFilterSql.trim()}`);
@@ -803,13 +879,15 @@ export function buildMappingSelectSql(params: {
     sourceOrderBySql,
   } = params;
   const activeMappings = mappings.filter((mapping) => mapping.status === 'MAPPED');
-  const fromClause = normalizeBaseQuerySql(sourceQuerySql);
-  if (!fromClause) {
+  const { withBlock, fromTail } = splitBaseQuerySql(sourceQuerySql);
+  if (!fromTail) {
     return '-- Select source tables and relationships in Step 1 to generate SQL.';
   }
 
   if (!activeMappings.length) {
-    const lines = ['SELECT', '  *', fromClause];
+    const lines = withBlock
+      ? [withBlock, 'SELECT', '  *', fromTail]
+      : ['SELECT', '  *', fromTail];
     if (sourceFilterSql?.trim()) lines.push(`WHERE\n${sourceFilterSql.trim()}`);
     if (sourceGroupBySql?.trim()) lines.push(`GROUP BY\n  ${sourceGroupBySql.trim()}`);
     if (sourceOrderBySql?.trim()) lines.push(`ORDER BY\n  ${sourceOrderBySql.trim()}`);
@@ -817,6 +895,7 @@ export function buildMappingSelectSql(params: {
   }
 
   const lines = [
+    ...(withBlock ? [withBlock] : []),
     'SELECT',
     activeMappings
       .map(
@@ -824,7 +903,7 @@ export function buildMappingSelectSql(params: {
           `  ${buildResolvedMappingExpression(mapping, { sourceTables, derivedSources })} AS ${mapping.targetColumn}`,
       )
       .join(',\n'),
-    fromClause,
+    fromTail,
   ];
 
   if (sourceFilterSql?.trim()) {

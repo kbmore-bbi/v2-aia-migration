@@ -73,7 +73,6 @@ set +a
 REQUIRED_VARS=(
   SNOWFLAKE_ACCOUNT
   SNOWFLAKE_USER
-  SNOWFLAKE_PASSWORD
   SNOWFLAKE_ROLE
   SNOWFLAKE_WAREHOUSE
   SNOWFLAKE_DATABASE
@@ -164,15 +163,20 @@ run_sql_file() {
 
   echo "→ ${label}"
   local status=0
-  if [[ -x "${PYTHON_BIN}" && -f "${SQL_RUNNER}" ]]; then
+  if [[ -n "${SNOW_BIN}" && -n "${SNOWFLAKE_CONNECTION:-}" ]]; then
+    # Prefer the configured Snow CLI connection so external-browser SSO and
+    # key-pair profiles do not need a dummy SNOWFLAKE_PASSWORD.
+    "${SNOW_BIN}" sql --silent -c "${SNOWFLAKE_CONNECTION}" -q "${rendered}" || status=$?
+  elif [[ -x "${PYTHON_BIN}" && -f "${SQL_RUNNER}" ]]; then
     "${PYTHON_BIN}" "${SQL_RUNNER}" --file "${tmpfile}" || status=$?
   elif [[ -n "${SNOW_BIN}" ]]; then
-    if [[ -n "${SNOWFLAKE_CONNECTION:-}" ]]; then
-      "${SNOW_BIN}" sql --silent -c "${SNOWFLAKE_CONNECTION}" -q "${rendered}" || status=$?
-    else
-      "${SNOW_BIN}" sql --silent -q "${rendered}" || status=$?
-    fi
+    "${SNOW_BIN}" sql --silent -q "${rendered}" || status=$?
   else
+    if [[ -z "${SNOWFLAKE_PASSWORD:-}" ]]; then
+      echo "ERROR: SNOWFLAKE_PASSWORD is required when SnowSQL is the only available client." >&2
+      rm -f "${tmpfile}"
+      return 1
+    fi
     SNOWSQL_PWD="${SNOWFLAKE_PASSWORD}" "${SNOWSQL_BIN}" \
       -a "${SNOWFLAKE_ACCOUNT}" \
       -u "${SNOWFLAKE_USER}" \

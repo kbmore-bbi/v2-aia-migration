@@ -351,6 +351,9 @@ class MappingSqlService:
                     raise ValueError(f"Target {mapping.target_column} has no source or Value dependency.")
             expression = self._substitute_placeholders(expression, resolved_placeholders)
             expression = self._normalize_expression_namespace(expression, nodes, aliases)
+            expression = self._normalize_legacy_expression_aliases(
+                expression, nodes, alias_to_id, aliases
+            )
             self._validate_expression_aliases(expression, alias_to_id, nodes)
             # Expressions can reference a relation that was omitted from the
             # explicit dependency list. Once the qualifier is validated, make
@@ -399,6 +402,7 @@ class MappingSqlService:
                 if not disconnected:
                     break
         if disconnected:
+            joined_relations = connected_ids
             disconnected_labels = []
             for relation_id in sorted(disconnected):
                 node = nodes[relation_id]
@@ -408,10 +412,28 @@ class MappingSqlService:
                     else node.physical_view_name
                     or node.relation_id
                 )
+                alias = aliases.get(relation_id)
+                if alias and alias not in label:
+                    label = f"{label} ({alias})"
+                unjoined_bases = [
+                    (
+                        nodes[base_id].table.qualified_name
+                        if nodes[base_id].table is not None
+                        else base_id
+                    )
+                    for base_id in node.base_relation_ids
+                    if base_id in nodes
+                    and base_id not in joined_relations
+                    and base_id != relation_id
+                ]
+                if unjoined_bases:
+                    label = f"{label} - built on unjoined " + ", ".join(
+                        sorted(unjoined_bases)
+                    )
                 disconnected_labels.append(label)
             raise ValueError(
                 "Required relations are disconnected from the driving relation: "
-                + ", ".join(disconnected_labels)
+                + "; ".join(disconnected_labels)
                 + ". Add validated relation edges from the driving graph to these relations, "
                 "or remap the affected targets to outputs already produced by a connected derived source."
             )
@@ -689,6 +711,52 @@ class MappingSqlService:
             raise ValueError(f"Statement separators are not allowed inside {target}.")
 
     @staticmethod
+    def _alias_stem(token: str) -> str:
+        """Strip a positional or identity-generated alias suffix."""
+        text = str(token or "").strip().lower()
+        stem, separator, suffix = text.rpartition("_")
+        if separator and stem and re.fullmatch(r"\d+|[0-9a-z]{6}", suffix):
+            return stem
+        return text
+
+    @staticmethod
+    def _resolve_legacy_alias_relation(
+        qualifier: str,
+        nodes: dict[str, RelationNode],
+        alias_to_id: dict[str, str],
+    ) -> str | None:
+        """Resolve a stored alias from a superseded generation scheme."""
+        candidates: dict[str, set[str]] = {}
+
+        def register(key: str | None, relation_id: str) -> None:
+            token = str(key or "").strip().lower()
+            if token:
+                candidates.setdefault(token, set()).add(relation_id)
+
+        for relation_id, node in nodes.items():
+            alias = next(
+                (
+                    candidate_alias
+                    for candidate_alias, candidate_id in alias_to_id.items()
+                    if candidate_id == relation_id
+                ),
+                None,
+            )
+            register(alias, relation_id)
+            register(MappingSqlService._alias_stem(alias or ""), relation_id)
+            if node.table and node.table.table:
+                register(node.table.table, relation_id)
+            if node.physical_view_name:
+                register(node.physical_view_name.rsplit(".", 1)[-1], relation_id)
+            register(relation_id.rsplit(".", 1)[-1], relation_id)
+
+        for key in (qualifier, MappingSqlService._alias_stem(qualifier)):
+            matches = candidates.get(str(key or "").strip().lower(), set())
+            if len(matches) == 1:
+                return next(iter(matches))
+        return None
+
+    @staticmethod
     def _resolve_dependency_relation(
         dependency: str,
         nodes: dict[str, RelationNode],
@@ -712,7 +780,9 @@ class MappingSqlService:
                 return relation_id
             if node.physical_view_name and node.physical_view_name.upper() == qualifier_upper:
                 return relation_id
-        return None
+        return MappingSqlService._resolve_legacy_alias_relation(
+            qualifier, nodes, alias_to_id
+        )
 
     @staticmethod
     def _normalize_expression_namespace(
@@ -754,6 +824,38 @@ class MappingSqlService:
             normalized = re.sub(
                 rf"(?i)(?<![A-Za-z0-9_$]){re.escape(source)}\.",
                 f"{alias}.",
+                normalized,
+            )
+        return normalized
+
+    @staticmethod
+    def _normalize_legacy_expression_aliases(
+        expression: str,
+        nodes: dict[str, RelationNode],
+        alias_to_id: dict[str, str],
+        aliases: dict[str, str],
+    ) -> str:
+        """Rewrite superseded alias qualifiers onto their current aliases."""
+        scrubbed = re.sub(r"'(?:''|[^'])*'", "''", expression)
+        known = set(alias_to_id)
+        known.update(node.relation_id.upper() for node in nodes.values())
+        normalized = expression
+        rewritten: set[str] = set()
+        for qualifier, _column in re.findall(
+            r"(?<![$\w])([A-Za-z_][A-Za-z0-9_$]*)\s*\.\s*([A-Za-z_][A-Za-z0-9_$]*)",
+            scrubbed,
+        ):
+            if qualifier.upper() in known or qualifier in rewritten:
+                continue
+            relation_id = MappingSqlService._resolve_legacy_alias_relation(
+                qualifier, nodes, alias_to_id
+            )
+            if relation_id is None:
+                continue
+            rewritten.add(qualifier)
+            normalized = re.sub(
+                rf"(?<![A-Za-z0-9_$]){re.escape(qualifier)}\.",
+                f"{aliases[relation_id]}.",
                 normalized,
             )
         return normalized

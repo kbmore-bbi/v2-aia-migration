@@ -39,6 +39,7 @@ import {
   openPendingDerivedSourceDraft as openPendingDerivedSourceDraftAction,
   acknowledgePendingDerivedSourceDraft as acknowledgePendingDerivedSourceDraftAction,
   dismissPendingDerivedSourceDraft as dismissPendingDerivedSourceDraftAction,
+  sourceReconciliationAcknowledged as sourceReconciliationAcknowledgedAction,
   resetChatSession as resetChatSessionAction,
   restoreChatSession as restoreChatSessionAction,
   applySemanticRefresh as applySemanticRefreshAction,
@@ -1395,6 +1396,7 @@ export function SttmBuilderProvider({
       datahubStatus: state.datahubStatus,
       pendingDerivedSourceDraft: state.pendingDerivedSourceDraft,
       derivedSourceDraftRequested: state.derivedSourceDraftRequested,
+      pendingSourceReconciliation: state.pendingSourceReconciliation,
 
       // Session
       session: state.session,
@@ -1619,6 +1621,9 @@ export function SttmBuilderProvider({
       },
       dismissPendingDerivedSourceDraft: () => {
         dispatch(dismissPendingDerivedSourceDraftAction());
+      },
+      acknowledgeSourceReconciliation: () => {
+        dispatch(sourceReconciliationAcknowledgedAction());
       },
       applyPendingAiMappingReview: () => {
         dispatch(applyPendingAiMappingReviewAction());

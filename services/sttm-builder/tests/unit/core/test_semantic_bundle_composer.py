@@ -296,6 +296,43 @@ def test_composer_keeps_exact_raw_yaml_and_unknown_sections() -> None:
     assert composed["future_cortex_option"] == original["future_cortex_option"]
 
 
+def test_composed_model_strips_quotes_from_logical_names_but_not_expressions() -> None:
+    table = TableRef(database="DB", schema="SRC", table="CONTACT")
+    record = _record(table, primary_key="ID")
+    saved = yaml.safe_load(record["semantic_model"]["semantic_view"]["yaml"])
+    saved["tables"][0]["dimensions"].append(
+        {
+            "name": '"BillingCity"',
+            "expr": '"BillingCity"',
+            "data_type": "VARCHAR",
+        }
+    )
+    record["semantic_model"]["semantic_view"]["yaml"] = yaml.safe_dump(
+        saved, sort_keys=False
+    )
+    service = SemanticContextService.__new__(SemanticContextService)
+    service._session = object()
+    service._semantic_model_service = _SemanticModels([record])
+
+    output = service._build_semantic_view_yaml(
+        bundle_id="sem_logical_names",
+        semantic_view_name="INLINE_LOGICAL_NAMES",
+        selected_source_tables=[table],
+        derived_records=[],
+        relationships=[],
+        target_table=None,
+        semantic_level=SemanticLevel.L2_ANALYST_READY,
+    )
+
+    composed = yaml.safe_load(output)
+    billing_city = next(
+        item
+        for item in composed["tables"][0]["dimensions"]
+        if item["name"] == "BillingCity"
+    )
+    assert billing_city["expr"] == '"BillingCity"'
+
+
 def test_analyst_unsafe_relationship_is_excluded_without_losing_structured_evidence() -> None:
     calculation = TableRef(database="DB", schema="SRC", table="CALCULATION")
     note = TableRef(database="DB", schema="SRC", table="NOTE")

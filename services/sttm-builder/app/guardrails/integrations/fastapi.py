@@ -11,6 +11,9 @@ from app.guardrails.contracts.decisions import GovernanceDecision
 from app.guardrails.observability.tracer import ensure_trace_id
 
 
+_MAX_INSPECTED_BODY_BYTES = 1024 * 1024
+
+
 def get_governance_decision(request: Request) -> GovernanceDecision:
     existing = getattr(request.state, "governance_decision", None)
     if isinstance(existing, GovernanceDecision):
@@ -42,8 +45,15 @@ class GuardrailsMiddleware:
 
         downstream_receive = receive
         content_type = request.headers.get("content-type", "")
-        if self._config.enabled and content_type.startswith("application/json"):
-            body = await _consume_request_body(receive)
+        if (
+            self._config.enabled
+            and content_type.startswith("application/json")
+            and _body_is_small_enough_to_inspect(request)
+        ):
+            try:
+                body = await _consume_request_body(receive)
+            except ClientDisconnect:
+                return
             if body:
                 try:
                     payload = json.loads(body)
@@ -65,6 +75,17 @@ class GuardrailsMiddleware:
             await send(message)
 
         await self.app(scope, downstream_receive, send_wrapper)
+
+
+def _body_is_small_enough_to_inspect(request: Request) -> bool:
+    """Whether the body may be buffered purely to read trace metadata."""
+    raw_length = request.headers.get("content-length")
+    if not raw_length:
+        return False
+    try:
+        return int(raw_length) <= _MAX_INSPECTED_BODY_BYTES
+    except ValueError:
+        return False
 
 
 async def _consume_request_body(receive: Receive) -> bytes:

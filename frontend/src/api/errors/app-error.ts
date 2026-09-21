@@ -99,10 +99,28 @@ export function parseAppError(
     envelopeError?.title ??
     (statusCode ? `Request failed (${statusCode})` : DEFAULT_ERROR_TITLE);
 
+  const transportMessage = (() => {
+    if (statusCode !== undefined) return undefined;
+    const axiosError = error as {
+      code?: unknown;
+      config?: { method?: unknown; url?: unknown };
+    };
+    const code = typeof axiosError.code === 'string' ? axiosError.code : undefined;
+    const method = String(axiosError.config?.method ?? '').toUpperCase();
+    const url = String(axiosError.config?.url ?? '');
+    if (!method && !url && !code) return undefined;
+    const request = [method, url].filter(Boolean).join(' ') || 'The API request';
+    if (code === 'ECONNABORTED' || code === 'ETIMEDOUT') {
+      return `${request} timed out before the server responded. The operation may still be completing in the background.`;
+    }
+    return `${request} did not get a response from the server (${code ?? 'no response'}). Likely causes: the request body was rejected before processing (too large), the connection dropped, or the API is unreachable.`;
+  })();
+
   const message =
     overrides.message ??
     envelopeError?.detail ??
     plainMessage ??
+    transportMessage ??
     (error instanceof Error ? error.message : undefined) ??
     overrides.fallbackMessage ??
     DEFAULT_ERROR_MESSAGE;

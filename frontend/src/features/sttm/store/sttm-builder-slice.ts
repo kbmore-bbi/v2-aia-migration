@@ -61,6 +61,11 @@ import {
   buildWorkbenchContextSnapshot,
   type WorkbenchCheckpoint,
 } from "@/features/sttm/context/workbench-context";
+import {
+  buildLegacyAliasRewrites,
+  relationAliasFor,
+  rewriteLegacyAliasReference,
+} from "@/features/sttm/mapping/relation-alias";
 
 export {
   collectSelectedSourceQualifiedNames,
@@ -285,16 +290,6 @@ function getSelectedDerivedSourceIds(derivedSources: DerivedSource[]): string[] 
   return derivedSources.filter((source) => source.isSelected).map((source) => source.id);
 }
 
-function stableRelationAlias(seed: string, index: number): string {
-  const normalized = seed
-    .split(".")
-    .pop()
-    ?.replace(/[^A-Za-z0-9_]/g, "_")
-    .replace(/^_+|_+$/g, "")
-    .toLowerCase();
-  return `${normalized || "source"}_${index + 1}`;
-}
-
 function buildRelationGraph(
   sourceTables: ReturnType<typeof resolveSelectedSourceTables>,
   derivedSources: DerivedSource[],
@@ -304,10 +299,10 @@ function buildRelationGraph(
 ): RelationGraphContext {
   const selectedDerived = derivedSources.filter((source) => source.isSelected);
   const nodes: RelationGraphContext["nodes"] = [
-    ...sourceTables.map((table, index) => ({
+    ...sourceTables.map((table) => ({
       relation_id: table.qualifiedName,
       kind: "PHYSICAL_TABLE" as const,
-      alias: stableRelationAlias(table.qualifiedName, index),
+      alias: relationAliasFor(table.qualifiedName),
       table: makeTableRef(table.qualifiedName),
       output_columns: table.columnItems?.map((column) => ({
         name: column.name,
@@ -315,10 +310,10 @@ function buildRelationGraph(
         is_primary_key: column.isPrimaryKey,
       })) ?? [],
     })),
-    ...selectedDerived.map((source, index) => ({
+    ...selectedDerived.map((source) => ({
       relation_id: source.id,
       kind: "DERIVED_SOURCE" as const,
-      alias: source.alias || stableRelationAlias(source.sourceName || source.id, sourceTables.length + index),
+      alias: relationAliasFor(source.id, source.sourceName),
       derived_source_id: source.id,
       physical_view_name: source.physicalViewName ?? null,
       sql_text: source.sqlText ?? null,
@@ -1635,6 +1630,9 @@ type SttmBuilderState = {
   pendingAiMappingReviews: PendingAiMappingReview[];
   autoMapStatusMessage: string | null;
   autoMapProcessingIds: string[];
+  // Advisory only: mapped rows whose saved source relations were not resolvable
+  // when the workspace reopened. Their persisted mapping status is preserved.
+  pendingSourceReconciliation: string[];
 
   /** When true, mapping grid is sorted and grouped by auto-map confidence bands. */
   autoMapGroupingEnabled: boolean;
@@ -2183,6 +2181,7 @@ const initialState: SttmBuilderState = {
   pendingAiMappingReviews: [],
   autoMapStatusMessage: null,
   autoMapProcessingIds: [],
+  pendingSourceReconciliation: [],
   autoMapGroupingEnabled: false,
 
   activeSttmId: null,
@@ -2904,9 +2903,14 @@ export const runAutoMap = createAsyncThunk(
         let consecutivePollFailures = 0;
         const deadline = Date.now() + 20 * 60 * 1000;
         while (job.status === "queued" || job.status === "running") {
+          const allTargetsMapped =
+            job.attribute_count > 0
+            && job.completed_attribute_count >= job.attribute_count;
           dispatch(
             autoMapStreamStatus({
-              text: `Auto-map ${job.stage ?? job.status}: ${job.completed_attribute_count}/${job.attribute_count} targets completed across ${job.batch_count} adaptive batches.`,
+              text: allTargetsMapped
+                ? `Auto-map ${job.stage ?? "finalizing"}: all ${job.attribute_count} targets mapped across ${job.batch_count} adaptive batches. Assembling and validating the combined result.`
+                : `Auto-map ${job.stage ?? job.status}: ${job.completed_attribute_count}/${job.attribute_count} targets completed across ${job.batch_count} adaptive batches.`,
             }),
           );
           for (const partial of job.partial_responses ?? []) {
@@ -3915,12 +3919,21 @@ export const sttmBuilderSlice = createSlice({
 
     selectTarget: (state, action: PayloadAction<{ tableId: string }>) => {
       const { tableId } = action.payload;
-      const previousTargetId = state.targets.find((table) => table.isSelected)?.tableId
+      const previousTarget = state.targets.find((table) => table.isSelected)
         ?? state.targetDatabases.flatMap((database) => database.schemas)
           .flatMap((schema) => schema.tables)
-          .find((table) => table.isSelected)?.tableId
-        ?? null;
-      const targetChanged = previousTargetId !== null && previousTargetId !== tableId;
+          .find((table) => table.isSelected);
+      const nextTarget = state.targets.find((table) => table.tableId === tableId)
+        ?? state.targetDatabases.flatMap((database) => database.schemas)
+          .flatMap((schema) => schema.tables)
+          .find((table) => table.tableId === tableId);
+      const previousTargetKey = (
+        previousTarget?.qualifiedName
+        ?? state.targetAttributeGroup?.qualifiedName
+        ?? ''
+      ).toUpperCase();
+      const nextTargetKey = (nextTarget?.qualifiedName ?? tableId).toUpperCase();
+      const targetChanged = Boolean(previousTargetKey && previousTargetKey !== nextTargetKey);
       state.targets = state.targets.map((t) => ({
         ...t,
         isSelected: t.tableId === tableId,
@@ -4053,7 +4066,15 @@ export const sttmBuilderSlice = createSlice({
       state.agentPhysicalThreadSegment = null;
       state.agentParentMessageId = null;
       state.targetAttributeGroup = null;
+      state.mappings = [];
+      state.selectedMappingIds = [];
       state.mappingSuggestions = [];
+      state.mappingSql = "";
+      state.mappingPreviewSql = "";
+      state.mappingSqlVariant = null;
+      state.compiledMappingSql = "";
+      state.compiledMappingPreviewSql = "";
+      state.compiledMappingContextHash = null;
       state.semanticLevel = null;
       state.pendingAiMappingReviews = [];
     },
@@ -4166,6 +4187,9 @@ export const sttmBuilderSlice = createSlice({
     dismissPendingDerivedSourceDraft: (state) => {
       state.pendingDerivedSourceDraft = null;
       state.derivedSourceDraftRequested = false;
+    },
+    sourceReconciliationAcknowledged: (state) => {
+      state.pendingSourceReconciliation = [];
     },
     resetChatSession: (state) => {
       state.chatMessages = [currentAssistantWelcome()];
@@ -5356,35 +5380,109 @@ export const sttmBuilderSlice = createSlice({
         const snapshotDerivedSources = (
           Array.isArray(snapshot?.derived_sources) ? snapshot.derived_sources : []
         ).filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'));
-        const availableRelations = new Set<string>([
-          ...rawSources.map((ref) => `${ref.database}.${ref.schema}.${ref.table}`.toUpperCase()),
-          ...snapshotDerivedSources.flatMap((item, index) => {
-            const id = String(item.id ?? item.derived_source_id ?? `derived-${index}`);
-            const name = String(item.name ?? item.source_name ?? id);
-            return [id.toUpperCase(), name.toUpperCase(), `DERIVED.${name}`.toUpperCase()];
+        const snapshotRelationGraph = snapshot?.relation_graph as Record<string, unknown> | null | undefined;
+        const snapshotRelationNodes = Array.isArray(snapshotRelationGraph?.nodes)
+          ? (snapshotRelationGraph.nodes as Array<Record<string, unknown>>)
+          : [];
+        const legacyAliasRewrites = buildLegacyAliasRewrites(
+          snapshotRelationNodes.map((node) => {
+            const nodeTable = node.table as Record<string, unknown> | null | undefined;
+            if (nodeTable) {
+              return {
+                alias: node.alias,
+                identity: `${nodeTable.database}.${nodeTable.schema}.${nodeTable.table}`,
+              };
+            }
+            const derivedId = node.derived_source_id ?? node.relation_id;
+            const derivedName = snapshotDerivedSources.find(
+              (item) => String(item.id ?? item.derived_source_id ?? '') === String(derivedId ?? ''),
+            );
+            return {
+              alias: node.alias,
+              identity: derivedId,
+              displaySeed: derivedName?.name ?? derivedName?.source_name ?? null,
+            };
           }),
-        ]);
+        );
+        const availableRelations = new Set<string>();
+        const addRelation = (value: unknown): void => {
+          const normalized = String(value ?? '').trim().replace(/^"|"$/g, '').toUpperCase();
+          if (normalized) availableRelations.add(normalized);
+        };
+        for (const ref of rawSources) {
+          const identity = `${ref.database}.${ref.schema}.${ref.table}`;
+          addRelation(identity);
+          addRelation(ref.table);
+          addRelation(relationAliasFor(identity));
+        }
+        snapshotDerivedSources.forEach((item, index) => {
+          const id = String(item.id ?? item.derived_source_id ?? `derived-${index}`);
+          const name = String(item.name ?? item.source_name ?? id);
+          addRelation(id);
+          addRelation(name);
+          addRelation(`DERIVED.${name}`);
+          addRelation(item.alias);
+          addRelation(relationAliasFor(id, name));
+        });
+        for (const node of snapshotRelationNodes) {
+          addRelation(node.alias);
+          addRelation(node.relation_id);
+          addRelation(node.derived_source_id);
+          addRelation(node.physical_view_name);
+          const nodeTable = node.table as Record<string, unknown> | null | undefined;
+          if (nodeTable) {
+            addRelation(`${nodeTable.database}.${nodeTable.schema}.${nodeTable.table}`);
+            addRelation(nodeTable.table);
+          }
+        }
+        for (const currentAlias of legacyAliasRewrites.values()) {
+          addRelation(currentAlias);
+        }
         const dependencyIsAvailable = (value: string): boolean => {
+          if (!availableRelations.size) return true;
           const normalized = value.trim().replace(/^"|"$/g, '').toUpperCase();
           if (!normalized) return true;
-          const parts = normalized.split('.').map((part) => part.replace(/^"|"$/g, ''));
-          const relation = parts.length >= 2 ? parts.slice(0, -1).join('.') : normalized;
-          return Array.from(availableRelations).some(
-            (available) => available === relation || available.endsWith(`.${relation}`),
+          const parts = normalized
+            .split('.')
+            .map((part) => part.replace(/^"|"$/g, ''))
+            .filter(Boolean);
+          if (parts.length < 2) return true;
+          const candidates: string[] = [];
+          for (let start = 0; start < parts.length - 1; start += 1) {
+            candidates.push(parts.slice(start, -1).join('.'));
+          }
+          return candidates.some((candidate) =>
+            Array.from(availableRelations).some(
+              (available) =>
+                available === candidate
+                || available.endsWith(`.${candidate}`)
+                || candidate.endsWith(`.${available}`),
+            ),
           );
         };
+        const downgradedTargetColumns: string[] = [];
         state.mappings = rawMappingRows.map((row) => {
           const rawSourceColumns = row.source_columns ?? row.SOURCE_COLUMNS;
           const sourceColumns = Array.isArray(rawSourceColumns)
-            ? rawSourceColumns.map((value) => String(value)).filter(Boolean)
+            ? rawSourceColumns
+                .map((value) => rewriteLegacyAliasReference(String(value), legacyAliasRewrites))
+                .filter(Boolean)
             : typeof rawSourceColumns === 'string' && rawSourceColumns.trim()
-              ? rawSourceColumns.split(',').map((value) => value.trim()).filter(Boolean)
+              ? rawSourceColumns
+                  .split(',')
+                  .map((value) => rewriteLegacyAliasReference(value.trim(), legacyAliasRewrites))
+                  .filter(Boolean)
               : [];
           const rawDependencies = row.source_dependencies ?? row.SOURCE_DEPENDENCIES;
           const sourceDependencies = Array.isArray(rawDependencies)
-            ? rawDependencies.map((value) => String(value)).filter(Boolean)
+            ? rawDependencies
+                .map((value) => rewriteLegacyAliasReference(String(value), legacyAliasRewrites))
+                .filter(Boolean)
             : typeof rawDependencies === 'string' && rawDependencies.trim()
-              ? rawDependencies.split(',').map((value) => value.trim()).filter(Boolean)
+              ? rawDependencies
+                  .split(',')
+                  .map((value) => rewriteLegacyAliasReference(value.trim(), legacyAliasRewrites))
+                  .filter(Boolean)
               : sourceColumns;
           const ruleRaw = String(row.rule ?? row.preprocessing_rule ?? row.PREPROCESSING_RULE ?? 'Direct') || 'Direct';
           const statusRaw = String(row.status ?? row.STATUS ?? '').toUpperCase();
@@ -5392,6 +5490,12 @@ export const sttmBuilderSlice = createSlice({
           const missingSourceDependencies = sourceDependencies.filter(
             (sourceColumn) => !dependencyIsAvailable(sourceColumn),
           );
+          const wasMapped = statusRaw === 'MAPPED' || statusRaw === 'ACCEPTED';
+          if (wasMapped && missingSourceDependencies.length > 0) {
+            downgradedTargetColumns.push(
+              String(row.target_column ?? row.TARGET_COLUMN ?? row.ATTRIBUTE_NAME ?? ''),
+            );
+          }
           const mappingModeRaw = String(row.mapping_mode ?? row.MAPPING_MODE ?? "source").toLowerCase();
           const mappingMode =
             mappingModeRaw === "constant"
@@ -5415,14 +5519,12 @@ export const sttmBuilderSlice = createSlice({
             expression:
               mappingMode === "constant" || mappingMode === "attribute"
                 ? null
-                : (row.expression ?? row.TRANSFORMATION_EXPR ?? row.TRANSFORMATION_LOGIC ?? null) as string | null,
+                : rewriteLegacyAliasReference(
+                    String(row.expression ?? row.TRANSFORMATION_EXPR ?? row.TRANSFORMATION_LOGIC ?? ''),
+                    legacyAliasRewrites,
+                  ) || null,
             rule: ruleRaw as MappingRuleType,
-            status: (
-              (statusRaw === 'MAPPED' || statusRaw === 'ACCEPTED')
-              && missingSourceDependencies.length === 0
-                ? 'MAPPED'
-                : 'UNMAPPED'
-            ) as MappingStatus,
+            status: (wasMapped ? 'MAPPED' : 'UNMAPPED') as MappingStatus,
             nlRule: (row.natural_language_rule ?? row.NATURAL_LANGUAGE_RULE ?? null) as string | null,
             loadOrder: row.load_order != null ? String(row.load_order) : row.LOAD_ORDER != null ? String(row.LOAD_ORDER) : null,
             description: (row.description ?? row.DESCRIPTION ?? null) as string | null,
@@ -5432,6 +5534,7 @@ export const sttmBuilderSlice = createSlice({
               : (row.confidence_reason ?? row.CONFIDENCE_REASON ?? null) as string | null,
           } satisfies MappingState;
         });
+        state.pendingSourceReconciliation = downgradedTargetColumns.filter(Boolean);
 
         // Relationships and driving table from snapshot
         state.relationships = normalizeSnapshotRelationships(snapshot?.relationships);
@@ -5537,8 +5640,7 @@ export const sttmBuilderSlice = createSlice({
             columns: Array.isArray(item.columns) ? item.columns as Column[] : (existing?.columns ?? []),
           } satisfies DerivedSource;
         });
-        const relationGraph = snapshot?.relation_graph as Record<string, unknown> | null | undefined;
-        const graphEdges = relationGraph?.edges;
+        const graphEdges = snapshotRelationGraph?.edges;
         if (Array.isArray(graphEdges)) {
           const relationLabels = new Map<string, string>();
           for (const source of state.derivedSources) {
@@ -5664,6 +5766,7 @@ export const {
   openPendingDerivedSourceDraft,
   acknowledgePendingDerivedSourceDraft,
   dismissPendingDerivedSourceDraft,
+  sourceReconciliationAcknowledged,
   resetChatSession,
   restoreChatSession,
   loadMappingWorkspaceSnapshot,

@@ -110,6 +110,19 @@ function label(value: unknown): string {
   return String(value);
 }
 
+function referenceLabel(item: Record<string, unknown>): string {
+  return label(item.resolved_fqn ?? item.raw_identifier ?? item.raw_reference);
+}
+
+function candidateHint(item: Record<string, unknown>): string {
+  if (String(item.resolution_status ?? '') !== 'ambiguous') return '';
+  const candidates = Array.isArray(item.candidate_fqns)
+    ? item.candidate_fqns.map((value) => String(value)).filter(Boolean)
+    : [];
+  if (!candidates.length) return '';
+  return ` · matches ${candidates.join(', ')}`;
+}
+
 function list(value: unknown): string[] {
   if (!Array.isArray(value)) return [];
   return value.map((item) => {
@@ -372,10 +385,10 @@ export function SqlBundleReviewPanel({
           (result.import_preview?.table_references ?? []).map((item, index) => (
             <AiaBox key={index} sx={{ py: 0.55, borderBottom: "1px solid #f1f5f9" }}>
               <AiaText sx={{ fontSize: 12.5, fontWeight: 700, overflowWrap: "anywhere" }}>
-                {label(item.resolved_fqn ?? item.raw_reference)}
+                {referenceLabel(item)}
               </AiaText>
               <AiaText sx={{ fontSize: 11.5, color: "#64748b" }}>
-                {label(item.reference_role)} · {label(item.classification)}
+                {label(item.reference_role)} · {label(item.classification)}{candidateHint(item)}
               </AiaText>
             </AiaBox>
           ))}
@@ -591,7 +604,7 @@ export function SqlBundleReviewPanel({
                 {sourceTables.map((item, index) => (
                   <GraphNode
                     key={index}
-                    title={label(item.resolved_fqn ?? item.raw_reference)}
+                    title={referenceLabel(item)}
                     subtitle="Physical source"
                   />
                 ))}

@@ -28,8 +28,19 @@ function Invoke-Checked {
 
     Write-Host ""
     Write-Host "==> $Description"
-    & $Command
-    $exitCode = $LASTEXITCODE
+    # Windows PowerShell 5.1 can promote benign native stderr (for example,
+    # Snow CLI SSO progress) to a terminating ErrorRecord when the caller is
+    # capturing or redirecting output. Native tools report authoritative
+    # success through their process exit code, so temporarily allow stderr
+    # through and restore the caller's preference immediately afterwards.
+    $previousErrorActionPreference = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = "Continue"
+        & $Command
+        $exitCode = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $previousErrorActionPreference
+    }
 
     if ($null -ne $exitCode -and $exitCode -ne 0) {
         throw "$Description failed with exit code $exitCode"

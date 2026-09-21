@@ -1566,7 +1566,7 @@ class STTMBuilderService:
                         decision,
                         analyst_response_override=analyst_response,
                     )
-                except Exception:
+                except Exception as exc:
                     logger.exception("Streaming Cortex Analyst request failed")
                     yield emit(
                         out_event("error", "response.failed"),
@@ -1575,6 +1575,7 @@ class STTMBuilderService:
                             title="Cortex Analyst request failed",
                             status=502,
                             code="SNOWFLAKE_ANALYST_STREAM_ERROR",
+                            detail=str(exc) or None,
                         ),
                     )
                     return
@@ -2016,7 +2017,9 @@ class STTMBuilderService:
         title: str,
         status: int,
         code: str,
+        detail: str | None = None,
     ) -> dict[str, Any]:
+        message = detail.strip() if detail and detail.strip() else title
         return {
             "contract_version": "1.0",
             "request_id": req.request_id,
@@ -2027,10 +2030,10 @@ class STTMBuilderService:
                 "type": "about:blank",
                 "title": title,
                 "status": status,
-                "detail": title,
+                "detail": message,
                 "code": code,
             },
-            "message": title,
+            "message": message,
         }
 
     @staticmethod
