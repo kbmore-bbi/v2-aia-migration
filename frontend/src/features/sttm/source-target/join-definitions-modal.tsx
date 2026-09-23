@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useMemo, useState } from "react";
 import { AiaBox, AiaTooltip } from "@/components/ui";
 import { AiaButton } from "@/components/ui/aia-button";
 import { AiaChip } from "@/components/ui/aia-chip";
@@ -549,23 +549,25 @@ export function JoinDefinitionsModal({
 }: JoinDefinitionsModalProps) {
   const [activeTab, setActiveTab] = useState<JoinDefinitionsTab>("driving");
   const [selectedJoinType, setSelectedJoinType] = useState<JoinType | "ALL">("ALL");
-  const [localRecommendations, setLocalRecommendations] = useState<JoinConfig[]>([]);
   const [pendingDeleteJoinId, setPendingDeleteJoinId] = useState<string | null>(null);
 
-  useEffect(() => {
-    if (!isOpen) return;
-    const resetTimer = window.setTimeout(() => {
+  // Reset once per opening, not on every data change: creating a join or
+  // accepting a recommendation updates the lists while the popup stays open,
+  // and resetting then would throw the user back to the first tab.
+  const [wasOpen, setWasOpen] = useState(isOpen);
+  if (isOpen !== wasOpen) {
+    setWasOpen(isOpen);
+    if (isOpen) {
       setActiveTab("driving");
       setSelectedJoinType("ALL");
       setPendingDeleteJoinId(null);
-      const seed =
-        recommendations.length > 0 ? recommendations : buildMockRecommendations(tables);
-      setLocalRecommendations(seed);
-    }, 0);
-    return () => window.clearTimeout(resetTimer);
-  }, [isOpen, recommendations, tables]);
+    }
+  }
 
-  const visibleRecommendations = localRecommendations;
+  const visibleRecommendations = useMemo(
+    () => (recommendations.length > 0 ? recommendations : buildMockRecommendations(tables)),
+    [recommendations, tables],
+  );
 
   const groupedRecommendations = useMemo(() => {
     const groups: Record<RecommendationBand, JoinConfig[]> = {
