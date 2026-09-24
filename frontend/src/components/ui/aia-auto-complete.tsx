@@ -228,6 +228,20 @@ const AiaAutocomplete = ({
         paper: {
           sx: {
             fontSize: '0.8rem',
+            // The popper is pinned to the input width, so long option labels
+            // (fully qualified column names on a compact field) get clipped and
+            // pushed behind a horizontal scrollbar. Let the paper grow past the
+            // anchor to fit the longest label, and wrap anything still too long
+            // instead of hiding its tail.
+            width: 'max-content',
+            minWidth: '100%',
+            maxWidth: 'min(420px, 90vw)',
+            '& .MuiAutocomplete-listbox': { overflowX: 'hidden' },
+            '& .MuiAutocomplete-option': {
+              whiteSpace: 'normal',
+              overflowWrap: 'anywhere',
+              wordBreak: 'break-word',
+            },
             ...(groupBy
               ? {
                   '& .MuiAutocomplete-groupLabel': {
