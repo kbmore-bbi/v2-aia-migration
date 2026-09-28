@@ -211,6 +211,7 @@ export default function AppHeader({
     };
   }, [isPublishModalOpen]);
 
+  const isAuthenticated = Boolean(session);
   const resolvedUserName = session?.display_name?.trim() || session?.email || userName;
   const resolvedRole = session?.app_persona
     ? `${session.app_persona.charAt(0)}${session.app_persona.slice(1).toLowerCase()}`
@@ -437,7 +438,7 @@ export default function AppHeader({
     >
       <AiaBox className="flex shrink-0 items-center gap-3">
         <AiaBox className="flex h-15 w-15 items-center justify-center overflow-hidden rounded-sm ">
-          <Link href="/home">
+          <Link href="/dashboard">
             <Image
               src={config.branding.logo.light}
               alt="STTM Builder Logo"
@@ -576,6 +577,8 @@ export default function AppHeader({
           Tour Guide
         </AiaButton>
 
+        {isAuthenticated ? (
+          <>
         <AiaBox
           role="button"
           onClick={(event) => setMenuAnchorEl(event.currentTarget)}
@@ -703,6 +706,8 @@ export default function AppHeader({
             </AiaBox>
           </AiaMenuItem>
         </AiaMenu>
+          </>
+        ) : null}
       </AiaBox>
 
       <PublishMappingModal

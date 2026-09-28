@@ -1,16 +1,17 @@
 "use client";
 
-import { AiaBox, AiaButton, AiaContainer, AiaGrid, AiaIconButton, AiaPaper, AiaStack } from '@/components/ui';
+import { AiaBox, AiaButton, AiaContainer, AiaGrid, AiaPaper, AiaStack } from '@/components/ui';
 
 
 import { AiaText } from '@/components/ui/aia-text';
-import React from 'react';
+import React, { useEffect, useState } from 'react';
+import { useRouter } from 'next/navigation';
 
-import { AutoFixHighIcon, BoltIcon, CloseIcon, OpenInFullIcon, SmartToyIcon, VisibilityIcon } from '@/utils/icons';
+import { AutoFixHighIcon, BoltIcon, VisibilityIcon } from '@/utils/icons';
 import Footer from '@/features/layout/app-footer';
 import { CLIENT_CONFIG as config } from '@/config/client.config';
 import { TOUR_TARGETS } from "@/features/tour/constants/tour-targets";
-import { API_ROUTES } from "@/api/routes";
+import { authService } from "@/services/authService";
 
 /* --- FEATURE CARD SUB-COMPONENT --- */
 const FeatureCard = ({ icon, title }: { icon: any, title: string }) => (
@@ -38,15 +39,50 @@ const FeatureCard = ({ icon, title }: { icon: any, title: string }) => (
 );
 
 export default function HomePage() {
+  const router = useRouter();
+  const [checkingSession, setCheckingSession] = useState(true);
+
+  useEffect(() => {
+    let cancelled = false;
+    authService
+      .getSession()
+      .then(() => {
+        if (!cancelled) {
+          router.replace("/dashboard");
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setCheckingSession(false);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [router]);
+
   const startSnowflakeLogin = () => {
-    const next = encodeURIComponent("/dashboard");
-    window.location.href = `/api${API_ROUTES.auth.login}?next=${next}`;
+    window.location.href = authService.getLoginUrl("/dashboard");
   };
+
+  if (checkingSession) {
+    return (
+      <AiaBox
+        sx={{
+          minHeight: "100vh",
+          bgcolor: "#fff",
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "center",
+        }}
+      >
+        <AiaText sx={{ color: "#64748B", fontSize: 14 }}>Loading...</AiaText>
+      </AiaBox>
+    );
+  }
 
   return (
   <>
-     {/* <AppHeader/> */}
-
     <AiaBox sx={{ minHeight: '100vh', bgcolor: '#fff', position: 'relative', p: 4 }}>
 
       {/* 1. TOP HEADER (Welcome Message) */}
@@ -139,26 +175,6 @@ export default function HomePage() {
           </AiaGrid>
         </AiaBox>
       </AiaContainer>
-
-      {/* FLOATING AI WIDGET (Bottom Right) */}
-      {/* <AiaBox sx={{ position: 'fixed', bottom: 70, right: 24 }}>
-        <AiaPaper elevation={4} sx={{ bgcolor: '#000', color: '#fff', borderRadius: '12px', px: 2, py: 1, display: 'flex', alignItems: 'center', gap: 6 }}>
-          <AiaStack
-            sx={{
-              flexDirection: 'row',
-              alignItems: 'center',
-              gap: 1
-            }}
-          >
-            <SmartToyIcon sx={{ fontSize: 18 }} />
-            <AiaText sx={{ fontSize: '0.8rem', fontWeight: 600 }}>AI Assistant</AiaText>
-          </AiaStack>
-          <AiaStack direction="row" spacing={1}>
-            <OpenInFullIcon sx={{ fontSize: 14, cursor: 'pointer' }} />
-            <CloseIcon sx={{ fontSize: 14, cursor: 'pointer' }} />
-          </AiaStack>
-        </AiaPaper>
-      </AiaBox> */}
 
       {/* FOOTER */}
         <Footer />

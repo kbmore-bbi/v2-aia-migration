@@ -81,6 +81,7 @@ export const authService = {
 
   logout: (): void => {
     clearBrowserWorkbenchSession();
-    window.location.href = `/api${API_ROUTES.auth.logout}`;
+    // Backend clears the session cookie and redirects to AUTH_POST_LOGOUT_REDIRECT_PATH (/home).
+    window.location.assign(`/api${API_ROUTES.auth.logout}`);
   },
 };

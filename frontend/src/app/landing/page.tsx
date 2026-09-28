@@ -6,12 +6,11 @@ import { AiaBox, AiaButton, AiaContainer, AiaGrid, AiaIconButton, AiaPaper, AiaS
 import { AiaText } from '@/components/ui/aia-text';
 import React from 'react';
 
-import { AutoFixHighIcon, BoltIcon, CloseIcon, OpenInFullIcon, SmartToyIcon, VisibilityIcon } from '@/utils/icons';
+import { AutoFixHighIcon, BoltIcon, VisibilityIcon } from '@/utils/icons';
 import Footer from '@/features/layout/app-footer';
-import AppHeader from '@/features/layout/app-header';
 import { CLIENT_CONFIG as config } from '@/config/client.config';
 import { TOUR_TARGETS } from "@/features/tour/constants/tour-targets";
-import { API_ROUTES } from "@/api/routes";
+import { authService } from "@/services/authService";
 
 /* --- FEATURE CARD SUB-COMPONENT --- */
 const FeatureCard = ({ icon, title }: { icon: any, title: string }) => (
@@ -40,13 +39,11 @@ const FeatureCard = ({ icon, title }: { icon: any, title: string }) => (
 
 export default function LandingPage() {
   const startSnowflakeLogin = () => {
-    const next = encodeURIComponent("/dashboard");
-    window.location.href = `/api${API_ROUTES.auth.login}?next=${next}`;
+    window.location.href = authService.getLoginUrl("/dashboard");
   };
 
   return (
   <>
-     <AppHeader/>
 
     <AiaBox sx={{ minHeight: '100vh', bgcolor: '#fff', position: 'relative', p: 4 }}>
 
