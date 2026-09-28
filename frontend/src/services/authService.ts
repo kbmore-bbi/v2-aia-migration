@@ -5,14 +5,56 @@ import type { PermissionSet, UserSession } from '@/types/user';
 // v3 was sessionStorage (cleared on tab close); v4 is localStorage (persists across sessions).
 const STTM_BUILDER_SESSION_STORAGE_KEY_LEGACY = "sttm-builder-session-v3";
 const STTM_BUILDER_SESSION_STORAGE_KEY = "sttm-builder-session-v4";
+/** Persists session display_name across reloads until logout. */
+const AUTH_DISPLAY_NAME_STORAGE_KEY = "sttm-auth-display-name";
 const AUTH_SESSION_CACHE_TTL_MS = 5 * 60 * 1000;
 
 let cachedUserSession: { value: UserSession; expiresAt: number } | null = null;
 let pendingUserSession: Promise<UserSession> | null = null;
 
+function resolveDisplayName(session: UserSession): string {
+  const fromProfile = (session.display_name || "").trim();
+  if (fromProfile) return fromProfile;
+  return (session.email || "").trim();
+}
+
+export function getStoredDisplayName(): string | null {
+  if (typeof window === "undefined") return null;
+  try {
+    const value = window.localStorage.getItem(AUTH_DISPLAY_NAME_STORAGE_KEY);
+    const trimmed = value?.trim() || "";
+    return trimmed || null;
+  } catch {
+    return null;
+  }
+}
+
+export function persistDisplayName(session: UserSession): string | null {
+  const displayName = resolveDisplayName(session);
+  if (!displayName || typeof window === "undefined") {
+    return displayName || null;
+  }
+  try {
+    window.localStorage.setItem(AUTH_DISPLAY_NAME_STORAGE_KEY, displayName);
+  } catch {
+    // Ignore storage write failures (private mode / quota).
+  }
+  return displayName;
+}
+
+export function clearStoredDisplayName() {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.removeItem(AUTH_DISPLAY_NAME_STORAGE_KEY);
+  } catch {
+    // Ignore storage cleanup failures.
+  }
+}
+
 export function clearBrowserWorkbenchSession() {
   cachedUserSession = null;
   pendingUserSession = null;
+  clearStoredDisplayName();
   if (typeof window === "undefined") {
     return;
   }
@@ -50,6 +92,7 @@ export const authService = {
       skipGlobalError: true,
     })
       .then((value) => {
+        persistDisplayName(value);
         cachedUserSession = {
           value,
           expiresAt: Date.now() + AUTH_SESSION_CACHE_TTL_MS,
@@ -78,6 +121,8 @@ export const authService = {
     const encodedNext = encodeURIComponent(next);
     return `/api${API_ROUTES.auth.login}?next=${encodedNext}`;
   },
+
+  getStoredDisplayName,
 
   logout: (): void => {
     clearBrowserWorkbenchSession();

@@ -13,7 +13,7 @@ import {
 // import { useThemeMode } from "@/app/Providers";
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
-import { authService } from "@/services/authService";
+import { authService, getStoredDisplayName } from "@/services/authService";
 import type { UserSession } from "@/types/user";
 import { CLIENT_CONFIG as config } from "@/config/client.config";
 import { SUBTITLE_SX } from "@/config/typography-tokens";
@@ -110,11 +110,11 @@ function resolveBuilderRoute(pathname: string, activeSttmId?: string | null): Bu
 }
 
 export default function AppHeader({
-  userName = "Shane Watson",
   role = "Publisher",
 }: AppHeaderProps) {
   // const { mode, toggleMode } = useThemeMode();
   const [session, setSession] = useState<UserSession | null>(null);
+  const [storedDisplayName, setStoredDisplayName] = useState<string | null>(null);
   const [menuAnchorEl, setMenuAnchorEl] = useState<HTMLElement | null>(null);
   const [settingsAnchorEl, setSettingsAnchorEl] = useState<HTMLElement | null>(null);
   const [isPublishModalOpen, setIsPublishModalOpen] = useState(false);
@@ -165,6 +165,8 @@ export default function AppHeader({
     });
 
   useEffect(() => {
+    setStoredDisplayName(getStoredDisplayName());
+
     let cancelled = false;
 
     authService
@@ -172,11 +174,14 @@ export default function AppHeader({
       .then((response) => {
         if (!cancelled) {
           setSession(response);
+          setStoredDisplayName(getStoredDisplayName());
         }
       })
       .catch(() => {
         if (!cancelled) {
           setSession(null);
+          // Keep any previously stored display name until logout clears it.
+          setStoredDisplayName(getStoredDisplayName());
         }
       });
 
@@ -211,8 +216,12 @@ export default function AppHeader({
     };
   }, [isPublishModalOpen]);
 
-  const isAuthenticated = Boolean(session);
-  const resolvedUserName = session?.display_name?.trim() || session?.email || userName;
+  const resolvedUserName =
+    session?.display_name?.trim() ||
+    storedDisplayName ||
+    session?.email ||
+    "";
+  const canShowUserMenu = Boolean(resolvedUserName);
   const resolvedRole = session?.app_persona
     ? `${session.app_persona.charAt(0)}${session.app_persona.slice(1).toLowerCase()}`
     : role;
@@ -577,7 +586,7 @@ export default function AppHeader({
           Tour Guide
         </AiaButton>
 
-        {isAuthenticated ? (
+        {canShowUserMenu ? (
           <>
         <AiaBox
           role="button"
