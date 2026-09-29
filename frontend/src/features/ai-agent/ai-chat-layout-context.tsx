@@ -50,11 +50,14 @@ type AiChatLayoutContextValue = {
     isMobile: boolean;
     isTablet: boolean;
     layoutHeight: number;
+    agentPageProjectId: string | null;
     setLayoutMetrics: (width: number, height: number) => void;
     setHistorySearch: (value: string) => void;
     setPanelView: (view: PanelView) => void;
+    setAgentPageProjectId: (projectId: string | null) => void;
     openChat: () => void;
     closeChat: () => void;
+    enterFullscreen: () => void;
     toggleFullscreen: () => void;
     exitFullscreen: () => void;
     handleNewChat: () => void;
@@ -63,6 +66,8 @@ type AiChatLayoutContextValue = {
     handleSelectRecommendation: (recommendationId: string) => void;
     markRecommendationResolved: (recommendationId: string) => void;
     handleSelectSession: (session: StoredChatSession) => void;
+    renameSession: (sessionId: string, title: string) => void;
+    deleteSession: (sessionId: string) => void;
     beginRailDrag: (event: React.MouseEvent<HTMLDivElement>) => void;
     beginRailTouchDrag: (event: React.TouchEvent<HTMLDivElement>) => void;
     beginSidebarResize: (event: React.MouseEvent<HTMLDivElement>) => void;
@@ -91,6 +96,7 @@ export function AiChatLayoutProvider({ children }: { children: ReactNode }) {
     const [layoutWidth, setLayoutWidth] = useState(1200);
     const [layoutHeight, setLayoutHeight] = useState(600);
     const [hydrated, setHydrated] = useState(false);
+    const [agentPageProjectId, setAgentPageProjectIdState] = useState<string | null>(null);
     const isDraggingRailRef = useRef(false);
 
     const {
@@ -101,7 +107,10 @@ export function AiChatLayoutProvider({ children }: { children: ReactNode }) {
         activeProjectId,
         activeSttmId,
     } = useSttmBuilderContext();
-    const chatScope = `${session?.user_id ?? 'anonymous'}::${activeProjectId ?? 'new'}::${activeSttmId ?? 'new'}`;
+    const chatScope =
+        agentPageProjectId != null
+            ? `${session?.user_id ?? 'anonymous'}::${agentPageProjectId || 'general'}::agent`
+            : `${session?.user_id ?? 'anonymous'}::${activeProjectId ?? 'new'}::${activeSttmId ?? 'new'}`;
 
     const isMobile = layoutWidth < AI_CHAT_MOBILE_BREAKPOINT;
     const isTablet =
@@ -206,12 +215,26 @@ export function AiChatLayoutProvider({ children }: { children: ReactNode }) {
         setHistorySearch('');
     }, []);
 
+    const enterFullscreen = useCallback(() => {
+        setIsOpen(true);
+        setIsFullscreen(true);
+        setPanelView('chat');
+    }, []);
+
     const toggleFullscreen = useCallback(() => {
         setIsFullscreen((current) => !current);
     }, []);
 
     const exitFullscreen = useCallback(() => {
         setIsFullscreen(false);
+    }, []);
+
+    const setAgentPageProjectId = useCallback((projectId: string | null) => {
+        setAgentPageProjectIdState(projectId);
+        setPanelView('chat');
+        setHistorySearch('');
+        setSelectedRecommendationId(null);
+        setResolvedRecommendationIds(new Set());
     }, []);
 
     const handleNewChat = useCallback(() => {
@@ -255,6 +278,39 @@ export function AiChatLayoutProvider({ children }: { children: ReactNode }) {
             setPanelView('chat');
         },
         [restoreChatSession],
+    );
+
+    const renameSession = useCallback(
+        (sessionId: string, title: string) => {
+            const nextTitle = title.trim();
+            if (!nextTitle) return;
+            setSessions((previous) => {
+                const next = previous.map((item) =>
+                    item.id === sessionId
+                        ? { ...item, title: nextTitle, updatedAt: Date.now() }
+                        : item,
+                );
+                persistChatSessions(chatScope, next);
+                return next;
+            });
+        },
+        [chatScope],
+    );
+
+    const deleteSession = useCallback(
+        (sessionId: string) => {
+            setSessions((previous) => {
+                const next = previous.filter((item) => item.id !== sessionId);
+                persistChatSessions(chatScope, next);
+                return next;
+            });
+            if (activeSessionId === sessionId) {
+                setActiveSessionId(null);
+                resetChatSession();
+                setPanelView('chat');
+            }
+        },
+        [activeSessionId, chatScope, resetChatSession],
     );
 
     const beginRailDrag = useCallback(
@@ -365,11 +421,14 @@ export function AiChatLayoutProvider({ children }: { children: ReactNode }) {
             isMobile,
             isTablet,
             layoutHeight,
+            agentPageProjectId,
             setLayoutMetrics,
             setHistorySearch,
             setPanelView,
+            setAgentPageProjectId,
             openChat,
             closeChat,
+            enterFullscreen,
             toggleFullscreen,
             exitFullscreen,
             handleNewChat,
@@ -378,6 +437,8 @@ export function AiChatLayoutProvider({ children }: { children: ReactNode }) {
             handleSelectRecommendation,
             markRecommendationResolved,
             handleSelectSession,
+            renameSession,
+            deleteSession,
             beginRailDrag,
             beginRailTouchDrag,
             beginSidebarResize,
@@ -397,9 +458,14 @@ export function AiChatLayoutProvider({ children }: { children: ReactNode }) {
             isMobile,
             isTablet,
             layoutHeight,
+            agentPageProjectId,
             setLayoutMetrics,
+            setHistorySearch,
+            setPanelView,
+            setAgentPageProjectId,
             openChat,
             closeChat,
+            enterFullscreen,
             toggleFullscreen,
             exitFullscreen,
             handleNewChat,
@@ -408,6 +474,8 @@ export function AiChatLayoutProvider({ children }: { children: ReactNode }) {
             handleSelectRecommendation,
             markRecommendationResolved,
             handleSelectSession,
+            renameSession,
+            deleteSession,
             beginRailDrag,
             beginRailTouchDrag,
             beginSidebarResize,

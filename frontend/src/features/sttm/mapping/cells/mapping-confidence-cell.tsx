@@ -16,6 +16,8 @@ type MappingConfidenceCellProps = {
   reason?: string | null;
   businessMeaning?: string | null;
   manuallyEditedAfterAutoMap?: boolean;
+  /** Saved manual mapping — show Manual label (no %) in high confidence. */
+  manuallySaved?: boolean;
   width?: number | string;
   minWidth?: number | string;
   sx?: SxProps<Theme>;
@@ -32,26 +34,36 @@ function buildTooltipContent({
   reason,
   businessMeaning,
   manuallyEditedAfterAutoMap,
+  manuallySaved,
 }: {
   confidenceScore: number | null | undefined;
   reason?: string | null;
   businessMeaning?: string | null;
   manuallyEditedAfterAutoMap?: boolean;
+  manuallySaved?: boolean;
 }): ReactNode {
-  if (confidenceScore == null && !reason && !businessMeaning && !manuallyEditedAfterAutoMap) {
+  if (
+    confidenceScore == null
+    && !reason
+    && !businessMeaning
+    && !manuallyEditedAfterAutoMap
+    && !manuallySaved
+  ) {
     return null;
   }
 
   const band =
-    confidenceScore == null
-      ? null
-      : (() => {
-          const percent = normalizeConfidencePercent(confidenceScore);
-          if (percent == null) return null;
-          if (percent >= 80) return 'High confidence';
-          if (percent >= 60) return 'Medium confidence';
-          return 'Low confidence';
-        })();
+    manuallySaved
+      ? 'Manual mapping (high confidence)'
+      : confidenceScore == null
+        ? null
+        : (() => {
+            const percent = normalizeConfidencePercent(confidenceScore);
+            if (percent == null) return null;
+            if (percent >= 80) return 'High confidence';
+            if (percent >= 60) return 'Medium confidence';
+            return 'Low confidence';
+          })();
 
   return (
     <AiaBox sx={{ display: 'grid', gap: 0.7, whiteSpace: 'normal', overflowWrap: 'anywhere' }}>
@@ -60,9 +72,14 @@ function buildTooltipContent({
           {band}
         </AiaText>
       ) : null}
-      {manuallyEditedAfterAutoMap ? (
+      {manuallySaved ? (
         <AiaText sx={{ fontSize: 'inherit', lineHeight: 'inherit' }}>
-          <strong>Manual:</strong> Auto-mapped, then edited manually. Original confidence is kept.
+          <strong>Manual:</strong> Saved by the user. Treated as high confidence.
+        </AiaText>
+      ) : null}
+      {manuallyEditedAfterAutoMap && !manuallySaved ? (
+        <AiaText sx={{ fontSize: 'inherit', lineHeight: 'inherit' }}>
+          <strong>Manual:</strong> Edited locally. Original confidence is kept until Save.
         </AiaText>
       ) : null}
       {businessMeaning ? (
@@ -85,11 +102,16 @@ export function MappingConfidenceCell({
   reason,
   businessMeaning,
   manuallyEditedAfterAutoMap = false,
+  manuallySaved = false,
   width,
   minWidth,
   sx,
 }: MappingConfidenceCellProps) {
-  const group = getConfidenceGroup(confidenceScore, status);
+  const group = getConfidenceGroup({
+    confidenceScore,
+    status,
+    manuallySaved,
+  });
   const colors = BAND_COLORS[group];
   const percent = normalizeConfidencePercent(confidenceScore);
   const tooltipContent = buildTooltipContent({
@@ -97,7 +119,62 @@ export function MappingConfidenceCell({
     reason,
     businessMeaning,
     manuallyEditedAfterAutoMap,
+    manuallySaved,
   });
+
+  if (manuallySaved && status === 'MAPPED') {
+    return (
+      <AiaTableCellPrimitive sx={aiaTableCellSx({ width, minWidth, sx })}>
+        <AiaBox
+          data-tour={TOUR_TARGETS.sttmConfidenceScore}
+          sx={{
+            display: 'flex',
+            alignItems: 'center',
+            gap: 0.5,
+            minWidth: 0,
+            width: '100%',
+          }}
+        >
+          <AiaText
+            component="span"
+            sx={{
+              fontSize: '0.72rem',
+              fontWeight: 800,
+              letterSpacing: '0.04em',
+              textTransform: 'uppercase',
+              color: colors.text,
+              bgcolor: colors.track,
+              borderRadius: '4px',
+              px: 0.7,
+              py: 0.25,
+              lineHeight: 1.3,
+            }}
+          >
+            Manual
+          </AiaText>
+          {tooltipContent ? (
+            <AiaTooltip
+              title={tooltipContent}
+              placement="top"
+              arrow
+              enterDelay={200}
+              slotProps={{
+                tooltip: {
+                  sx: {
+                    fontSize: '0.72rem',
+                    maxWidth: 360,
+                    lineHeight: 1.5,
+                  },
+                },
+              }}
+            >
+              <InfoOutlinedIcon sx={{ fontSize: 15, color: '#64748b', cursor: 'help' }} />
+            </AiaTooltip>
+          ) : null}
+        </AiaBox>
+      </AiaTableCellPrimitive>
+    );
+  }
 
   return (
     <AiaTableCellPrimitive sx={aiaTableCellSx({ width, minWidth, sx })}>
@@ -141,7 +218,7 @@ export function MappingConfidenceCell({
                   lineHeight: 1.3,
                 }}
               >
-                Manual
+                Edited
               </AiaText>
             ) : null}
             {tooltipContent ? (

@@ -55,3 +55,17 @@ export function persistChatSessions(scope: string, sessions: StoredChatSession[]
     // Ignore quota errors in mock/dev mode.
   }
 }
+
+/** Load agent-page chat sessions keyed by project id (includes `"general"`). */
+export function loadAgentSessionsByProjectId(
+  userId: string | null | undefined,
+  projectIds: string[],
+): Record<string, StoredChatSession[]> {
+  const uid = userId?.trim() || "anonymous";
+  const keys = Array.from(new Set(["general", ...projectIds.filter(Boolean)]));
+  const result: Record<string, StoredChatSession[]> = {};
+  for (const projectId of keys) {
+    result[projectId] = loadStoredChatSessions(`${uid}::${projectId}::agent`);
+  }
+  return result;
+}

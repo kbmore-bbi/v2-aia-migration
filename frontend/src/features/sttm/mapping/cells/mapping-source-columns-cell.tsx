@@ -25,7 +25,30 @@ import {
   MAPPING_TABLE_SECONDARY_INPUT_TYPOGRAPHY,
 } from '../mapping-table-styles';
 
-export type SourceMappingType = 'direct' | 'attribute' | 'custom';
+export type SourceMappingType =
+  | 'direct'
+  | 'attribute'
+  | 'custom'
+  | 'upper'
+  | 'lower'
+  | 'trim';
+
+const DIRECT_LIKE_FUNCTION_LABELS: Partial<Record<SourceMappingType, string>> = {
+  upper: 'UPPER',
+  lower: 'LOWER',
+  trim: 'TRIM',
+};
+
+function formatDirectLikeSourceDisplay(
+  mappingType: SourceMappingType,
+  columnName: string,
+): string {
+  if (!columnName) {
+    return '';
+  }
+  const fn = DIRECT_LIKE_FUNCTION_LABELS[mappingType];
+  return fn ? `${fn}(${columnName})` : columnName;
+}
 
 type MappingSourceColumnsCellProps = {
   mappingType: SourceMappingType;
@@ -179,6 +202,7 @@ export const MappingSourceColumnsCell = ({
   const customSourceTooltip = customSourceColumns.map(columnLeafName).join(', ');
   const showCustomPlaceholder = !customSourceParts;
   const directColumnName = value?.trim() ? columnLeafName(value.trim()) : '';
+  const directDisplayValue = formatDirectLikeSourceDisplay(mappingType, directColumnName);
   const showDirectPlaceholder = !directColumnName;
 
   if (mappingType === 'custom') {
@@ -330,7 +354,7 @@ export const MappingSourceColumnsCell = ({
               flex: 1,
               minWidth: 0,
               ...MAPPING_TABLE_BODY_TEXT_SX,
-              color: directColumnName ? undefined : '#94a3b8',
+              color: directDisplayValue ? undefined : '#94a3b8',
               lineHeight: 1.45,
               textAlign: 'left',
               ...(showDirectPlaceholder
@@ -347,7 +371,7 @@ export const MappingSourceColumnsCell = ({
                   }),
             }}
           >
-            {directColumnName || 'Use Direct pick to add source column...'}
+            {directDisplayValue || 'Use Direct pick to add source column...'}
           </AiaText>
           <AiaTooltip title="Direct source pick" arrow placement="top">
             <span>

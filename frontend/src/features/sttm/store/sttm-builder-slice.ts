@@ -1337,6 +1337,7 @@ function applyMappingSuggestion(mapping: MappingState, suggestion: PendingAiMapp
   mapping.confidenceScore = suggestion.confidenceScore ?? 0;
   mapping.confidenceReason = suggestion.confidenceReason ?? null;
   mapping.manuallyEditedAfterAutoMap = false;
+  mapping.manuallySaved = false;
   mapping.candidateSourceColumns = suggestion.candidateSourceAttributes ?? [];
   mapping.unmatchedReason = suggestion.unmatchedReason ?? null;
   mapping.usedInferenceIds = suggestion.usedInferenceIds ?? [];
@@ -1619,6 +1620,13 @@ type SttmBuilderState = {
 
   mappings: MappingState[];
   selectedMappingIds: string[];
+  /**
+   * Snapshots of mapping rows before the user's first edit in the current
+   * unsaved manual-edit session. Used by Cancel to restore prior values.
+   */
+  pendingManualEditSnapshots: Record<string, MappingState>;
+  /** When true, Auto-map is blocked because the user has unsaved manual edits. */
+  autoMapBlockedByManualEdits: boolean;
   mappingSql: string;
   mappingPreviewSql: string;
   mappingSqlVariant: "original" | "optimized" | null;
@@ -1639,6 +1647,7 @@ type SttmBuilderState = {
   activeSttmId: string | null;
   activeProjectId: string | null;
   activeSttmName: string | null;
+  activeSttmDescription: string | null;
   activeProjectName: string | null;
   activeSnapshotId: string | null;
   sessionSavedAt: string | null;
@@ -1863,6 +1872,7 @@ export type PersistedSttmBuilderSession = {
   activeSttmId: string | null;
   activeProjectId: string | null;
   activeSttmName: string | null;
+  activeSttmDescription?: string | null;
   activeProjectName: string | null;
   activeSnapshotId?: string | null;
   sessionSavedAt: string | null;
@@ -2170,6 +2180,8 @@ const initialState: SttmBuilderState = {
 
   mappings: [],
   selectedMappingIds: [],
+  pendingManualEditSnapshots: {},
+  autoMapBlockedByManualEdits: false,
   mappingSql: "",
   mappingPreviewSql: "",
   mappingSqlVariant: null,
@@ -2187,6 +2199,7 @@ const initialState: SttmBuilderState = {
   activeSttmId: null,
   activeProjectId: null,
   activeSttmName: null,
+  activeSttmDescription: null,
   activeProjectName: null,
   activeSnapshotId: null,
   sessionSavedAt: null,
@@ -3638,6 +3651,33 @@ export const openSttmFromBackend = createAsyncThunk(
 );
 
 // ─── slice ─────────────────────────────────────────────────────────
+
+function cloneMappingSnapshot(mapping: MappingState): MappingState {
+  return {
+    ...mapping,
+    sourceColumns: mapping.sourceColumns ? [...mapping.sourceColumns] : undefined,
+    candidateSourceColumns: mapping.candidateSourceColumns
+      ? [...mapping.candidateSourceColumns]
+      : undefined,
+    usedInferenceIds: mapping.usedInferenceIds ? [...mapping.usedInferenceIds] : undefined,
+    usedRecommendationIds: mapping.usedRecommendationIds
+      ? [...mapping.usedRecommendationIds]
+      : undefined,
+    usedLearningIds: mapping.usedLearningIds ? [...mapping.usedLearningIds] : undefined,
+    sourceDependencies: mapping.sourceDependencies ? [...mapping.sourceDependencies] : undefined,
+    valueBindingIds: mapping.valueBindingIds ? [...mapping.valueBindingIds] : undefined,
+    overrideEvidence: mapping.overrideEvidence ? [...mapping.overrideEvidence] : undefined,
+  };
+}
+
+function captureManualEditSnapshot(state: SttmBuilderState, mapping: MappingState) {
+  if (state.pendingManualEditSnapshots[mapping.id]) {
+    return;
+  }
+  state.pendingManualEditSnapshots[mapping.id] = cloneMappingSnapshot(mapping);
+  state.autoMapBlockedByManualEdits = true;
+}
+
 export const sttmBuilderSlice = createSlice({
   name: "sttmBuilder",
   initialState,
@@ -4274,6 +4314,8 @@ export const sttmBuilderSlice = createSlice({
       state.sourceOrderBySql = action.payload.sourceOrderBySql;
       state.mappings = action.payload.mappings;
       state.selectedMappingIds = action.payload.selectedMappingIds;
+      state.pendingManualEditSnapshots = {};
+      state.autoMapBlockedByManualEdits = false;
       state.mappingSql = action.payload.mappingSql;
       state.mappingPreviewSql = action.payload.mappingPreviewSql;
       state.mappingSqlVariant = action.payload.mappingSqlVariant;
@@ -4286,6 +4328,7 @@ export const sttmBuilderSlice = createSlice({
       state.activeSttmId = action.payload.activeSttmId ?? null;
       state.activeProjectId = action.payload.activeProjectId ?? null;
       state.activeSttmName = action.payload.activeSttmName ?? null;
+      state.activeSttmDescription = action.payload.activeSttmDescription ?? null;
       state.activeProjectName = action.payload.activeProjectName ?? null;
       state.activeSnapshotId = action.payload.activeSnapshotId ?? null;
       state.sessionSavedAt = action.payload.sessionSavedAt ?? null;
@@ -4294,6 +4337,14 @@ export const sttmBuilderSlice = createSlice({
       state.autoMapStatusMessage = null;
       state.autoMapProcessingIds = [];
       state.autoMapGroupingEnabled = false;
+    },
+
+    setActiveProjectIdentity: (
+      state,
+      action: { payload: { projectId: string | null; projectName?: string | null } },
+    ) => {
+      state.activeProjectId = action.payload.projectId;
+      state.activeProjectName = action.payload.projectName ?? null;
     },
 
     resetBuilderForNewMapping: (state) => {
@@ -4351,12 +4402,15 @@ export const sttmBuilderSlice = createSlice({
         null;
       state.selectedMappingIds = [];
       state.pendingAiMappingReviews = [];
+      state.pendingManualEditSnapshots = {};
+      state.autoMapBlockedByManualEdits = false;
       state.mappingSuggestions = [];
       state.autoMapGroupingEnabled = false;
       state.loadState.attributes = "success";
       state.activeSttmId = null;
       state.activeProjectId = null;
       state.activeSttmName = null;
+      state.activeSttmDescription = null;
       state.activeProjectName = null;
       state.activeSnapshotId = null;
       state.openSttmStatus = 'idle';
@@ -4378,12 +4432,59 @@ export const sttmBuilderSlice = createSlice({
       state.mappings = action.payload;
       state.selectedMappingIds = [];
       state.pendingAiMappingReviews = [];
+      state.pendingManualEditSnapshots = {};
+      state.autoMapBlockedByManualEdits = false;
     },
-    updateMapping: (state, action: PayloadAction<{ id: string; updates: Partial<MappingState> }>) => {
+    updateMapping: (
+      state,
+      action: PayloadAction<{
+        id: string;
+        updates: Partial<MappingState>;
+        options?: { skipDirtyTracking?: boolean };
+      }>,
+    ) => {
       const mapping = state.mappings.find((m) => m.id === action.payload.id);
-      if (mapping) {
-        Object.assign(mapping, action.payload.updates);
+      if (!mapping) return;
+
+      if (!action.payload.options?.skipDirtyTracking) {
+        captureManualEditSnapshot(state, mapping);
       }
+
+      Object.assign(mapping, action.payload.updates);
+    },
+    cancelPendingManualMappingEdits: (state) => {
+      Object.entries(state.pendingManualEditSnapshots).forEach(([id, snapshot]) => {
+        const index = state.mappings.findIndex((mapping) => mapping.id === id);
+        if (index < 0) return;
+        state.mappings[index] = cloneMappingSnapshot(snapshot);
+      });
+      state.pendingManualEditSnapshots = {};
+      state.autoMapBlockedByManualEdits = false;
+      state.selectedMappingIds = [];
+    },
+    commitPendingManualMappingEdits: (state) => {
+      Object.keys(state.pendingManualEditSnapshots).forEach((id) => {
+        const mapping = state.mappings.find((item) => item.id === id);
+        if (!mapping) return;
+        if (mapping.status === 'MAPPED') {
+          mapping.confidenceScore = null;
+          mapping.confidenceReason = 'Manually mapped and saved by the user.';
+          mapping.manuallySaved = true;
+          mapping.manuallyEditedAfterAutoMap = false;
+        } else {
+          mapping.confidenceScore = null;
+          mapping.confidenceReason = null;
+          mapping.manuallySaved = false;
+          mapping.manuallyEditedAfterAutoMap = false;
+        }
+      });
+      state.pendingManualEditSnapshots = {};
+      state.autoMapBlockedByManualEdits = false;
+      state.autoMapGroupingEnabled =
+        state.autoMapGroupingEnabled
+        || state.mappings.some(
+          (mapping) => mapping.manuallySaved || typeof mapping.confidenceScore === 'number',
+        );
     },
     applyPendingAiMappingReview: (state) => {
       const review = state.pendingAiMappingReviews[0];
@@ -4416,19 +4517,48 @@ export const sttmBuilderSlice = createSlice({
     bulkMarkMapped: (state, action: PayloadAction<{ ids: string[] }>) => {
       state.mappings.forEach((mapping) => {
         if (action.payload.ids.includes(mapping.id) && mapping.sourceColumn) {
+          captureManualEditSnapshot(state, mapping);
           mapping.status = "MAPPED";
         }
       });
       state.selectedMappingIds = [];
     },
-    bulkSetDirect: (state, action: PayloadAction<{ ids: string[] }>) => {
+    bulkClearMappings: (state, action: PayloadAction<{ ids: string[] }>) => {
+      const idSet = new Set(action.payload.ids);
       state.mappings.forEach((mapping) => {
-        if (action.payload.ids.includes(mapping.id)) {
-          mapping.rule = "Direct";
-          mapping.expression = null;
-          if (mapping.sourceColumn) {
-            mapping.status = "MAPPED";
-          }
+        if (!idSet.has(mapping.id)) return;
+        captureManualEditSnapshot(state, mapping);
+        const preservedConfidenceScore = mapping.confidenceScore ?? null;
+        const preservedConfidenceReason = mapping.confidenceReason ?? null;
+        const hadConfidence = typeof preservedConfidenceScore === 'number';
+        mapping.sourceColumn = null;
+        mapping.sourceColumns = [];
+        mapping.sourceType = null;
+        mapping.expression = null;
+        mapping.mappingMode = "source";
+        mapping.constantValue = null;
+        mapping.attributeName = null;
+        mapping.rule = "Direct";
+        mapping.status = "UNMAPPED";
+        // Keep confidence / group position until the user Saves or Cancels.
+        mapping.confidenceScore = preservedConfidenceScore;
+        mapping.confidenceReason = preservedConfidenceReason;
+        mapping.manuallyEditedAfterAutoMap = hadConfidence || Boolean(mapping.manuallySaved);
+        mapping.candidateSourceColumns = [];
+        mapping.unmatchedReason = null;
+        mapping.aiSuggestedRule = null;
+        mapping.aiSuggestedRuleType = null;
+        mapping.usedInferenceIds = [];
+        mapping.usedRecommendationIds = [];
+        mapping.usedLearningIds = [];
+        mapping.sourceDependencies = [];
+        mapping.valueBindingIds = [];
+        mapping.transformationClassification = null;
+        mapping.precedentDecision = null;
+        mapping.precedentMappingId = null;
+        mapping.overrideEvidence = [];
+        if (!mapping.descriptionEdited) {
+          mapping.description = null;
         }
       });
       state.selectedMappingIds = [];
@@ -5698,6 +5828,7 @@ export const sttmBuilderSlice = createSlice({
         state.activeSttmId = sttmId;
         state.activeProjectId = projectId;
         state.activeSttmName = detail.sttm.sttm_name ?? null;
+        state.activeSttmDescription = detail.sttm.description ?? null;
         state.activeProjectName = detail.project?.project_name ?? null;
         state.activeSnapshotId = String(
           snapshot?.snapshot_id ?? detail.sttm.last_snapshot_id ?? "",
@@ -5772,15 +5903,18 @@ export const {
   loadMappingWorkspaceSnapshot,
   hydrateBuilderSession,
   resetBuilderForNewMapping,
+  setActiveProjectIdentity,
   clearOpenSttmNavigation,
   initializeMappings,
   updateMapping,
+  cancelPendingManualMappingEdits,
+  commitPendingManualMappingEdits,
   applyPendingAiMappingReview,
   skipPendingAiMappingReview,
   toggleMappingSelection,
   selectAllMappings,
   bulkMarkMapped,
-  bulkSetDirect,
+  bulkClearMappings,
   setPreProcessModalOpen,
   setMappingSql,
   setMappingPreviewSql,

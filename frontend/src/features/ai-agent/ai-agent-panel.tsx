@@ -26,6 +26,10 @@ import { CocoSessionClient, type CocoServerMessage, type CocoPermissionRequest, 
 import { recommendationService } from "@/services/recommendationService";
 import { AiChatComposer } from "@/features/ai-agent/ai-chat-composer";
 import { useAiChatLayout } from "@/features/ai-agent/ai-chat-layout-context";
+import {
+  useAiAgentSendController,
+  useRegisterAiAgentSend,
+} from "@/features/ai-agent/use-ai-agent-send";
 import type {
   FIRRecommendation,
   FIRRecommendationAction,
@@ -62,10 +66,6 @@ const STATUS_PHASE_PROGRESS: Record<StreamingStatusPhase, number> = {
   processing: 75,
   finalizing: 90,
 };
-
-const APPROVAL_RESPONSE_PATTERN =
-  /^(yes|yep|yeah|ok|okay|sure|approve|approved|apply|apply it|please apply|go ahead|looks good|do it|use it)[.! ]*$/i;
-const SKIP_RESPONSE_PATTERN = /^(skip|pass|next one|next)[.! ]*$/i;
 
 // CoCo mode types
 type CocoToolExecution = {
@@ -575,10 +575,16 @@ export default function AIAgentPanel({
   expanded = false,
   onToggleExpanded,
   variant = "standalone",
+  hideComposer = false,
+  draft: controlledDraft,
+  onDraftChange,
 }: {
   expanded?: boolean;
   onToggleExpanded?: () => void;
   variant?: "standalone" | "sidebar";
+  hideComposer?: boolean;
+  draft?: string;
+  onDraftChange?: (value: string) => void;
 }) {
   const {
     assistantSignals,
@@ -640,7 +646,10 @@ export default function AIAgentPanel({
     markRecommendationResolved,
   } = useAiChatLayout();
   const pathname = usePathname();
-  const [draft, setDraft] = useState("");
+  const [uncontrolledDraft, setUncontrolledDraft] = useState("");
+  const isDraftControlled = controlledDraft !== undefined && onDraftChange !== undefined;
+  const draft = isDraftControlled ? controlledDraft : uncontrolledDraft;
+  const setDraft = isDraftControlled ? onDraftChange : setUncontrolledDraft;
   const [panelMode, setPanelMode] = useState<"assistant" | "recommendations">("assistant");
   const [pendingCorrectionRecommendation, setPendingCorrectionRecommendation] =
     useState<FIRRecommendation | null>(null);
@@ -981,48 +990,6 @@ export default function AIAgentPanel({
     );
   };
 
-  const handleSend = () => {
-    const message = draft.trim();
-    if (!message) return;
-
-    // Check if we should block due to loading state
-    const isLoading = cocoState.isActive
-      ? cocoState.isConnecting || !!cocoState.streamingText
-      : chatLoading;
-    if (isLoading) return;
-
-    // If CoCo mode is active, use CoCo
-    if (cocoState.isActive) {
-      void connectAndSendCocoMessage(message);
-      setDraft("");
-      return;
-    }
-
-    if (pendingAiMappingReviews[0] && APPROVAL_RESPONSE_PATTERN.test(message)) {
-      applyPendingAiMappingReview();
-      setDraft("");
-      return;
-    }
-
-    if (pendingAiMappingReviews[0] && SKIP_RESPONSE_PATTERN.test(message)) {
-      skipPendingAiMappingReview();
-      setDraft("");
-      return;
-    }
-
-    if (pendingCorrectionRecommendation) {
-      void recordRecommendationOutcome(pendingCorrectionRecommendation, "corrected", {
-        correction: message,
-        checkpoint: pendingCorrectionRecommendation.checkpoint,
-      });
-      markRecommendationResolved(pendingCorrectionRecommendation.recommendation_id);
-      setPendingCorrectionRecommendation(null);
-    }
-
-    sendChatMessage(message);
-    setDraft("");
-  };
-
   useEffect(() => {
     const node = messagesRef.current;
     if (!node) return;
@@ -1280,6 +1247,39 @@ export default function AIAgentPanel({
       }));
     }
   }, [buildWorkspaceSnapshot, cocoState.isConnected, handleCocoMessage, handleCocoDisconnect]);
+
+  const clearPendingCorrection = useCallback(() => {
+    setPendingCorrectionRecommendation(null);
+  }, []);
+
+  const cocoSendOptions = useMemo(
+    () => ({
+      isActive: cocoState.isActive,
+      isBusy: cocoState.isConnecting || Boolean(cocoState.streamingText),
+      send: (message: string) => {
+        void connectAndSendCocoMessage(message);
+      },
+    }),
+    [
+      cocoState.isActive,
+      cocoState.isConnecting,
+      cocoState.streamingText,
+      connectAndSendCocoMessage,
+    ],
+  );
+
+  const agentSendApi = useAiAgentSendController({
+    coco: cocoSendOptions,
+    pendingCorrectionRecommendation,
+    clearPendingCorrection,
+  });
+  useRegisterAiAgentSend(agentSendApi);
+
+  const handleSend = useCallback(() => {
+    if (agentSendApi.send(draft)) {
+      setDraft("");
+    }
+  }, [agentSendApi, draft, setDraft]);
 
   // Handle permission decision
   const handlePermissionDecision = useCallback(
@@ -2914,7 +2914,14 @@ export default function AIAgentPanel({
         ) : null}
       </AiaBox>
 
-      <AiaBox sx={{ p: 1, backgroundColor: "#ffffff", borderTop: "1px solid #e2e8f0" }}>
+      {hideComposer && !cocoState.isActive ? null : (
+      <AiaBox
+        sx={{
+          p: 1,
+          backgroundColor: "#ffffff",
+          borderTop: hideComposer ? "none" : "1px solid #e2e8f0",
+        }}
+      >
         {/* CoCo Mode indicator badge above input */}
         {cocoState.isActive && (
           <AiaStack
@@ -2944,6 +2951,7 @@ export default function AIAgentPanel({
           </AiaStack>
         )}
         {variant === "sidebar" ? (
+          hideComposer ? null : (
           <AiChatComposer
             value={draft}
             onChange={setDraft}
@@ -2951,6 +2959,7 @@ export default function AIAgentPanel({
             disabled={cocoState.isActive ? cocoState.isConnecting : false}
             loading={cocoState.isActive ? Boolean(cocoState.streamingText) : chatLoading}
           />
+          )
         ) : (
         <AiaPaper
           elevation={0}
@@ -3016,6 +3025,7 @@ export default function AIAgentPanel({
         </AiaPaper>
         )}
       </AiaBox>
+      )}
     </AiaPaper>
   );
 }

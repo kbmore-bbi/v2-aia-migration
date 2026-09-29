@@ -79,6 +79,7 @@ const SourceTargetAttributeList = ({ embedded = false }: SourceTargetAttributeLi
     derivedSources,
     runAutoMap,
     mappingLoading,
+    autoMapBlockedByManualEdits,
   } = useSttmBuilderContext();
   const { notifyTourContextChanged } = useTour();
 
@@ -172,7 +173,7 @@ const SourceTargetAttributeList = ({ embedded = false }: SourceTargetAttributeLi
       data-tour={TOUR_TARGETS.sttmAutoMapButton}
       size="small"
       fullWidth
-      disabled={mappingLoading || !hasAvailableSourceColumns}
+      disabled={mappingLoading || autoMapBlockedByManualEdits || !hasAvailableSourceColumns}
       startIcon={<AutoAwesomeRoundedIcon sx={{ fontSize: 14 }} />}
       onClick={() => {
         void runAutoMap();
@@ -186,7 +187,7 @@ const SourceTargetAttributeList = ({ embedded = false }: SourceTargetAttributeLi
         fontWeight: 700,
       }}
     >
-      Auto
+      {autoMapBlockedByManualEdits ? 'Save edits first' : 'Auto'}
     </AiaButton>
   );
 

@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useState } from 'react';
+import { useCallback, useRef, useState } from 'react';
 
 import type { MappingState } from '@/features/sttm/types/sttm.types';
 
@@ -12,28 +12,42 @@ export type PendingMappedRowChange = {
 
 export const MAPPED_ROW_CHANGE_MESSAGES = {
   transformRule:
-    'Changing the transform rule will update the current mapping. Auto-map confidence is kept and marked as Manual.',
-  sourceColumn:
-    'Changing the source will replace the current mapping. Auto-map confidence is kept and marked as Manual.',
-  projectAttribute:
-    'Changing the firm value will replace the current mapping. Auto-map confidence is kept and marked as Manual.',
-  directPick:
-    'Selecting a new source column will replace the current mapping. Auto-map confidence is kept and marked as Manual.',
-  preProcess:
-    'Editing pre-process will modify the current mapping. Auto-map confidence is kept and marked as Manual.',
-  recommendation:
-    'Applying this recommendation will replace the current mapping.',
+    'Changing the transform rule will clear all Source Column values for this row (including Direct pick and pre-process). Auto-map confidence is cleared.',
+  transformRuleKeepSource:
+    'Changing the transform rule will update how this source column is applied. Auto-map confidence is cleared.',
 } as const;
+
+export function hasFilledMappingSourceColumn(
+  row: Pick<MappingState, 'sourceColumn' | 'sourceColumns'>,
+) {
+  if (String(row.sourceColumn ?? '').trim()) {
+    return true;
+  }
+  return (row.sourceColumns ?? []).some((column) => Boolean(String(column ?? '').trim()));
+}
 
 export function useConfirmMappedRowChange() {
   const [pendingChange, setPendingChange] = useState<PendingMappedRowChange | null>(null);
+  const pendingChangeRef = useRef<PendingMappedRowChange | null>(null);
+  pendingChangeRef.current = pendingChange;
 
+  /**
+   * Confirm only when switching transform rule and the row already has source values.
+   * Pre-process / Direct pick / source edits must not use this dialog.
+   */
   const confirmIfMappedRowChange = useCallback((
-    row: Pick<MappingState, 'status' | 'targetColumn'>,
+    row: Pick<MappingState, 'targetColumn' | 'sourceColumn' | 'sourceColumns'>,
     actionDescription: string,
     onConfirm: () => void,
+    options?: {
+      onlyWhenSourceFilled?: boolean;
+    },
   ) => {
-    if (row.status !== 'MAPPED') {
+    if (options?.onlyWhenSourceFilled && !hasFilledMappingSourceColumn(row)) {
+      onConfirm();
+      return;
+    }
+    if (!options?.onlyWhenSourceFilled) {
       onConfirm();
       return;
     }
@@ -50,9 +64,10 @@ export function useConfirmMappedRowChange() {
   }, []);
 
   const confirmChange = useCallback(() => {
-    pendingChange?.onConfirm();
+    const pending = pendingChangeRef.current;
     setPendingChange(null);
-  }, [pendingChange]);
+    pending?.onConfirm();
+  }, []);
 
   return {
     pendingChange,

@@ -8,6 +8,8 @@ export const AI_CHAT_MIN_SIDEBAR_WIDTH = 280;
 export const AI_CHAT_MAX_SIDEBAR_WIDTH = 720;
 export const AI_CHAT_MOBILE_BREAKPOINT = 640;
 export const AI_CHAT_TABLET_BREAKPOINT = 900;
+/** Shared max width for AI Agent page main content (composer, greeting, project browse). */
+export const AI_AGENT_PAGE_CONTENT_MAX_WIDTH = 1080;
 
 export const AI_CHAT_RAIL_COLOR = 'var(--color-primary, #0073a0)';
 /** Keeps the rail above builder canvases, tables, and flow controls. */

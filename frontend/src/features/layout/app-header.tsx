@@ -151,7 +151,10 @@ export default function AppHeader({
     mappingPreviewSql,
     mappingIntent,
     activeProjectName,
+    activeProjectId,
     activeSttmId,
+    activeSttmName,
+    activeSttmDescription,
   } = useAppSelector((state) => state.sttmBuilder);
   const builderRoute = resolveBuilderRoute(pathname, activeSttmId);
   const builderRouteBase = builderRoute.basePath;
@@ -262,7 +265,11 @@ export default function AppHeader({
     [joinCount, mappings, resolvedSourceTables],
   );
   const defaultMappingName =
-    selectedTargetTable?.tableName?.toUpperCase() ?? "FACT_SALES_UNIFIED";
+    activeSttmName?.trim()
+    || selectedTargetTable?.tableName?.toUpperCase()
+    || "Untitled Mapping";
+  const defaultMappingDescription = activeSttmDescription?.trim() || "";
+  const defaultPublishProjectId = activeProjectId;
   const requestProceedToMapping = () => {
     if (!canProceedToMapping || isMappingPage || isSummaryPage) {
       return;
@@ -723,6 +730,8 @@ export default function AppHeader({
         open={isPublishModalOpen && isSummaryPage}
         onClose={() => setIsPublishModalOpen(false)}
         defaultMappingName={defaultMappingName}
+        defaultMappingDescription={defaultMappingDescription}
+        defaultProjectId={defaultPublishProjectId}
         metrics={publishMetrics}
         projectOptions={publishProjectOptions}
         isPublishing={isPublishing}

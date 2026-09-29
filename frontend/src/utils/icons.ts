@@ -22,6 +22,7 @@ import BoltIcon from '@mui/icons-material/Bolt';
 import CheckCircleOutlinedIcon from '@mui/icons-material/CheckCircleOutlined';
 import CheckCircleRoundedIcon from '@mui/icons-material/CheckCircleRounded';
 import CheckIcon from '@mui/icons-material/Check';
+import BugReportOutlinedIcon from '@mui/icons-material/BugReportOutlined';
 import ChecklistRtlRoundedIcon from '@mui/icons-material/ChecklistRtlRounded';
 import CheckRoundedIcon from '@mui/icons-material/CheckRounded';
 import ChatBubbleOutlineRoundedIcon from '@mui/icons-material/ChatBubbleOutlineRounded';
@@ -51,6 +52,10 @@ import FileUploadOutlinedIcon from '@mui/icons-material/FileUploadOutlined';
 import FilterAltOutlinedIcon from '@mui/icons-material/FilterAltOutlined';
 import FilterAltRoundedIcon from '@mui/icons-material/FilterAltRounded';
 import FilterListRoundedIcon from '@mui/icons-material/FilterListRounded';
+import FilterNoneOutlinedIcon from '@mui/icons-material/FilterNoneOutlined';
+import FolderOpenIcon from '@mui/icons-material/FolderOpen';
+import FolderOpenOutlinedIcon from '@mui/icons-material/FolderOpenOutlined';
+import FolderOpenRoundedIcon from '@mui/icons-material/FolderOpenRounded';
 import FolderOutlinedIcon from '@mui/icons-material/FolderOutlined';
 import FolderRoundedIcon from '@mui/icons-material/FolderRounded';
 import ForwardIcon from '@mui/icons-material/Forward';
@@ -74,6 +79,7 @@ import LogoutRoundedIcon from '@mui/icons-material/LogoutRounded';
 import LightModeRoundedIcon from '@mui/icons-material/LightModeRounded';
 import LinkIcon from '@mui/icons-material/Link';
 import MenuRoundedIcon from '@mui/icons-material/MenuRounded';
+import MoreHorizIcon from '@mui/icons-material/MoreHoriz';
 import MoreVertIcon from '@mui/icons-material/MoreVert';
 import NorthEastRoundedIcon from '@mui/icons-material/NorthEastRounded';
 import NotificationsNoneRoundedIcon from '@mui/icons-material/NotificationsNoneRounded';
@@ -83,6 +89,7 @@ import PercentRoundedIcon from '@mui/icons-material/PercentRounded';
 import PeopleOutlineRoundedIcon from '@mui/icons-material/PeopleOutlineRounded';
 import PublishOutlinedIcon from '@mui/icons-material/PublishOutlined';
 import PublishRoundedIcon from '@mui/icons-material/PublishRounded';
+import PushPinIcon from '@mui/icons-material/PushPin';
 import PushPinOutlinedIcon from '@mui/icons-material/PushPinOutlined';
 import RadioButtonUncheckedRoundedIcon from '@mui/icons-material/RadioButtonUncheckedRounded';
 import RemoveCircleOutlineRoundedIcon from '@mui/icons-material/RemoveCircleOutlineRounded';
@@ -134,6 +141,7 @@ export {
   AutorenewOutlinedIcon,
   AutorenewRoundedIcon,
   BoltIcon,
+  BugReportOutlinedIcon,
   CheckCircleOutlinedIcon,
   CheckCircleRoundedIcon,
   CheckIcon,
@@ -163,6 +171,10 @@ export {
   FilterAltOutlinedIcon,
   FilterAltRoundedIcon,
   FilterListRoundedIcon,
+  FilterNoneOutlinedIcon,
+  FolderOpenIcon,
+  FolderOpenOutlinedIcon,
+  FolderOpenRoundedIcon,
   FolderOutlinedIcon,
   FolderRoundedIcon,
   ForwardIcon,
@@ -188,6 +200,7 @@ export {
   LockOpenOutlinedIcon,
   LockOutlinedIcon,
   MenuRoundedIcon,
+  MoreHorizIcon,
   MoreVertIcon,
   NorthEastRoundedIcon,
   NotificationsNoneRoundedIcon,
@@ -197,6 +210,7 @@ export {
   PercentRoundedIcon,
   PublishOutlinedIcon,
   PublishRoundedIcon,
+  PushPinIcon,
   PushPinOutlinedIcon,
   RadioButtonUncheckedRoundedIcon,
   RemoveCircleOutlineRoundedIcon,

@@ -1,10 +1,12 @@
 "use client";
 import { AiaBox } from '@/components/ui';
 import { useEffect, useRef } from "react";
+import { usePathname } from "next/navigation";
 
 import { AiChatMainOverlay } from "@/features/ai-agent/ai-chat-shell-integration";
 import { AiChatRailTab, AiChatSidebarPanel } from "@/features/ai-agent/ai-chat-shell-host";
 import { useAiChatLayout } from "@/features/ai-agent/ai-chat-layout-context";
+import { APP_NAV_ROUTES } from "./app-sidebar-types";
 import AppSidebar from "./app-sidebar";
 import type { AppNavItem } from "./app-sidebar-types";
 
@@ -19,8 +21,12 @@ export default function AppShell({
   initialNewMappingOpen = false,
   children,
 }: AppShellProps) {
+  const pathname = usePathname();
   const workspaceRef = useRef<HTMLDivElement | null>(null);
   const { isOpen, isFullscreen, setLayoutMetrics } = useAiChatLayout();
+  const isAiAgentRoute =
+    pathname === APP_NAV_ROUTES["AI Agent"]
+    || pathname.startsWith(`${APP_NAV_ROUTES["AI Agent"]}/`);
 
   useEffect(() => {
     const node = workspaceRef.current;
@@ -58,7 +64,22 @@ export default function AppShell({
           overflow: "hidden",
         }}
       >
-        {isOpen && isFullscreen ? (
+        {isAiAgentRoute ? (
+          <AiaBox
+            component="main"
+            sx={{
+              flex: 1,
+              minWidth: 0,
+              minHeight: 0,
+              display: "flex",
+              flexDirection: "column",
+              overflow: "hidden",
+              position: "relative",
+            }}
+          >
+            {children}
+          </AiaBox>
+        ) : isOpen && isFullscreen ? (
           <AiChatSidebarPanel />
         ) : (
           <>

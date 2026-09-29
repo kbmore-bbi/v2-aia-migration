@@ -2,7 +2,7 @@
 import { AiaBox, AiaButton, AiaIconButton, AiaStack } from '@/components/ui';
 import { AiaText } from '@/components/ui/aia-text';
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   CheckCircleOutlinedIcon,
   CloseOutlinedIcon,
@@ -40,6 +40,8 @@ type PublishMappingModalProps = {
   onClose: () => void;
   onPublish: (payload: PublishMappingPayload) => void;
   defaultMappingName: string;
+  defaultMappingDescription?: string;
+  defaultProjectId?: string | null;
   metrics: SummaryMetrics;
   projectOptions?: PublishProjectItem[];
   isPublishing?: boolean;
@@ -62,6 +64,8 @@ export default function PublishMappingModal({
   onClose,
   onPublish,
   defaultMappingName,
+  defaultMappingDescription = "",
+  defaultProjectId = null,
   metrics,
   projectOptions = PUBLISH_PROJECT_OPTIONS,
   isPublishing = false,
@@ -69,9 +73,9 @@ export default function PublishMappingModal({
   onAnswerQuestion,
 }: PublishMappingModalProps) {
   const [mappingName, setMappingName] = useState(defaultMappingName);
-  const [mappingDescription, setMappingDescription] = useState("");
+  const [mappingDescription, setMappingDescription] = useState(defaultMappingDescription);
   const [saveTab, setSaveTab] = useState<PublishSaveTab>("existing");
-  const [selectedProjectId, setSelectedProjectId] = useState<string | null>(null);
+  const [selectedProjectId, setSelectedProjectId] = useState<string | null>(defaultProjectId);
   const [newProjectName, setNewProjectName] = useState("");
   const [projectDescription, setProjectDescription] = useState("");
   const [projectDomain, setProjectDomain] = useState("");
@@ -80,11 +84,16 @@ export default function PublishMappingModal({
   const [projectOwner, setProjectOwner] = useState("");
   const [questionComments, setQuestionComments] = useState<Record<string, string>>({});
 
-  const resetForm = () => {
+  const applyDefaults = () => {
+    const resolvedProjectId =
+      defaultProjectId
+      && projectOptions.some((project) => project.id === defaultProjectId)
+        ? defaultProjectId
+        : null;
     setMappingName(defaultMappingName);
-    setMappingDescription("");
+    setMappingDescription(defaultMappingDescription);
     setSaveTab("existing");
-    setSelectedProjectId(null);
+    setSelectedProjectId(resolvedProjectId);
     setNewProjectName("");
     setProjectDescription("");
     setProjectDomain("");
@@ -92,6 +101,19 @@ export default function PublishMappingModal({
     setProjectBusinessProcess("");
     setProjectOwner("");
     setQuestionComments({});
+  };
+
+  useEffect(() => {
+    if (!open) {
+      return;
+    }
+    applyDefaults();
+    // Re-seed whenever the modal opens or project options finish loading.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, defaultMappingName, defaultMappingDescription, defaultProjectId, projectOptions]);
+
+  const resetForm = () => {
+    applyDefaults();
   };
 
   const handleClose = () => {
@@ -110,7 +132,7 @@ export default function PublishMappingModal({
   );
 
   const canPublish = (() => {
-    if (!mappingName.trim() || !mappingDescription.trim() || hasBlockingQuestion) {
+    if (!mappingName.trim() || hasBlockingQuestion) {
       return false;
     }
     if (saveTab === "existing") {

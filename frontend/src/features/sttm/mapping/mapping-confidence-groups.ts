@@ -19,7 +19,7 @@ export const CONFIDENCE_GROUP_CONFIG: Record<ConfidenceGroupId, ConfidenceGroupC
   high: {
     id: 'high',
     title: 'HIGH CONFIDENCE',
-    rangeLabel: 'Confidence: 80-100%',
+    rangeLabel: 'Confidence: 80-100% · Manual',
     backgroundColor: '#ecfdf5',
     dotColor: '#16a34a',
     titleColor: '#15803d',
@@ -66,32 +66,67 @@ export function hasConfidenceScore(
   return normalizeConfidencePercent(confidenceScore) != null;
 }
 
+type ConfidenceGroupInput = {
+  confidenceScore?: number | null;
+  status?: MappingState['status'] | null;
+  manuallySaved?: boolean;
+};
+
+/**
+ * Resolve confidence band for sorting/grouping.
+ * Manually saved mapped rows always belong in high confidence.
+ */
 export function getConfidenceGroup(
-  confidenceScore: number | null | undefined,
-  _status?: MappingState['status'],
+  mappingOrScore:
+    | ConfidenceGroupInput
+    | number
+    | null
+    | undefined,
+  status?: MappingState['status'],
 ): ConfidenceGroupId {
-  void _status;
-  const percent = normalizeConfidencePercent(confidenceScore);
-  // Missing scores (typical for unmapped rows before Auto-map) belong in low.
-  if (percent == null) {
+  if (
+    mappingOrScore != null
+    && typeof mappingOrScore === 'object'
+  ) {
+    if (mappingOrScore.manuallySaved && mappingOrScore.status === 'MAPPED') {
+      return 'high';
+    }
+    const percent = normalizeConfidencePercent(mappingOrScore.confidenceScore);
+    if (percent == null) {
+      return 'low';
+    }
+    if (percent >= 80) return 'high';
+    if (percent >= 60) return 'medium';
     return 'low';
   }
 
+  void status;
+  const percent = normalizeConfidencePercent(mappingOrScore);
+  if (percent == null) {
+    return 'low';
+  }
   if (percent >= 80) return 'high';
   if (percent >= 60) return 'medium';
   return 'low';
 }
 
+function mappingSortScore(mapping: MappingState): number {
+  if (mapping.manuallySaved && mapping.status === 'MAPPED') {
+    return 100;
+  }
+  return normalizeConfidencePercent(mapping.confidenceScore) ?? -1;
+}
+
 export function sortMappingsByConfidenceGroups(mappings: MappingState[]): MappingState[] {
   return [...mappings].sort((left, right) => {
-    const leftGroup = getConfidenceGroup(left.confidenceScore, left.status);
-    const rightGroup = getConfidenceGroup(right.confidenceScore, right.status);
+    const leftGroup = getConfidenceGroup(left);
+    const rightGroup = getConfidenceGroup(right);
     const groupOrder =
       CONFIDENCE_GROUP_ORDER.indexOf(leftGroup) - CONFIDENCE_GROUP_ORDER.indexOf(rightGroup);
     if (groupOrder !== 0) return groupOrder;
 
-    const leftScore = normalizeConfidencePercent(left.confidenceScore) ?? -1;
-    const rightScore = normalizeConfidencePercent(right.confidenceScore) ?? -1;
+    const leftScore = mappingSortScore(left);
+    const rightScore = mappingSortScore(right);
     if (rightScore !== leftScore) return rightScore - leftScore;
 
     return left.targetColumn.localeCompare(right.targetColumn);
@@ -103,7 +138,7 @@ export function countMappingsByConfidenceGroup(
 ): Record<ConfidenceGroupId, number> {
   return mappings.reduce(
     (counts, mapping) => {
-      const group = getConfidenceGroup(mapping.confidenceScore, mapping.status);
+      const group = getConfidenceGroup(mapping);
       counts[group] += 1;
       return counts;
     },
@@ -114,9 +149,19 @@ export function countMappingsByConfidenceGroup(
 /**
  * When the user edits an auto-mapped row, keep its confidence score (and sort
  * position) and mark it as manually edited after auto-map.
+ * Score is only replaced when an explicit confidenceScore update is provided
+ * (auto-map / FIR / recommendation), or when the mapping is fully cleared.
  */
 export function withPreservedAutoMapConfidence(
-  row: Pick<MappingState, 'confidenceScore' | 'confidenceReason' | 'manuallyEditedAfterAutoMap' | 'mappingMode' | 'expression'>,
+  row: Pick<
+    MappingState,
+    | 'confidenceScore'
+    | 'confidenceReason'
+    | 'manuallyEditedAfterAutoMap'
+    | 'manuallySaved'
+    | 'mappingMode'
+    | 'expression'
+  >,
   updates: Partial<MappingState>,
 ): Partial<MappingState> {
   // Explicit confidence updates (auto-map / FIR / recommendation) replace prior score.
@@ -124,10 +169,11 @@ export function withPreservedAutoMapConfidence(
     return {
       ...updates,
       manuallyEditedAfterAutoMap: false,
+      manuallySaved: false,
     };
   }
 
-  if (!hasConfidenceScore(row.confidenceScore)) {
+  if (!hasConfidenceScore(row.confidenceScore) && !row.manuallySaved) {
     return {
       ...updates,
       manuallyEditedAfterAutoMap: false,
@@ -136,47 +182,17 @@ export function withPreservedAutoMapConfidence(
 
   const priorMode = row.mappingMode ?? 'source';
   const nextMode = updates.mappingMode ?? priorMode;
-  // Only drop confidence when the user clears the value in the same mapping mode.
-  // Mode switches (e.g. Direct → Attribute) should keep the auto-map score.
-  const modeUnchanged = priorMode === nextMode;
-  const nextExpression =
-    Object.prototype.hasOwnProperty.call(updates, 'expression')
-      ? updates.expression
-      : row.expression;
-  const clearedMapping =
-    modeUnchanged
-    && updates.status === 'UNMAPPED'
-    && (
-      (
-        nextMode === 'source'
-        && (updates.sourceColumns?.length ?? 0) === 0
-        && !(updates.sourceColumn ?? '').toString().trim()
-        && !(nextExpression ?? '').toString().trim()
-      )
-      || (
-        nextMode === 'attribute'
-        && !(updates.attributeName ?? '').toString().trim()
-      )
-      || (
-        nextMode === 'constant'
-        && !(updates.constantValue ?? '').toString().trim()
-      )
-    );
-
-  if (clearedMapping) {
-    return {
-      ...updates,
-      confidenceScore: null,
-      confidenceReason: null,
-      manuallyEditedAfterAutoMap: false,
-    };
-  }
+  // Keep score/group while dirty — even if sources were cleared — until Save.
+  // Mode switches (e.g. Direct → Attribute) also keep the auto-map score.
+  void priorMode;
+  void nextMode;
 
   return {
     ...updates,
-    confidenceScore: row.confidenceScore,
+    confidenceScore: row.confidenceScore ?? null,
     confidenceReason: row.confidenceReason ?? updates.confidenceReason ?? null,
     manuallyEditedAfterAutoMap: true,
+    // Keep prior manuallySaved until explicit Save commit replaces it.
+    manuallySaved: row.manuallySaved ?? false,
   };
 }
-

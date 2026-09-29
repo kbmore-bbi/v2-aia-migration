@@ -14,6 +14,7 @@ export const TOUR_TARGETS = {
   sidebarAdministration: "sidebar-administration",
   sidebarProjects: "sidebar-projects",
   sidebarMappings: "sidebar-mappings",
+  sidebarAiAgent: "sidebar-ai-agent",
 
   // Projects screen
   projectsHeader: "projects-header",
@@ -114,7 +115,6 @@ export const TOUR_TARGETS = {
   // Screen 10 — Publish actions
   sttmRowSelectionBar: "sttm-row-selection-bar",
   sttmMarkMapped: "sttm-mark-mapped",
-  sttmSetDirect: "sttm-set-direct",
   sttmPublishRowMapping: "sttm-publish-row-mapping",
 
   // Screen 11 — SQL Preview

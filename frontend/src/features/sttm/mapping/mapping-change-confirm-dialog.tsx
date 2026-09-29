@@ -9,6 +9,9 @@ type MappingChangeConfirmDialogProps = {
   open: boolean;
   targetColumn: string;
   actionDescription: string;
+  title?: string;
+  leadIn?: string;
+  confirmLabel?: string;
   onClose: () => void;
   onConfirm: () => void;
 };
@@ -17,14 +20,15 @@ export function MappingChangeConfirmDialog({
   open,
   targetColumn,
   actionDescription,
+  title = 'Change transform rule?',
+  leadIn = 'already has Source Column values.',
+  confirmLabel = 'Continue',
   onClose,
   onConfirm,
 }: MappingChangeConfirmDialogProps) {
   if (!open) {
     return null;
   }
-
-  const title = 'Change mapped row?';
 
   return (
     <AiaBox
@@ -97,8 +101,12 @@ export function MappingChangeConfirmDialog({
             <AiaText component="span" sx={{ fontWeight: 700, color: '#0f172a' }}>
               {targetColumn}
             </AiaText>
-            {' '}
-            is already mapped.
+            {leadIn ? (
+              <>
+                {' '}
+                {leadIn}
+              </>
+            ) : null}
             {' '}
             {actionDescription}
           </AiaText>
@@ -144,7 +152,7 @@ export function MappingChangeConfirmDialog({
               textTransform: 'none',
             }}
           >
-            Continue
+            {confirmLabel}
           </AiaButton>
         </AiaBox>
       </AiaBox>

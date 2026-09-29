@@ -8,6 +8,7 @@ import { usePathname, useRouter } from "next/navigation";
 import {
   AccountTreeRoundedIcon,
   AdminPanelSettingsRoundedIcon,
+  AutoAwesomeRoundedIcon,
   DashboardRoundedIcon,
   FolderRoundedIcon,
   KeyboardDoubleArrowLeftRoundedIcon,
@@ -28,6 +29,11 @@ const navItems: Array<{
   href: string;
   icon: typeof DashboardRoundedIcon;
 }> = [
+  {
+    label: "AI Agent",
+    href: APP_NAV_ROUTES["AI Agent"],
+    icon: AutoAwesomeRoundedIcon,
+  },
   {
     label: "Dashboard",
     href: APP_NAV_ROUTES.Dashboard,
@@ -50,7 +56,8 @@ const navItems: Array<{
   },
 ];
 
-const SIDEBAR_NAV_TOUR_TARGETS: Record<AppNavItem, string> = {
+const SIDEBAR_NAV_TOUR_TARGETS: Partial<Record<AppNavItem, string>> = {
+  "AI Agent": TOUR_TARGETS.sidebarAiAgent,
   Dashboard: TOUR_TARGETS.sidebarDashboard,
   Administration: TOUR_TARGETS.sidebarAdministration,
   Projects: TOUR_TARGETS.sidebarProjects,
@@ -203,7 +210,7 @@ export default function AppSidebar({
             width: "100%",
           }}
         >
-          <AiaBox className="flex flex-col gap-1">
+          <AiaBox className="flex flex-col gap-1" sx={{ width: "100%" }}>
             {navItems.map((item) => (
               <SidebarNavItem
                 key={item.label}

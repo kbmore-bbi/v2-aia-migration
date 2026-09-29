@@ -1,10 +1,16 @@
-export type AppNavItem = "Dashboard" | "Administration" | "Projects" | "Mappings";
+export type AppNavItem =
+  | "Dashboard"
+  | "Administration"
+  | "Projects"
+  | "Mappings"
+  | "AI Agent";
 
 export const APP_NAV_ROUTES: Record<AppNavItem, string> = {
   Dashboard: "/dashboard",
   Administration: "/administration",
   Projects: "/projects",
   Mappings: "/mappings",
+  "AI Agent": "/ai-agent",
 };
 
 export const APP_SIDEBAR_STORAGE_KEY = "app-sidebar-collapsed";
@@ -35,6 +41,12 @@ export function resolveAppNavItem(pathname: string): AppNavItem | undefined {
   }
   if (pathname === APP_NAV_ROUTES.Mappings || pathname.startsWith(`${APP_NAV_ROUTES.Mappings}/`)) {
     return "Mappings";
+  }
+  if (
+    pathname === APP_NAV_ROUTES["AI Agent"]
+    || pathname.startsWith(`${APP_NAV_ROUTES["AI Agent"]}/`)
+  ) {
+    return "AI Agent";
   }
   return undefined;
 }

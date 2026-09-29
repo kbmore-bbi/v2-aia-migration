@@ -384,10 +384,10 @@ export default function SttmTableRelationshipFlow({
         colCount: columnItems.length || table.columns || 0,
         columns: columnItems,
         tag: table.tag ?? "Source",
-        tagBg: chip.tagBg,
-        tagFg: chip.tagFg,
-      });
-    }
+            tagBg: chip.tagBg,
+            tagFg: chip.tagFg,
+          });
+        }
 
     const derived: TableMeta[] = (derivedSources || [])
       .filter((source) => source.isSelected)
@@ -935,8 +935,8 @@ export default function SttmTableRelationshipFlow({
 
   const onConnect = useCallback(
     (params: Connection) => {
-      const leftTableId = params.source;
-      const rightTableId = params.target;
+    const leftTableId = params.source;
+    const rightTableId = params.target;
       const leftColumn = parseHandleId(params.sourceHandle, "source");
       const rightColumn = parseHandleId(params.targetHandle, "target");
       const fromHeader =
@@ -947,22 +947,22 @@ export default function SttmTableRelationshipFlow({
 
       const existing = currentJoins.find(
         (join) => join.leftTableId === leftTableId && join.rightTableId === rightTableId
-      );
-      setEditingJoin(
-        existing ?? {
-          id: `${leftTableId}__${rightTableId}`,
-          leftTableId,
-          rightTableId,
-          joinType: "INNER",
+    );
+    setEditingJoin(
+      existing ?? {
+        id: `${leftTableId}__${rightTableId}`,
+        leftTableId,
+        rightTableId,
+        joinType: "INNER",
           source: "USER_DEFINED",
           locked: false,
           conditions:
             leftColumn && rightColumn
               ? [{ leftColumn, operator: "=", rightColumn }]
               : [{ leftColumn: "", operator: "=", rightColumn: "" }],
-        }
-      );
-      setIsJoinModalOpen(true);
+      }
+    );
+    setIsJoinModalOpen(true);
     },
     [currentJoins]
   );
@@ -1087,8 +1087,8 @@ export default function SttmTableRelationshipFlow({
               size="small"
               variant="outlined"
               startIcon={<AllInclusiveIcon sx={{ fontSize: 18 }} />}
-              onClick={() => {
-                setEditingJoin(null);
+            onClick={() => {
+              setEditingJoin(null);
                 setIsJoinDefinitionsOpen(true);
               }}
               disabled={activeTables.length === 0}
@@ -1121,19 +1121,19 @@ export default function SttmTableRelationshipFlow({
         {isRelationshipsExpanded ? (
           <>
             <div className="canvas-area__flow-host" style={{ height: flowHostHeight }}>
-              {nodes.length === 0 ? (
-                <div className="canvas-area__empty" aria-hidden>
+          {nodes.length === 0 ? (
+            <div className="canvas-area__empty" aria-hidden>
                   <div className="canvas-area__empty-inner">{emptyStateText}</div>
-                </div>
-              ) : null}
-              <RelationshipFlowView
-                nodes={nodes}
-                edges={edges}
-                onNodesChange={onNodesChange}
-                onEdgesChange={onEdgesChange}
-                onConnect={onConnect}
-              />
             </div>
+          ) : null}
+              <RelationshipFlowView
+            nodes={nodes}
+            edges={edges}
+            onNodesChange={onNodesChange}
+            onEdgesChange={onEdgesChange}
+            onConnect={onConnect}
+              />
+        </div>
 
             <AiaResizeHandle
               className="canvas-area__resize-handle"
@@ -1142,8 +1142,8 @@ export default function SttmTableRelationshipFlow({
             />
 
             <div ref={legendRef} className="canvas-legend">
-              <div className="canvas-legend__row">
-                <span className="canvas-legend__label">LEGEND:</span>
+          <div className="canvas-legend__row">
+            <span className="canvas-legend__label">LEGEND:</span>
                 {joinLegend.map((item) => (
                   <AiaChip
                     key={item.label}
@@ -1153,21 +1153,21 @@ export default function SttmTableRelationshipFlow({
                     customBackgroundColor={`color-mix(in srgb, ${item.bg} 12%, #ffffff)`}
                     customBorderColor={`color-mix(in srgb, ${item.bg} 30%, #ffffff)`}
                   />
-                ))}
-                <span className="canvas-legend__hint">
-                  <span className="canvas-legend__dash" />
+            ))}
+            <span className="canvas-legend__hint">
+              <span className="canvas-legend__dash" />
                   No join — click Join Definition or connect column handles
-                </span>
-                <span className="canvas-legend__key">
-                  <KeyIcon sx={{ fontSize: 18, color: "#ca8a04" }} />
-                  Primary Key
-                </span>
-                <span className="canvas-legend__key">
-                  <LinkIcon sx={{ fontSize: 18, color: "#9ca3af" }} />
-                  Foreign Key
-                </span>
-              </div>
-            </div>
+            </span>
+            <span className="canvas-legend__key">
+              <KeyIcon sx={{ fontSize: 18, color: "#ca8a04" }} />
+              Primary Key
+            </span>
+            <span className="canvas-legend__key">
+              <LinkIcon sx={{ fontSize: 18, color: "#9ca3af" }} />
+              Foreign Key
+            </span>
+          </div>
+        </div>
           </>
         ) : null}
       </div>
@@ -1265,7 +1265,7 @@ export default function SttmTableRelationshipFlow({
           !!editingJoin
           && !currentJoins.some((item) => item.id === editingJoin.id)
         }
-          onConfirm={(join: JoinConfig) => {
+        onConfirm={(join: JoinConfig) => {
             setJoinState((prev) => {
               const next = prev.filter((item) => item.id !== join.id);
               return [

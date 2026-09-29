@@ -853,12 +853,12 @@ export function FilterConditions({
             </AiaBox>
 
             <AiaBox
-              sx={{
-                width: "100%",
-                maxWidth: cw.valueMaxPx,
-                flexShrink: 0,
-              }}
-            >
+          sx={{
+            width: "100%",
+            maxWidth: cw.valueMaxPx,
+            flexShrink: 0,
+          }}
+        >
               {node.valueMode === "field" ? (
                 <AiaAutocomplete
                   hideLabel
@@ -875,12 +875,12 @@ export function FilterConditions({
                 />
               ) : (
                 <AiaInput
-                  value={node.value}
+            value={node.value}
                   placeholder={["IN", "NOT IN"].includes(node.operator.toUpperCase()) ? "v1, v2, v3" : "value"}
-                  onChange={(val) => handleUpdateCondition(node.id, { value: val })}
-                  fullWidth
-                  sx={inputDensitySx}
-                />
+            onChange={(val) => handleUpdateCondition(node.id, { value: val })}
+            fullWidth
+            sx={inputDensitySx}
+          />
               )}
             </AiaBox>
 
@@ -1304,13 +1304,13 @@ export function FilterConditions({
             }
           />
           <AiaBox sx={{ display: "flex", alignItems: "center", gap: 1 }}>
-            <button
-              type="button"
+        <button
+          type="button"
               style={tabButtonSx(activeTab === "filters")}
               onClick={() => setActiveTab("filters")}
-            >
+        >
               Filters
-            </button>
+        </button>
             <button
               type="button"
               style={tabButtonSx(activeTab === "grouping")}
@@ -1396,23 +1396,23 @@ export function FilterConditions({
         ) : activeTab === "filters" ? (
           <>
             <AiaBox
-              sx={{
-                display: "flex",
-                alignItems: "center",
-                py: 1.25,
-                borderBottom: "1px solid #f1f5f9",
-                color: "#94a3b8",
-                fontSize: 10,
-                fontWeight: 800,
-                letterSpacing: "0.08em",
-              }}
-            >
+          sx={{
+            display: "flex",
+            alignItems: "center",
+            py: 1.25,
+            borderBottom: "1px solid #f1f5f9",
+            color: "#94a3b8",
+            fontSize: 10,
+            fontWeight: 800,
+            letterSpacing: "0.08em",
+          }}
+        >
               <AiaBox sx={{ width: 52, textAlign: "center" }}>#</AiaBox>
               <AiaBox sx={{ flex: 1 }}>CONDITION / GROUP</AiaBox>
             </AiaBox>
 
             <AiaBox sx={{ mt: 2, display: "flex", flexDirection: "column", gap: 1.25 }}>
-              {rootGroups.map((group, idx) => renderNode(group, `${idx + 1}`))}
+          {rootGroups.map((group, idx) => renderNode(group, `${idx + 1}`))}
             </AiaBox>
           </>
         ) : activeTab === "grouping" ? (

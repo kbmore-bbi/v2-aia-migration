@@ -342,6 +342,8 @@ export type SttmBuilderContextValue = {
   autoMapStatusMessage: string | null;
   autoMapProcessingIds: string[];
   autoMapGroupingEnabled: boolean;
+  pendingManualEditSnapshots: Record<string, MappingState>;
+  autoMapBlockedByManualEdits: boolean;
   /** Set when an Auto-Mapping run settles; cleared when the user dismisses it. */
   autoMapCompletionNotice: AutoMapCompletionNotice | null;
 
@@ -387,6 +389,7 @@ export type SttmBuilderContextValue = {
   activeSttmId: string | null;
   activeProjectName: string | null;
   activeSttmName: string | null;
+  activeSttmDescription: string | null;
   activeSnapshotId: string | null;
   workspacePersistenceStatus: "idle" | "saving" | "saving_details" | "saved" | "error";
   workspacePersistenceError: string | null;
@@ -419,6 +422,10 @@ export type SttmBuilderContextValue = {
   runAutoMap: () => void;
   dismissAutoMapCompletionNotice: () => void;
   sendChatMessage: (message: string) => void;
+  setActiveProjectIdentity: (payload: {
+    projectId: string | null;
+    projectName?: string | null;
+  }) => void;
   resetChatSession: () => void;
   restoreChatSession: (payload: { messages: ChatMessage[] }) => void;
   submitChatFeedback: (payload: {
@@ -496,11 +503,17 @@ export type SttmBuilderContextValue = {
   
   // Mapping actions
   initializeMappings: (mappings: MappingState[]) => void;
-  updateMapping: (id: string, updates: Partial<MappingState>) => void;
+  updateMapping: (
+    id: string,
+    updates: Partial<MappingState>,
+    options?: { skipDirtyTracking?: boolean },
+  ) => void;
+  cancelPendingManualMappingEdits: () => void;
+  commitPendingManualMappingEdits: () => void;
   toggleMappingSelection: (id: string) => void;
   selectAllMappings: (ids: string[], select: boolean) => void;
   bulkMarkMapped: (ids: string[]) => void;
-  bulkSetDirect: (ids: string[]) => void;
+  bulkClearMappings: (ids: string[]) => void;
   setPreProcessModalOpen: (open: boolean, mappingId?: string | null) => void;
   setMappingSql: (sql: string) => void;
   setMappingPreviewSql: (sql: string) => void;
@@ -554,9 +567,14 @@ export interface MappingState {
   confidenceReason?: string | null;
   /**
    * True when an auto-mapped row (with confidence) was later edited by the user.
-   * Confidence score is preserved for ranking; UI shows a Manual tag.
+   * Confidence score is preserved for ranking until an explicit manual Save.
    */
   manuallyEditedAfterAutoMap?: boolean;
+  /**
+   * True after the user explicitly saved a manual mapping.
+   * Confidence % is cleared; row stays in the high-confidence group as "Manual".
+   */
+  manuallySaved?: boolean;
   candidateSourceColumns?: string[];
   unmatchedReason?: string | null;
   usedInferenceIds?: string[];

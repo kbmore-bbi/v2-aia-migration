@@ -28,16 +28,6 @@ export const sttmPublishTour: TourDefinition = {
       requiresState: "rows-selected",
     },
     {
-      id: "sttm-set-direct",
-      screen: "Screen 10",
-      title: "Set Direct",
-      body: "Sets the pre-processing rule for the selected row(s) to 'Direct' — meaning the source value is copied to the target without any transformation.",
-      target: tourSelector(TOUR_TARGETS.sttmSetDirect),
-      placement: "bottom",
-      route: "/sttm/builder/new/mapping",
-      requiresState: "rows-selected",
-    },
-    {
       id: "sttm-publish-row-mapping",
       screen: "Screen 10",
       title: "Publish (Row) Mapping",

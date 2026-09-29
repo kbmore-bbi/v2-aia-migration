@@ -4,6 +4,7 @@ import { AiaText } from '@/components/ui/aia-text';
 import { ErrorOutlineRoundedIcon, InfoOutlinedIcon, WarningAmberRoundedIcon } from '@/utils/icons';
 
 import type { AppErrorIcon, AppErrorPayload } from '@/api/errors/app-error';
+import { GLOBAL_ERROR_DIALOG_Z_INDEX } from './global-error-z-index';
 
 type GlobalErrorDialogProps = {
   open: boolean;
@@ -35,6 +36,12 @@ export function GlobalErrorDialog({ open, payload, onClose }: GlobalErrorDialogP
       maxWidth="sm"
       fullWidth
       aria-labelledby="global-error-dialog-title"
+      // Always above app modals (~1400), menus (~1600), and loading overlays (~9999).
+      slotProps={{
+        root: {
+          sx: { zIndex: GLOBAL_ERROR_DIALOG_Z_INDEX },
+        },
+      }}
     >
       <AiaDialogTitle id="global-error-dialog-title" sx={{ pb: 1 }}>
         <AiaStack direction="row" spacing={1.5} sx={{ alignItems: 'flex-start' }}>

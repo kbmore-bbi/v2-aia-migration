@@ -1,9 +1,11 @@
-import { AiaBox, AiaCircularProgress, AiaTableCellPrimitive } from '@/components/ui';
+'use client';
+
+import { AiaBox, AiaCircularProgress, AiaTableCellPrimitive, AiaTooltip } from '@/components/ui';
 import { AiaText } from '@/components/ui/aia-text';
 
 import type { SxProps, Theme } from '@mui/material/styles';
 import { aiaTableCellSx } from '@/components/ui/aia-table';
-import { VerifiedRoundedIcon } from '@/utils/icons';
+import { EditOutlinedIcon, VerifiedRoundedIcon } from '@/utils/icons';
 import { MAPPING_TABLE_BODY_TEXT_SX } from '../mapping-table-styles';
 
 type MappingTargetColumnCellProps = {
@@ -11,6 +13,8 @@ type MappingTargetColumnCellProps = {
   isMapped?: boolean;
   showMappedIcon?: boolean;
   isProcessing?: boolean;
+  /** Unsaved manual edit — show edit affordance until Save/Cancel. */
+  isTouched?: boolean;
   width?: number | string;
   minWidth?: number | string;
   sx?: SxProps<Theme>;
@@ -21,6 +25,7 @@ export const MappingTargetColumnCell = ({
   isMapped = false,
   showMappedIcon = true,
   isProcessing = false,
+  isTouched = false,
   width,
   minWidth,
   sx,
@@ -49,6 +54,18 @@ export const MappingTargetColumnCell = ({
       >
         {name}
       </AiaText>
+      {isTouched ? (
+        <AiaTooltip title="Edited — unsaved changes" arrow placement="top">
+          <EditOutlinedIcon
+            aria-label="Edited"
+            sx={{
+              fontSize: 15,
+              color: '#2563eb',
+              flexShrink: 0,
+            }}
+          />
+        </AiaTooltip>
+      ) : null}
       {isProcessing ? (
         <AiaBox
           aria-label="Processing"

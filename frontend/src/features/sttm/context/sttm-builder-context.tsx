@@ -48,12 +48,14 @@ import {
   failPreparedWorkspaceContext,
   initializeMappings as initializeMappingsAction,
   updateMapping as updateMappingAction,
+  cancelPendingManualMappingEdits as cancelPendingManualMappingEditsAction,
+  commitPendingManualMappingEdits as commitPendingManualMappingEditsAction,
   applyPendingAiMappingReview as applyPendingAiMappingReviewAction,
   skipPendingAiMappingReview as skipPendingAiMappingReviewAction,
   toggleMappingSelection as toggleMappingSelectionAction,
   selectAllMappings as selectAllMappingsAction,
   bulkMarkMapped as bulkMarkMappedAction,
-  bulkSetDirect as bulkSetDirectAction,
+  bulkClearMappings as bulkClearMappingsAction,
   setPreProcessModalOpen as setPreProcessModalOpenAction,
   setMappingSql as setMappingSqlAction,
   setMappingPreviewSql as setMappingPreviewSqlAction,
@@ -63,6 +65,7 @@ import {
   updateAssistantPreferences as updateAssistantPreferencesThunk,
   hydrateBuilderSession,
   openSttmFromBackend,
+  setActiveProjectIdentity as setActiveProjectIdentityAction,
   snapshotFromState,
   preparedWorkspaceSnapshot,
   type PersistedSttmBuilderSession,
@@ -791,6 +794,7 @@ export function SttmBuilderProvider({
     activeSttmId: state.activeSttmId,
     activeProjectId: state.activeProjectId,
     activeSttmName: state.activeSttmName,
+    activeSttmDescription: state.activeSttmDescription,
     activeProjectName: state.activeProjectName,
     activeSnapshotId: state.activeSnapshotId,
     sessionSavedAt: new Date().toISOString(),
@@ -1373,6 +1377,8 @@ export function SttmBuilderProvider({
       autoMapStatusMessage: state.autoMapStatusMessage,
       autoMapProcessingIds: state.autoMapProcessingIds,
       autoMapGroupingEnabled: state.autoMapGroupingEnabled,
+      pendingManualEditSnapshots: state.pendingManualEditSnapshots,
+      autoMapBlockedByManualEdits: state.autoMapBlockedByManualEdits,
       autoMapCompletionNotice,
 
       // Chat
@@ -1418,6 +1424,7 @@ export function SttmBuilderProvider({
       activeSttmId: state.activeSttmId,
       activeProjectName: state.activeProjectName,
       activeSttmName: state.activeSttmName,
+      activeSttmDescription: state.activeSttmDescription,
       activeSnapshotId: state.activeSnapshotId,
       workspacePersistenceStatus,
       workspacePersistenceError,
@@ -1489,6 +1496,9 @@ export function SttmBuilderProvider({
 
       // Actions — AI
       runAutoMap: () => {
+        if (state.autoMapBlockedByManualEdits) {
+          return;
+        }
         void dispatch(
           evaluateFirRecommendations({
             checkpoint: "before_auto_map",
@@ -1531,6 +1541,14 @@ export function SttmBuilderProvider({
       dismissAutoMapCompletionNotice: () => setAutoMapCompletionNotice(null),
       sendChatMessage: (message: string) => {
         dispatch(sendChatMessageThunk(message));
+      },
+      setActiveProjectIdentity: ({ projectId, projectName }) => {
+        dispatch(
+          setActiveProjectIdentityAction({
+            projectId,
+            projectName: projectName ?? null,
+          }),
+        );
       },
       resetChatSession: () => {
         dispatch(resetChatSessionAction());
@@ -1798,11 +1816,14 @@ export function SttmBuilderProvider({
       // UI Mapping actions
       applySemanticRefresh: (payload) => dispatch(applySemanticRefreshAction(payload)),
       initializeMappings: (mappings) => dispatch(initializeMappingsAction(mappings)),
-      updateMapping: (id, updates) => dispatch(updateMappingAction({ id, updates })),
+      updateMapping: (id, updates, options) =>
+        dispatch(updateMappingAction({ id, updates, options })),
+      cancelPendingManualMappingEdits: () => dispatch(cancelPendingManualMappingEditsAction()),
+      commitPendingManualMappingEdits: () => dispatch(commitPendingManualMappingEditsAction()),
       toggleMappingSelection: (id) => dispatch(toggleMappingSelectionAction({ id })),
       selectAllMappings: (ids, select) => dispatch(selectAllMappingsAction({ ids, select })),
       bulkMarkMapped: (ids) => dispatch(bulkMarkMappedAction({ ids })),
-      bulkSetDirect: (ids) => dispatch(bulkSetDirectAction({ ids })),
+      bulkClearMappings: (ids) => dispatch(bulkClearMappingsAction({ ids })),
       setPreProcessModalOpen: (open, mappingId) => dispatch(setPreProcessModalOpenAction({ open, mappingId })),
       setMappingSql: (sql) => dispatch(setMappingSqlAction({ sql })),
       setMappingPreviewSql: (sql) => dispatch(setMappingPreviewSqlAction({ sql })),
