@@ -522,6 +522,23 @@ function splitBaseQuerySql(baseSql: string): { withBlock: string; fromTail: stri
   return { withBlock, fromTail: fromIndex === -1 ? '' : remainder.slice(fromIndex) };
 }
 
+function resolveLegacyDerivedReferences(sql: string, derivedSources: DerivedSource[]): string {
+  let resolved = sql;
+  for (const source of derivedSources.filter((item) => item.isSelected !== false)) {
+    const sourceSql = source.sqlText?.trim().replace(/;+\s*$/, '');
+    const relation = sourceSql
+      ? `(\n${sourceSql}\n)`
+      : source.physicalViewName?.trim();
+    if (!relation) continue;
+    const name = source.sourceName.replace(/\s+/g, '_');
+    for (const prefix of ['DERIVED.DERIVED', 'CTE.CTE']) {
+      const placeholder = new RegExp(`${prefix.replaceAll('.', '\\.')}\\.${escapeRegExp(name)}\\b`, 'gi');
+      resolved = resolved.replace(placeholder, () => relation);
+    }
+  }
+  return resolved;
+}
+
 function buildSourceAliasLookup(params: {
   sourceTables: TableRef[];
   derivedSources?: DerivedSource[];
@@ -538,7 +555,15 @@ function buildSourceAliasLookup(params: {
 
   for (const source of derivedSources.filter((item) => item.isSelected !== false)) {
     const alias = relationAliasFor(source.id, source.sourceName);
-    for (const seed of [source.alias, source.sourceName, source.id]) {
+    const syntheticName = source.sourceName.replace(/\s+/g, '_');
+    for (const seed of [
+      source.alias,
+      source.sourceName,
+      source.id,
+      source.physicalViewName,
+      `DERIVED.DERIVED.${syntheticName}`,
+      `CTE.CTE.${syntheticName}`,
+    ]) {
       if (!seed) continue;
       lookup.set(tableAlias(String(seed).replace(/\s+/g, '_')), alias);
     }
@@ -650,7 +675,7 @@ export function buildFallbackSourceQuerySql(params: {
   } = params;
 
   if (sourceQuerySql?.trim()) {
-    return sourceQuerySql;
+    return resolveLegacyDerivedReferences(sourceQuerySql, derivedSources);
   }
 
   const selectedDerivedSources = derivedSources.filter((source) => source.isSelected !== false);
@@ -879,7 +904,9 @@ export function buildMappingSelectSql(params: {
     sourceOrderBySql,
   } = params;
   const activeMappings = mappings.filter((mapping) => mapping.status === 'MAPPED');
-  const { withBlock, fromTail } = splitBaseQuerySql(sourceQuerySql);
+  const { withBlock, fromTail } = splitBaseQuerySql(
+    resolveLegacyDerivedReferences(sourceQuerySql, derivedSources),
+  );
   if (!fromTail) {
     return '-- Select source tables and relationships in Step 1 to generate SQL.';
   }

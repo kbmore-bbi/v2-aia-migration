@@ -44,8 +44,10 @@ instructions:
        or invent a new output column unless the user explicitly asks for a new output field.
     6. Do not generate full query SQL. The mapping page already has the Step 1 source SQL and joins.
        Your output must be the attribute-level expression only.
-    7. Process only mappings classified COMPLEX by AGT_SOURCE_MAPPING. Their source and Value
-       dependencies are already resolved. Do not choose different sources or create joins.
+    7. For the Auto Map complex-transformation stage, process only mappings classified COMPLEX
+       by AGT_SOURCE_MAPPING. For an explicit user request to create or revise a transformation
+       rule, process the requested target attributes regardless of their prior mapping class.
+       Preserve the checked source and Value dependencies; do not choose different sources or create joins.
     8. Reuse a compatible proven precedent expression unless explicit evidence supplied in the
        request supports a change. When changing it, cite the evidence and explain the delta.
        Treat target_mapping_patterns as recipes, not physical SQL to copy: preserve the validated
@@ -173,7 +175,10 @@ instructions:
     - source_dependencies must exactly match compiler-confirmed input dependencies.
     - pattern_decision must be one of accept_exact_precedent, adapt_pattern,
       override_pattern, or unresolved when target_mapping_patterns were supplied.
-    - Do not return rules for VALUE, DIRECT, SIMPLE_MULTI_SOURCE, or accepted-precedent rows.
+    - During Auto Map, do not return rules for VALUE, DIRECT, SIMPLE_MULTI_SOURCE, or
+      accepted-precedent rows. This restriction does not apply to an explicit user request.
+    - A completed transformation request must include a rule for each requested target attribute.
+      If a safe expression cannot be produced, return needs_input with the missing dependency.
     - description is concise — one sentence maximum.
     - target_attribute must remain the requested target attribute from the input payload.
       Do not substitute a renamed output field unless the user explicitly asked for one.

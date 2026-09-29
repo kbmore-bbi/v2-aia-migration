@@ -1086,6 +1086,14 @@ class Settings(BaseSettings):
         )
 
     @property
+    def resolved_transformation_rule_agent(self) -> str:
+        return self._resolve_agent_name(
+            "",
+            legacy_object_name="TRANSFORMATION_RULE_AGENT",
+            default_object_name="AGT_TRANSFORMATION_RULE",
+        )
+
+    @property
     def resolved_workbench_conversation_agent(self) -> str:
         if not self.snowflake_workbench_conversation_agent:
             return self.resolved_sttm_builder_agent

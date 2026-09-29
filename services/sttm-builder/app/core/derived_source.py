@@ -1,6 +1,7 @@
 import base64
 import json
 import hashlib
+import re
 import uuid
 from typing import Any
 
@@ -131,6 +132,11 @@ class DerivedSourceService:
         )
         if not normalized_sql:
             raise AppValidationError("Derived SQL cannot be empty.")
+        if re.search(r"\b(?:DERIVED|CTE)\.(?:DERIVED|CTE)\.[A-Za-z_]", normalized_sql, re.I):
+            raise AppValidationError(
+                "The SQL still references a derived-source canvas placeholder. "
+                "Inline its SQL or select its physical view before validation."
+            )
         self._validate_select_only(normalized_sql)
 
         preview_query = f"SELECT * FROM ({normalized_sql}) AS DERIVED_SOURCE_PREVIEW LIMIT 5"

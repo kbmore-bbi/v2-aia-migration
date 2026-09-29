@@ -977,9 +977,20 @@ export default function SttmTableRelationshipFlow({
 
   const joinCount = currentJoins.length;
   const joinBadgeLabel = joinCount === 1 ? "1 join" : `${joinCount} joins`;
+  const selectedDerivedById = useMemo(
+    () => new Map((derivedSources ?? []).filter((source) => source.isSelected).map((source) => [source.id, source])),
+    [derivedSources],
+  );
+  const unresolvedDerived = [...selectedDerivedById.values()].find(
+    (source) => !source.sqlText?.trim() && !source.physicalViewName?.trim(),
+  );
   const relationshipQueryPreviewSql = useMemo(() => {
-    return buildRelationshipQuery(activeTables, currentJoins, effectiveDrivingTableId);
-  }, [activeTables, currentJoins, effectiveDrivingTableId]);
+    return buildRelationshipQuery(activeTables, currentJoins, effectiveDrivingTableId, (table) => {
+      const derived = selectedDerivedById.get(table.id as string);
+      const source = derived?.physicalViewName?.trim() || renderSqlTableReference(table);
+      return { source, alias: relationAliasFor(derived?.id ?? source, derived?.sourceName) };
+    });
+  }, [activeTables, currentJoins, effectiveDrivingTableId, selectedDerivedById]);
 
   const expandedPreview = useMemo(() => {
     const selectedDerived = (derivedSources ?? []).filter(
@@ -997,8 +1008,9 @@ export default function SttmTableRelationshipFlow({
       (table) => {
         const derivedAlias = aliases.get(table.id as string);
         if (derivedAlias) return { source: derivedAlias, alias: derivedAlias };
-        const source = renderSqlTableReference(table);
-        return { source, alias: relationAliasFor(source) };
+        const derived = selectedDerivedById.get(table.id as string);
+        const source = derived?.physicalViewName?.trim() || renderSqlTableReference(table);
+        return { source, alias: relationAliasFor(derived?.id ?? source, derived?.sourceName) };
       },
     );
     const ctes = selectedDerived.map((source) => {
@@ -1006,14 +1018,19 @@ export default function SttmTableRelationshipFlow({
       return `${aliases.get(source.id)} AS (\n${sql.split("\n").map((line) => `  ${line}`).join("\n")}\n)`;
     });
     const replacements = Object.fromEntries(
-      selectedDerived.map((source) => [`CTE.CTE.${source.sourceName}`, aliases.get(source.id) as string]),
+      selectedDerived.flatMap((source) => [
+        [`CTE.CTE.${source.sourceName}`, aliases.get(source.id) as string],
+        [`DERIVED.DERIVED.${source.sourceName.replace(/\s+/g, '_')}`, aliases.get(source.id) as string],
+      ]),
     );
     return { sql: `WITH\n${ctes.join(",\n")}\n${query}`, replacements };
-  }, [activeTables, currentJoins, derivedSources, effectiveDrivingTableId]);
+  }, [activeTables, currentJoins, derivedSources, effectiveDrivingTableId, selectedDerivedById]);
 
   // Inline derived SQL/CTEs in the default runtime query. A synthetic
   // CTE.CTE reference is a canvas identity, not an executable object.
-  const queryPreviewSql = expandedPreview?.sql ?? relationshipQueryPreviewSql;
+  const queryPreviewSql = unresolvedDerived
+    ? `-- Derived source ${unresolvedDerived.sourceName} needs SQL or a physical view before validation.`
+    : expandedPreview?.sql ?? relationshipQueryPreviewSql;
 
   useEffect(() => {
     if (queryPreviewSql === sourceQuerySql) {

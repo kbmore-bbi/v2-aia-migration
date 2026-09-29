@@ -247,6 +247,12 @@ class STTMBuilderService:
                 "database/schema configuration."
             )
         self._source_mapping_agent_name = source_mapping_agent_name
+        transformation_agent_name = settings.resolved_transformation_rule_agent.strip()
+        if not transformation_agent_name:
+            raise SnowflakeAgentError(
+                "Could not resolve the transformation rule agent from the metadata database/schema configuration."
+            )
+        self._transformation_agent_name = transformation_agent_name
 
     @staticmethod
     def _with_intent_route(req: STTMBuilderEnvelopeRequest) -> STTMBuilderEnvelopeRequest:
@@ -588,6 +594,16 @@ class STTMBuilderService:
             semantic_refresh_status,
         ) = self._parse_envelope(raw_text)
         warnings = self._normalize_response_warnings(warnings)
+        if (
+            req.data.intent == Interface.TRANSFORM
+            and status == STTMStatus.COMPLETED
+            and (not isinstance(result, TransformationResult) or not result.rules)
+        ):
+            status = STTMStatus.NEEDS_INPUT
+            message = (
+                "No transformation rule was returned. Select a target mapping and provide "
+                "the source columns or business rule needed to generate its SQL expression."
+            )
         response = STTMBuilderResponse.from_invocation(
             req,
             thread_id=response_thread_id,
@@ -2558,6 +2574,8 @@ class STTMBuilderService:
     def _resolved_agent_name(self, req: STTMBuilderEnvelopeRequest) -> str:
         if req.data.intent == Interface.AUTO_MAP:
             return self._source_mapping_agent_name
+        if req.data.intent == Interface.TRANSFORM:
+            return self._transformation_agent_name
         return self._agent_name
 
     def _prepare_conversation_continuity(

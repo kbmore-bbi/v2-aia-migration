@@ -1,9 +1,25 @@
 import base64
 import json
 
+import pytest
+
 from app.core.derived_source import DerivedSourceService
+from app.core.exceptions import AppValidationError
 from app.schema.common import TableRef
 from app.schema.derived_source import DerivedSourceDefinition
+
+
+def test_validation_rejects_synthetic_derived_database_before_snowflake_execution() -> None:
+    service = DerivedSourceService.__new__(DerivedSourceService)
+    service._session = None
+    body = DerivedSourceDefinition(
+        derived_source_name="preview",
+        sql_text="SELECT * FROM DERIVED.DERIVED.HOUSEHOLD_SOURCE",
+        source_tables=[TableRef(database="CLIENT_DB", schema="SOURCE", table="CONTACTS")],
+    )
+
+    with pytest.raises(AppValidationError, match="canvas placeholder"):
+        service.validate_sql(body)
 
 
 def test_qualifies_unique_selected_short_table_names_and_preserves_ctes() -> None:

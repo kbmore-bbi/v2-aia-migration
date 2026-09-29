@@ -95,6 +95,29 @@ def test_legacy_workbench_payload_normalizes_to_standard_envelope() -> None:
     assert envelope.warnings[0].code == "LEGACY_PAYLOAD"
 
 
+def test_transform_requests_route_to_transformation_specialist() -> None:
+    settings = Settings(
+        _env_file=None,
+        SNOWFLAKE_DATABASE="APP_DB",
+        SNOWFLAKE_SCHEMA="AGENTS",
+    )
+    service = STTMBuilderService.__new__(STTMBuilderService)
+    service._agent_name = settings.resolved_sttm_builder_agent
+    service._source_mapping_agent_name = settings.resolved_source_mapping_agent
+    service._transformation_agent_name = settings.resolved_transformation_rule_agent
+    request = normalize_sttm_builder_invoke_body({
+        "interface": "TRANSFORM",
+        "message": "Generate a trim rule for CUSTOMER_NAME",
+        "source_tables": [_table("SRC")],
+        "attributes": [{
+            "target_table": _table("TGT"),
+            "target_attribute": "CUSTOMER_NAME",
+        }],
+    })
+
+    assert service._resolved_agent_name(request) == "APP_DB.AGENTS.AGT_TRANSFORMATION_RULE"
+
+
 def test_standard_envelope_requires_operation_to_match_intent() -> None:
     envelope = STTMBuilderEnvelopeRequest.model_validate(
         {

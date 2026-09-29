@@ -994,10 +994,8 @@ export function FilterConditions({
   ]
     .filter(Boolean)
     .join("\n\n");
-  if (previewMode === "expanded") {
-    for (const [reference, alias] of Object.entries(expandedReferenceReplacements ?? {})) {
-      resolvedPreviewSql = resolvedPreviewSql.split(reference).join(alias);
-    }
+  for (const [reference, alias] of Object.entries(expandedReferenceReplacements ?? {})) {
+    resolvedPreviewSql = resolvedPreviewSql.split(reference).join(alias);
   }
   const editablePreviewSql = previewOverrides[previewMode] ?? resolvedPreviewSql;
   const hasPreviewOverride = previewOverrides[previewMode] !== undefined;
@@ -1094,6 +1092,14 @@ export function FilterConditions({
       setPreviewValidation({ type: "error", message: "Enter SQL before validating the query." });
       return false;
     }
+    if (/\b(?:CTE|DERIVED)\.(?:CTE|DERIVED)\./i.test(editablePreviewSql) ||
+        /^\s*-- Derived source .* needs SQL or a physical view/m.test(editablePreviewSql)) {
+      setPreviewValidation({
+        type: "error",
+        message: "A selected derived source has no executable SQL or physical view. Complete that source before validation.",
+      });
+      return false;
+    }
 
     const tableById = new Map(effectiveSqlCatalog.map((table) => [table.id, table]));
     const toTableRef = (table: TableMeta | undefined) => ({
@@ -1103,7 +1109,8 @@ export function FilterConditions({
     });
     const isSyntheticDerived = (table: TableMeta) =>
       table.tag === "CTE" ||
-      (table.database ?? "").toUpperCase() === "CTE";
+      table.tag === "Derived" ||
+      ["CTE", "DERIVED"].includes((table.database ?? "").toUpperCase());
     const sourceTables = effectiveSqlCatalog
       .filter((table) => !isSyntheticDerived(table))
       .map((table) => toTableRef(table))
@@ -1143,6 +1150,8 @@ export function FilterConditions({
           }))
           .filter(
             (relationship) =>
+              !["CTE", "DERIVED"].includes(relationship.left_table.database.toUpperCase()) &&
+              !["CTE", "DERIVED"].includes(relationship.right_table.database.toUpperCase()) &&
               relationship.left_table.database &&
               relationship.left_table.schema &&
               relationship.left_table.table &&
