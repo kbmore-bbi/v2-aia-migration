@@ -14,6 +14,11 @@ export { SqlEditorActions } from './sql-editor-actions';
 export { SqlHighlight } from './sql-highlight';
 export { insertSqlSnippet } from './sql-insert';
 export {
+  SQL_COMPLETION_KEYWORDS,
+  SQL_FUNCTION_COMPLETIONS,
+  mergeSqlCompletionCandidates,
+} from './sql-completion';
+export {
   SQL_EDITOR_COLORS,
   SQL_EDITOR_DEFAULT_HEIGHT,
   SQL_EDITOR_DERIVED_HEIGHT,

@@ -4,6 +4,7 @@ import { AiaText } from '@/components/ui/aia-text';
 
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
+import { isAutoPairNoop, resolveSqlAutoPair } from './sql-auto-pair';
 import { SqlHighlight } from './sql-highlight';
 import {
   SQL_EDITOR_COLORS,
@@ -126,6 +127,52 @@ export function SqlEditorSurface({
       onSelectionChange?.(start, end);
     },
     [onSelectionChange],
+  );
+
+  const applyAutoPair = useCallback(
+    (event: React.KeyboardEvent<HTMLTextAreaElement>) => {
+      if (readOnly || !onChange) return false;
+      if (event.ctrlKey || event.metaKey || event.altKey) return false;
+
+      const textarea = event.currentTarget;
+      const edit = resolveSqlAutoPair(
+        textarea.value,
+        textarea.selectionStart,
+        textarea.selectionEnd,
+        event.key,
+      );
+      if (!edit) return false;
+
+      event.preventDefault();
+
+      if (isAutoPairNoop(edit)) {
+        textarea.setSelectionRange(edit.selectionStart, edit.selectionEnd);
+        updateSelection(edit.selectionStart, edit.selectionEnd);
+        return true;
+      }
+
+      // execCommand keeps the native undo stack intact; the controlled fallback
+      // covers browsers that refuse it.
+      textarea.setSelectionRange(edit.replaceStart, edit.replaceEnd);
+      const applied = edit.insertText
+        ? document.execCommand('insertText', false, edit.insertText)
+        : document.execCommand('delete');
+
+      if (applied) {
+        textarea.setSelectionRange(edit.selectionStart, edit.selectionEnd);
+        updateSelection(edit.selectionStart, edit.selectionEnd);
+        return true;
+      }
+
+      const nextValue = `${textarea.value.slice(0, edit.replaceStart)}${edit.insertText}${textarea.value.slice(edit.replaceEnd)}`;
+      onChange(nextValue);
+      updateSelection(edit.selectionStart, edit.selectionEnd);
+      requestAnimationFrame(() => {
+        textareaRef.current?.setSelectionRange(edit.selectionStart, edit.selectionEnd);
+      });
+      return true;
+    },
+    [onChange, readOnly, textareaRef, updateSelection],
   );
 
   const syncScroll = useCallback((scrollTop: number, scrollLeft: number) => {
@@ -331,6 +378,7 @@ export function SqlEditorSurface({
             );
           }}
           onKeyDown={(event) => {
+            if (applyAutoPair(event)) return;
             if (event.key !== 'Tab' || !completion || !onChange) return;
             event.preventDefault();
             const nextValue = `${value.slice(0, completion.prefixStart)}${completion.candidate}${value.slice(selection.end)}`;

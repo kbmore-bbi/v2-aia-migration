@@ -6,7 +6,10 @@ import { ExpandMoreIcon, KeyIcon, LinkIcon, StorageRoundedIcon } from '@/utils/i
 
 import {
   SqlEditor,
+  SQL_COMPLETION_KEYWORDS,
   SQL_EDITOR_PANEL_MIN_HEIGHT,
+  SQL_FUNCTION_COMPLETIONS,
+  mergeSqlCompletionCandidates,
 } from '@/components/sql';
 import { AiaSearchbox } from '@/components/ui/aia-searchbox';
 import { useSttmBuilderContext } from '@/features/sttm/context/sttm-builder-context';
@@ -262,6 +265,26 @@ export default function PreProcessModal() {
       })
       .filter(([, groups]) => groups.length > 0);
   }, [groupedSources, columnSearch]);
+
+  // Ghost-text completions: the aliased columns the left panel inserts, plus the
+  // keywords and function names shared with the other SQL editors.
+  const sqlCompletionCandidates = useMemo(() => {
+    const identifiers = sourceAttributeGroups.flatMap((group) => {
+      const alias = tableAlias(group.table);
+      const columns = group.columns.flatMap((column) => {
+        const name = String(column.name ?? '').trim();
+        if (!name) return [];
+        return alias ? [name, `${alias}.${name}`] : [name];
+      });
+      return [alias, group.table, group.qualifiedName, ...columns].filter(Boolean);
+    });
+
+    return mergeSqlCompletionCandidates(
+      identifiers,
+      SQL_FUNCTION_COMPLETIONS,
+      SQL_COMPLETION_KEYWORDS,
+    );
+  }, [sourceAttributeGroups]);
 
   const joinSubtitle =
     joinCount > 0 ? `${joinCount} join${joinCount === 1 ? '' : 's'} from Step 1` : undefined;
@@ -579,6 +602,7 @@ export default function PreProcessModal() {
           <SqlEditor
             value={expression}
             onChange={setExpression}
+            completionCandidates={sqlCompletionCandidates}
             title="SQL Preview"
             subtitle={joinSubtitle}
             placeholder={`-- Type or click a column from the left panel\n-- e.g. UPPER(a.NAME)   or   ROW_NUMBER() OVER(ORDER BY a.DATE_KEY)`}
