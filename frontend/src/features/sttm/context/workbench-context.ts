@@ -63,6 +63,7 @@ export type WorkbenchSnapshotInput = {
   activeMappingId?: string | null;
   mappingSql?: string | null;
   mappingPreviewSql?: string | null;
+  mappingSqlVariant?: "original" | "optimized" | null;
   compiledMappingSql?: string | null;
   compiledMappingPreviewSql?: string | null;
   compiledMappingContextHash?: string | null;
@@ -373,6 +374,7 @@ export function buildWorkbenchContextSnapshot(
     active_mapping_row_id: input.activeMappingId ?? null,
     mapping_sql: input.mappingSql ?? null,
     mapping_preview_sql: input.mappingPreviewSql ?? null,
+    mapping_sql_variant: input.mappingSqlVariant ?? null,
     compiled_mapping_sql: input.compiledMappingSql ?? null,
     compiled_mapping_preview_sql: input.compiledMappingPreviewSql ?? null,
     compiled_mapping_context_hash: input.compiledMappingContextHash ?? null,

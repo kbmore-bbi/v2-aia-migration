@@ -2,7 +2,7 @@
 import { AiaBox, AiaButton, AiaIconButton, AiaStack } from '@/components/ui';
 import { AiaText } from '@/components/ui/aia-text';
 
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import {
   CheckCircleOutlinedIcon,
   CloseOutlinedIcon,
@@ -23,6 +23,7 @@ import {
 import type { AssistantSignal } from "@/types/api-contract";
 
 export type PublishMappingPayload = {
+  publishMode: "version" | "copy";
   mappingName: string;
   mappingDescription: string;
   saveTab: PublishSaveTab;
@@ -45,6 +46,7 @@ type PublishMappingModalProps = {
   metrics: SummaryMetrics;
   projectOptions?: PublishProjectItem[];
   isPublishing?: boolean;
+  existingMapping?: { name: string; description: string; version: number; unchanged: boolean; loading: boolean; error?: string } | null;
   checkpointQuestions?: AssistantSignal[];
   onAnswerQuestion?: (signalId: string, option: string, comment?: string) => void;
 };
@@ -69,11 +71,12 @@ export default function PublishMappingModal({
   metrics,
   projectOptions = PUBLISH_PROJECT_OPTIONS,
   isPublishing = false,
+  existingMapping = null,
   checkpointQuestions = [],
   onAnswerQuestion,
 }: PublishMappingModalProps) {
   const [mappingName, setMappingName] = useState(defaultMappingName);
-  const [mappingDescription, setMappingDescription] = useState(defaultMappingDescription);
+  const [mappingDescription, setMappingDescription] = useState<string | null>(null);
   const [saveTab, setSaveTab] = useState<PublishSaveTab>("existing");
   const [selectedProjectId, setSelectedProjectId] = useState<string | null>(defaultProjectId);
   const [newProjectName, setNewProjectName] = useState("");
@@ -83,6 +86,9 @@ export default function PublishMappingModal({
   const [projectBusinessProcess, setProjectBusinessProcess] = useState("");
   const [projectOwner, setProjectOwner] = useState("");
   const [questionComments, setQuestionComments] = useState<Record<string, string>>({});
+  const [publishMode, setPublishMode] = useState<"version" | "copy">("version");
+
+  const effectiveMappingDescription = mappingDescription ?? existingMapping?.description ?? defaultMappingDescription;
 
   const applyDefaults = () => {
     const resolvedProjectId =
@@ -91,7 +97,7 @@ export default function PublishMappingModal({
         ? defaultProjectId
         : null;
     setMappingName(defaultMappingName);
-    setMappingDescription(defaultMappingDescription);
+    setMappingDescription(null);
     setSaveTab("existing");
     setSelectedProjectId(resolvedProjectId);
     setNewProjectName("");
@@ -101,16 +107,8 @@ export default function PublishMappingModal({
     setProjectBusinessProcess("");
     setProjectOwner("");
     setQuestionComments({});
+    setPublishMode("version");
   };
-
-  useEffect(() => {
-    if (!open) {
-      return;
-    }
-    applyDefaults();
-    // Re-seed whenever the modal opens or project options finish loading.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, defaultMappingName, defaultMappingDescription, defaultProjectId, projectOptions]);
 
   const resetForm = () => {
     applyDefaults();
@@ -132,7 +130,11 @@ export default function PublishMappingModal({
   );
 
   const canPublish = (() => {
-    if (!mappingName.trim() || hasBlockingQuestion) {
+    if (existingMapping?.loading || existingMapping?.error || existingMapping?.unchanged || hasBlockingQuestion) {
+      return false;
+    }
+    if (existingMapping && publishMode === "version") return true;
+    if (!mappingName.trim() || !effectiveMappingDescription.trim()) {
       return false;
     }
     if (saveTab === "existing") {
@@ -160,8 +162,9 @@ export default function PublishMappingModal({
     );
 
     onPublish({
-      mappingName: mappingName.trim(),
-      mappingDescription: mappingDescription.trim(),
+      publishMode: existingMapping ? publishMode : "copy",
+      mappingName: existingMapping && publishMode === "version" ? existingMapping.name : mappingName.trim(),
+      mappingDescription: effectiveMappingDescription.trim(),
       saveTab,
       projectId: saveTab === "existing" ? selectedProjectId ?? undefined : undefined,
       projectName:
@@ -176,7 +179,6 @@ export default function PublishMappingModal({
       projectBusinessProcess: saveTab === "new" ? projectBusinessProcess.trim() : undefined,
       projectOwner: saveTab === "new" ? projectOwner.trim() || undefined : undefined,
     });
-    resetForm();
   };
 
   if (!open) {
@@ -280,8 +282,9 @@ export default function PublishMappingModal({
             MAPPING NAME
           </AiaText>
           <AiaInput
-            value={mappingName}
+            value={existingMapping && publishMode === "version" ? existingMapping.name : mappingName}
             onChange={setMappingName}
+            disabled={Boolean(existingMapping && publishMode === "version")}
             sx={{
               "& .MuiOutlinedInput-root": {
                 borderRadius: "10px",
@@ -291,6 +294,22 @@ export default function PublishMappingModal({
               },
             }}
           />
+
+          {existingMapping ? (
+            <AiaBox sx={{ mt: 1.5, p: 1.5, border: "1px solid #dbeafe", borderRadius: "12px", bgcolor: "#f8fbff" }}>
+              <AiaText sx={{ fontSize: 12, fontWeight: 700, color: "#1e3a8a", mb: 1 }}>
+                {existingMapping.error || (existingMapping.loading ? "Checking the published version…" : existingMapping.unchanged ? "This mapping is already published with these changes." : "How would you like to publish these changes?")}
+              </AiaText>
+              <AiaStack direction="row" spacing={1}>
+                <AiaButton variant={publishMode === "version" ? "contained" : "outlined"} size="small" onClick={() => setPublishMode("version")}>
+                  Update this mapping · v{existingMapping.version + 1}
+                </AiaButton>
+                <AiaButton variant={publishMode === "copy" ? "contained" : "outlined"} size="small" onClick={() => setPublishMode("copy")}>
+                  Create separate mapping
+                </AiaButton>
+              </AiaStack>
+            </AiaBox>
+          ) : null}
 
           {visibleQuestions.length ? (
             <AiaBox sx={{ mt: 1.5, borderTop: "1px solid #e5e7eb", pt: 1.5 }}>
@@ -345,7 +364,7 @@ export default function PublishMappingModal({
             </AiaBox>
           ) : null}
           <AiaInput
-            value={mappingDescription}
+            value={effectiveMappingDescription}
             onChange={setMappingDescription}
             placeholder="Why is this mapping needed, and what should it produce?"
             multiline
@@ -407,6 +426,7 @@ export default function PublishMappingModal({
 
           <AiaText
             sx={{
+              display: existingMapping && publishMode === "version" ? "none" : undefined,
               mt: 1.5,
               mb: 0.75,
               fontSize: 11,
@@ -418,7 +438,7 @@ export default function PublishMappingModal({
             SAVE TO
           </AiaText>
 
-          <AiaBox sx={{ display: "flex", alignItems: "center", gap: 1.5, borderBottom: "1px solid #e5e7eb" }}>
+          <AiaBox sx={{ display: existingMapping && publishMode === "version" ? "none" : "flex", alignItems: "center", gap: 1.5, borderBottom: "1px solid #e5e7eb" }}>
             {(
               [
                 { id: "existing" as const, label: "Existing Project", icon: <FolderOutlinedIcon sx={{ fontSize: 16 }} /> },
@@ -453,7 +473,7 @@ export default function PublishMappingModal({
             })}
           </AiaBox>
 
-          <AiaBox sx={{ mt: 1.25, minHeight: 148 }}>
+          <AiaBox sx={{ mt: 1.25, minHeight: 148, display: existingMapping && publishMode === "version" ? "none" : undefined }}>
             {saveTab === "existing" ? (
               <AiaBox
                 sx={{
@@ -597,7 +617,7 @@ export default function PublishMappingModal({
               fontWeight: 700,
             }}
           >
-            {isPublishing ? "Publishing..." : "Publish to Project"}
+            {isPublishing ? "Publishing..." : existingMapping && publishMode === "version" ? `Publish version ${existingMapping.version + 1}` : "Publish to Project"}
           </AiaButton>
         </AiaBox>
       </AiaBox>

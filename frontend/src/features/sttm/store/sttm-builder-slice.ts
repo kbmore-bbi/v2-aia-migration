@@ -1712,6 +1712,7 @@ export function snapshotFromState(
     activeMappingId: state.activeMappingId,
     mappingSql: state.mappingSql,
     mappingPreviewSql: state.mappingPreviewSql,
+    mappingSqlVariant: state.mappingSqlVariant,
     compiledMappingSql: state.compiledMappingSql,
     compiledMappingPreviewSql: state.compiledMappingPreviewSql,
     compiledMappingContextHash: state.compiledMappingContextHash,
@@ -4586,6 +4587,15 @@ export const sttmBuilderSlice = createSlice({
     ) => {
       state.mappingSqlVariant = action.payload.variant;
     },
+    setPublishedMappingIdentity: (
+      state,
+      action: PayloadAction<{ projectId: string; sttmId: string; sttmName: string; projectName: string | null }>,
+    ) => {
+      state.activeProjectId = action.payload.projectId;
+      state.activeSttmId = action.payload.sttmId;
+      state.activeSttmName = action.payload.sttmName;
+      state.activeProjectName = action.payload.projectName;
+    },
     setCompiledMappingResult: (
       state,
       action: PayloadAction<{
@@ -4679,7 +4689,7 @@ export const sttmBuilderSlice = createSlice({
         ...action.payload.derivedSources.map((item) => ({
           id: `sql-cte:${item.name}`,
           sourceName: item.name,
-          isSelected: true,
+          isSelected: item.isSelected ?? true,
           sqlText: item.sqlText ?? undefined,
           purpose: item.purpose ?? undefined,
           businessDescription: item.candidateReasons?.length
@@ -4702,7 +4712,7 @@ export const sttmBuilderSlice = createSlice({
         })),
       ];
       state.mappingSql = action.payload.sql;
-      state.mappingPreviewSql = "";
+      state.mappingPreviewSql = action.payload.sql;
       state.mappingSqlVariant = null;
       state.compiledMappingSql = "";
       state.compiledMappingPreviewSql = "";
@@ -5708,7 +5718,10 @@ export const sttmBuilderSlice = createSlice({
         state.mappingPreviewSql = mappingSqlMatchesWorkspace
           ? String(snapshot?.mapping_preview_sql ?? "")
           : "";
-        state.mappingSqlVariant = mappingSqlMatchesWorkspace && state.mappingPreviewSql ? "original" : null;
+        const savedVariant = String(snapshot?.mapping_sql_variant ?? "");
+        state.mappingSqlVariant = mappingSqlMatchesWorkspace && state.mappingPreviewSql
+          ? savedVariant === "optimized" ? "optimized" : "original"
+          : null;
         state.compiledMappingSql = mappingSqlMatchesWorkspace
           ? String(snapshot?.compiled_mapping_sql ?? "")
           : "";
@@ -5919,6 +5932,7 @@ export const {
   setMappingSql,
   setMappingPreviewSql,
   setMappingSqlVariant,
+  setPublishedMappingIdentity,
   setCompiledMappingResult,
   applyParsedSqlWorkspace,
 } = sttmBuilderSlice.actions;

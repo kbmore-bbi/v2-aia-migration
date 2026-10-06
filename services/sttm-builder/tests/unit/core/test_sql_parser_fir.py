@@ -1,4 +1,17 @@
-from app.core.sql_parser import bind_sql_document_context, parse_sql_document
+from app.core.sql_parser import (
+    SqlVariableBinding,
+    _inline_declared_variables,
+    bind_sql_document_context,
+    parse_sql_document,
+)
+
+
+def test_variable_inlining_preserves_quoted_sql_and_comments() -> None:
+    binding = SqlVariableBinding(name="Prefix", raw_expression="'HH-'", resolved_value="HH-", inferred_type="STRING")
+    sql = "SELECT $Prefix, '$Prefix', \"$Prefix\" -- $Prefix\n/* $Prefix */"
+    assert _inline_declared_variables(sql, [binding]) == (
+        "SELECT 'HH-', '$Prefix', \"$Prefix\" -- $Prefix\n/* $Prefix */"
+    )
 
 
 def test_insert_target_and_cte_alias_are_not_source_tables() -> None:
@@ -133,6 +146,29 @@ def test_snowflake_identifier_table_variable_can_resolve_against_known_tables() 
     )
 
     assert parsed.source_tables == ["CONTACTS"]
+
+
+def test_use_context_qualifies_every_physical_table_and_preserves_full_cte_sql() -> None:
+    parsed = parse_sql_document(
+        """
+        SET DatabaseName = 'RAW_DB';
+        SET SchemaName = 'CRM';
+        SET Prefix = 'HH-';
+        USE DATABASE IDENTIFIER($DatabaseName);
+        USE SCHEMA IDENTIFIER($SchemaName);
+        WITH filtered AS (
+          SELECT ID, NAME FROM CUSTOMERS WHERE ACTIVE = TRUE
+        )
+        SELECT $Prefix || filtered.ID AS HOUSEHOLD_ID FROM filtered;
+        """
+    )
+
+    assert parsed.source_tables == ["RAW_DB.CRM.CUSTOMERS"]
+    assert parsed.ctes[0].tables_referenced == ["RAW_DB.CRM.CUSTOMERS"]
+    assert "RAW_DB.CRM.CUSTOMERS" in (parsed.ctes[0].sql_text or "")
+    assert "RAW_DB.CRM.CUSTOMERS" in (parsed.preview_sql or "")
+    assert "'HH-'" in (parsed.preview_sql or "")
+    assert "USE SCHEMA" not in (parsed.preview_sql or "")
 
 
 def test_workspace_target_wins_without_discarding_conflicting_sql_target() -> None:

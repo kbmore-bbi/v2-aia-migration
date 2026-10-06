@@ -312,6 +312,8 @@ function MappingPageContent() {
     semanticBundleLabel,
     semanticViewName,
     mappingSql,
+    mappingPreviewSql,
+    mappingSqlVariant,
     compiledMappingSql,
     compiledMappingPreviewSql,
     compiledMappingContextHash,
@@ -327,6 +329,7 @@ function MappingPageContent() {
     applySemanticRefresh,
     refreshAssistantSignals,
     setMappingPreviewSql,
+    setMappingSql,
     setMappingSqlVariant,
     setCompiledMappingResult,
     applyParsedSqlWorkspace,
@@ -796,7 +799,11 @@ function MappingPageContent() {
           precedent_mapping_id: mapping.precedentMappingId,
         })),
         target_table: selectedTargetTableRef,
-        driving_relation_id: drivingTableId || compilerRelationGraph.nodes[0]?.relation_id || null,
+        // Let the compiler choose the relation used by mapped columns. An
+        // imported CTE can be the only required source while its physical
+        // inputs remain selected for lineage and metadata.
+        driving_relation_id: compilerRelationGraph.nodes.find((node) =>
+          node.relation_id === 'sql-cte:Imported Mapping Result')?.relation_id ?? null,
         where_predicates: sourceFilterSql?.trim() ? [sourceFilterSql.trim()] : [],
         group_by_expressions: sourceGroupBySql?.trim() ? [sourceGroupBySql.trim()] : [],
         order_by_expressions: sourceOrderBySql?.trim() ? [sourceOrderBySql.trim()] : [],
@@ -820,7 +827,6 @@ function MappingPageContent() {
   }, [
     compilerRelationGraph,
     compilerContextHash,
-    drivingTableId,
     mappings,
     selectedTargetTableRef,
     sourceFilterSql,
@@ -862,21 +868,25 @@ function MappingPageContent() {
   // relationships, filters, or the target change, the compiler result becomes
   // canonical so the mapping and SQL tabs stay synchronized.
   const canonicalOrGeneratedPreviewSql = useMemo(
-    () => (compiledMappingContextHash === compilerContextHash && compiledMappingPreviewSql.trim()
+    () => (mappingSqlVariant === 'optimized' && mappingPreviewSql.trim() && (authoredSqlContextHash === null || authoredSqlContextHash === compilerContextHash)
+        ? mappingPreviewSql
+        : compiledMappingContextHash === compilerContextHash && compiledMappingPreviewSql.trim()
         ? compiledMappingPreviewSql
-        : mappingSql.trim() && (authoredSqlContextHash === null || authoredSqlContextHash === compilerContextHash)
-          ? mappingSql
+        : mappingPreviewSql.trim() && (authoredSqlContextHash === null || authoredSqlContextHash === compilerContextHash)
+          ? mappingPreviewSql
           : previewSql),
-    [authoredSqlContextHash, compiledMappingContextHash, compiledMappingPreviewSql, compilerContextHash, mappingSql, previewSql],
+    [authoredSqlContextHash, compiledMappingContextHash, compiledMappingPreviewSql, compilerContextHash, mappingPreviewSql, mappingSqlVariant, previewSql],
   );
 
   const canonicalOrGeneratedExecutionSql = useMemo(
-    () => (compiledMappingContextHash === compilerContextHash && compiledMappingSql.trim()
+    () => (mappingSqlVariant === 'optimized' && mappingSql.trim() && (authoredSqlContextHash === null || authoredSqlContextHash === compilerContextHash)
+        ? mappingSql
+        : compiledMappingContextHash === compilerContextHash && compiledMappingSql.trim()
         ? compiledMappingSql
         : mappingSql.trim() && (authoredSqlContextHash === null || authoredSqlContextHash === compilerContextHash)
           ? mappingSql
           : generatedInsertSql),
-    [authoredSqlContextHash, compiledMappingContextHash, compiledMappingSql, compilerContextHash, generatedInsertSql, mappingSql],
+    [authoredSqlContextHash, compiledMappingContextHash, compiledMappingSql, compilerContextHash, generatedInsertSql, mappingSql, mappingSqlVariant],
   );
 
   useEffect(() => {
@@ -1106,12 +1116,13 @@ function MappingPageContent() {
   );
   const currentSqlHasValidationReceipt = Boolean(
     reviewResult?.execution_ready
-    && reviewResult.original_preview_sql.trim().replace(/;\s*$/, '')
-      === canonicalOrGeneratedPreviewSql.trim().replace(/;\s*$/, ''),
+    && [reviewResult.original_preview_sql, reviewResult.optimized_preview_sql]
+      .some((sql) => sql?.trim().replace(/;\s*$/, '')
+        === canonicalOrGeneratedPreviewSql.trim().replace(/;\s*$/, '')),
   );
 
   useEffect(() => {
-    if (reviewResult || validatedPreviewData) {
+    if (reviewResult || validatedPreviewData || mappingPreviewSql.trim()) {
       return;
     }
     setApprovedVariant('original');
@@ -1124,6 +1135,7 @@ function MappingPageContent() {
     setMappingSqlVariant('original');
   }, [
     generatedInsertSql,
+    mappingPreviewSql,
     previewSql,
     reviewResult,
     setMappingPreviewSql,
@@ -1458,6 +1470,7 @@ function MappingPageContent() {
       const optimizedPreviewSql =
         reviewResult.optimized_preview_sql ?? reviewResult.original_preview_sql;
       setApprovedPreviewSql(optimizedPreviewSql);
+      setMappingSql(reviewResult.optimized_generated_sql ?? reviewResult.original_generated_sql);
       setMappingPreviewSql(optimizedPreviewSql);
       setMappingSqlVariant('optimized');
       setReviewStage(
@@ -1467,11 +1480,12 @@ function MappingPageContent() {
       );
     } else {
       setApprovedPreviewSql(reviewResult.original_preview_sql);
+      setMappingSql(reviewResult.original_generated_sql);
       setMappingPreviewSql(reviewResult.original_preview_sql);
       setMappingSqlVariant('original');
       setReviewStage('Original SQL selected. Run the preview when you are ready.');
     }
-  }, [reviewResult, setMappingPreviewSql, setMappingSqlVariant]);
+  }, [reviewResult, setMappingPreviewSql, setMappingSql, setMappingSqlVariant]);
 
   const previewDisplayRows = useMemo<PreviewDisplayRow[]>(() => {
     if (!validatedPreviewData || !validatedPreviewData.preview_rows?.length) {

@@ -14,6 +14,7 @@ export type SqlUploadResult = {
     source_tables?: string[];
     source_datasets?: string[];
     target_table?: string | null;
+    preview_sql?: string | null;
     target_tables?: string[];
     column_mappings?: Array<Record<string, unknown>>;
     join_patterns?: Array<Record<string, unknown>>;

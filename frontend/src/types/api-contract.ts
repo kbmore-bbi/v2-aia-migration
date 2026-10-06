@@ -290,6 +290,7 @@ export type WorkbenchContextSnapshotV2 = {
   };
   mapping_sql?: string | null;
   mapping_preview_sql?: string | null;
+  mapping_sql_variant?: "original" | "optimized" | null;
   compiled_mapping_sql?: string | null;
   compiled_mapping_preview_sql?: string | null;
   compiled_mapping_context_hash?: string | null;

@@ -160,6 +160,7 @@ class ParsedSqlDocument:
     document_version: str = "3.0"
     source_tables: list[str] = field(default_factory=list)
     target_table: str | None = None
+    preview_sql: str | None = None
     column_mappings: list[ColumnMapping] = field(default_factory=list)
     join_patterns: list[JoinPattern] = field(default_factory=list)
     ctes: list[CTEDefinition] = field(default_factory=list)
@@ -181,6 +182,7 @@ class ParsedSqlDocument:
             "document_version": self.document_version,
             "source_tables": self.source_tables,
             "target_table": self.target_table,
+            "preview_sql": self.preview_sql,
             "column_mappings": [m.to_dict() for m in self.column_mappings],
             "join_patterns": [j.to_dict() for j in self.join_patterns],
             "ctes": [c.to_dict() for c in self.ctes],
@@ -217,8 +219,35 @@ def parse_sql_document(sql_text: str) -> ParsedSqlDocument:
     result.parse_warnings.extend(scripting_warnings)
     result.variables = variables
     result.variable_bindings = variable_bindings
+    result.preview_sql = _inline_declared_variables(result.preview_sql, variable_bindings)
+    for cte in result.ctes:
+        cte.sql_text = _inline_declared_variables(cte.sql_text, variable_bindings)
     _attach_variable_evidence(result)
     return result
+
+
+def _inline_declared_variables(
+    sql_text: str | None, bindings: list[SqlVariableBinding]
+) -> str | None:
+    if not sql_text:
+        return sql_text
+    replacements: dict[str, str] = {}
+    for binding in bindings:
+        if binding.resolved_value is None:
+            continue
+        value = binding.resolved_value
+        if binding.inferred_type in {"INT", "FLOAT", "DECIMAL", "NUMBER", "BOOLEAN"} or value.upper() == "NULL":
+            replacements[binding.name.upper()] = value
+        else:
+            replacements[binding.name.upper()] = "'" + value.replace("'", "''") + "'"
+    token_pattern = re.compile(
+        r"'(?:''|[^'])*'|\"(?:\"\"|[^\"])*\"|--[^\n]*|/\*[\s\S]*?\*/|\$\$[\s\S]*?\$\$|(?<![A-Za-z0-9_])[@$]([A-Za-z_][A-Za-z0-9_]*)"
+    )
+    return token_pattern.sub(
+        lambda match: replacements.get(match.group(1).upper(), match.group(0))
+        if match.group(1) else match.group(0),
+        sql_text,
+    )
 
 
 def bind_sql_document_context(
@@ -660,12 +689,28 @@ def _parse_with_sqlglot(sql_text: str) -> ParsedSqlDocument:
         result.parse_warnings.append(f"sqlglot parse error: {exc}")
         return _parse_with_regex(sql_text)
 
+    current_database: str | None = None
+    current_schema: str | None = None
     for stmt in statements:
         if stmt is None:
             continue
         if isinstance(stmt, exp.Use):
             # USE DATABASE/SCHEMA establishes parser context. It is not a data
             # source and must never become a selectable workspace table.
+            location = stmt.this
+            kind = str(stmt.args.get("kind") or "").upper()
+            if isinstance(location, exp.Table):
+                if kind == "DATABASE":
+                    current_database = location.name
+                    current_schema = None
+                elif kind == "SCHEMA":
+                    current_database = location.db or current_database
+                    current_schema = location.name
+                elif location.db:
+                    current_database = location.db
+                    current_schema = location.name
+                else:
+                    current_schema = location.name
             continue
 
         cte_names = {
@@ -673,6 +718,22 @@ def _parse_with_sqlglot(sql_text: str) -> ParsedSqlDocument:
             for cte in stmt.find_all(exp.CTE)
             if cte.alias
         }
+        # Resolve ordinary Snowflake table names against the preceding USE
+        # statements before extracting sources, joins, mappings, and CTE SQL.
+        # CTE names are local query relations and must remain unqualified.
+        for table in stmt.find_all(exp.Table):
+            if table.name.upper() in cte_names and not table.db and not table.catalog:
+                continue
+            if current_schema and not table.db:
+                table.set("db", exp.to_identifier(current_schema))
+            if current_database and not table.catalog and table.db:
+                table.set("catalog", exp.to_identifier(current_database))
+        if isinstance(stmt, exp.Insert):
+            query = stmt.args.get("expression")
+            if query is not None:
+                result.preview_sql = _render_sql(query)
+        elif isinstance(stmt, (exp.Select, exp.Union)):
+            result.preview_sql = _render_sql(stmt)
         target_names: set[str] = set()
         target_expr = None
         if isinstance(stmt, (exp.Insert, exp.Update, exp.Delete, exp.Merge, exp.Create)):

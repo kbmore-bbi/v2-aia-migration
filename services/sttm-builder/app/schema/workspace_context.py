@@ -251,6 +251,7 @@ class WorkbenchContextSnapshotV1(BaseModel):
     parsed_mapping_model: dict[str, Any] | None = None
     mapping_sql: str | None = None
     mapping_preview_sql: str | None = None
+    mapping_sql_variant: str | None = None
     compiled_mapping_sql: str | None = None
     compiled_mapping_preview_sql: str | None = None
     compiled_mapping_context_hash: str | None = None

@@ -52,6 +52,9 @@ function identityDigest(identity: string): string {
 export function relationAliasFor(identity: string, displaySeed?: string | null): string {
   const key = String(identity || "").trim();
   if (!key) return "source";
+  // Imported SQL CTEs already have a query-scoped, meaningful identity. Keep
+  // that name in generated SQL instead of appending an opaque numeric digest.
+  if (key.startsWith("sql-cte:")) return `cte_${aliasStem(displaySeed || key.slice(8))}`;
   return `${aliasStem(displaySeed || key)}_${identityDigest(key)}`;
 }
 

@@ -314,7 +314,7 @@ export function SummaryWorkspace() {
   const finalPreviewSql = useMemo(
     () => (
       mappingSql?.trim()
-        ? mappingPreviewSql?.trim() ? mappingPreviewSql : mappingSql
+        ? mappingPreviewSql?.trim() ? mappingPreviewSql : compiledMappingPreviewSql?.trim() ? compiledMappingPreviewSql : previewSql
         : compiledMappingPreviewSql?.trim()
           ? compiledMappingPreviewSql
           : mappingPreviewSql?.trim() ? mappingPreviewSql : previewSql
@@ -791,7 +791,7 @@ export function SummaryWorkspace() {
                 tableCount={selectedInputCount}
                 filterCount={filterCount}
                 joinCount={relationships.length}
-                generatedSql={finalGeneratedSql}
+                generatedSql={finalPreviewSql}
               />
             </AiaBox>
           ) : null}

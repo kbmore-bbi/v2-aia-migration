@@ -27,6 +27,7 @@ import PublishMappingModal from "@/features/sttm/summary/publish-mapping-modal";
 import { buildSummaryMetrics } from "@/features/sttm/summary/summary-utils";
 import {
   evaluateFirRecommendations,
+  setPublishedMappingIdentity,
   updateAssistantPreferences as updateAssistantPreferencesThunk,
 } from "@/features/sttm/store/sttm-builder-slice";
 import { TOUR_TARGETS } from "@/features/tour/constants/tour-targets";
@@ -36,6 +37,7 @@ import type { PublishProjectItem } from "@/features/sttm/summary/publish-mapping
 import {
   createProject,
   createProjectSttm,
+  getSttm,
   listProjects,
   publishSttm,
   type ProjectRecord,
@@ -75,6 +77,48 @@ type BuilderRouteState = {
   isMapping: boolean;
   isSummary: boolean;
 };
+
+function publicationSignature(snapshot: Record<string, unknown> | null | undefined): string {
+  if (!snapshot) return "";
+  const rows = Array.isArray(snapshot.mapping_rows) ? snapshot.mapping_rows : [];
+  const derived = Array.isArray(snapshot.derived_sources) ? snapshot.derived_sources : [];
+  const content = {
+    source_tables: snapshot.source_tables,
+    target_table: snapshot.target_table,
+    derived_sources: derived.map((item) => {
+      const source = item as Record<string, unknown>;
+      return { id: source.id, name: source.name, sql_text: source.sql_text };
+    }),
+    relationships: snapshot.relationships,
+    filters: snapshot.filters,
+    mapping_rows: rows.map((item) => {
+      const row = item as Record<string, unknown>;
+      return {
+        target_column: row.target_column,
+        source_columns: row.source_columns,
+        mapping_mode: row.mapping_mode,
+        constant_value: row.constant_value,
+        attribute_name: row.attribute_name,
+        expression: row.expression,
+        rule: row.rule,
+        status: row.status,
+      };
+    }),
+    mapping_sql: snapshot.mapping_sql || "",
+    mapping_preview_sql: snapshot.mapping_preview_sql || "",
+    mapping_sql_variant: snapshot.mapping_sql_variant || "original",
+  };
+  return JSON.stringify(content);
+}
+
+function publishedSnapshotFromVersion(version: Record<string, unknown> | undefined): Record<string, unknown> | null {
+  const raw = version?.VERSION_PAYLOAD ?? version?.version_payload;
+  if (raw && typeof raw === "object") return raw as Record<string, unknown>;
+  if (typeof raw === "string") {
+    try { return JSON.parse(raw) as Record<string, unknown>; } catch { return null; }
+  }
+  return null;
+}
 
 function resolveBuilderRoute(pathname: string, activeSttmId?: string | null): BuilderRouteState {
   const normalizedPath = pathname.replace(/\/+$/, "") || "/";
@@ -120,6 +164,9 @@ export default function AppHeader({
   const [isPublishModalOpen, setIsPublishModalOpen] = useState(false);
   const [publishProjectOptions, setPublishProjectOptions] = useState<PublishProjectItem[]>([]);
   const [isPublishing, setIsPublishing] = useState(false);
+  const [publishedMapping, setPublishedMapping] = useState<{
+    name: string; description: string; version: number; snapshot: Record<string, unknown> | null; loading: boolean; error?: string;
+  } | null>(null);
   const pathname = usePathname();
   const router = useRouter();
   const dispatch = useAppDispatch();
@@ -149,6 +196,7 @@ export default function AppHeader({
     activeMappingId,
     mappingSql,
     mappingPreviewSql,
+    mappingSqlVariant,
     mappingIntent,
     activeProjectName,
     activeProjectId,
@@ -157,7 +205,6 @@ export default function AppHeader({
     activeSttmDescription,
   } = useAppSelector((state) => state.sttmBuilder);
   const builderRoute = resolveBuilderRoute(pathname, activeSttmId);
-  const builderRouteBase = builderRoute.basePath;
   const { resolvedSourceTables, selectedTargetTable, canProceedToMapping } =
     resolveBuilderSelectionState({
       sourceDatabases,
@@ -219,6 +266,35 @@ export default function AppHeader({
     };
   }, [isPublishModalOpen]);
 
+  useEffect(() => {
+    if (!isPublishModalOpen || !activeSttmId) {
+      setPublishedMapping(null);
+      return;
+    }
+    let cancelled = false;
+    setPublishedMapping({ name: activeSttmName || "Mapping", description: "", version: 0, snapshot: null, loading: true });
+    void getSttm(activeSttmId, { includeHistory: true }).then((detail) => {
+      if (cancelled) return;
+      const version = detail.versions.find((item) =>
+        Number(item.VERSION_NUMBER ?? item.version_number) === detail.sttm.current_version);
+      const snapshot = publishedSnapshotFromVersion(version);
+      setPublishedMapping({
+        name: detail.sttm.sttm_name || activeSttmName || "Mapping",
+        description: detail.sttm.description || "",
+        version: detail.sttm.current_version,
+        snapshot,
+        loading: false,
+        error: detail.sttm.current_version > 0 && !snapshot
+          ? "The published version could not be loaded. Please reopen the mapping and try again."
+          : undefined,
+      });
+    }).catch((error) => {
+      console.error("Unable to read the published mapping version", error);
+      if (!cancelled) setPublishedMapping({ name: activeSttmName || "Mapping", description: "", version: 0, snapshot: null, loading: false, error: "The published version could not be loaded. Please try again." });
+    });
+    return () => { cancelled = true; };
+  }, [isPublishModalOpen, activeSttmId, activeSttmName]);
+
   const resolvedUserName =
     session?.display_name?.trim() ||
     storedDisplayName ||
@@ -270,6 +346,30 @@ export default function AppHeader({
     || "Untitled Mapping";
   const defaultMappingDescription = activeSttmDescription?.trim() || "";
   const defaultPublishProjectId = activeProjectId;
+  const currentPublicationSnapshot = buildWorkbenchContextSnapshot({
+    action: "sttm.published",
+    page: "summary",
+    surface: "MAPPING",
+    sourceTables: resolvedSourceTables,
+    targetTable: selectedTargetTable,
+    drivingTableId,
+    derivedSources,
+    relationships,
+    sourceFilterSql,
+    sourceFilterGroups,
+    sourceQuerySql,
+    sourceGroupBySql,
+    sourceOrderBySql,
+    mappings,
+    mappingSql,
+    mappingPreviewSql,
+    mappingSqlVariant,
+  });
+  const publishedContentUnchanged = Boolean(
+    publishedMapping?.snapshot
+    && publicationSignature(currentPublicationSnapshot as unknown as Record<string, unknown>)
+      === publicationSignature(publishedMapping.snapshot),
+  );
   const requestProceedToMapping = () => {
     if (!canProceedToMapping || isMappingPage || isSummaryPage) {
       return;
@@ -307,9 +407,19 @@ export default function AppHeader({
 
     setIsPublishing(true);
     try {
-      let projectId = payload.projectId;
+      let projectId = payload.publishMode === "version" && activeSttmId
+        ? activeProjectId
+        : payload.projectId;
 
-      if (payload.saveTab === "new" || !projectId) {
+      if (activeSttmId && (publishedMapping?.loading || publishedMapping?.error)) {
+        throw new Error(publishedMapping?.error || "The published mapping is still loading. Please try again.");
+      }
+      if (activeSttmId && publishedContentUnchanged) {
+        setIsPublishModalOpen(false);
+        return;
+      }
+
+      if (payload.publishMode !== "version" && (payload.saveTab === "new" || !projectId)) {
         const projectName =
           payload.saveTab === "new"
             ? payload.projectName || `${payload.mappingName} Project`
@@ -345,6 +455,8 @@ export default function AppHeader({
       }
 
       const targetTableRef = tableRefFromQualifiedName(selectedTargetTable?.qualifiedName);
+      const mappingDescription = payload.mappingDescription.trim()
+        || (payload.publishMode === "version" ? publishedMapping?.description || "" : "");
       const snapshotInput = {
         page: currentAssistantPage,
         surface: currentAssistantSurface,
@@ -355,10 +467,10 @@ export default function AppHeader({
         projectDomain: payload.projectDomain,
         projectOutcome: payload.projectOutcome,
         sttmName: payload.mappingName,
-        sttmDescription: payload.mappingDescription,
+        sttmDescription: mappingDescription,
         mappingLifecycle: mappingIntent?.lifecycle ?? "new",
         businessGoal:
-          payload.mappingDescription
+          mappingDescription
           || mappingIntent?.business_goal
           || mappingIntent?.target_outcome
           || null,
@@ -378,6 +490,7 @@ export default function AppHeader({
         activeMappingId,
         mappingSql,
         mappingPreviewSql,
+        mappingSqlVariant,
         mappingIntent,
         semanticBundleId,
         semanticBundleLabel,
@@ -390,26 +503,28 @@ export default function AppHeader({
         action: "mapping.created",
       });
 
-      const sttm = await createProjectSttm(projectId, {
-        sttm_name: payload.mappingName,
-        description: payload.mappingDescription,
-        target_table: targetTableRef,
-        workspace_snapshot: createSnapshot,
-        semantic_bundle_id: semanticBundleId,
-        metadata: {
-          source: "ui_publish_modal",
-          semantic_view_name: semanticViewName,
-        },
-      });
+      const sttmId = payload.publishMode === "version" && activeSttmId
+        ? activeSttmId
+        : (await createProjectSttm(projectId, {
+            sttm_name: payload.mappingName,
+            description: mappingDescription,
+            target_table: targetTableRef,
+            workspace_snapshot: createSnapshot,
+            semantic_bundle_id: semanticBundleId,
+            metadata: {
+              source: "ui_publish_modal",
+              semantic_view_name: semanticViewName,
+            },
+          })).sttm_id;
 
       const publishSnapshot = buildWorkbenchContextSnapshot({
         ...snapshotInput,
         action: "sttm.published",
         milestone: "before_publish",
-        sttmId: sttm.sttm_id,
+        sttmId,
       });
 
-      await publishSttm(sttm.sttm_id, {
+      await publishSttm(sttmId, {
         revision_note: "Published from AIA Migration Workbench UI.",
         workspace_snapshot: publishSnapshot,
         semantic_bundle_id: semanticBundleId,
@@ -419,7 +534,18 @@ export default function AppHeader({
         },
       });
 
-      await dispatch(
+      dispatch(setPublishedMappingIdentity({
+        projectId,
+        sttmId,
+        sttmName: payload.mappingName,
+        projectName: payload.projectName || activeProjectName || null,
+      }));
+      setIsPublishModalOpen(false);
+      if (process.env.NEXT_PUBLIC_DURABLE_STTM_ROUTE_V1 !== "false") {
+        router.replace(`/sttm/builder/${encodeURIComponent(sttmId)}/summary`);
+      }
+
+      void dispatch(
         evaluateFirRecommendations({
           checkpoint: "sttm_published",
           page: "summary",
@@ -429,7 +555,6 @@ export default function AppHeader({
         }),
       );
 
-      setIsPublishModalOpen(false);
     } catch (error) {
       console.error("Publish mapping failed", error);
       window.alert(error instanceof Error ? error.message : "Failed to publish mapping.");
@@ -726,8 +851,8 @@ export default function AppHeader({
         ) : null}
       </AiaBox>
 
-      <PublishMappingModal
-        open={isPublishModalOpen && isSummaryPage}
+      {isPublishModalOpen && isSummaryPage && <PublishMappingModal
+        open
         onClose={() => setIsPublishModalOpen(false)}
         defaultMappingName={defaultMappingName}
         defaultMappingDescription={defaultMappingDescription}
@@ -735,8 +860,16 @@ export default function AppHeader({
         metrics={publishMetrics}
         projectOptions={publishProjectOptions}
         isPublishing={isPublishing}
+        existingMapping={activeSttmId && publishedMapping ? {
+          name: publishedMapping.name,
+          description: publishedMapping.description,
+          version: publishedMapping.version,
+          unchanged: publishedContentUnchanged,
+          loading: publishedMapping.loading,
+          error: publishedMapping.error,
+        } : null}
         onPublish={handlePublishMapping}
-      />
+      />}
     </AiaBox>
   );
 }

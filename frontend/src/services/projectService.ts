@@ -587,7 +587,10 @@ export async function createProjectSttm(
   return sttm;
 }
 
-export async function getSttm(sttmId: string): Promise<STTMDetail> {
+export async function getSttm(sttmId: string, options?: { includeHistory?: boolean }): Promise<STTMDetail> {
+  if (options?.includeHistory) {
+    return getApiData<STTMDetail>(`${API_ROUTES.sttms.get(sttmId)}?include_history=true`);
+  }
   const pointer = sttmLatestPointers.get(sttmId);
   if (pointer && pointer.expiresAt > Date.now()) {
     const immutableSnapshot = sttmDetailBySnapshotId.get(pointer.snapshotId);

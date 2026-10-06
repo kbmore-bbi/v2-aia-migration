@@ -30,6 +30,12 @@ def test_evernest_sql_preserves_raw_bytes_and_full_projection() -> None:
     assert all(not name.upper().startswith("USE ") for name in parsed.source_tables)
     assert all("IDENTIFIER(" not in name.upper() for name in parsed.source_tables)
     assert all(not name.startswith("$") for name in parsed.source_tables)
+    assert all(name.startswith("FFP_HDP_CRM_MIG_DB_DEV.") for name in parsed.source_tables)
+    assert "FFP_HDP_CRM_MIG_DB_DEV.SCH_REDTAIL_EVERNEST_06_23_2026.CONTACTS" in parsed.source_tables
+    assert "FFP_HDP_CRM_MIG_DB_DEV.SCH_REDTAIL_EVERNEST_MASTER.MAPPER_USER" in parsed.source_tables
+    assert parsed.preview_sql and "WITH UserMaster AS" in parsed.preview_sql
+    assert "USE DATABASE" not in parsed.preview_sql
+    assert "$TransactionFirmID" not in parsed.preview_sql
 
 
 def test_evernest_select_binds_target_and_resolves_recursive_column_lineage() -> None:
@@ -53,15 +59,15 @@ def test_evernest_select_binds_target_and_resolves_recursive_column_lineage() ->
     by_target = {
         mapping.target_alias: mapping for mapping in parsed.column_mappings
     }
-    assert set(by_target["Household_Type__c"].physical_source_columns) == {
+    assert {".".join(value.split(".")[-2:]) for value in by_target["Household_Type__c"].physical_source_columns} == {
         "CONTACT_STATUSES.name",
         "CONTACTS.type",
     }
-    assert set(by_target["BillingStreet"].physical_source_columns) == {
+    assert {".".join(value.split(".")[-2:]) for value in by_target["BillingStreet"].physical_source_columns} == {
         "ADDRESSES.street_address",
         "ADDRESSES.secondary_address",
     }
-    assert set(by_target["included_in_household"].physical_source_columns) >= {
+    assert {".".join(value.split(".")[-2:]) for value in by_target["included_in_household"].physical_source_columns} >= {
         "CONTACTS.id",
         "CONTACTS.dob",
         "CONTACT_FAMILY_MEMBERS.hoh",

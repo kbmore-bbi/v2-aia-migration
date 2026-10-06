@@ -533,6 +533,7 @@ export type ParsedSqlWorkspaceApplyPayload = {
   mappings: MappingState[];
   derivedSources: Array<{
     name: string;
+    isSelected?: boolean;
     sqlText?: string | null;
     inputTables?: string[];
     outputColumns?: Array<Record<string, unknown>>;
