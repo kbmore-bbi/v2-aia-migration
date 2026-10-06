@@ -126,6 +126,17 @@ SEMANTIC_V2_AGENT_SPEC = (
     ROOT_DIR / "infra/snowflake/agents/agent_spec_semantic_model_v2.yaml",
 )
 
+SEMANTIC_V2_TABLES = {
+    "SEM_DATABASE_REGISTRY",
+    "SV_PIPELINE_LOG",
+    "SEM_SCHEMA_VIEWS",
+    "SEM_TABLE_VIEWS",
+    "SEM_COLUMN_VIEWS",
+    "SEM_NATIVE_VIEWS",
+    "COLUMN_SEMANTIC_INDEX",
+    "COLUMN_PROFILE_CACHE",
+}
+
 SEMANTIC_V2_PROCEDURES = {
     "LIST_TABLES",
     "LIST_COLUMNS",
@@ -500,6 +511,24 @@ def verify_semantic_v2_install(connection, database: str, schema: str) -> None:
     with connection.cursor() as cursor:
         cursor.execute(
             f"""
+            SELECT TABLE_NAME
+            FROM {database}.INFORMATION_SCHEMA.TABLES
+            WHERE TABLE_SCHEMA = %s
+              AND TABLE_NAME IN ({','.join(['%s'] * len(SEMANTIC_V2_TABLES))})
+            """,
+            (schema.upper(), *sorted(SEMANTIC_V2_TABLES)),
+        )
+        installed_tables = {str(row[0]).upper() for row in cursor.fetchall()}
+    missing_tables = SEMANTIC_V2_TABLES - installed_tables
+    if missing_tables:
+        raise RuntimeError(
+            "AGT_SEMANTIC_MODEL_V2 bootstrap is missing tables: "
+            + ", ".join(sorted(missing_tables))
+        )
+
+    with connection.cursor() as cursor:
+        cursor.execute(
+            f"""
             SELECT PROCEDURE_NAME
             FROM {database}.INFORMATION_SCHEMA.PROCEDURES
             WHERE PROCEDURE_SCHEMA = %s
@@ -537,7 +566,8 @@ def verify_semantic_v2_install(connection, database: str, schema: str) -> None:
         )
     print(
         "[bootstrap-sttm-metadata] Verified AGT_SEMANTIC_MODEL_V2 with "
-        f"{len(installed)} procedures and {len(tool_names)} agent tools."
+        f"{len(installed_tables)} tables, {len(installed)} procedures, "
+        f"and {len(tool_names)} agent tools."
     )
 
 

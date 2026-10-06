@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import importlib.util
+import re
 from pathlib import Path
 
 import yaml
@@ -37,10 +38,28 @@ def test_semantic_v2_assets_render_for_client_namespace() -> None:
 
     rendered = "\n".join(rendered_assets)
     assert rendered.upper().count("CREATE OR REPLACE PROCEDURE") == 16
+    created_tables = set(re.findall(
+        r"CREATE TABLE IF NOT EXISTS CLIENT_DB\.CLIENT_SEMANTIC\.([A-Z_]+)",
+        rendered,
+    ))
+    assert created_tables == bootstrap.SEMANTIC_V2_TABLES
     assert "CLIENT_DB.CLIENT_SEMANTIC" in rendered
     assert "CLIENT_WH" in rendered
     for forbidden in ("__STTM_", "__WAREHOUSE_", "FOCUS_DB_2", "STTM_MCP", "AIA_WH"):
         assert forbidden not in rendered
+
+
+def test_client_example_selects_semantic_pipeline_namespace() -> None:
+    values = dict(
+        line.split("=", 1)
+        for line in (REPO_ROOT / "infra/snowflake/env/client.env.example").read_text().splitlines()
+        if line and not line.startswith("#") and "=" in line
+    )
+    assert values["SNOWFLAKE_SEMANTIC_VIEWS_DATABASE"] == "FFP_HDP_DLAB_DB_DEV"
+    assert values["SNOWFLAKE_SEMANTIC_VIEWS_SCHEMA"] == "SCH_STTM_MCP"
+    assert values["SNOWFLAKE_SEMANTIC_MODEL_AGENT"] == (
+        "FFP_HDP_DLAB_DB_DEV.SCH_STTM_MCP.AGT_SEMANTIC_MODEL_V2"
+    )
 
 
 def test_semantic_v2_agent_matches_verified_tool_contract() -> None:
