@@ -16,9 +16,14 @@ import { useSttmBuilderContext } from '@/features/sttm/context/sttm-builder-cont
 import { useAiChatLayout } from '@/features/ai-agent/ai-chat-layout-context';
 import { useTour } from '@/features/tour/engine/tour-context';
 import { TOUR_TARGETS } from '@/features/tour/constants/tour-targets';
-import type { ColumnGroup } from '@/features/sttm/types/sttm.types';
+import type { ColumnGroup, DerivedSource } from '@/features/sttm/types/sttm.types';
 import { withPreservedAutoMapConfidence } from './mapping-confidence-groups';
-import { formatSqlType, generateMappingDescription, parseSourceColumns } from './mapping-utils';
+import {
+  formatSqlType,
+  generateMappingDescription,
+  getDerivedDisplayColumns,
+  parseSourceColumns,
+} from './mapping-utils';
 import {
   sttmSidebarBodyTextSx,
   sttmSidebarColumnTypeSx,
@@ -49,6 +54,13 @@ const modalPrimaryButtonColors = {
   customHoverBackgroundColor: 'var(--aia-primary-bg-hover-color)',
 } as const;
 
+const singleLineNameSx = {
+  minWidth: 0,
+  overflow: 'hidden',
+  textOverflow: 'ellipsis',
+  whiteSpace: 'nowrap',
+} as const;
+
 function tableAlias(tableName: string) {
   return tableName.toLowerCase();
 }
@@ -56,6 +68,40 @@ function tableAlias(tableName: string) {
 function schemaCategory(qualifiedName: string) {
   const schema = qualifiedName.split('.')[1] ?? qualifiedName;
   return schema.split('_')[0] || schema;
+}
+
+type PreProcessColumnGroup = ColumnGroup & {
+  matchNames?: string[];
+};
+
+function buildDerivedColumnGroups(derivedSources: DerivedSource[]): PreProcessColumnGroup[] {
+  return derivedSources
+    .filter((source) => source.isSelected !== false)
+    .map((source) => {
+      const normalize = (value: string | null | undefined) =>
+        String(value ?? '').trim().replace(/\s+/g, '_');
+      const alias = normalize(source.alias || source.sourceName || source.id);
+      return {
+        table: alias,
+        qualifiedName: `CTE.CTE.${alias}`,
+        columns: getDerivedDisplayColumns(source),
+        matchNames: [
+          normalize(source.sourceName),
+          normalize(source.id),
+          normalize(source.physicalViewName?.split('.').pop()),
+        ].filter(Boolean),
+      };
+    })
+    .filter((group) => group.columns.length > 0);
+}
+
+function sourceColumnMatches(item: string, group: PreProcessColumnGroup, columnName: string) {
+  const parts = item.trim().toLowerCase().split('.');
+  if (parts.length < 2 || parts[parts.length - 1] !== columnName.toLowerCase()) return false;
+  const relation = parts[parts.length - 2];
+  return [group.table, ...(group.matchNames ?? [])].some(
+    (name) => name.toLowerCase() === relation,
+  );
 }
 
 function groupBySchema(groups: ColumnGroup[]) {
@@ -102,7 +148,8 @@ export default function PreProcessModal() {
     activeMappingId,
     mappings,
     updateMapping,
-    sourceAttributeGroups,
+    sourceAttributeGroups: physicalSourceGroups,
+    derivedSources,
     relationships,
     refreshAssistantSignals,
   } = useSttmBuilderContext();
@@ -121,6 +168,11 @@ export default function PreProcessModal() {
 
   const activeMapping = mappings.find((m) => m.id === activeMappingId);
   const joinCount = relationships.length;
+
+  const sourceAttributeGroups = useMemo<PreProcessColumnGroup[]>(
+    () => [...physicalSourceGroups, ...buildDerivedColumnGroups(derivedSources)],
+    [physicalSourceGroups, derivedSources],
+  );
 
   const groupedSources = useMemo(
     () => groupBySchema(sourceAttributeGroups),
@@ -214,36 +266,41 @@ export default function PreProcessModal() {
     }
   };
 
-  const toggleColumnSelection = (group: ColumnGroup, columnName: string, checked?: boolean) => {
+  const toggleColumnSelection = (
+    group: PreProcessColumnGroup,
+    columnName: string,
+    checked?: boolean,
+  ) => {
     const fullValue = `${tableAlias(group.table)}.${columnName}`;
-    const lower = fullValue.toLowerCase();
-    const isCurrentlySelected = selectedColumns.some((item) => item.toLowerCase() === lower);
+    const isCurrentlySelected = selectedColumns.some((item) =>
+      sourceColumnMatches(item, group, columnName),
+    );
     const shouldSelect = checked !== undefined ? checked : !isCurrentlySelected;
 
     if (shouldSelect) {
       setSelectedColumns((prev) => {
-        if (prev.find((item) => item.toLowerCase() === lower)) return prev;
+        if (prev.some((item) => sourceColumnMatches(item, group, columnName))) return prev;
         return [...prev, fullValue];
       });
       insertText(fullValue);
       return;
     }
 
-    setSelectedColumns((prev) => prev.filter((item) => item.toLowerCase() !== lower));
+    setSelectedColumns((prev) =>
+      prev.filter((item) => !sourceColumnMatches(item, group, columnName)),
+    );
     setExpression((prev) =>
       prev
         .split(/(\s+)/)
-        .filter((part) => part.trim().toLowerCase() !== lower)
+        .filter((part) => !part.trim() || !sourceColumnMatches(part, group, columnName))
         .join('')
         .replace(/\s{2,}/g, ' ')
         .trim(),
     );
   };
 
-  const isColumnSelected = (group: ColumnGroup, columnName: string) => {
-    const lower = `${tableAlias(group.table)}.${columnName}`.toLowerCase();
-    return selectedColumns.some((item) => item.toLowerCase() === lower);
-  };
+  const isColumnSelected = (group: PreProcessColumnGroup, columnName: string) =>
+    selectedColumns.some((item) => sourceColumnMatches(item, group, columnName));
 
   const filteredGroups = useMemo(() => {
     const query = columnSearch.trim().toLowerCase();
@@ -266,8 +323,6 @@ export default function PreProcessModal() {
       .filter(([, groups]) => groups.length > 0);
   }, [groupedSources, columnSearch]);
 
-  // Ghost-text completions: the aliased columns the left panel inserts, plus the
-  // keywords and function names shared with the other SQL editors.
   const sqlCompletionCandidates = useMemo(() => {
     const identifiers = sourceAttributeGroups.flatMap((group) => {
       const alias = tableAlias(group.table);
@@ -405,7 +460,7 @@ export default function PreProcessModal() {
         <AiaBox
           data-tour={TOUR_TARGETS.preprocessSourceTables}
           sx={{
-            width: 300,
+            width: 340,
             flexShrink: 0,
             borderRight: '1px solid #e5e7eb',
             display: 'flex',
@@ -435,7 +490,7 @@ export default function PreProcessModal() {
             />
           </AiaBox>
 
-          <AiaBox sx={{ flex: 1, overflowY: 'auto', px: 1, py: 1 }}>
+          <AiaBox sx={{ flex: 1, overflowY: 'auto', overflowX: 'hidden', px: 1, py: 1 }}>
             {filteredGroups.map(([category, groups]) => (
               <AiaBox key={category} sx={{ mb: 1.5 }}>
                 <AiaText
@@ -479,11 +534,17 @@ export default function PreProcessModal() {
                             display: 'flex',
                             alignItems: 'center',
                             gap: 0.75,
+                            minWidth: 0,
                           },
                         }}
                       >
-                        <StorageRoundedIcon sx={{ fontSize: 14, color: '#6b7280' }} />
-                        <AiaText sx={{ ...sttmSidebarBodyTextSx, fontWeight: 400 }}>{group.table}</AiaText>
+                        <StorageRoundedIcon sx={{ fontSize: 14, color: '#6b7280', flexShrink: 0 }} />
+                        <AiaText
+                          title={group.table}
+                          sx={{ ...sttmSidebarBodyTextSx, ...singleLineNameSx, fontWeight: 400 }}
+                        >
+                          {group.table}
+                        </AiaText>
                       </AiaAccordionSummary>
                       <AiaAccordionDetails sx={{ p: 0, pb: 0.5 }}>
                         {group.columns.map((col) => {
@@ -526,16 +587,18 @@ export default function PreProcessModal() {
                                 />
                                 <AiaBox
                                   sx={{
-                                    display: 'inline-flex',
+                                    display: 'flex',
                                     alignItems: 'center',
                                     gap: 0.5,
-                                    flexWrap: 'wrap',
+                                    flex: 1,
                                     minWidth: 0,
                                   }}
                                 >
                                   <AiaText
+                                    title={colName}
                                     sx={{
                                       ...sttmSidebarSecondaryTextSx,
+                                      ...singleLineNameSx,
                                       color: 'var(--color-text)',
                                     }}
                                   >
