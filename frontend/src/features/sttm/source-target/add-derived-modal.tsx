@@ -167,7 +167,6 @@ function AvailableTableRow({
           <AiaBox
             sx={{
               display: "flex",
-              flexWrap: "wrap",
               alignItems: "center",
               gap: 0.75,
               minWidth: 0,
@@ -176,7 +175,6 @@ function AvailableTableRow({
             <AiaBox
               sx={{
                 display: "flex",
-                flexWrap: "wrap",
                 alignItems: "center",
                 gap: 0.75,
                 minWidth: 0,
@@ -184,14 +182,14 @@ function AvailableTableRow({
             >
               <AiaText
                 component="span"
+                title={table.name}
                 sx={{
                   ...BODY_SX,
                   color: TYPOGRAPHY_TOKENS.body.color,
-                  display: "inline-flex",
-                  alignItems: "center",
-                  whiteSpace: "normal",
-                  overflowWrap: "anywhere",
-                  wordBreak: "break-word",
+                  display: "block",
+                  overflow: "hidden",
+                  textOverflow: "ellipsis",
+                  whiteSpace: "nowrap",
                   minWidth: 0,
                 }}
               >
@@ -217,17 +215,18 @@ function AvailableTableRow({
               ) : null}
             </AiaBox>
             {isDerivedTableMeta(table) ? (
-              <AiaChip label="CTE" size="small" color="success" sx={{ alignSelf: "center" }} />
+              <AiaChip label="CTE" size="small" color="success" sx={{ alignSelf: "center", flexShrink: 0 }} />
             ) : null}
           </AiaBox>
           <AiaText
+            title={`${table.database} · ${table.schema}`}
             sx={{
               ...SECONDARY_TEXT_SX,
               color: TYPOGRAPHY_TOKENS.secondaryText.color,
               mt: 0,
-              whiteSpace: "normal",
-              overflowWrap: "anywhere",
-              wordBreak: "break-word",
+              overflow: "hidden",
+              textOverflow: "ellipsis",
+              whiteSpace: "nowrap",
             }}
           >
             {table.database} · {table.schema}

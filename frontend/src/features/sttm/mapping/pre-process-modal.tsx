@@ -384,8 +384,6 @@ export default function PreProcessModal() {
       .filter(([, groups]) => groups.length > 0);
   }, [groupedSources, columnSearch, physicalColumnGroups.length]);
 
-  // Ghost-text completions: the aliased columns the left panel inserts, plus the
-  // keywords and function names shared with the other SQL editors.
   const sqlCompletionCandidates = useMemo(() => {
     const identifiers = sourceAttributeGroups.flatMap((group) => {
       const alias = tableAlias(group.table);
