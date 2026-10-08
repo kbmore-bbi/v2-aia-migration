@@ -90,6 +90,7 @@ export default function DataSelectionPanel() {
   const { setCollapsed, collapsed } = useSidebarSlot();
   const [sourceSearchText, setSourceSearchText] = useState("");
   const [targetSearchText, setTargetSearchText] = useState("");
+  const [derivedSearchText, setDerivedSearchText] = useState("");
   const [expandedDbs, setExpandedDbs] = useState<Record<string, boolean>>({});
   const [expandedSchemas, setExpandedSchemas] = useState<Record<string, boolean>>({});
   const [editingDerivedSource, setEditingDerivedSource] = useState<DerivedSource | null>(null);
@@ -539,10 +540,29 @@ export default function DataSelectionPanel() {
     </AiaBox>
   );
 
+  const visibleDerivedSources = derivedSources.filter((source) => {
+    if (!derivedSearchText.trim()) {
+      return true;
+    }
+    return (
+      matchesSearch(source.sourceName, derivedSearchText) ||
+      matchesSearch(source.purpose ?? "", derivedSearchText)
+    );
+  });
+
   const renderDerivedSourcesContent = () => (
     <AiaBox sx={{ py: 0.5, px: 0.5, width: "100%", minWidth: 0, boxSizing: "border-box" }}>
       {derivedSources.length ? (
         <>
+          <AiaBox sx={{ px: 1, pb: 1, flexShrink: 0 }}>
+            <AiaSearchbox
+              value={derivedSearchText}
+              onChange={setDerivedSearchText}
+              placeholder="Search CTEs..."
+              sx={sttmSidebarSearchboxSx}
+              inputSx={sttmSidebarSearchInputSx}
+            />
+          </AiaBox>
           <AiaText
             sx={{
               ...sttmSidebarBodyTextMutedSx,
@@ -553,7 +573,18 @@ export default function DataSelectionPanel() {
           >
             Drag a CTE into CTE Sources to use it.
           </AiaText>
-          {derivedSources.map((source) => {
+          {visibleDerivedSources.length === 0 ? (
+            <AiaText
+              sx={{
+                ...sttmSidebarBodyTextMutedSx,
+                px: 1,
+                py: 0.5,
+              }}
+            >
+              No CTEs match &quot;{derivedSearchText.trim()}&quot;.
+            </AiaText>
+          ) : null}
+          {visibleDerivedSources.map((source) => {
             const inWorkspace = !!source.isSelected;
             const { sourceTableCount, selectedColumnCount, outputColumnCount } =
               getDerivedSourceCounts(source);
