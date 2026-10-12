@@ -33,6 +33,7 @@ import {
 } from "./sql-hydration";
 import type { TableNodeData } from "./table-node";
 import { RelationshipFlowView } from "./relationship-flow-view";
+import { formatDerivedSourceSummary } from "./derived-source-counts";
 import { useTour } from "@/features/tour/engine/tour-context";
 import { TOUR_TARGETS } from "@/features/tour/constants/tour-targets";
 import {
@@ -1477,6 +1478,17 @@ export function AddDerivedModal({
                   ? "Update this CTE from selected tables, joins, and chosen columns."
                   : "Build a CTE source from selected tables, joins, and chosen columns."}
               </AiaText>
+              {editingSource ? (
+                <AiaText
+                  sx={{
+                    ...textStyleCssVars("secondaryText"),
+                    mt: 0.25,
+                    display: "block",
+                  }}
+                >
+                  {formatDerivedSourceSummary(editingSource)}
+                </AiaText>
+              ) : null}
             </AiaBox>
             <AiaBox sx={{ display: "flex", gap: 1, ml: 3, flexWrap: "wrap", flexShrink: 0 }}>
               {statusItems.map((item) => (

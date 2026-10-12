@@ -9,24 +9,7 @@ import {
   WORKSPACE_CARD_SELECTED_TEXT,
   workspaceCardSx,
 } from '@/features/sttm/source-target/workspace-card-styles';
-import type { DerivedSource } from '@/features/sttm/types/sttm.types';
-
-function getDerivedSourceCounts(source: DerivedSource) {
-  const sourceTableCount = source.tableIds?.length ?? source.baseSourceTables?.length ?? 0;
-  const outputColumnCount =
-    source.outputColumns?.length
-    || source.previewColumns?.length
-    || source.columns?.length
-    || 0;
-  const selectedColumnCount = source.selectedColumnsByTable
-    ? Object.values(source.selectedColumnsByTable).reduce(
-        (total, columns) => total + columns.length,
-        0,
-      )
-    : (source.columns?.length ?? 0);
-
-  return { sourceTableCount, selectedColumnCount, outputColumnCount };
-}
+import { getDerivedSourceCounts } from '@/features/sttm/source-target/derived-source-counts';
 
 type DerivedWorkspaceListProps = {
   orderedIds: string[];

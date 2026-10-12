@@ -8,7 +8,7 @@ import {
   KeyboardArrowRightRoundedIcon,
   TableChartOutlinedIcon,
 } from '@/utils/icons';
-import { BODY_SX, SECONDARY_TEXT_SX, TYPOGRAPHY_TOKENS } from "@/config/typography-tokens";
+import { BODY_SX, TYPOGRAPHY_TOKENS } from "@/config/typography-tokens";
 import { HierarchyIcon } from '@/features/sttm/shared/hierarchy-icons';
 
 import { AiaSearchbox } from "@/components/ui/aia-searchbox";
@@ -38,23 +38,6 @@ import {
   writeDerivedWorkspaceDragPayload,
   writeWorkspaceDragPayload,
 } from "@/features/sttm/source-target/source-workspace-dnd";
-
-function getDerivedSourceCounts(source: DerivedSource) {
-  const sourceTableCount = source.tableIds?.length ?? source.baseSourceTables?.length ?? 0;
-  const outputColumnCount =
-    source.outputColumns?.length
-    || source.previewColumns?.length
-    || source.columns?.length
-    || 0;
-  const selectedColumnCount = source.selectedColumnsByTable
-    ? Object.values(source.selectedColumnsByTable).reduce(
-        (total, columns) => total + columns.length,
-        0,
-      )
-    : (source.columns?.length ?? 0);
-
-  return { sourceTableCount, selectedColumnCount, outputColumnCount };
-}
 
 function SidebarStateShell({ children }: { children: React.ReactNode }) {
   return (
@@ -586,8 +569,6 @@ export default function DataSelectionPanel() {
           ) : null}
           {visibleDerivedSources.map((source) => {
             const inWorkspace = !!source.isSelected;
-            const { sourceTableCount, selectedColumnCount, outputColumnCount } =
-              getDerivedSourceCounts(source);
 
             return (
               <AiaBox
@@ -639,20 +620,6 @@ export default function DataSelectionPanel() {
                     }}
                   >
                     {source.sourceName}
-                  </AiaText>
-                  <AiaText
-                    sx={{
-                      ...SECONDARY_TEXT_SX,
-                      display: "block",
-                      mt: 0,
-                      color: TYPOGRAPHY_TOKENS.secondaryText.color,
-                    }}
-                  >
-                    {inWorkspace ? "In CTE Sources · " : ""}
-                    {sourceTableCount} source table{sourceTableCount === 1 ? "" : "s"} ·{" "}
-                    {outputColumnCount > 0
-                      ? `${outputColumnCount} output column${outputColumnCount === 1 ? "" : "s"}`
-                      : `${selectedColumnCount} selected columns`}
                   </AiaText>
                 </AiaBox>
 

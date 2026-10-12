@@ -47,6 +47,9 @@ import {
   tableRefFromQualifiedName,
 } from "@/features/sttm/context/workbench-context";
 import { refreshAllWorkbenchData } from "@/services/workbenchCacheService";
+import { OPEN_MAPPING_TAB_STORAGE_KEY } from "@/features/sttm/shared/mapping-validation";
+import { useMappingValidationStatus } from "@/features/sttm/shared/use-mapping-validation-status";
+import { SttmNoticeDialog } from "@/features/sttm/shared/sttm-notice-dialog";
 
 type AppHeaderProps = {
   userName?: string;
@@ -203,7 +206,10 @@ export default function AppHeader({
     activeSttmId,
     activeSttmName,
     activeSttmDescription,
+    sqlValidatedSignature,
   } = useAppSelector((state) => state.sttmBuilder);
+  const { isValidated: isMappingSqlValidated } = useMappingValidationStatus();
+  const [publishBlockedOpen, setPublishBlockedOpen] = useState(false);
   const builderRoute = resolveBuilderRoute(pathname, activeSttmId);
   const { resolvedSourceTables, selectedTargetTable, canProceedToMapping } =
     resolveBuilderSelectionState({
@@ -491,6 +497,7 @@ export default function AppHeader({
         mappingSql,
         mappingPreviewSql,
         mappingSqlVariant,
+        sqlValidatedSignature,
         mappingIntent,
         semanticBundleId,
         semanticBundleLabel,
@@ -621,6 +628,12 @@ export default function AppHeader({
               }
             }}
             onPublish={() => {
+              // Publishing requires a successful Compile & Validate of the current
+              // workspace; any edit since the last success requires a new run.
+              if (!isMappingSqlValidated) {
+                setPublishBlockedOpen(true);
+                return;
+              }
               setIsPublishModalOpen(true);
               void dispatch(
                 evaluateFirRecommendations({
@@ -870,6 +883,26 @@ export default function AppHeader({
         } : null}
         onPublish={handlePublishMapping}
       />}
+      <SttmNoticeDialog
+        open={publishBlockedOpen}
+        title="Compile & Validate required"
+        message={
+          sqlValidatedSignature
+            ? "This mapping has changed since its SQL was last validated. Go to Map · Transform · Validate → SQL tab and run Compile & Validate again. You can publish once validation succeeds."
+            : "The SQL for this mapping has not been validated yet. Go to Map · Transform · Validate → SQL tab and run Compile & Validate. You can publish once validation succeeds."
+        }
+        actionLabel="Go to SQL tab"
+        onAction={() => {
+          setPublishBlockedOpen(false);
+          try {
+            window.sessionStorage.setItem(OPEN_MAPPING_TAB_STORAGE_KEY, "sql-preview");
+          } catch {
+            // Storage can be unavailable; the step navigation still works.
+          }
+          requestStepNavigation(2);
+        }}
+        onClose={() => setPublishBlockedOpen(false)}
+      />
     </AiaBox>
   );
 }

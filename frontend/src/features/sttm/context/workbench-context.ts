@@ -15,6 +15,7 @@ import type {
   TableNode,
 } from "@/features/sttm/types/sttm.types";
 import { relationAliasFor } from "@/features/sttm/mapping/relation-alias";
+import { MAPPING_SQL_VALIDATION_KIND } from "@/features/sttm/shared/mapping-validation";
 
 export type WorkbenchCheckpoint =
   | "project.created"
@@ -67,6 +68,7 @@ export type WorkbenchSnapshotInput = {
   compiledMappingSql?: string | null;
   compiledMappingPreviewSql?: string | null;
   compiledMappingContextHash?: string | null;
+  sqlValidatedSignature?: string | null;
   mappingIntent?: MappingIntent | null;
   semanticBundleId?: string | null;
   semanticBundleHash?: string | null;
@@ -401,7 +403,11 @@ export function buildWorkbenchContextSnapshot(
       derived_source_ids: selectedDerived.map((source) => source.id).sort(),
     },
     mapping_artifacts: input.mappingArtifacts ?? [],
-    validation_history: input.validationHistory ?? [],
+    validation_history:
+      input.validationHistory
+      ?? (input.sqlValidatedSignature
+        ? [{ kind: MAPPING_SQL_VALIDATION_KIND, signature: input.sqlValidatedSignature }]
+        : []),
     conversation_history: (input.conversationHistory ?? [])
       .filter((message) => !message.isStreaming && message.content.trim())
       .slice(-30)

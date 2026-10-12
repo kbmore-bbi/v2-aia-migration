@@ -22,7 +22,10 @@ import PreProcessModal from '@/features/sttm/mapping/pre-process-modal';
 import { SttmLineageWorkspacePanel } from '@/features/sttm/lineage/sttm-lineage-workspace-panel';
 import { useSttmBuilderContext } from '@/features/sttm/context/sttm-builder-context';
 import { useAppDispatch } from '@/store/hooks';
-import { fetchAttributes } from '@/features/sttm/store/sttm-builder-slice';
+import { fetchAttributes, setSqlValidatedSignature } from '@/features/sttm/store/sttm-builder-slice';
+import { OPEN_MAPPING_TAB_STORAGE_KEY } from '@/features/sttm/shared/mapping-validation';
+import { useMappingValidationStatus } from '@/features/sttm/shared/use-mapping-validation-status';
+import { SttmNoticeDialog } from '@/features/sttm/shared/sttm-notice-dialog';
 import { collectSelectedSourceQualifiedNames } from '@/features/sttm/shared/sttm-selection-utils';
 import {
   buildFallbackSourceQuerySql,
@@ -266,6 +269,38 @@ function MappingPageContent() {
   useEffect(() => {
     notifyTourContextChanged();
   }, [activeTab, notifyTourContextChanged]);
+
+  // "Go to SQL tab" from the publish guard on the summary step.
+  useEffect(() => {
+    try {
+      const requestedTab = window.sessionStorage.getItem(OPEN_MAPPING_TAB_STORAGE_KEY);
+      if (requestedTab) {
+        window.sessionStorage.removeItem(OPEN_MAPPING_TAB_STORAGE_KEY);
+        if (requestedTab === 'sql-preview') setActiveTab('sql-preview');
+      }
+    } catch {
+      // Storage unavailable: stay on the default tab.
+    }
+  }, []);
+
+  const {
+    signature: mappingValidationSignature,
+    isValidated: isMappingSqlValidated,
+  } = useMappingValidationStatus();
+  // Set after a successful Compile & Validate; the effect below records the workspace
+  // signature once the resulting state (e.g. synced SQL edits) has rendered.
+  const [validationSucceeded, setValidationSucceeded] = useState(false);
+  // Latest compile/validation error messages, readable right after an awaited call
+  // (the matching state values only update on the next render).
+  const compilerErrorRef = useRef<string | null>(null);
+  const reviewErrorRef = useRef<string | null>(null);
+  const [sqlFailureNotice, setSqlFailureNotice] = useState<{ title: string; message: string } | null>(null);
+
+  useEffect(() => {
+    if (!validationSucceeded) return;
+    setValidationSucceeded(false);
+    dispatch(setSqlValidatedSignature(mappingValidationSignature));
+  }, [dispatch, mappingValidationSignature, validationSucceeded]);
   const [previewLoading, setPreviewLoading] = useState(false);
   const [previewError, setPreviewError] = useState<string | null>(null);
   const [reviewLoading, setReviewLoading] = useState(false);
@@ -770,10 +805,12 @@ function MappingPageContent() {
   const compileCurrentMappingSql = useCallback(async (): Promise<MappingSqlCompileResponse | null> => {
     const activeMappings = mappings.filter((mapping) => mapping.status === 'MAPPED');
     if (!activeMappings.length || !compilerRelationGraph.nodes.length) {
-      setCompilerError('Map at least one target attribute before compiling SQL.');
+      compilerErrorRef.current = 'Map at least one target attribute before compiling SQL.';
+      setCompilerError(compilerErrorRef.current);
       return null;
     }
     setIsCompilingSql(true);
+    compilerErrorRef.current = null;
     setCompilerError(null);
     try {
       const response = await dbService.compileMappingSql({
@@ -819,7 +856,8 @@ function MappingPageContent() {
       });
       return response;
     } catch (error) {
-      setCompilerError(error instanceof Error ? error.message : 'The relation graph could not be compiled.');
+      compilerErrorRef.current = error instanceof Error ? error.message : 'The relation graph could not be compiled.';
+      setCompilerError(compilerErrorRef.current);
       return null;
     } finally {
       setIsCompilingSql(false);
@@ -1236,6 +1274,16 @@ function MappingPageContent() {
   };
 
   const handleRunPreview = async () => {
+    if ((!reviewResult || !currentSqlHasValidationReceipt) && isMappingSqlValidated) {
+      // Validated earlier (e.g. before a reload) but this session has no validation
+      // result to run against, and Compile & Validate is disabled while unchanged.
+      // Re-validate the same SQL, then run the preview in one step.
+      const review = await handleCompileAndValidate();
+      if (!review?.execution_ready) return;
+      if (review.requires_approval) return; // the review dialog asks which SQL to run
+      await runValidatedPreview('original', review);
+      return;
+    }
     if (!reviewResult || !currentSqlHasValidationReceipt) {
       setPreviewError('Validate the current SQL before running a preview.');
       setActiveTab('sql-preview');
@@ -1258,11 +1306,13 @@ function MappingPageContent() {
   ): Promise<MappingSqlReviewResponse | null> => {
     const baseReviewPayload = payloadOverride ?? mappingSqlRequestPayload;
     if (!baseReviewPayload.mappings.length) {
-      setReviewError('Map at least one target attribute before validating SQL.');
+      reviewErrorRef.current = 'Map at least one target attribute before validating SQL.';
+      setReviewError(reviewErrorRef.current);
       setActiveTab('sql-preview');
       return null;
     }
     setReviewLoading(true);
+    reviewErrorRef.current = null;
     setReviewError(null);
         setPreviewError(null);
     setValidatedPreviewData(null);
@@ -1344,9 +1394,9 @@ function MappingPageContent() {
       return result;
     } catch (error) {
       refreshAssistantSignals("after_validation");
-      setReviewError(
-        error instanceof Error ? error.message : 'Unable to validate the generated SQL.',
-      );
+      reviewErrorRef.current =
+        error instanceof Error ? error.message : 'Unable to validate the generated SQL.';
+      setReviewError(reviewErrorRef.current);
       setReviewStage('SQL review failed. Fix the issue and try validation again.');
       return null;
     } finally {
@@ -1354,14 +1404,34 @@ function MappingPageContent() {
     }
   };
 
-  const handleCompileAndValidate = async (requestOptimization = false) => {
+  const handleCompileAndValidate = async (
+    requestOptimization = false,
+  ): Promise<MappingSqlReviewResponse | null> => {
     const compiled = await compileCurrentMappingSql();
-    if (!compiled) return;
-    await handleValidateSql(requestOptimization, {
+    if (!compiled) {
+      setSqlFailureNotice({
+        title: 'SQL compilation failed',
+        message: compilerErrorRef.current
+          ?? 'The mapping could not be compiled into SQL. Review the mapping and try Compile & Validate again.',
+      });
+      return null;
+    }
+    const review = await handleValidateSql(requestOptimization, {
       ...mappingSqlRequestPayload,
       preview_sql: compiled.preview_sql,
       generated_sql: compiled.generated_sql,
     });
+    if (review?.execution_ready) {
+      setValidationSucceeded(true);
+    } else {
+      setSqlFailureNotice({
+        title: 'SQL validation failed',
+        message: review
+          ? review.review_summary || 'Snowflake validation found issues that must be fixed before this mapping can be published.'
+          : reviewErrorRef.current ?? 'Unable to validate the generated SQL. Try Compile & Validate again.',
+      });
+    }
+    return review;
   };
 
   const handleReviewSqlChanges = async () => {
@@ -1417,13 +1487,27 @@ function MappingPageContent() {
         generated_sql: buildEditedInsertSql(editableSql, parsedTargetName, parsed.parsedMappings),
         mappings: parsedReviewMappings,
       });
-      if (!review?.execution_ready) return false;
+      if (!review?.execution_ready) {
+        setSqlFailureNotice({
+          title: 'SQL validation failed',
+          message: review
+            ? review.review_summary || 'Snowflake validation found issues in the edited SQL.'
+            : reviewErrorRef.current ?? 'Unable to validate the edited SQL.',
+        });
+        return false;
+      }
       applyParsedSqlResult(result, true, true);
+      // Recorded after the synced mappings render, so it matches the new workspace.
+      setValidationSucceeded(true);
       setReviewStage('Edited SQL compiled, validated, and synchronized with the mapping workspace.');
       setActiveTab('mapping');
       return true;
     } catch (error) {
       setPreviewError(error instanceof Error ? error.message : 'SQL parsing failed.');
+      setSqlFailureNotice({
+        title: 'SQL validation failed',
+        message: error instanceof Error ? error.message : 'SQL parsing failed.',
+      });
       return false;
     } finally {
       setSqlParseLoading(false);
@@ -1973,7 +2057,14 @@ function MappingPageContent() {
               onCompile={() => {
                 void handleCompileAndValidate();
               }}
-              compileDisabled={reviewLoading || mappedCount === 0 || !compilerRelationGraph.nodes.length}
+              compileDisabled={
+                reviewLoading
+                || mappedCount === 0
+                || !compilerRelationGraph.nodes.length
+                // Nothing changed in Select Tables or the mapping since the last
+                // successful validation, so there is nothing new to validate.
+                || isMappingSqlValidated
+              }
               compileLoading={isCompilingSql || reviewLoading}
               onOptimize={() => {
                 void handleCompileAndValidate(true);
@@ -1985,14 +2076,22 @@ function MappingPageContent() {
               }}
               runDisabled={
                 previewLoading
+                || reviewLoading
                 || Boolean(compilerError)
-                || !currentSqlHasValidationReceipt
+                || (!currentSqlHasValidationReceipt && !isMappingSqlValidated)
                 || (Boolean(reviewResult?.requires_approval) && !reviewSelectionVariant)
               }
               runLoading={previewLoading}
               runLabel={previewLoading ? 'Running...' : 'Run Preview'}
               statusPanel={
                 <>
+                  {isMappingSqlValidated && !compilerError && !reviewLoading ? (
+                    <AiaAlert severity="success" sx={{ mb: 1 }}>
+                      <AiaText sx={{ fontSize: '0.8rem', fontWeight: 700 }}>
+                        SQL validated. No changes since the last successful Compile &amp; Validate, so this mapping is ready to publish.
+                      </AiaText>
+                    </AiaAlert>
+                  ) : null}
                   {compilerError ? (
                     <AiaAlert severity="warning" sx={{ mb: 1 }}>
                       <AiaText sx={{ fontSize: '0.8rem', fontWeight: 800 }}>
@@ -2589,6 +2688,17 @@ function MappingPageContent() {
         </AiaDialogActions>
       </AiaDialog>
       <PreProcessModal />
+      <SttmNoticeDialog
+        open={sqlFailureNotice !== null}
+        tone="error"
+        title={sqlFailureNotice?.title ?? ''}
+        message={
+          sqlFailureNotice
+            ? `${sqlFailureNotice.message}\n\nThis mapping can't be published until Compile & Validate succeeds.`
+            : ''
+        }
+        onClose={() => setSqlFailureNotice(null)}
+      />
     </div>
   );
 }

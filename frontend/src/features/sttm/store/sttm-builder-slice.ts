@@ -9,6 +9,7 @@ import {
 } from "@/services/preparedContextService";
 import { authService } from "@/services/authService";
 import { getSttmBuilderAssistantPage } from "@/features/sttm/shared/sttm-builder-routes";
+import { readValidatedSignature } from "@/features/sttm/shared/mapping-validation";
 import {
   getSttm,
   listProjectAttributes,
@@ -1633,6 +1634,10 @@ type SttmBuilderState = {
   compiledMappingSql: string;
   compiledMappingPreviewSql: string;
   compiledMappingContextHash: string | null;
+  // Workspace signature (see mapping-validation.ts) of the last Compile & Validate that
+  // the backend reported as execution-ready. Publishing requires it to match the current
+  // workspace. Persisted through the snapshot's validation_history.
+  sqlValidatedSignature: string | null;
   isPreProcessModalOpen: boolean;
   activeMappingId: string | null;
   pendingAiMappingReviews: PendingAiMappingReview[];
@@ -1716,6 +1721,7 @@ export function snapshotFromState(
     compiledMappingSql: state.compiledMappingSql,
     compiledMappingPreviewSql: state.compiledMappingPreviewSql,
     compiledMappingContextHash: state.compiledMappingContextHash,
+    sqlValidatedSignature: state.sqlValidatedSignature,
     mappingIntent: state.mappingIntent,
     semanticBundleId: options.semanticBundleId ?? state.semanticBundleId,
     semanticBundleLabel: state.semanticBundleLabel,
@@ -1866,6 +1872,7 @@ export type PersistedSttmBuilderSession = {
   compiledMappingSql: string;
   compiledMappingPreviewSql: string;
   compiledMappingContextHash: string | null;
+  sqlValidatedSignature?: string | null;
   isPreProcessModalOpen: boolean;
   activeMappingId: string | null;
   pendingAiMappingReviews: PendingAiMappingReview[];
@@ -2189,6 +2196,7 @@ const initialState: SttmBuilderState = {
   compiledMappingSql: "",
   compiledMappingPreviewSql: "",
   compiledMappingContextHash: null,
+  sqlValidatedSignature: null,
   isPreProcessModalOpen: false,
   activeMappingId: null,
   pendingAiMappingReviews: [],
@@ -4323,6 +4331,7 @@ export const sttmBuilderSlice = createSlice({
       state.compiledMappingSql = action.payload.compiledMappingSql ?? "";
       state.compiledMappingPreviewSql = action.payload.compiledMappingPreviewSql ?? "";
       state.compiledMappingContextHash = action.payload.compiledMappingContextHash ?? null;
+      state.sqlValidatedSignature = action.payload.sqlValidatedSignature ?? null;
       state.isPreProcessModalOpen = action.payload.isPreProcessModalOpen;
       state.activeMappingId = action.payload.activeMappingId;
       state.pendingAiMappingReviews = action.payload.pendingAiMappingReviews;
@@ -4607,6 +4616,9 @@ export const sttmBuilderSlice = createSlice({
       state.compiledMappingSql = action.payload.generatedSql;
       state.compiledMappingPreviewSql = action.payload.previewSql;
       state.compiledMappingContextHash = action.payload.contextHash;
+    },
+    setSqlValidatedSignature: (state, action: PayloadAction<string | null>) => {
+      state.sqlValidatedSignature = action.payload;
     },
     applyParsedSqlWorkspace: (
       state,
@@ -5432,6 +5444,7 @@ export const sttmBuilderSlice = createSlice({
         state.compiledMappingSql = "";
         state.compiledMappingPreviewSql = "";
         state.compiledMappingContextHash = null;
+        state.sqlValidatedSignature = null;
         state.activeSnapshotId = null;
         state.semanticBundleId = null;
         state.semanticBundleHash = null;
@@ -5731,6 +5744,7 @@ export const sttmBuilderSlice = createSlice({
         state.compiledMappingContextHash = mappingSqlMatchesWorkspace
           ? String(snapshot?.compiled_mapping_context_hash ?? "") || null
           : null;
+        state.sqlValidatedSignature = readValidatedSignature(snapshot?.validation_history);
 
         const mappingIntent = snapshot?.mapping_intent;
         state.mappingIntent = mappingIntent && typeof mappingIntent === "object"
@@ -5934,6 +5948,7 @@ export const {
   setMappingSqlVariant,
   setPublishedMappingIdentity,
   setCompiledMappingResult,
+  setSqlValidatedSignature,
   applyParsedSqlWorkspace,
 } = sttmBuilderSlice.actions;
 

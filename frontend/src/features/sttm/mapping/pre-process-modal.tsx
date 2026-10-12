@@ -24,6 +24,7 @@ import {
   getDerivedDisplayColumns,
   parseSourceColumns,
 } from './mapping-utils';
+import { relationAliasFor } from './relation-alias';
 import {
   sttmSidebarBodyTextSx,
   sttmSidebarColumnTypeSx,
@@ -74,9 +75,31 @@ type PreProcessColumnGroup = ColumnGroup & {
   matchNames?: string[];
 };
 
+const CTE_SECTION_LABEL = 'CTE Sources';
+
+function derivedColumnsForPicker(source: DerivedSource) {
+  const displayColumns = getDerivedDisplayColumns(source);
+  if (displayColumns.length) return displayColumns;
+  // Fall back to the CTE's selected columns so a CTE is never listed without columns
+  // just because its output/preview columns were not loaded.
+  const seen = new Set<string>();
+  return Object.values(source.selectedColumnsByTable ?? {})
+    .flat()
+    .map((name) => String(name ?? '').trim())
+    .filter((name) => {
+      const key = name.toUpperCase();
+      if (!name || seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    })
+    .map((name) => ({ name, type: '—' }));
+}
+
+// Every CTE selected in Select Tables (CTE Sources) is listed, even when its columns are
+// unavailable, so it is never silently missing from the picker.
 function buildDerivedColumnGroups(derivedSources: DerivedSource[]): PreProcessColumnGroup[] {
   return derivedSources
-    .filter((source) => source.isSelected !== false)
+    .filter((source) => source.isSelected)
     .map((source) => {
       const normalize = (value: string | null | undefined) =>
         String(value ?? '').trim().replace(/\s+/g, '_');
@@ -84,15 +107,15 @@ function buildDerivedColumnGroups(derivedSources: DerivedSource[]): PreProcessCo
       return {
         table: alias,
         qualifiedName: `CTE.CTE.${alias}`,
-        columns: getDerivedDisplayColumns(source),
+        columns: derivedColumnsForPicker(source),
         matchNames: [
           normalize(source.sourceName),
           normalize(source.id),
           normalize(source.physicalViewName?.split('.').pop()),
+          relationAliasFor(source.id, source.sourceName),
         ].filter(Boolean),
       };
-    })
-    .filter((group) => group.columns.length > 0);
+    });
 }
 
 function sourceColumnMatches(item: string, group: PreProcessColumnGroup, columnName: string) {
@@ -169,35 +192,59 @@ export default function PreProcessModal() {
   const activeMapping = mappings.find((m) => m.id === activeMappingId);
   const joinCount = relationships.length;
 
+  const physicalColumnGroups = useMemo<PreProcessColumnGroup[]>(
+    () =>
+      // Saved mappings (auto-map, relation graph, compiler) qualify columns with the
+      // identity alias, e.g. `customer_20231101_ab12cd.ID`; accept it so they pre-tick.
+      physicalSourceGroups.map((group) => ({
+        ...group,
+        matchNames: [relationAliasFor(group.qualifiedName)],
+      })),
+    [physicalSourceGroups],
+  );
+
+  const derivedColumnGroups = useMemo(
+    () => buildDerivedColumnGroups(derivedSources),
+    [derivedSources],
+  );
+
   const sourceAttributeGroups = useMemo<PreProcessColumnGroup[]>(
-    () => [...physicalSourceGroups, ...buildDerivedColumnGroups(derivedSources)],
-    [physicalSourceGroups, derivedSources],
+    () => [...physicalColumnGroups, ...derivedColumnGroups],
+    [physicalColumnGroups, derivedColumnGroups],
   );
 
+  // Source tables grouped by schema, then the CTE Sources section always last.
   const groupedSources = useMemo(
-    () => groupBySchema(sourceAttributeGroups),
-    [sourceAttributeGroups],
+    () => [
+      ...groupBySchema(physicalColumnGroups),
+      [CTE_SECTION_LABEL, derivedColumnGroups] as [string, ColumnGroup[]],
+    ],
+    [physicalColumnGroups, derivedColumnGroups],
   );
 
-  useEffect(() => {
-    if (activeMapping) {
-      const suggestedExpression =
-        !activeMapping.expression && looksLikeSqlExpression(activeMapping.aiSuggestedRule)
-          ? activeMapping.aiSuggestedRule?.trim() ?? ''
-          : '';
-      // eslint-disable-next-line react-hooks/set-state-in-effect
-      setExpression(activeMapping.expression || suggestedExpression || activeMapping.sourceColumn || '');
+  // Prefill from the saved mapping once per open (or when switching rows). Keying on the
+  // mapping object instead would re-run on every `mappings` update and overwrite edits.
+  const prefillKey = isPreProcessModalOpen ? activeMappingId : null;
+  const [prefilledKey, setPrefilledKey] = useState<string | null>(null);
+  if (prefillKey !== prefilledKey) {
+    setPrefilledKey(prefillKey);
+    if (prefillKey && activeMapping) {
       const initialColumns =
         activeMapping.sourceColumns && activeMapping.sourceColumns.length
           ? activeMapping.sourceColumns
           : parseSourceColumns(activeMapping.sourceColumn);
+      const suggestedExpression =
+        !activeMapping.expression && looksLikeSqlExpression(activeMapping.aiSuggestedRule)
+          ? activeMapping.aiSuggestedRule?.trim() ?? ''
+          : '';
+      setExpression(activeMapping.expression || suggestedExpression || initialColumns.join(', '));
       setSelectedColumns(initialColumns);
     } else {
       setExpression('');
       setSelectedColumns([]);
     }
     setColumnSearch('');
-  }, [activeMapping, isPreProcessModalOpen]);
+  }
 
   useEffect(() => {
     if (!isPreProcessModalOpen) return;
@@ -304,7 +351,14 @@ export default function PreProcessModal() {
 
   const filteredGroups = useMemo(() => {
     const query = columnSearch.trim().toLowerCase();
-    if (!query) return groupedSources;
+    if (!query) {
+      // Keep the CTE Sources section (with its empty message) under the source tables.
+      return groupedSources.filter(
+        ([category, groups]) =>
+          groups.length > 0
+          || (category === CTE_SECTION_LABEL && physicalColumnGroups.length > 0),
+      );
+    }
 
     return groupedSources
       .map(([category, groups]) => {
@@ -321,7 +375,7 @@ export default function PreProcessModal() {
         return [category, filtered] as const;
       })
       .filter(([, groups]) => groups.length > 0);
-  }, [groupedSources, columnSearch]);
+  }, [groupedSources, columnSearch, physicalColumnGroups.length]);
 
   const sqlCompletionCandidates = useMemo(() => {
     const identifiers = sourceAttributeGroups.flatMap((group) => {
@@ -504,6 +558,11 @@ export default function PreProcessModal() {
                 >
                   {category}
                 </AiaText>
+                {groups.length === 0 ? (
+                  <AiaText sx={{ px: 1, py: 0.5, ...sttmSidebarSecondaryTextSx, fontStyle: 'italic' }}>
+                    No CTE sources selected in Select Tables.
+                  </AiaText>
+                ) : null}
                 {groups.map((group) => {
                   const isExpanded = expandedTables[group.qualifiedName] ?? true;
                   return (
@@ -547,6 +606,11 @@ export default function PreProcessModal() {
                         </AiaText>
                       </AiaAccordionSummary>
                       <AiaAccordionDetails sx={{ p: 0, pb: 0.5 }}>
+                        {group.columns.length === 0 && derivedColumnGroups.includes(group) ? (
+                          <AiaText sx={{ px: 1.25, py: 0.45, ...sttmSidebarSecondaryTextSx, fontStyle: 'italic' }}>
+                            No output columns available for this CTE.
+                          </AiaText>
+                        ) : null}
                         {group.columns.map((col) => {
                           const colName = col.name ?? '';
                           const isSelected = isColumnSelected(group, colName);
