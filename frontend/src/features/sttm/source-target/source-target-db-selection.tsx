@@ -193,35 +193,34 @@ export default function DataSelectionPanel() {
   const matchesSearch = (value: string, searchText: string) =>
     value.toLowerCase().includes(searchText.toLowerCase());
 
-  const shouldShowDatabase = (db: DatabaseNode, searchText: string) => {
-    if (!searchText.trim()) {
-      return true;
-    }
+  const schemaHasMatch = (schema: SchemaNode, query: string) =>
+    matchesSearch(schema.schemaName, query) ||
+    schema.tables.some((table) => matchesSearch(table.tableName, query));
 
-    if (matchesSearch(db.dbName, searchText)) {
-      return true;
-    }
-
-    return db.schemas.some((schema) => matchesSearch(schema.schemaName, searchText));
-  };
+  const dbHasMatch = (db: DatabaseNode, query: string) =>
+    matchesSearch(db.dbName, query) ||
+    db.schemas.some((schema) => schemaHasMatch(schema, query));
 
   const renderSchema = (
     schema: SchemaNode,
     dbId: string,
     type: SelectionSide,
     searchText: string,
+    showAllTables: boolean,
   ) => {
     const tablesLoadKey = `${type}:${schema.schemaId}`;
     const isTablesLoading = loadState.tablesBySchema[tablesLoadKey] === "loading";
     const tablesError = errorState.tablesBySchema[tablesLoadKey];
-    const isSchemaExpanded = Boolean(expandedSchemas[tablesLoadKey]);
+    const query = searchText.trim();
+    const filterTables = Boolean(query) && !showAllTables;
 
-    const visibleTables = schema.tables.filter((table) => {
-      if (!searchText.trim()) {
-        return true;
-      }
-      return matchesSearch(table.tableName, searchText);
-    });
+    const visibleTables = filterTables
+      ? schema.tables.filter((table) => matchesSearch(table.tableName, query))
+      : schema.tables;
+
+    // Auto-reveal tables that matched the search, without changing the manual expand state.
+    const isSchemaExpanded =
+      Boolean(expandedSchemas[tablesLoadKey]) || (filterTables && visibleTables.length > 0);
 
     return (
       <AiaBox key={schema.schemaId}>
@@ -390,11 +389,21 @@ export default function DataSelectionPanel() {
     items: DatabaseNode[],
     type: SelectionSide,
     searchText: string,
-  ) => (
+  ) => {
+    const query = searchText.trim();
+
+    return (
     <AiaBox sx={{ py: 0.5 }}>
-      {items.filter((db) => shouldShowDatabase(db, searchText)).map((db) => {
+      {items.filter((db) => !query || dbHasMatch(db, query)).map((db) => {
         const expandKey = `${type}:${db.dbId}`;
-        const isDbExpanded = Boolean(expandedDbs[expandKey]);
+        const dbNameHit = Boolean(query) && matchesSearch(db.dbName, query);
+        const filterSchemas = Boolean(query) && !dbNameHit;
+        const visibleSchemas = filterSchemas
+          ? db.schemas.filter((schema) => schemaHasMatch(schema, query))
+          : db.schemas;
+        // Auto-reveal schemas that matched the search, without changing the manual expand state.
+        const isDbExpanded =
+          Boolean(expandedDbs[expandKey]) || (filterSchemas && visibleSchemas.length > 0);
         const isSchemasLoading = loadState.schemasByDb[expandKey] === "loading";
         const schemasError = errorState.schemasByDb[expandKey];
 
@@ -508,12 +517,15 @@ export default function DataSelectionPanel() {
                     </AiaButton>
                   </AiaBox>
                 ) : (
-                  db.schemas
-                    .filter(
-                      (schema) =>
-                        !searchText.trim() || matchesSearch(schema.schemaName, searchText),
-                    )
-                    .map((schema) => renderSchema(schema, db.dbId, type, searchText))
+                  visibleSchemas.map((schema) =>
+                    renderSchema(
+                      schema,
+                      db.dbId,
+                      type,
+                      searchText,
+                      !query || dbNameHit || matchesSearch(schema.schemaName, query),
+                    ),
+                  )
                 )}
               </AiaBox>
             </AiaCollapse>
@@ -521,7 +533,8 @@ export default function DataSelectionPanel() {
         );
       })}
     </AiaBox>
-  );
+    );
+  };
 
   const visibleDerivedSources = derivedSources.filter((source) => {
     if (!derivedSearchText.trim()) {
@@ -683,7 +696,7 @@ export default function DataSelectionPanel() {
         <AiaSearchbox
           value={searchText}
           onChange={onSearchChange}
-          placeholder="Search schemas..."
+          placeholder="Search databases, schemas, tables..."
           sx={sttmSidebarSearchboxSx}
           inputSx={sttmSidebarSearchInputSx}
         />
