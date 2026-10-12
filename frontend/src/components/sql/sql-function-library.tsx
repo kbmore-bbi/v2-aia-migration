@@ -41,6 +41,27 @@ const categoryTabSx = (isActive: boolean) => ({
   },
 });
 
+const functionChipSx = {
+  fontFamily: SQL_MONO_FONT,
+  fontSize: '0.72rem',
+  height: 'auto',
+  minHeight: 26,
+  maxWidth: '100%',
+  borderRadius: '13px',
+  textAlign: 'left',
+  // Replaces AiaChip's label styles wholesale, so the wrap rules are repeated here.
+  '& .MuiChip-label': {
+    display: 'block',
+    whiteSpace: 'normal',
+    overflowWrap: 'anywhere',
+    overflow: 'visible',
+    textOverflow: 'unset',
+    lineHeight: 1.35,
+    px: 1.25,
+    py: 0.5,
+  },
+} as const;
+
 export type SqlFunctionLibraryProps = {
   onInsert: (snippet: string, options?: SqlInsertOptions) => void;
   activeCategory?: SqlFunctionCategoryId;
@@ -185,7 +206,7 @@ export function SqlFunctionLibrary({
             color="default"
             clickable
             onClick={() => handleQuickAction(action)}
-            sx={{ fontFamily: SQL_MONO_FONT, fontSize: '0.72rem' }}
+            sx={functionChipSx}
           />
         ))}
       </AiaBox>
@@ -212,7 +233,7 @@ export function SqlFunctionLibrary({
             color="default"
             clickable
             onClick={() => handleFunctionClick(fn)}
-            sx={{ fontFamily: SQL_MONO_FONT, fontSize: '0.72rem' }}
+            sx={functionChipSx}
           />
         ))}
       </AiaBox>
