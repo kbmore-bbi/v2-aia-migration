@@ -32,6 +32,10 @@ type ResizableSidebarSectionsProps = {
   minBodyHeight?: number;
   /** When the whole sidebar rail is icon-only; section headers still show icon + label when false. */
   sidebarCollapsed?: boolean;
+  /** Extra styles for the section header titles (e.g. Select Tables weight/spacing). */
+  titleSx?: Record<string, string | number>;
+  /** Extra styles for the section header icons (e.g. Select Tables title-icon color/size). */
+  iconSx?: Record<string, string | number>;
 };
 
 const SECTION_HEADER_HEIGHT = SIDEBAR_NAV_TOKENS.itemHeight;
@@ -43,6 +47,8 @@ export function ResizableSidebarSections({
   defaultExpanded,
   minBodyHeight = MIN_BODY_HEIGHT_DEFAULT,
   sidebarCollapsed = false,
+  titleSx,
+  iconSx,
 }: ResizableSidebarSectionsProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const [expanded, setExpanded] = useState<Record<string, boolean>>(() => {
@@ -266,6 +272,7 @@ export function ResizableSidebarSections({
                           color: "var(--aia-sidebar-nav-icon-color)",
                           "& .MuiSvgIcon-root": {
                             color: "inherit",
+                            ...iconSx,
                           },
                         }}
                       >
@@ -281,6 +288,7 @@ export function ResizableSidebarSections({
                           overflow: "hidden",
                           textOverflow: "ellipsis",
                           whiteSpace: "nowrap",
+                          ...titleSx,
                         }}
                       >
                         {section.title}
@@ -298,6 +306,7 @@ export function ResizableSidebarSections({
                       overflow: "hidden",
                       textOverflow: "ellipsis",
                       whiteSpace: "nowrap",
+                      ...titleSx,
                     }}
                   >
                     {section.title}

@@ -65,7 +65,6 @@ export default function DerivedWorkspaceList({
                 sx={{
                   ...BODY_SX,
                   color: selected ? WORKSPACE_CARD_SELECTED_TEXT : TYPOGRAPHY_TOKENS.body.color,
-                  fontWeight: 700,
                   whiteSpace: 'normal',
                   overflowWrap: 'anywhere',
                   wordBreak: 'break-word',

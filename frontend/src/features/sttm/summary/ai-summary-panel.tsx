@@ -1,4 +1,5 @@
 "use client";
+import { APP_FONT_FAMILY } from '@/theme/fonts';
 import { AiaBox, AiaIconButton, AiaLinearProgress, AiaChip, AiaPaper, AiaStack } from '@/components/ui';
 import { AiaText } from '@/components/ui/aia-text';
 import type { ReactNode } from "react";
@@ -17,6 +18,10 @@ import { TOUR_TARGETS } from "@/features/tour/constants/tour-targets";
 
 import type { SummaryMetrics } from "./summary-utils";
 import { getMappedSourceColumnLabel, summaryStatusLabel } from "./summary-utils";
+import {
+  sttmSelectTablesTitleIconSx,
+  sttmSelectTablesTitleSx,
+} from "@/features/sttm/layout/sttm-sidebar-text-styles";
 
 type AiSummaryPanelProps = {
   metrics: SummaryMetrics;
@@ -37,7 +42,7 @@ const SECTION_HEADER_SX = {
 };
 
 const MONO_TEXT_SX = {
-  fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace",
+  fontFamily: APP_FONT_FAMILY,
 };
 
 function formatSourceTableDisplayLabel(qualifiedName: string): string {
@@ -78,7 +83,7 @@ function SourceTableRow({ label }: { label: string }) {
         sx={{
           fontSize: "0.78rem",
           fontWeight: 500,
-          color: "#111827",
+          color: "var(--aia-text-color)",
           lineHeight: 1.3,
           ...MONO_TEXT_SX,
         }}
@@ -164,7 +169,7 @@ function MappedColumnRow({
         sx={{
           fontSize: "0.72rem",
           fontWeight: 700,
-          color: "#111827",
+          color: "var(--aia-text-color)",
           letterSpacing: "0.04em",
           textTransform: "uppercase",
           ...MONO_TEXT_SX,
@@ -333,8 +338,8 @@ export function AiSummaryPanel({
         sx={{ px: 2, py: 1.5, borderBottom: "1px solid #e5e7eb", backgroundColor: "#fff" }}
       >
         <AiaStack direction="row" spacing={1} sx={{ alignItems: "center" }}>
-          <SttmSidebarSectionIcon kind="ai" fontSize={18} />
-          <AiaText sx={{ fontSize: "0.92rem", fontWeight: 700, color: "#111827" }}>
+          <SttmSidebarSectionIcon kind="ai" sx={sttmSelectTablesTitleIconSx} />
+          <AiaText sx={sttmSelectTablesTitleSx}>
             AI Summary
           </AiaText>
         </AiaStack>
@@ -369,7 +374,7 @@ export function AiSummaryPanel({
               <AiaText sx={{ fontSize: "0.74rem", color: "#64748b" }}>
                 Column Coverage
               </AiaText>
-              <AiaText sx={{ fontSize: "0.82rem", fontWeight: 700, color: "#111827" }}>
+              <AiaText sx={{ fontSize: "0.82rem", fontWeight: 700, color: "var(--aia-text-color)" }}>
                 {metrics.mappedCount}/{metrics.totalCount}
               </AiaText>
             </AiaBox>

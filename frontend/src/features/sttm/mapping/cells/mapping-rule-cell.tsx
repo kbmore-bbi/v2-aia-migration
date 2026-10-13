@@ -1,3 +1,4 @@
+import { APP_FONT_FAMILY } from '@/theme/fonts';
 import { AiaBox, AiaSelect, AiaTableCellPrimitive } from '@/components/ui';
 
 import type { SxProps, Theme } from '@mui/material/styles';
@@ -32,14 +33,14 @@ const BASE_SELECT_SX: SxProps<Theme> = {
 const HIGHLIGHTED_SELECT_SX: SxProps<Theme> = {
   bgcolor: '#fef3c7',
   color: '#92400e',
-  fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
+  fontFamily: APP_FONT_FAMILY,
   fontWeight: 600,
   '& .MuiOutlinedInput-notchedOutline': {
     borderColor: '#f59e0b',
   },
   '& .MuiInputBase-input, & .MuiAutocomplete-input': {
     color: '#92400e',
-    fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
+    fontFamily: APP_FONT_FAMILY,
     fontWeight: 600,
   },
 };

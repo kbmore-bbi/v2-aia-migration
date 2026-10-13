@@ -3,9 +3,30 @@
 @import "@xyflow/react/dist/style.css";
 @import "../features/sttm/source-target/styles.css";
 
+/* Inter (SIL Open Font License, see public/fonts/inter/LICENSE.txt), self-hosted so it
+   also loads in locked-down client environments. One variable file per style covers
+   every weight from 100 to 900. */
+@font-face {
+  font-family: "Inter";
+  font-style: normal;
+  font-weight: 100 900;
+  font-display: swap;
+  src: url("/fonts/inter/InterVariable.woff2") format("woff2");
+}
+
+@font-face {
+  font-family: "Inter";
+  font-style: italic;
+  font-weight: 100 900;
+  font-display: swap;
+  src: url("/fonts/inter/InterVariable-Italic.woff2") format("woff2");
+}
+
 :root {
-  --font-body: museo-sans, sans-serif;
-  --font-title: Gilroy-ExtraBold, museo-sans, sans-serif;
+  /* One family for all app text; titles use the same family. Keep in sync with
+     APP_FONT_FAMILY in src/theme/theme.ts. */
+  --font-body: Inter, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  --font-title: var(--font-body);
 
   --color-app-bg: #f7f8fa;
   --color-surface: #ffffff;

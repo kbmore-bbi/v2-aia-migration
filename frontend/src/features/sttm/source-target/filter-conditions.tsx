@@ -81,6 +81,8 @@ interface FilterConditionsProps {
   drivingTableId?: string | null;
   previewLabel?: string;
   showPreview?: boolean;
+  /** Extra styles for the "Filter conditions" title (Select Tables passes its title style). */
+  titleSx?: Record<string, string | number>;
   /** Validate and hydrate edited preview SQL back into the visual builder. */
   onApplySql?: (sql: string) => void | { message?: string } | Promise<void | { message?: string }>;
 }
@@ -157,6 +159,7 @@ export function FilterConditions({
   previewLabel = "QUERY PREVIEW",
   showPreview = true,
   onApplySql,
+  titleSx,
 }: FilterConditionsProps) {
   const cw = { ...DEFAULT_CONTROL_SIZES, ...controlSizes };
 
@@ -1285,6 +1288,7 @@ export function FilterConditions({
               ...textStyleCssVars("cardTitle"),
               textTransform: "capitalize",
               letterSpacing: "-0.01em",
+              ...titleSx,
             }}
           >
             Filter conditions

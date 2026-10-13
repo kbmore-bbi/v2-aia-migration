@@ -2,6 +2,8 @@ import { createTheme } from "@mui/material/styles";
 import { CLIENT_CONFIG as config } from '@/config/client.config';
 import { tokenLineHeight } from '@/config/typography-tokens';
 
+import { APP_FONT_FAMILY } from './fonts';
+
 export type AppThemeMode = "light" | "dark";
 
 export function getAppTheme(mode: AppThemeMode) {
@@ -29,27 +31,27 @@ export function getAppTheme(mode: AppThemeMode) {
     typography: {
       // Make body text 16px across the application.
       fontSize: config.theme.typography.body.fontSize,
-      fontFamily: "museo-sans, sans-serif",
+      fontFamily: APP_FONT_FAMILY,
       h1: {
-        fontFamily: "Gilroy-ExtraBold, museo-sans, sans-serif",
+        fontFamily: APP_FONT_FAMILY,
       },
       h2: {
-        fontFamily: "Gilroy-ExtraBold, museo-sans, sans-serif",
+        fontFamily: APP_FONT_FAMILY,
       },
       h3: {
-        fontFamily: "Gilroy-ExtraBold, museo-sans, sans-serif",
+        fontFamily: APP_FONT_FAMILY,
       },
       h4: {
-        fontFamily: "Gilroy-ExtraBold, museo-sans, sans-serif",
+        fontFamily: APP_FONT_FAMILY,
       },
       h5: {
-        fontFamily: "Gilroy-ExtraBold, museo-sans, sans-serif",
+        fontFamily: APP_FONT_FAMILY,
       },
       h6: {
-        fontFamily: "Gilroy-ExtraBold, museo-sans, sans-serif",
+        fontFamily: APP_FONT_FAMILY,
       },
       button: {
-        fontFamily: "museo-sans, sans-serif",
+        fontFamily: APP_FONT_FAMILY,
         textTransform: "none",
       },
     },
@@ -63,6 +65,7 @@ export function getAppTheme(mode: AppThemeMode) {
         styleOverrides: {
           ':root': {
             /* Colors */
+            '--aia-text-color': config.branding.font.colors.primary,
             '--aia-header-bgColor': config.branding.colors.header,
             '--color-header-bg': config.branding.colors.header,
             '--color-header-text': config.branding.colors.headerText,
@@ -145,7 +148,7 @@ export function getAppTheme(mode: AppThemeMode) {
             '--aia-border-color': config.branding.colors.border,
           },
           body: {
-            fontFamily: "museo-sans, sans-serif",
+            fontFamily: APP_FONT_FAMILY,
             fontSize: `${config.theme.typography.body.fontSize}px`,
             backgroundColor: isDark ? "#151515" : "#f7f8fa",
             color: isDark ? "#f3f4f6" : "#2d2d2d",
@@ -158,7 +161,7 @@ export function getAppTheme(mode: AppThemeMode) {
           root: {
             borderRadius: 0,
             textTransform: "none",
-            fontFamily: "museo-sans, sans-serif",
+            fontFamily: APP_FONT_FAMILY,
             boxShadow: "none",
             "&:hover": {
               boxShadow: "none",
@@ -259,7 +262,7 @@ export function getAppTheme(mode: AppThemeMode) {
         styleOverrides: {
           root: {
             borderRadius: 3,
-            fontFamily: "museo-sans, sans-serif",
+            fontFamily: APP_FONT_FAMILY,
             backgroundColor: isDark ? "#494747" : "#ffffff",
             color: isDark ? "#f3f4f6" : "#2d2d2d",
             "& fieldset": {
@@ -280,7 +283,7 @@ export function getAppTheme(mode: AppThemeMode) {
         styleOverrides: {
           root: {
             color: isDark ? "#ffffff" : "#000000",
-            fontFamily: "museo-sans, sans-serif",
+            fontFamily: APP_FONT_FAMILY,
             "&.Mui-focused": {
               color: "#0082b5",
             },

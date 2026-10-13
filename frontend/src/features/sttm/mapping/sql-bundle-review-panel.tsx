@@ -1,5 +1,6 @@
 "use client";
 
+import { APP_FONT_FAMILY } from '@/theme/fonts';
 import { useEffect, useMemo, useState } from "react";
 import { AiaBox, AiaButton, AiaStack } from "@/components/ui";
 import { AiaText } from "@/components/ui/aia-text";
@@ -189,7 +190,7 @@ function SqlCodeViewer({ sql }: { sql: string }) {
           py: 1.25,
           minWidth: "max-content",
           fontFamily:
-            '"SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace',
+            APP_FONT_FAMILY,
           fontSize: 11,
           lineHeight: 1.65,
         }}
@@ -441,7 +442,7 @@ export function SqlBundleReviewPanel({
                   />
                   <AiaBox sx={{ minWidth: 0 }}>
                     <AiaText sx={{ fontSize: 12.5, fontWeight: 800, color: "#0f172a", overflowWrap: "anywhere" }}>
-                      {item.name} <AiaBox component="span" sx={{ color: "#7c3aed", fontFamily: "monospace" }}>{item.placeholder ?? `$${item.name}`}</AiaBox>
+                      {item.name} <AiaBox component="span" sx={{ color: "#7c3aed", fontFamily: APP_FONT_FAMILY }}>{item.placeholder ?? `$${item.name}`}</AiaBox>
                     </AiaText>
                     <AiaText sx={{ fontSize: 11.25, color: "#334155", mt: 0.25, overflowWrap: "anywhere" }}>
                       Value: {label(item.resolved_value)} · Type: {label(item.inferred_type)}

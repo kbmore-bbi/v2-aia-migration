@@ -172,7 +172,7 @@
 .canvas-legend__label {
   font-size: 11px;
   font-weight: 800;
-  color: #111827;
+  color: var(--aia-text-color);
   letter-spacing: 0.08em;
 }
 
@@ -851,7 +851,7 @@
   outline: none;
   background: transparent;
   font-size: 12px;
-  color: #111827;
+  color: var(--aia-text-color);
 }
 
 .tnode__search-input::placeholder {

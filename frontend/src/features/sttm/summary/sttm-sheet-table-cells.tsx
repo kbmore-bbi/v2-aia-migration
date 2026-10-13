@@ -98,7 +98,7 @@ export function SttmSheetSourceColumnCell({
             sx={{
               fontSize: '0.78rem',
               fontWeight: 600,
-              color: '#111827',
+              color: "var(--aia-text-color)",
               letterSpacing: '0.02em',
               overflowWrap: 'anywhere',
               minWidth: 0,

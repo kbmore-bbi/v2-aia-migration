@@ -1,4 +1,5 @@
 "use client";
+import { APP_FONT_FAMILY } from '@/theme/fonts';
 import { AiaBox, AiaDivider, AiaIconButton, AiaChip, AiaPaper, AiaStack } from '@/components/ui';
 import { AiaText } from '@/components/ui/aia-text';
 import { AutoFixHighRoundedIcon, CloseRoundedIcon, FilterAltRoundedIcon, HubRoundedIcon, NorthEastRoundedIcon } from '@/utils/icons';
@@ -915,7 +916,7 @@ export default function LineageTab() {
                                   fontSize: 12,
                                   color: "#334155",
                                   lineHeight: 1.5,
-                                  fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
+                                  fontFamily: APP_FONT_FAMILY,
                                 }}
                               >
                                 {condition.leftColumn} {condition.operator} {condition.rightColumn}
@@ -1054,7 +1055,7 @@ export default function LineageTab() {
                             sx={{
                               fontSize: 12.5,
                               color: "#334155",
-                              fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
+                              fontFamily: APP_FONT_FAMILY,
                               lineHeight: 1.55,
                             }}
                           >
@@ -1198,7 +1199,7 @@ function LineageMappingCard({
             color: "#64748b",
             mt: 0.75,
             lineHeight: 1.55,
-            fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
+            fontFamily: APP_FONT_FAMILY,
           }}
         >
           SQL: {mapping.expression}

@@ -17,7 +17,7 @@ function StatSegment({ value, label }: BuilderHeaderStat) {
       component="span"
       sx={{ fontSize: "12px", whiteSpace: "nowrap", color: "#64748b", lineHeight: 1.2 }}
     >
-      <AiaBox component="span" sx={{ fontWeight: 700, color: "#111827" }}>
+      <AiaBox component="span" sx={{ fontWeight: 700, color: "var(--aia-text-color)" }}>
         {value}
       </AiaBox>{" "}
       {label}

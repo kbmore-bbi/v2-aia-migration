@@ -12,7 +12,7 @@ import {
   SQL_QUICK_ACTIONS,
 } from './function-library.config';
 import {
-  SQL_MONO_FONT,
+  SQL_FONT,
   SQL_PANEL_SCROLL_SX,
 } from './sql-styles';
 import type {
@@ -29,7 +29,7 @@ const categoryTabSx = (isActive: boolean) => ({
   cursor: 'pointer',
   fontSize: '0.74rem',
   fontWeight: 600,
-  color: isActive ? '#111827' : '#6b7280',
+  color: isActive ? "var(--aia-text-color)" : '#6b7280',
   bgcolor: isActive ? '#ffffff' : 'transparent',
   boxShadow: isActive
     ? '0 1px 2px rgba(15, 23, 42, 0.08), 0 0 0 1px rgba(15, 23, 42, 0.04)'
@@ -37,12 +37,12 @@ const categoryTabSx = (isActive: boolean) => ({
   transition: 'background-color 120ms ease, color 120ms ease, box-shadow 120ms ease',
   '&:hover': {
     bgcolor: isActive ? '#ffffff' : 'rgba(255,255,255,0.55)',
-    color: '#111827',
+    color: "var(--aia-text-color)",
   },
 });
 
 const functionChipSx = {
-  fontFamily: SQL_MONO_FONT,
+  fontFamily: SQL_FONT,
   fontSize: '0.72rem',
   height: 'auto',
   minHeight: 26,
@@ -148,7 +148,7 @@ export function SqlFunctionLibrary({
           }}
         >
           <MenuRoundedIcon sx={{ fontSize: 16, color: '#374151' }} />
-          <AiaText sx={{ fontSize: '0.82rem', fontWeight: 700, color: '#111827' }}>
+          <AiaText sx={{ fontSize: '0.82rem', fontWeight: 700, color: "var(--aia-text-color)" }}>
             Function Library
           </AiaText>
         </AiaBox>

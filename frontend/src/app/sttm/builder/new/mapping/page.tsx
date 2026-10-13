@@ -1,4 +1,5 @@
 "use client";
+import { APP_FONT_FAMILY } from '@/theme/fonts';
 import { AiaAlert, AiaBox, AiaButton, AiaCircularProgress, AiaDialog, AiaDialogActions, AiaDialogContent, AiaDialogTitle, AiaIconButton, AiaCheckbox, AiaPaper, AiaStack, AiaTableBody, AiaTableCellPrimitive, AiaTableHead, AiaTablePrimitive, AiaTableRowPrimitive, AiaTooltip } from '@/components/ui';
 import { AiaText } from '@/components/ui/aia-text';
 
@@ -2232,7 +2233,7 @@ function MappingPageContent() {
                               </AiaTableCellPrimitive>
                               <AiaTableCellPrimitive sx={{ fontSize: '0.8rem', color: '#64748b' }}>{row.index}</AiaTableCellPrimitive>
                               {validatedPreviewData.preview_columns.map((column) => (
-                                <AiaTableCellPrimitive key={`${row.index}-${column.name}`} sx={{ fontSize: '0.82rem', color: '#111827', whiteSpace: 'nowrap' }}>
+                                <AiaTableCellPrimitive key={`${row.index}-${column.name}`} sx={{ fontSize: '0.82rem', color: "var(--aia-text-color)", whiteSpace: 'nowrap' }}>
                                   {stringifyPreviewValue(row[column.name])}
                                 </AiaTableCellPrimitive>
                               ))}
@@ -2271,7 +2272,7 @@ function MappingPageContent() {
                               {row.rowIndex === 0 ? (
                                 <AiaTableCellPrimitive rowSpan={row.rowCount} sx={{ verticalAlign: 'top' }}>
                                   <AiaBox sx={{ minWidth: 0 }}>
-                                    <AiaText sx={{ fontSize: '0.92rem', fontWeight: 800, color: '#111827' }}>
+                                    <AiaText sx={{ fontSize: '0.92rem', fontWeight: 800, color: "var(--aia-text-color)" }}>
                                       {row.targetColumn}
                                     </AiaText>
                                     <AiaText sx={{ fontSize: '0.72rem', color: '#94a3b8', mt: 0.25 }}>
@@ -2283,7 +2284,7 @@ function MappingPageContent() {
                               <AiaTableCellPrimitive sx={{ verticalAlign: 'top' }}>
                                 <AiaBox sx={{ display: 'grid', gap: 0.45 }}>
                                   <AiaBox sx={{ display: 'flex', alignItems: 'flex-start', gap: 0.55 }}>
-                                    <AiaText sx={{ fontSize: '0.84rem', fontWeight: 700, color: '#111827', lineHeight: 1.4, overflowWrap: 'anywhere' }}>
+                                    <AiaText sx={{ fontSize: '0.84rem', fontWeight: 700, color: "var(--aia-text-color)", lineHeight: 1.4, overflowWrap: 'anywhere' }}>
                                       {row.sourceColumnDisplay}
                                     </AiaText>
                                     {row.confidenceScore !== null ? (
@@ -2558,7 +2559,7 @@ function MappingPageContent() {
                   </AiaBox>
                   <AiaBox
                   sx={{
-                      fontFamily: 'ui-monospace, SFMono-Regular, monospace',
+                      fontFamily: APP_FONT_FAMILY,
                       fontSize: '0.74rem',
                       overflowY: 'auto',
                       overflowX: 'auto',
@@ -2590,7 +2591,7 @@ function MappingPageContent() {
                                 ? '#991b1b'
                                 : row.kind === 'separator'
                                   ? '#64748b'
-                                  : '#111827',
+                                  : 'var(--aia-text-color)',
                           borderBottom:
                             row.kind === 'added'
                               ? '1px solid #86efac'
@@ -2624,9 +2625,9 @@ function MappingPageContent() {
                       Original SQL
                     </AiaText>
                   </AiaBox>
-                  <AiaBox sx={{ fontFamily: 'ui-monospace, SFMono-Regular, monospace', fontSize: '0.72rem', maxHeight: '32vh', overflow: 'auto', bgcolor: '#fff' }}>
+                  <AiaBox sx={{ fontFamily: APP_FONT_FAMILY, fontSize: '0.72rem', maxHeight: '32vh', overflow: 'auto', bgcolor: '#fff' }}>
                     {(reviewResult.original_preview_sql || '').split('\n').map((line, index) => (
-                      <AiaBox key={`original-sql-${index}`} sx={{ px: 1.5, py: 0.42, borderBottom: '1px solid #f3f4f6', whiteSpace: 'pre', color: '#111827' }}>
+                      <AiaBox key={`original-sql-${index}`} sx={{ px: 1.5, py: 0.42, borderBottom: '1px solid #f3f4f6', whiteSpace: 'pre', color: "var(--aia-text-color)" }}>
                         {line || ' '}
                       </AiaBox>
                     ))}
@@ -2638,9 +2639,9 @@ function MappingPageContent() {
                       {reviewResult.review_kind === 'repair' ? 'Suggested repaired SQL' : 'Optimized SQL'}
                     </AiaText>
                   </AiaBox>
-                  <AiaBox sx={{ fontFamily: 'ui-monospace, SFMono-Regular, monospace', fontSize: '0.72rem', maxHeight: '32vh', overflow: 'auto', bgcolor: '#fff' }}>
+                  <AiaBox sx={{ fontFamily: APP_FONT_FAMILY, fontSize: '0.72rem', maxHeight: '32vh', overflow: 'auto', bgcolor: '#fff' }}>
                     {(reviewResult.optimized_preview_sql || '').split('\n').map((line, index) => (
-                      <AiaBox key={`optimized-sql-${index}`} sx={{ px: 1.5, py: 0.42, borderBottom: '1px solid #f3f4f6', whiteSpace: 'pre', color: '#111827' }}>
+                      <AiaBox key={`optimized-sql-${index}`} sx={{ px: 1.5, py: 0.42, borderBottom: '1px solid #f3f4f6', whiteSpace: 'pre', color: "var(--aia-text-color)" }}>
                         {line || ' '}
                       </AiaBox>
                     ))}

@@ -1,5 +1,6 @@
 "use client";
 
+import { APP_FONT_FAMILY } from '@/theme/fonts';
 import {
   AiaBox,
   AiaCheckbox,
@@ -285,12 +286,12 @@ export default function AttributesTable({
                     </AiaTableCellPrimitive>
                   ) : null}
                   <AiaTableCellPrimitive sx={columnSxByKey.attributeId}>
-                    <AiaText sx={{ ...cellTextSx, fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace", fontSize: 12 }}>
+                    <AiaText sx={{ ...cellTextSx, fontFamily: APP_FONT_FAMILY, fontSize: 12 }}>
                       {row.id}
                     </AiaText>
                   </AiaTableCellPrimitive>
                   <AiaTableCellPrimitive sx={columnSxByKey.attributeName}>
-                    <AiaText sx={{ ...cellTextSx, fontWeight: 700, color: "#111827" }}>
+                    <AiaText sx={{ ...cellTextSx, fontWeight: 700, color: "var(--aia-text-color)" }}>
                       {row.attributeName}
                     </AiaText>
                   </AiaTableCellPrimitive>

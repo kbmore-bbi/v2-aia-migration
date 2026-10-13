@@ -25,6 +25,8 @@ import {
   sttmSidebarHierarchyIconSx,
   sttmSidebarSearchboxSx,
   sttmSidebarSearchInputSx,
+  sttmSelectTablesTitleIconSx,
+  sttmSelectTablesTitleSx,
 } from "@/features/sttm/layout/sttm-sidebar-text-styles";
 import type {
   DatabaseNode,
@@ -38,6 +40,16 @@ import {
   writeDerivedWorkspaceDragPayload,
   writeWorkspaceDragPayload,
 } from "@/features/sttm/source-target/source-workspace-dnd";
+
+// Keeps a section's search box pinned to the top of its scroll area while the list
+// below it scrolls. The background hides list rows scrolling underneath.
+const STICKY_SEARCH_SX = {
+  position: "sticky",
+  top: 0,
+  zIndex: 1,
+  flexShrink: 0,
+  backgroundColor: "var(--color-surface)",
+} as const;
 
 function SidebarStateShell({ children }: { children: React.ReactNode }) {
   return (
@@ -550,7 +562,7 @@ export default function DataSelectionPanel() {
     <AiaBox sx={{ py: 0.5, px: 0.5, width: "100%", minWidth: 0, boxSizing: "border-box" }}>
       {derivedSources.length ? (
         <>
-          <AiaBox sx={{ px: 1, pb: 1, flexShrink: 0 }}>
+          <AiaBox sx={{ ...STICKY_SEARCH_SX, px: 1, pb: 1 }}>
             <AiaSearchbox
               value={derivedSearchText}
               onChange={setDerivedSearchText}
@@ -564,7 +576,6 @@ export default function DataSelectionPanel() {
               ...sttmSidebarBodyTextMutedSx,
               px: 1,
               pb: 0.75,
-              fontSize: 11,
             }}
           >
             Drag a CTE into CTE Sources to use it.
@@ -616,9 +627,8 @@ export default function DataSelectionPanel() {
               >
                 <TableChartOutlinedIcon
                   sx={{
+                    ...sttmSidebarHierarchyIconSx,
                     color: "#9ca3af",
-                    fontSize: 20,
-                    flexShrink: 0,
                   }}
                 />
 
@@ -692,7 +702,7 @@ export default function DataSelectionPanel() {
     onSearchChange: (value: string) => void,
   ) => (
     <>
-      <AiaBox sx={{ px: 1.5, pb: 1, flexShrink: 0 }}>
+      <AiaBox sx={{ ...STICKY_SEARCH_SX, px: 1.5, pb: 1 }}>
         <AiaSearchbox
           value={searchText}
           onChange={onSearchChange}
@@ -753,6 +763,8 @@ export default function DataSelectionPanel() {
             },
           ]}
           defaultExpanded={{ source: true, target: true, derived: true }}
+          titleSx={sttmSelectTablesTitleSx}
+          iconSx={sttmSelectTablesTitleIconSx}
         />
       </AiaBox>
 

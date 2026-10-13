@@ -71,7 +71,7 @@ export default function RecentMappingsPanel({ projects, sttms }: RecentMappingsP
               </AiaBox>
 
               <AiaBox className="min-w-0">
-                <AiaText sx={{ ...SECONDARY_TEXT_SX, fontWeight: 600, color: "#111827" }}>
+                <AiaText sx={{ ...SECONDARY_TEXT_SX, fontWeight: 600, color: "var(--aia-text-color)" }}>
                   {item.title}
                 </AiaText>
                 <AiaText sx={{ ...CAPTION_SX, mt: 0.5 }}>

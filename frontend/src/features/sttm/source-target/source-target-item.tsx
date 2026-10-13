@@ -85,8 +85,7 @@ export default function SourceTargetItem({
             <AiaText
               sx={{
                 ...BODY_SX,
-                color: isSelected ? WORKSPACE_CARD_SELECTED_TEXT : '#111827',
-                fontWeight: 700,
+                color: isSelected ? WORKSPACE_CARD_SELECTED_TEXT : "var(--aia-text-color)",
                 whiteSpace: 'normal',
                 overflowWrap: 'anywhere',
                 lineHeight: 1.35,

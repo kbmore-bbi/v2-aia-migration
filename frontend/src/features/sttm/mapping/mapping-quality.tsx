@@ -1,4 +1,5 @@
 "use client";
+import { APP_FONT_FAMILY } from '@/theme/fonts';
 import { AiaBox, AiaButton, AiaLinearProgress, AiaChip, AiaPaper } from '@/components/ui';
 import { AiaText } from '@/components/ui/aia-text';
 
@@ -70,7 +71,7 @@ function SqlHighlightedBlock({ sql }: { sql: string }) {
         m: 0,
         p: 0,
         fontFamily:
-          "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace",
+          APP_FONT_FAMILY,
         fontSize: "12px",
         lineHeight: 1.55,
         whiteSpace: "pre-wrap",

@@ -43,7 +43,7 @@ const inputSx = {
   "& .MuiOutlinedInput-root": {
     borderRadius: "10px",
     fontSize: 14,
-    color: "#111827",
+    color: "var(--aia-text-color)",
     backgroundColor: "#FFFFFF",
     "& fieldset": {
       borderColor: "#E5E7EB",
@@ -235,7 +235,7 @@ export default function NewAttributeModal({
             >
               <LockOutlinedIcon sx={{ fontSize: 18 }} />
             </AiaBox>
-            <AiaText sx={{ fontSize: 16, fontWeight: 700, color: "#111827" }}>
+            <AiaText sx={{ fontSize: 16, fontWeight: 700, color: "var(--aia-text-color)" }}>
               {title}
             </AiaText>
           </AiaStack>

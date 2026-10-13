@@ -1,5 +1,6 @@
 'use client';
 
+import { APP_FONT_FAMILY } from '@/theme/fonts';
 import { useCallback, useMemo } from 'react';
 import { Box, TableCell, Tooltip } from '@mui/material';
 import { AiaAutocomplete } from '../aia-auto-complete';
@@ -106,7 +107,7 @@ export const AiaAutocompleteCell = ({
             tooltip: {
               sx: {
                 fontSize: '0.72rem',
-                fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
+                fontFamily: APP_FONT_FAMILY,
               },
             },
           }}

@@ -23,7 +23,7 @@ export default function StatCard({ icon, label, value }: StatCardProps) {
             fontSize: "48px",
             fontWeight: 600,
             lineHeight: 1,
-            color: "#111827",
+            color: "var(--aia-text-color)",
           }}
         >
           {value}
@@ -39,7 +39,7 @@ export default function StatCard({ icon, label, value }: StatCardProps) {
             borderRadius: "12px",
             border: "1px solid #DCE3EC",
             bgcolor: "#FFFFFF",
-            color: "#111827",
+            color: "var(--aia-text-color)",
           }}
         >
           {icon}
