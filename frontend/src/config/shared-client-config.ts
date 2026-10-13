@@ -1,10 +1,13 @@
 import type { ClientConfig } from '@/types/client-config';
 
+/** App-wide text color. Used for all dark text; exposed to CSS as --aia-text-color (see theme/theme.ts). */
+export const APP_TEXT_COLOR = '#313131';
+
 /** Shared font tokens — same across all client configs. */
 export const SHARED_CLIENT_FONT: ClientConfig['branding']['font'] = {
   family: "'Inter', sans-serif",
   colors: {
-    primary: '#111827',
+    primary: APP_TEXT_COLOR,
     secondary: '#4B5563',
     muted: '#6B7280',
   },
@@ -30,31 +33,31 @@ export const SHARED_CLIENT_THEME: ClientConfig['theme'] = {
       fontSize: 32,
       fontWeight: 700,
       lineHeight: 40,
-      color: '#111827',
+      color: APP_TEXT_COLOR,
     },
     sectionTitle: {
       fontSize: 24,
       fontWeight: 600,
       lineHeight: 32,
-      color: '#111827',
+      color: APP_TEXT_COLOR,
     },
     subtitle: {
       fontSize: 20,
       fontWeight: 600,
       lineHeight: 28,
-      color: '#111827',
+      color: APP_TEXT_COLOR,
     },
     cardTitle: {
       fontSize: 18,
       fontWeight: 600,
       lineHeight: 26,
-      color: '#111827',
+      color: APP_TEXT_COLOR,
     },
     body: {
       fontSize: 16,
       fontWeight: 400,
       lineHeight: 24,
-      color: '#111827',
+      color: APP_TEXT_COLOR,
     },
     secondaryText: {
       fontSize: 14,
@@ -111,10 +114,10 @@ export const SHARED_CLIENT_THEME: ClientConfig['theme'] = {
       iconSlotSize: 30,
       iconGap: 12,
       paddingX: 12,
-      textColor: '#111827',
+      textColor: APP_TEXT_COLOR,
       iconColor: '#6B7280',
-      activeTextColor: '#111827',
-      activeIconColor: '#111827',
+      activeTextColor: APP_TEXT_COLOR,
+      activeIconColor: APP_TEXT_COLOR,
     },
   },
 };

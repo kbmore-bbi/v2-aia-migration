@@ -65,6 +65,7 @@ export function getAppTheme(mode: AppThemeMode) {
         styleOverrides: {
           ':root': {
             /* Colors */
+            '--aia-text-color': config.branding.font.colors.primary,
             '--aia-header-bgColor': config.branding.colors.header,
             '--color-header-bg': config.branding.colors.header,
             '--color-header-text': config.branding.colors.headerText,

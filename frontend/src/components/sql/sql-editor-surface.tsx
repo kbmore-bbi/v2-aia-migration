@@ -12,7 +12,7 @@ import {
   SQL_EDITOR_SCROLL_SX,
   SQL_HIGHLIGHT_DEBOUNCE_MS,
   SQL_LINE_NUMBER_COLOR,
-  SQL_MONO_FONT,
+  SQL_FONT,
 } from './sql-styles';
 import { tokenizeSql, type SqlToken } from './sql-tokenizer';
 import { formatSqlForDisplay } from './format-sql';
@@ -30,8 +30,14 @@ type SqlEditorSurfaceProps = {
   completionCandidates?: string[];
 };
 
+// Shared by the transparent textarea and the highlight layer under it. With a
+// proportional font both layers must shape text identically or the caret drifts,
+// so kerning and ligatures are off here and the overlay uses one font weight.
 const editorTextSx = {
-  fontFamily: SQL_MONO_FONT,
+  fontFamily: SQL_FONT,
+  fontKerning: 'none',
+  fontVariantLigatures: 'none',
+  fontFeatureSettings: '"calt" 0, "liga" 0',
   fontSize: SQL_EDITOR_METRICS.fontSize,
   lineHeight: SQL_EDITOR_METRICS.lineHeight,
   px: SQL_EDITOR_METRICS.paddingX,
@@ -221,7 +227,7 @@ export function SqlEditorSurface({
               m: 0,
               display: 'grid',
               gridTemplateColumns: 'max-content minmax(0, 1fr)',
-              fontFamily: SQL_MONO_FONT,
+              fontFamily: SQL_FONT,
               fontSize: readOnlyFontSize,
               color: '#cbd5e1',
               lineHeight: readOnlyLineHeight,
@@ -260,7 +266,7 @@ export function SqlEditorSurface({
             component="pre"
             sx={{
               m: 0,
-              fontFamily: SQL_MONO_FONT,
+              fontFamily: SQL_FONT,
               fontSize: readOnlyFontSize,
               color: '#cbd5e1',
               whiteSpace: 'pre-wrap',
@@ -273,7 +279,7 @@ export function SqlEditorSurface({
         ) : (
           <AiaText
             sx={{
-              fontFamily: SQL_MONO_FONT,
+              fontFamily: SQL_FONT,
               fontSize: compact ? readOnlyFontSize : '0.78rem',
               color: SQL_EDITOR_COLORS.muted,
               fontStyle: 'italic',
@@ -317,7 +323,7 @@ export function SqlEditorSurface({
               display: 'flex',
               flexDirection: 'column',
               alignItems: 'flex-end',
-              fontFamily: SQL_MONO_FONT,
+              fontFamily: SQL_FONT,
               fontSize: SQL_EDITOR_METRICS.fontSize,
               lineHeight: SQL_EDITOR_METRICS.lineHeight,
               color: SQL_LINE_NUMBER_COLOR,
@@ -354,6 +360,7 @@ export function SqlEditorSurface({
                   <SqlHighlight
                     text={value.slice(0, selection.start)}
                     tokens={tokenizeSql(value.slice(0, selection.start))}
+                    uniformWeight
                   />
                   <AiaBox
                     component="span"
@@ -364,10 +371,11 @@ export function SqlEditorSurface({
                   <SqlHighlight
                     text={value.slice(selection.start)}
                     tokens={tokenizeSql(value.slice(selection.start))}
+                    uniformWeight
                   />
                 </>
               ) : (
-                <SqlHighlight text={visibleHighlightText} tokens={highlightTokens} />
+                <SqlHighlight text={visibleHighlightText} tokens={highlightTokens} uniformWeight />
               )
             ) : null}
           </AiaBox>

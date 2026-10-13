@@ -23,7 +23,7 @@ type SummaryItemProps = {
   valueColor?: string;
 };
 
-function SummaryItem({ value, label, valueColor = "#111827" }: SummaryItemProps) {
+function SummaryItem({ value, label, valueColor = "var(--aia-text-color)" }: SummaryItemProps) {
   return (
     <AiaBox className="flex items-baseline gap-1">
       <AiaText

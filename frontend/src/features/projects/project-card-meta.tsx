@@ -41,7 +41,7 @@ export default function ProjectCardMeta({ label, person }: ProjectCardMetaProps)
             sx={{
               fontSize: 12,
               fontWeight: 600,
-              color: "#111827",
+              color: "var(--aia-text-color)",
               lineHeight: 1.25,
               whiteSpace: "nowrap",
               overflow: "hidden",

@@ -37,7 +37,7 @@ const inputSx = {
   "& .MuiOutlinedInput-root": {
     borderRadius: "10px",
     fontSize: 14,
-    color: "#111827",
+    color: "var(--aia-text-color)",
     backgroundColor: "#FFFFFF",
     "& fieldset": {
       borderColor: "#E5E7EB",
@@ -243,7 +243,7 @@ export default function NewProjectModal({ open, onClose, onCreate, availableProj
               <FolderOutlinedIcon sx={{ fontSize: 18 }} />
             </AiaBox>
             <AiaBox>
-              <AiaText sx={{ fontSize: 16, fontWeight: 700, color: "#111827", lineHeight: 1.2 }}>
+              <AiaText sx={{ fontSize: 16, fontWeight: 700, color: "var(--aia-text-color)", lineHeight: 1.2 }}>
                 New Project
               </AiaText>
               <AiaText sx={{ fontSize: 12, color: "#64748B", mt: 0.35, lineHeight: 1.35 }}>
@@ -486,7 +486,7 @@ export default function NewProjectModal({ open, onClose, onCreate, availableProj
                   sx={{
                     fontSize: 14,
                     fontWeight: 700,
-                    color: projectName.trim() ? "#111827" : "#64748B",
+                    color: projectName.trim() ? "var(--aia-text-color)" : "#64748B",
                     lineHeight: 1.25,
                   }}
                 >

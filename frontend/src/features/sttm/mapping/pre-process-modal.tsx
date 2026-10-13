@@ -459,7 +459,7 @@ export default function PreProcessModal() {
                 <AiaBox sx={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 1.25, mt: 0.25 }}>
                   <AiaText sx={{ ...textStyleCssVars('secondaryText') }}>
                     Target:{' '}
-                    <AiaBox component="span" sx={{ fontWeight: 700, color: '#111827' }}>
+                    <AiaBox component="span" sx={{ fontWeight: 700, color: "var(--aia-text-color)" }}>
                       {activeMapping.targetColumn}
                     </AiaBox>
                   </AiaText>

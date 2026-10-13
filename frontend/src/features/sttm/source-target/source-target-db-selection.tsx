@@ -44,6 +44,8 @@ import {
   writeWorkspaceDragPayload,
 } from "@/features/sttm/source-target/source-workspace-dnd";
 
+// Keeps a section's search box pinned to the top of its scroll area while the list
+// below it scrolls. The background hides list rows scrolling underneath.
 const STICKY_SEARCH_SX = {
   position: "sticky",
   top: 0,
@@ -585,7 +587,6 @@ export default function DataSelectionPanel() {
               ...sttmSidebarBodyTextMutedSx,
               px: 1,
               pb: 0.75,
-              fontSize: 11,
             }}
           >
             Drag a CTE into CTE Sources to use it.
@@ -644,9 +645,8 @@ export default function DataSelectionPanel() {
                 />
                 <TableChartOutlinedIcon
                   sx={{
+                    ...sttmSidebarHierarchyIconSx,
                     color: "#9ca3af",
-                    fontSize: 20,
-                    flexShrink: 0,
                   }}
                 />
 

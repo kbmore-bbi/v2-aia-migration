@@ -20,7 +20,7 @@ function SummaryItem({ value, label }: SummaryItemProps) {
     <AiaBox sx={{ display: "flex", alignItems: "baseline", gap: 0.75 }}>
       <AiaText
         component="span"
-        sx={{ fontSize: 13, fontWeight: 700, color: "#111827", lineHeight: 1 }}
+        sx={{ fontSize: 13, fontWeight: 700, color: "var(--aia-text-color)", lineHeight: 1 }}
       >
         {value}
       </AiaText>
