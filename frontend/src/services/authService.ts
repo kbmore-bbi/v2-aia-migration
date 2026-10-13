@@ -7,6 +7,8 @@ const STTM_BUILDER_SESSION_STORAGE_KEY_LEGACY = "sttm-builder-session-v3";
 const STTM_BUILDER_SESSION_STORAGE_KEY = "sttm-builder-session-v4";
 /** Persists session display_name across reloads until logout. */
 const AUTH_DISPLAY_NAME_STORAGE_KEY = "sttm-auth-display-name";
+/** Persists the session role label (e.g. "Admin") across reloads until logout. */
+const AUTH_ROLE_STORAGE_KEY = "sttm-auth-role";
 const AUTH_SESSION_CACHE_TTL_MS = 5 * 60 * 1000;
 
 let cachedUserSession: { value: UserSession; expiresAt: number } | null = null;
@@ -51,10 +53,47 @@ export function clearStoredDisplayName() {
   }
 }
 
+/** Header label for a session persona, e.g. "ADMIN" -> "Admin". */
+export function formatPersonaLabel(persona: string | null | undefined): string | null {
+  const value = (persona || "").trim();
+  if (!value) return null;
+  return `${value.charAt(0).toUpperCase()}${value.slice(1).toLowerCase()}`;
+}
+
+/** Last known role label (e.g. "Admin"), kept like the display name until logout. */
+export function getStoredRole(): string | null {
+  if (typeof window === "undefined") return null;
+  try {
+    return window.localStorage.getItem(AUTH_ROLE_STORAGE_KEY)?.trim() || null;
+  } catch {
+    return null;
+  }
+}
+
+function persistRole(session: UserSession) {
+  const role = formatPersonaLabel(session.app_persona);
+  if (!role || typeof window === "undefined") return;
+  try {
+    window.localStorage.setItem(AUTH_ROLE_STORAGE_KEY, role);
+  } catch {
+    // Ignore storage write failures (private mode / quota).
+  }
+}
+
+function clearStoredRole() {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.removeItem(AUTH_ROLE_STORAGE_KEY);
+  } catch {
+    // Ignore storage cleanup failures.
+  }
+}
+
 export function clearBrowserWorkbenchSession() {
   cachedUserSession = null;
   pendingUserSession = null;
   clearStoredDisplayName();
+  clearStoredRole();
   if (typeof window === "undefined") {
     return;
   }
@@ -93,6 +132,7 @@ export const authService = {
     })
       .then((value) => {
         persistDisplayName(value);
+        persistRole(value);
         cachedUserSession = {
           value,
           expiresAt: Date.now() + AUTH_SESSION_CACHE_TTL_MS,
@@ -123,6 +163,8 @@ export const authService = {
   },
 
   getStoredDisplayName,
+
+  getStoredRole,
 
   logout: (): void => {
     clearBrowserWorkbenchSession();

@@ -13,7 +13,12 @@ import {
 // import { useThemeMode } from "@/app/Providers";
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
-import { authService, getStoredDisplayName } from "@/services/authService";
+import {
+  authService,
+  formatPersonaLabel,
+  getStoredDisplayName,
+  getStoredRole,
+} from "@/services/authService";
 import type { UserSession } from "@/types/user";
 import { CLIENT_CONFIG as config } from "@/config/client.config";
 import { SUBTITLE_SX } from "@/config/typography-tokens";
@@ -157,11 +162,12 @@ function resolveBuilderRoute(pathname: string, activeSttmId?: string | null): Bu
 }
 
 export default function AppHeader({
-  role = "Publisher",
+  role,
 }: AppHeaderProps) {
   // const { mode, toggleMode } = useThemeMode();
   const [session, setSession] = useState<UserSession | null>(null);
   const [storedDisplayName, setStoredDisplayName] = useState<string | null>(null);
+  const [storedRole, setStoredRole] = useState<string | null>(null);
   const [menuAnchorEl, setMenuAnchorEl] = useState<HTMLElement | null>(null);
   const [settingsAnchorEl, setSettingsAnchorEl] = useState<HTMLElement | null>(null);
   const [isPublishModalOpen, setIsPublishModalOpen] = useState(false);
@@ -222,6 +228,7 @@ export default function AppHeader({
 
   useEffect(() => {
     setStoredDisplayName(getStoredDisplayName());
+    setStoredRole(getStoredRole());
 
     let cancelled = false;
 
@@ -231,6 +238,7 @@ export default function AppHeader({
         if (!cancelled) {
           setSession(response);
           setStoredDisplayName(getStoredDisplayName());
+          setStoredRole(getStoredRole());
         }
       })
       .catch(() => {
@@ -238,6 +246,7 @@ export default function AppHeader({
           setSession(null);
           // Keep any previously stored display name until logout clears it.
           setStoredDisplayName(getStoredDisplayName());
+          setStoredRole(getStoredRole());
         }
       });
 
@@ -307,9 +316,10 @@ export default function AppHeader({
     session?.email ||
     "";
   const canShowUserMenu = Boolean(resolvedUserName);
-  const resolvedRole = session?.app_persona
-    ? `${session.app_persona.charAt(0)}${session.app_persona.slice(1).toLowerCase()}`
-    : role;
+  // Live session role first, then the role stored from the last successful session
+  // (same as the display name), never a hardcoded default.
+  const resolvedRole =
+    formatPersonaLabel(session?.app_persona) || storedRole || role || "";
 
   const initials = resolvedUserName
     .split(" ")
