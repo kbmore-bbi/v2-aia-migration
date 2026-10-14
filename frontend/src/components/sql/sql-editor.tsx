@@ -203,6 +203,7 @@ export function SqlEditor({
             categories={functionCategories}
             functionsByCategory={functionsByCategory}
             defaultCategory={defaultFunctionCategory}
+            rootTourTarget={functionLibraryTourTargets?.root}
             libraryTourTarget={functionLibraryTourTargets?.library}
             tabsTourTarget={functionLibraryTourTargets?.tabs}
             panelTourTarget={functionLibraryTourTargets?.panel}

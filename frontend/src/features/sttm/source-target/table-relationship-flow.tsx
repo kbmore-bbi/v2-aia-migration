@@ -1180,6 +1180,7 @@ export default function SttmTableRelationshipFlow({
           titleSx={sttmSelectTablesTitleSx}
           initialGroups={sourceFilterGroups}
           previewSql={queryPreviewSql}
+          previewTourTarget={TOUR_TARGETS.sttmQueryPreview}
           expandedPreviewSql={
             expandedPreview?.sql !== queryPreviewSql ? expandedPreview?.sql : undefined
           }

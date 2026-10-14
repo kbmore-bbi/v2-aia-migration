@@ -3,6 +3,7 @@
 import { useState, type ReactNode } from 'react';
 import { AiaBox, AiaButton, AiaCircularProgress, AiaPaper } from '@/components/ui';
 
+import { TOUR_TARGETS } from '@/features/tour/constants/tour-targets';
 import { SqlPreviewHeader } from './sql-preview-header';
 import { SqlPreviewSqlBlock } from './sql-preview-sql-block';
 import { SQL_PREVIEW_WORKSPACE_BG } from './sql-preview-styles';
@@ -104,6 +105,7 @@ export function MappingSqlPreview({
             !readOnly ? (
               <>
                 <AiaButton
+                  data-tour={TOUR_TARGETS.sttmEditSql}
                   variant="outlined"
                   size="small"
                   onClick={() => {
@@ -124,6 +126,7 @@ export function MappingSqlPreview({
                   {editing ? 'Editing SQL' : 'Edit SQL'}
                 </AiaButton>
                 <AiaButton
+                  data-tour={TOUR_TARGETS.sttmCompileValidate}
                   variant="outlined"
                   size="small"
                   disabled={
@@ -158,6 +161,7 @@ export function MappingSqlPreview({
                 </AiaButton>
                 {onOptimize ? (
                   <AiaButton
+                    data-tour={TOUR_TARGETS.sttmOptimizeSql}
                     variant="outlined"
                     size="small"
                     disabled={optimizeDisabled}
@@ -170,6 +174,7 @@ export function MappingSqlPreview({
                   </AiaButton>
                 ) : null}
                 <AiaButton
+                  data-tour={TOUR_TARGETS.sttmRunPreview}
                   variant="outlined"
                   size="small"
                   disabled={runDisabled}

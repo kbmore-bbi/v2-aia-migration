@@ -17,6 +17,7 @@ import {
   buildCombinedTourSteps,
   getAllTours,
   getTourById,
+  localizeTourRoute,
 } from "../registry";
 import type { TourDefinition, TourId, TourStep } from "../types/tour.types";
 import { TourAutoLaunch } from "./tour-auto-launch";
@@ -74,8 +75,9 @@ function navigateToStepRoute(
   step: TourStep | null | undefined,
 ) {
   if (!step?.route) return;
-  if (isSamePath(pathname, step.route)) return;
-  router.push(step.route);
+  const route = localizeTourRoute(step.route, pathname);
+  if (isSamePath(pathname, route)) return;
+  router.push(route);
 }
 
 export function TourProvider({ children }: { children: ReactNode }) {

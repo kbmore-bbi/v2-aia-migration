@@ -63,6 +63,13 @@ export const TOUR_TARGETS = {
   newMappingManual: "new-mapping-manual",
   newMappingCancel: "new-mapping-cancel",
 
+  // New Project modal
+  newProjectDomainSourceCrm: "new-project-domain-source-crm",
+  newProjectSetup: "new-project-setup",
+  newProjectBusinessDomain: "new-project-business-domain",
+  newProjectIntendedOutcome: "new-project-intended-outcome",
+  newProjectBusinessProcess: "new-project-business-process",
+
   // Screen 4–5 — STTM table selection
   sttmHeader: "sttm-header",
   sttmStepper: "sttm-stepper",
@@ -72,6 +79,13 @@ export const TOUR_TARGETS = {
   sttmAddDerived: "sttm-add-derived",
   sttmNextButton: "sttm-next-button",
   sttmAddJoin: "sttm-add-join",
+  sttmQueryPreview: "sttm-query-preview",
+
+  // Join Definitions modal
+  sttmJoinDrivingTab: "sttm-join-driving-tab",
+  sttmJoinAdditionalTab: "sttm-join-additional-tab",
+  sttmJoinRecommendationsTab: "sttm-join-recommendations-tab",
+  sttmJoinCardActions: "sttm-join-card-actions",
   sttmAddGroup: "sttm-add-group",
   sttmAiAssistant: "sttm-ai-assistant",
   sttmDrivingBadge: "sttm-driving-badge",
@@ -85,6 +99,7 @@ export const TOUR_TARGETS = {
   derivedAvailableTables: "derived-available-tables",
   derivedSqlViewTab: "derived-sql-view-tab",
   derivedColumnsPreviewTab: "derived-columns-preview-tab",
+  derivedFunctionLibraryRoot: "derived-function-library-root",
   derivedFunctionLibrary: "derived-function-library",
   derivedFunctionPanel: "derived-function-panel",
   derivedValidateSql: "derived-validate-sql",
@@ -94,6 +109,10 @@ export const TOUR_TARGETS = {
   sttmSourceColumnsPanel: "sttm-source-columns-panel",
   sttmMappingGrid: "sttm-mapping-grid",
   sttmTargetColumn: "sttm-target-column",
+  sttmSourceColumn: "sttm-source-column",
+  sttmTransformRuleColumn: "sttm-transform-rule-column",
+  sttmNlRuleColumn: "sttm-nl-rule-column",
+  sttmConfidenceGroups: "sttm-confidence-groups",
   sttmSqlPreviewTab: "sttm-sql-preview-tab",
   sttmDataPreviewTab: "sttm-data-preview-tab",
   sttmDataLineageTab: "sttm-data-lineage-tab",
@@ -107,6 +126,7 @@ export const TOUR_TARGETS = {
   // Pre-processing modal
   preprocessSourceTables: "preprocess-source-tables",
   preprocessSqlEditor: "preprocess-sql-editor",
+  preprocessFunctionLibraryRoot: "preprocess-function-library-root",
   preprocessFunctionLibrary: "preprocess-function-library",
   preprocessFunctionTabs: "preprocess-function-tabs",
   preprocessApplyRule: "preprocess-apply-rule",
@@ -119,6 +139,10 @@ export const TOUR_TARGETS = {
 
   // Screen 11 — SQL Preview
   sttmCopySql: "sttm-copy-sql",
+  sttmEditSql: "sttm-edit-sql",
+  sttmCompileValidate: "sttm-compile-validate",
+  sttmOptimizeSql: "sttm-optimize-sql",
+  sttmRunPreview: "sttm-run-preview",
   sttmSqlPreviewPanel: "sttm-sql-preview-panel",
 
   // Mapping tabs — Data Preview / Data Lineage (tab-specific tours)

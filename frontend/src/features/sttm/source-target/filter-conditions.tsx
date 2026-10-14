@@ -81,6 +81,8 @@ interface FilterConditionsProps {
   drivingTableId?: string | null;
   previewLabel?: string;
   showPreview?: boolean;
+  /** `data-tour` value for the query preview editor. */
+  previewTourTarget?: string;
   /** Extra styles for the "Filter conditions" title (Select Tables passes its title style). */
   titleSx?: Record<string, string | number>;
   /** Validate and hydrate edited preview SQL back into the visual builder. */
@@ -158,6 +160,7 @@ export function FilterConditions({
   drivingTableId,
   previewLabel = "QUERY PREVIEW",
   showPreview = true,
+  previewTourTarget,
   onApplySql,
   titleSx,
 }: FilterConditionsProps) {
@@ -1559,7 +1562,7 @@ export function FilterConditions({
     </AiaBox>
 
       {showPreview && tables.length > 0 && (
-        <AiaBox className="filter-preview">
+        <AiaBox className="filter-preview" data-tour={previewTourTarget}>
           <SqlEditor
             className="filter-preview__sql-editor"
             value={editablePreviewSql}

@@ -5,9 +5,11 @@ import { projectsTour } from "./content/projects.tour";
 import { mappingsTour } from "./content/mappings.tour";
 import { administrationUserManagementTour } from "./content/administration-user-management.tour";
 import { newMappingTour } from "./content/new-mapping.tour";
+import { newProjectTour } from "./content/new-project.tour";
 import { sttmTableSelectionTour } from "./content/sttm-table-selection.tour";
 import { sttmTablesSelectedTour } from "./content/sttm-tables-selected.tour";
 import { sttmDerivedTableTour } from "./content/sttm-derived-table.tour";
+import { sttmJoinDefinitionsTour } from "./content/sttm-join-definitions.tour";
 import { sttmMappingTour } from "./content/sttm-mapping.tour";
 import { sttmMappingAutomapTour } from "./content/sttm-mapping-automap.tour";
 import { sttmDataPreviewTour } from "./content/sttm-data-preview.tour";
@@ -27,9 +29,11 @@ export const TOUR_REGISTRY: Record<TourId, TourDefinition> = {
   mappings: mappingsTour,
   "administration-user-management": administrationUserManagementTour,
   "new-mapping": newMappingTour,
+  "new-project": newProjectTour,
   "sttm-table-selection": sttmTableSelectionTour,
   "sttm-tables-selected": sttmTablesSelectedTour,
   "sttm-derived-table": sttmDerivedTableTour,
+  "sttm-join-definitions": sttmJoinDefinitionsTour,
   "sttm-mapping": sttmMappingTour,
   "sttm-mapping-automap": sttmMappingAutomapTour,
   "sttm-data-preview": sttmDataPreviewTour,
@@ -76,8 +80,10 @@ export function getAllTours(): TourDefinition[] {
  */
 export const CONTEXTUAL_TOUR_IDS = new Set<TourId>([
   "new-mapping",
+  "new-project",
   "sttm-tables-selected",
   "sttm-derived-table",
+  "sttm-join-definitions",
   "sttm-mapping-automap",
   "sttm-data-preview",
   "sttm-data-lineage",
@@ -88,9 +94,32 @@ export const CONTEXTUAL_TOUR_IDS = new Set<TourId>([
   "sttm-publish",
 ]);
 
+const SAVED_STTM_PATH = /^\/sttm\/builder\/(?!new(?:\/|$))([^/]+)(\/.*)?$/;
+
+/**
+ * Saved mappings render the same builder screens at `/sttm/builder/<id>/...`,
+ * but tours are defined against `/sttm/builder/new/...`. Map one onto the other.
+ */
+export function normalizeTourPath(pathname: string): string {
+  const trimmed = pathname.replace(/\/$/, "") || "/";
+  const match = trimmed.match(SAVED_STTM_PATH);
+  if (!match) return trimmed;
+  return `/sttm/builder/new${match[2] ?? ""}`;
+}
+
+/**
+ * Rewrite a tour step's `/sttm/builder/new/...` route to the saved mapping the
+ * user is on, so stepping through the tour doesn't navigate away from it.
+ */
+export function localizeTourRoute(route: string, pathname: string): string {
+  const match = pathname.replace(/\/$/, "").match(SAVED_STTM_PATH);
+  if (!match || !route.startsWith("/sttm/builder/new")) return route;
+  return `/sttm/builder/${match[1]}${route.slice("/sttm/builder/new".length)}`;
+}
+
 /** Resolve the primary tour for a given pathname (prefers the most specific route). */
 export function resolveTourForPath(pathname: string): TourDefinition | undefined {
-  const normalized = pathname.replace(/\/$/, "") || "/";
+  const normalized = normalizeTourPath(pathname);
 
   let bestMatch: { tour: TourDefinition; routeLength: number } | undefined;
 

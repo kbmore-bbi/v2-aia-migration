@@ -60,5 +60,14 @@ export const dashboardTour: TourDefinition = {
       placement: "bottom",
       route: "/dashboard",
     },
+    {
+      id: "dashboard-sidebar-ai-agent",
+      screen: "Screen 2",
+      title: "AI Agent",
+      body: "Use the STTM AI Agent to ask mapping-related questions and generate mapping components such as CTEs, joins, and transformation rules using natural language.",
+      target: tourSelector(TOUR_TARGETS.sidebarAiAgent),
+      placement: "right",
+      route: "/dashboard",
+    },
   ],
 };

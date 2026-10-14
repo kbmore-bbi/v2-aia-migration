@@ -7,6 +7,8 @@ import {
   KeyboardArrowRightRoundedIcon,
 } from '@/utils/icons';
 
+import { TOUR_TARGETS } from '@/features/tour/constants/tour-targets';
+
 import {
   CONFIDENCE_GROUP_CONFIG,
   type ConfidenceGroupId,
@@ -36,6 +38,7 @@ export function MappingConfidenceGroupHeaderRow({
   return (
     <AiaTableRowPrimitive>
       <AiaTableCellPrimitive
+        data-tour={TOUR_TARGETS.sttmConfidenceGroups}
         colSpan={colSpan}
         onClick={onToggle}
         role="button"

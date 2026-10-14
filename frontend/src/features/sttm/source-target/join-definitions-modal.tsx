@@ -13,6 +13,8 @@ import {
   DeleteOutlinedIcon,
   EditOutlinedIcon,
 } from "@/utils/icons";
+import { TOUR_TARGETS } from "@/features/tour/constants/tour-targets";
+import { useTour } from "@/features/tour/engine/tour-context";
 import { WorkspaceRemoveConfirmDialog } from "./workspace-remove-confirm-dialog";
 
 type JoinType = NonNullable<JoinConfig["joinType"]>;
@@ -471,6 +473,7 @@ function JoinRelationCard({
         <ColumnDisplayText join={join} side="right" />
       </AiaBox>
         <AiaBox
+          data-tour={!isFromCte && !showAddInsteadOfDelete ? TOUR_TARGETS.sttmJoinCardActions : undefined}
           sx={{ display: "flex", alignItems: "center", gap: 0.75, flexShrink: 0, ml: 1.5 }}
           onClick={(event) => event.stopPropagation()}
         >
@@ -547,6 +550,7 @@ export function JoinDefinitionsModal({
   cteOriginById,
   drivingTableId,
 }: JoinDefinitionsModalProps) {
+  const { startTour } = useTour();
   const [activeTab, setActiveTab] = useState<JoinDefinitionsTab>("driving");
   const [selectedJoinType, setSelectedJoinType] = useState<JoinType | "ALL">("ALL");
   const [pendingDeleteJoinId, setPendingDeleteJoinId] = useState<string | null>(null);
@@ -723,9 +727,34 @@ export function JoinDefinitionsModal({
                 </AiaText>
               </AiaBox>
             </AiaBox>
-            <AiaButton variant="text" size="small" onClick={onClose} sx={closeButtonSx} aria-label="Close">
-              ✕
-            </AiaButton>
+            <AiaBox sx={{ display: "flex", alignItems: "center", gap: 1, flexShrink: 0 }}>
+              <AiaButton
+                variant="contained"
+                size="small"
+                onClick={() => startTour("sttm-join-definitions")}
+                aria-label="Start Join Definitions tour guide"
+                sx={{
+                  textTransform: "none",
+                  fontWeight: 700,
+                  fontSize: 11,
+                  borderRadius: "8px",
+                  px: 1.25,
+                  py: 0.4,
+                  minHeight: 28,
+                  backgroundColor: "var(--aia-primary-bg-color)",
+                  color: "var(--aia-primary-bg-text-color)",
+                  boxShadow: "none",
+                  "&:hover": {
+                    backgroundColor: "var(--aia-primary-bg-hover-color)",
+                  },
+                }}
+              >
+                Tour Guide
+              </AiaButton>
+              <AiaButton variant="text" size="small" onClick={onClose} sx={closeButtonSx} aria-label="Close">
+                ✕
+              </AiaButton>
+            </AiaBox>
           </AiaBox>
 
           <AiaBox sx={{ display: "flex", alignItems: "stretch", width: "100%" }}>
@@ -733,6 +762,7 @@ export function JoinDefinitionsModal({
               variant="text"
               size="medium"
               onClick={() => setActiveTab("driving")}
+              data-tour={TOUR_TARGETS.sttmJoinDrivingTab}
               sx={tabButtonSx(activeTab === "driving")}
             >
               Driving Joins ({drivingJoins.length})
@@ -741,6 +771,7 @@ export function JoinDefinitionsModal({
               variant="text"
               size="medium"
               onClick={() => setActiveTab("joins")}
+              data-tour={TOUR_TARGETS.sttmJoinAdditionalTab}
               sx={tabButtonSx(activeTab === "joins")}
             >
               Additional Joins ({otherJoins.length})
@@ -749,6 +780,7 @@ export function JoinDefinitionsModal({
               variant="text"
               size="medium"
               onClick={() => setActiveTab("recommendations")}
+              data-tour={TOUR_TARGETS.sttmJoinRecommendationsTab}
               sx={tabButtonSx(activeTab === "recommendations")}
             >
               AI Recommendations ({visibleRecommendations.length})
