@@ -185,13 +185,23 @@ export function MappingSqlPreview({
           }
         />
 
-        <AiaBox sx={{ flex: 1, minHeight: 0, overflow: 'auto', px: 2.5, py: 2.25 }}>
-          {statusPanel ? (
-            <AiaBox sx={{ mb: 2 }}>
-              {statusPanel}
-            </AiaBox>
-          ) : null}
+        {statusPanel ? (
+          <AiaBox
+            sx={{
+              flexShrink: 0,
+              maxHeight: '40%',
+              overflow: 'auto',
+              px: 2.5,
+              pt: 2.25,
+              pb: 0.5,
+              '&:empty': { display: 'none' },
+            }}
+          >
+            {statusPanel}
+          </AiaBox>
+        ) : null}
 
+        <AiaBox sx={{ flex: 1, minHeight: 0, overflow: 'auto', px: 2.5, py: 2.25 }}>
           <SqlPreviewSqlBlock
             sql={editing ? editableSql ?? generatedSql : generatedSql}
             readOnly={!editing}
