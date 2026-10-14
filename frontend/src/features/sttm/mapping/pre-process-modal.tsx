@@ -743,6 +743,7 @@ export default function PreProcessModal() {
             showFunctionLibrary
             showCopy
             functionLibraryTourTargets={{
+              root: TOUR_TARGETS.preprocessFunctionLibraryRoot,
               library: TOUR_TARGETS.preprocessFunctionLibrary,
               tabs: TOUR_TARGETS.preprocessFunctionTabs,
               panel: TOUR_TARGETS.preprocessFunctionLibrary,

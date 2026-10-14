@@ -34,7 +34,6 @@ export function TourOverlay() {
     stepCount,
     next,
     back,
-    skip,
     close,
     autoLaunchEnabled,
     setAutoLaunchEnabled,
@@ -244,7 +243,7 @@ export function TourOverlay() {
             <AiaText sx={{ fontWeight: 800, fontSize: 17, color: "#0f172a", lineHeight: 1.35 }}>
               {currentStep.title}
             </AiaText>
-            <AiaText sx={{ mt: 1.1, fontSize: 13.5, lineHeight: 1.65, color: "#64748b" }}>
+            <AiaText sx={{ mt: 1.1, fontSize: 13.5, lineHeight: 1.65, color: "#64748b", whiteSpace: "pre-line" }}>
               {currentStep.body}
             </AiaText>
 
@@ -254,17 +253,19 @@ export function TourOverlay() {
               </AiaText>
             ) : null}
 
-            <AiaBox sx={{ display: 'flex', alignItems: 'center', gap: 0.75, mt: 1.5 }}>
-              <AiaCheckbox
-                checked={!autoLaunchEnabled}
-                checkHandler={(checked) => setAutoLaunchEnabled(!checked)}
-                uncheckedColor="#94a3b8"
-                checkedColor="var(--aia-primary-bg-color)"
-              />
-              <AiaText sx={{ fontSize: 12.5, color: '#64748b' }}>
-                Do not automatically start tours
-              </AiaText>
-            </AiaBox>
+            {stepIndex === 0 ? (
+              <AiaBox sx={{ display: 'flex', alignItems: 'center', gap: 0.75, mt: 1.5 }}>
+                <AiaCheckbox
+                  checked={!autoLaunchEnabled}
+                  checkHandler={(checked) => setAutoLaunchEnabled(!checked)}
+                  uncheckedColor="#94a3b8"
+                  checkedColor="var(--aia-primary-bg-color)"
+                />
+                <AiaText sx={{ fontSize: 12.5, color: '#64748b' }}>
+                  Don&apos;t show tours automatically
+                </AiaText>
+              </AiaBox>
+            ) : null}
 
             {/* Progress dots */}
             <AiaBox sx={{ display: "flex", alignItems: "center", gap: 0.75, mt: 2.25 }}>
@@ -291,27 +292,11 @@ export function TourOverlay() {
               borderTop: "1px solid #eef2f7",
               display: "flex",
               alignItems: "center",
-              justifyContent: "space-between",
+              justifyContent: "flex-end",
               gap: 2,
               backgroundColor: "#ffffff",
             }}
           >
-            <AiaButton
-              variant="text"
-              onClick={skip}
-              sx={{
-                textTransform: "none",
-                fontWeight: 600,
-                fontSize: 13,
-                color: "#94a3b8",
-                px: 0,
-                minWidth: 0,
-                "&:hover": { backgroundColor: "transparent", color: "#64748b" },
-              }}
-            >
-              Skip tour
-            </AiaButton>
-
             <AiaBox sx={{ display: "flex", gap: 1 }}>
               <AiaButton
                 variant="outlined"

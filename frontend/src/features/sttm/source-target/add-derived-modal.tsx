@@ -1870,6 +1870,7 @@ export function AddDerivedModal({
                       showUpload
                       showFunctionLibrary
                       functionLibraryTourTargets={{
+                        root: TOUR_TARGETS.derivedFunctionLibraryRoot,
                         library: TOUR_TARGETS.derivedFunctionLibrary,
                         panel: TOUR_TARGETS.derivedFunctionPanel,
                       }}

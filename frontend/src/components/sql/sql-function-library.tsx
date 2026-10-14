@@ -70,6 +70,8 @@ export type SqlFunctionLibraryProps = {
   categories?: SqlFunctionCategory[];
   functionsByCategory?: Record<SqlFunctionCategoryId, string[]>;
   defaultCategory?: SqlFunctionCategoryId;
+  /** `data-tour` value for the whole library (header, tabs, and function chips). */
+  rootTourTarget?: string;
   /** `data-tour` value for the library header and category tabs. */
   libraryTourTarget?: string;
   /** `data-tour` value for the category tabs container. */
@@ -86,6 +88,7 @@ export function SqlFunctionLibrary({
   categories = SQL_FUNCTION_CATEGORIES,
   functionsByCategory = SQL_FUNCTIONS_BY_CATEGORY,
   defaultCategory = 'string',
+  rootTourTarget,
   libraryTourTarget,
   tabsTourTarget,
   panelTourTarget,
@@ -125,6 +128,7 @@ export function SqlFunctionLibrary({
 
   return (
     <AiaBox
+      data-tour={rootTourTarget}
       sx={{
         width: '100%',
         height: '100%',

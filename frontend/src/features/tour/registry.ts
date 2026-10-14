@@ -94,6 +94,29 @@ export const CONTEXTUAL_TOUR_IDS = new Set<TourId>([
   "sttm-publish",
 ]);
 
+const SAVED_STTM_PATH = /^\/sttm\/builder\/(?!new(?:\/|$))([^/]+)(\/.*)?$/;
+
+/**
+ * Saved mappings render the same builder screens at `/sttm/builder/<id>/...`,
+ * but tours are defined against `/sttm/builder/new/...`. Map one onto the other.
+ */
+export function normalizeTourPath(pathname: string): string {
+  const trimmed = pathname.replace(/\/$/, "") || "/";
+  const match = trimmed.match(SAVED_STTM_PATH);
+  if (!match) return trimmed;
+  return `/sttm/builder/new${match[2] ?? ""}`;
+}
+
+/**
+ * Rewrite a tour step's `/sttm/builder/new/...` route to the saved mapping the
+ * user is on, so stepping through the tour doesn't navigate away from it.
+ */
+export function localizeTourRoute(route: string, pathname: string): string {
+  const match = pathname.replace(/\/$/, "").match(SAVED_STTM_PATH);
+  if (!match || !route.startsWith("/sttm/builder/new")) return route;
+  return `/sttm/builder/${match[1]}${route.slice("/sttm/builder/new".length)}`;
+}
+
 /** Resolve the primary tour for a given pathname (prefers the most specific route). */
 const SAVED_STTM_PATH = /^\/sttm\/builder\/(?!new(?:\/|$))([^/]+)(\/.*)?$/;
 

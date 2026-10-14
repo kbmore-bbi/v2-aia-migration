@@ -1174,6 +1174,7 @@ export default function SttmTableRelationshipFlow({
           previewRelations={previewRelations}
           preservedClauses={{whereSql: sourceFilterSql, groupBySql: sourceGroupBySql,
             orderBySql: sourceOrderBySql, modifiers: sourceQueryModifiers}}
+          previewTourTarget={TOUR_TARGETS.sttmQueryPreview}
           expandedPreviewSql={
             expandedPreview?.sql !== queryPreviewSql ? expandedPreview?.sql : undefined
           }
