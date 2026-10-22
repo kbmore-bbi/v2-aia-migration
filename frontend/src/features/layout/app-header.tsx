@@ -175,8 +175,8 @@ export default function AppHeader({
   const [isPublishModalOpen, setIsPublishModalOpen] = useState(false);
   const [publishProjectOptions, setPublishProjectOptions] = useState<PublishProjectItem[]>([]);
   const [isPublishing, setIsPublishing] = useState(false);
-  // Name of the mapping just published; non-null shows the success popup.
-  const [publishedSuccessName, setPublishedSuccessName] = useState<string | null>(null);
+  // Mapping (and project) just published; non-null shows the success popup.
+  const [publishedSuccess, setPublishedSuccess] = useState<{ mappingName: string; projectName: string | null } | null>(null);
   const [publishedMapping, setPublishedMapping] = useState<{
     name: string; description: string; version: number; snapshot: Record<string, unknown> | null; loading: boolean; error?: string;
   } | null>(null);
@@ -563,7 +563,10 @@ export default function AppHeader({
       }));
       setIsPublishModalOpen(false);
       // Confirm success; its OK button continues to the Mappings list.
-      setPublishedSuccessName(payload.mappingName);
+      setPublishedSuccess({
+        mappingName: payload.mappingName,
+        projectName: payload.projectName || activeProjectName || null,
+      });
 
       void dispatch(
         evaluateFirRecommendations({
@@ -897,10 +900,12 @@ export default function AppHeader({
         onPublish={handlePublishMapping}
       />}
       <PublishSuccessDialog
-        open={publishedSuccessName !== null}
-        mappingName={publishedSuccessName ?? ""}
+        open={publishedSuccess !== null}
+        mappingName={publishedSuccess?.mappingName ?? ""}
+        projectName={publishedSuccess?.projectName ?? null}
+        onStay={() => setPublishedSuccess(null)}
         onConfirm={() => {
-          setPublishedSuccessName(null);
+          setPublishedSuccess(null);
           // Drop cached project/mapping lists so Mappings shows the new publication.
           invalidateProjectMetadataCache();
           router.push("/mappings");
