@@ -5,18 +5,20 @@ import type { ReactElement } from "react";
 import type { SxProps, Theme } from "@mui/material/styles";
 import {
   AccountTreeRoundedIcon,
+  AssignmentOutlinedIcon,
   AutoAwesomeRoundedIcon,
   ForwardIcon,
 } from "@/utils/icons";
 import { SIDEBAR_NAV_TOKENS } from "@/config/sidebar-nav-tokens";
 
-export type SttmSidebarIconKind = "source" | "target" | "derived" | "ai";
+export type SttmSidebarIconKind = "source" | "target" | "derived" | "ai" | "firm";
 
 const ICON_BY_KIND = {
   source: ForwardIcon,
   target: ForwardIcon,
   derived: AccountTreeRoundedIcon,
   ai: AutoAwesomeRoundedIcon,
+  firm: AssignmentOutlinedIcon,
 } as const;
 
 export function SttmSidebarSectionIcon({
@@ -33,7 +35,7 @@ export function SttmSidebarSectionIcon({
   return (
     <AiaIcon
       component={Icon}
-      inheritViewBox={kind !== "derived"}
+      inheritViewBox={kind !== "derived" && kind !== "firm"}
       sx={[
         {
           fontSize,

@@ -5,12 +5,19 @@ import { AiaBox, AiaButton, AiaCircularProgress } from "@/components/ui";
 import { AiaText } from "@/components/ui/aia-text";
 import { textStyleCssVars } from "@/config/typography-tokens";
 import { AppError } from "@/api/errors/app-error";
-import { authService } from "@/services/authService";
+import { authService, clearBrowserWorkbenchSession } from "@/services/authService";
 
 type SessionStatus = "checking" | "ready" | "expired";
 
 function isUnauthorized(error: unknown) {
   return error instanceof AppError && error.payload.statusCode === 401;
+}
+
+/** Straight to the Snowflake sign-in (no /home stop), then back to the current page. */
+function signInAgain() {
+  clearBrowserWorkbenchSession();
+  const currentPath = `${window.location.pathname}${window.location.search}`;
+  window.location.assign(authService.getLoginUrl(currentPath));
 }
 
 /**
@@ -65,9 +72,9 @@ export default function SessionGate({ children }: { children: ReactNode }) {
     );
   }
 
-  // Expired: only the "Sign in again" button acts (signs out so the user can sign in
-  // again). Backdrop clicks do nothing and there is no way to dismiss the popup.
-  return <SessionExpiredDialog onSignInAgain={() => authService.logout()} />;
+  // Expired: only the "Sign in again" button acts (opens the Snowflake sign-in directly).
+  // Backdrop clicks do nothing and there is no way to dismiss the popup.
+  return <SessionExpiredDialog onSignInAgain={signInAgain} />;
 }
 
 function SessionExpiredDialog({ onSignInAgain }: { onSignInAgain: () => void }) {

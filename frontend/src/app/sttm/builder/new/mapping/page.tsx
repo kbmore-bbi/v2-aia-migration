@@ -59,7 +59,8 @@ import { buildSqlUploadWorkspace } from '@/features/sttm/mapping/sql-upload-work
 type MappingTab = 'mapping' | 'sql-preview' | 'data-preview' | 'data-lineage';
 
 const MIN_SIDEBAR_WIDTH = 248;
-const MAX_SIDEBAR_WIDTH = 420;
+// Dragging can widen the sidebar up to half of the window.
+const MAX_SIDEBAR_VIEWPORT_RATIO = 0.5;
 const COLLAPSED_SIDEBAR_WIDTH = 70;
 
 type PreviewDisplayRow = {
@@ -450,8 +451,9 @@ function MappingPageContent() {
       if (!state) {
         return;
       }
+      const maxWidth = Math.max(MIN_SIDEBAR_WIDTH, Math.floor(window.innerWidth * MAX_SIDEBAR_VIEWPORT_RATIO));
       const nextWidth = Math.min(
-        MAX_SIDEBAR_WIDTH,
+        maxWidth,
         Math.max(MIN_SIDEBAR_WIDTH, state.startWidth + event.clientX - state.startX),
       );
       setWidth(nextWidth);
@@ -1953,7 +1955,7 @@ function MappingPageContent() {
             display: 'flex',
             width: collapsed ? COLLAPSED_SIDEBAR_WIDTH : width,
             minWidth: collapsed ? COLLAPSED_SIDEBAR_WIDTH : MIN_SIDEBAR_WIDTH,
-            maxWidth: collapsed ? COLLAPSED_SIDEBAR_WIDTH : MAX_SIDEBAR_WIDTH,
+            maxWidth: collapsed ? COLLAPSED_SIDEBAR_WIDTH : '50vw',
             flexShrink: 0,
             borderRight: '1px solid #e5e7eb',
             overflow: 'hidden',

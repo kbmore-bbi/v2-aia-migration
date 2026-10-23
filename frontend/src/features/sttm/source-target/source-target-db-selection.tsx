@@ -1,5 +1,5 @@
 "use client";
-import { AiaBox, AiaButton, AiaCircularProgress, AiaCollapse, AiaIconButton } from '@/components/ui';
+import { AiaBox, AiaButton, AiaCircularProgress, AiaCollapse, AiaIconButton, AiaTooltip } from '@/components/ui';
 import { AiaText } from '@/components/ui/aia-text';
 import { useState } from "react";
 import {
@@ -40,6 +40,40 @@ import {
   writeDerivedWorkspaceDragPayload,
   writeWorkspaceDragPayload,
 } from "@/features/sttm/source-target/source-workspace-dnd";
+
+/**
+ * Full database / schema / table name on hover (Source and Target Selection). Names stay
+ * on one line with an ellipsis in the sidebar; only the tooltip wraps long names.
+ */
+function SidebarNameTooltip({
+  title,
+  children,
+}: {
+  title: string;
+  children: React.ReactElement;
+}) {
+  return (
+    <AiaTooltip
+      title={title}
+      placement="right"
+      arrow
+      enterDelay={300}
+      slotProps={{
+        tooltip: {
+          sx: {
+            maxWidth: 360,
+            fontSize: 13,
+            lineHeight: 1.45,
+            whiteSpace: "normal",
+            overflowWrap: "anywhere",
+          },
+        },
+      }}
+    >
+      {children}
+    </AiaTooltip>
+  );
+}
 
 // Keeps a section's search box pinned to the top of its scroll area while the list
 // below it scrolls. The background hides list rows scrolling underneath.
@@ -287,21 +321,23 @@ export default function DataSelectionPanel() {
             }}
           />
 
-          <AiaText
-            sx={{
-              ...sttmSidebarBodyTextSx,
-              flex: 1,
-              fontWeight: 400,
-              color: schema.isSelected
-                ? "var(--color-primary-save)"
-                : "var(--color-text)",
-              whiteSpace: "nowrap",
-              overflow: "hidden",
-              textOverflow: "ellipsis",
-            }}
-          >
-            {schema.schemaName}
-          </AiaText>
+          <SidebarNameTooltip title={schema.schemaName}>
+            <AiaText
+              sx={{
+                ...sttmSidebarBodyTextSx,
+                flex: 1,
+                fontWeight: 400,
+                color: schema.isSelected
+                  ? "var(--color-primary-save)"
+                  : "var(--color-text)",
+                whiteSpace: "nowrap",
+                overflow: "hidden",
+                textOverflow: "ellipsis",
+              }}
+            >
+              {schema.schemaName}
+            </AiaText>
+          </SidebarNameTooltip>
 
           {isTablesLoading ? (
             <AiaCircularProgress size={18} />
@@ -367,16 +403,18 @@ export default function DataSelectionPanel() {
                   }}
                 >
                   <HierarchyIcon level="table" sx={sttmSidebarHierarchyIconSx} />
-                  <AiaText
-                    sx={{
-                      ...sttmSidebarBodyTextSx,
-                      whiteSpace: "nowrap",
-                      overflow: "hidden",
-                      textOverflow: "ellipsis",
-                    }}
-                  >
-                    {table.tableName}
-                  </AiaText>
+                  <SidebarNameTooltip title={table.tableName}>
+                    <AiaText
+                      sx={{
+                        ...sttmSidebarBodyTextSx,
+                        whiteSpace: "nowrap",
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                      }}
+                    >
+                      {table.tableName}
+                    </AiaText>
+                  </SidebarNameTooltip>
                 </AiaBox>
               ))
             ) : (
@@ -467,18 +505,20 @@ export default function DataSelectionPanel() {
                 }}
               />
 
-              <AiaText
-                sx={{
-                  ...sttmSidebarBodyTextSx,
-                  flex: 1,
-                  fontWeight: 400,
-                  whiteSpace: "nowrap",
-                  overflow: "hidden",
-                  textOverflow: "ellipsis",
-                }}
-              >
-                {db.dbName}
-              </AiaText>
+              <SidebarNameTooltip title={db.dbName}>
+                <AiaText
+                  sx={{
+                    ...sttmSidebarBodyTextSx,
+                    flex: 1,
+                    fontWeight: 400,
+                    whiteSpace: "nowrap",
+                    overflow: "hidden",
+                    textOverflow: "ellipsis",
+                  }}
+                >
+                  {db.dbName}
+                </AiaText>
+              </SidebarNameTooltip>
 
               {isSchemasLoading ? <AiaCircularProgress size={18} /> : null}
             </AiaBox>
