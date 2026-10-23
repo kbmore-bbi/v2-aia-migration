@@ -26,6 +26,8 @@ type SttmSidebarCollapseFooterProps = {
   expandLabel?: string;
   collapseLabel?: string;
   centered?: boolean;
+  /** Fixed row height, e.g. to line up with a footer next to the sidebar. */
+  height?: number;
 };
 
 export function SttmSidebarCollapseFooter({
@@ -34,6 +36,7 @@ export function SttmSidebarCollapseFooter({
   expandLabel = "Expand sidebar",
   collapseLabel = "Collapse sidebar",
   centered = false,
+  height,
 }: SttmSidebarCollapseFooterProps) {
   const label = collapsed ? expandLabel : collapseLabel;
 
@@ -60,6 +63,7 @@ export function SttmSidebarCollapseFooter({
         display: "flex",
         justifyContent: centered ? "center" : "flex-start",
         alignItems: "center",
+        ...(height ? { height, py: 0 } : {}),
         flexShrink: 0,
         borderTop: "1px solid #eef2f7",
         backgroundColor: "var(--color-surface, #ffffff)",

@@ -367,6 +367,13 @@ export default function NewProjectModal({ open, onClose, onCreate, availableProj
                 {selectedTemplate.missing_targets.length ? `, ${selectedTemplate.missing_targets.length} missing` : ""}.
               </AiaText>
             ) : null}
+            {/* Automatic setup needs at least one approved target table; say why Create Project stays disabled. */}
+            {selectedTemplate && bootstrapMode === "AUTO" && !selectedTemplate.available_targets.length ? (
+              <AiaText role="alert" sx={{ mt: 0.5, fontSize: 13, color: '#DC2626', lineHeight: 1.45 }}>
+                <AiaBox component="span" sx={{ textDecoration: 'underline', mr: 0.5 }}>NOTE:</AiaBox> No approved target tables are available for this template, so mappings can&apos;t be created
+                automatically. Choose &quot;Create empty project&quot; or get the target tables approved.
+              </AiaText>
+            ) : null}
           </AiaBox>
 
           {bootstrapMode === 'AUTO' && selectedTemplate?.available_targets.length ? (

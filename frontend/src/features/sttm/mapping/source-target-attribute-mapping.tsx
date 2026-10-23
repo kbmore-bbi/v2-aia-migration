@@ -35,6 +35,7 @@ import {
   type ApplicableRecommendation,
 } from '@/services/recommendationService';
 import { MappingDataPreviewCell } from './data-preview';
+import { firmValueNamesInExpression } from './firm-value-literal';
 import {
   MAPPING_TABLE_CHECKBOX_SX,
   MAPPING_TABLE_CONTAINER_SX,
@@ -1343,6 +1344,7 @@ const SourceTargetAttributeMapping = () => {
                     }
                     value={row.sourceColumn}
                     sourceColumns={row.sourceColumns}
+                    firmValueNames={firmValueNamesInExpression(row.expression, projectAttributesForActiveProject)}
                     options={sourceColumnOptions}
                     attributeName={row.attributeName}
                     attributeOptions={attributeOptions}
