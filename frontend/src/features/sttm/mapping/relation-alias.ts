@@ -54,8 +54,73 @@ export function relationAliasFor(identity: string, displaySeed?: string | null):
   if (!key) return "source";
   // Imported SQL CTEs already have a query-scoped, meaningful identity. Keep
   // that name in generated SQL instead of appending an opaque numeric digest.
-  if (key.startsWith("sql-cte:")) return `cte_${aliasStem(displaySeed || key.slice(8))}`;
+  // Ids are `sql-cte:<name>` or upload-scoped `sql-cte:<scope>:<name>`.
+  if (key.startsWith("sql-cte:")) {
+    return `cte_${aliasStem(displaySeed || key.slice(8).split(":").pop() || key.slice(8))}`;
+  }
   return `${aliasStem(displaySeed || key)}_${identityDigest(key)}`;
+}
+
+/** Display-only names; persisted references and execution aliases stay unchanged. */
+export function buildRelationDisplayAliases(
+  nodes: Array<{ identity: string; alias: string; displaySeed?: string | null }>,
+): Map<string, string> {
+  const labels = nodes.map((node) => ({ node, label: aliasStem(node.displaySeed || node.identity) }));
+  const counts = new Map<string, number>();
+  for (const { label } of labels) counts.set(label, (counts.get(label) ?? 0) + 1);
+  const aliases = new Map<string, string>();
+  for (const { node, label } of labels) {
+    if (counts.get(label) !== 1) continue;
+    if (node.alias !== relationAliasFor(node.identity, node.displaySeed)) continue;
+    aliases.set(node.alias.toUpperCase(), label);
+    aliases.set(node.identity.toUpperCase(), label);
+  }
+  return aliases;
+}
+
+export function formatRelationDisplayText(text: string, aliases: Map<string, string>): string {
+  // Skip literals and comments. This formats UI text only, never executable SQL.
+  return text.replace(
+    /'(?:''|[^'])*'|\$\$[\s\S]*?\$\$|--[^\r\n]*|\/\*[\s\S]*?\*\/|"(?:""|[^"])*"|\b[A-Za-z_][A-Za-z0-9_$]*(?:\.[A-Za-z_][A-Za-z0-9_$]*)*/g,
+    (token) => {
+      if (/^['"$]|^--|^\/\*/.test(token)) return token;
+      const dot = token.lastIndexOf('.');
+      if (dot < 0) return aliases.get(token.toUpperCase()) ?? token;
+      const label = aliases.get(token.slice(0, dot).toUpperCase());
+      return label ? `${label}${token.slice(dot)}` : token;
+    },
+  );
+}
+
+export function splitSourceDisplayLabel(reference: string): { column: string; relation: string } {
+  const dot = reference.lastIndexOf('.');
+  return dot < 0 ? { column: reference, relation: '' }
+    : { column: reference.slice(dot + 1), relation: reference.slice(0, dot) };
+}
+
+/** Rename only known generated aliases, never physical FQNs, strings or comments. */
+export function readablePreviewSql(sql: string, nodes: Array<{ identity: string; alias: string; displaySeed?: string | null }>): string {
+  const candidates = buildRelationDisplayAliases(nodes);
+  const tokens = /'(?:''|[^'])*'|\$\$[\s\S]*?\$\$|--[^\r\n]*|\/\*[\s\S]*?\*\/|"(?:""|[^"])*"|\b[A-Za-z_][A-Za-z0-9_$]*(?:\.[A-Za-z_][A-Za-z0-9_$]*)*/g;
+  const sqlTokens = sql.match(tokens) ?? [];
+  const quoted = new Set(sqlTokens.filter(token => token.startsWith('"'))
+    .map(token => token.slice(1, -1).replaceAll('""', '"').toUpperCase()));
+  const occupied = new Set(sqlTokens
+    .filter(token => !/^['"$]|^--|^\/\*/.test(token))
+    .map(token => token.split('.')[0].toUpperCase()));
+  const renames = new Map(nodes.flatMap(node => {
+    const label = candidates.get(node.alias.toUpperCase());
+    return label && !occupied.has(label.toUpperCase()) && !quoted.has(label.toUpperCase())
+      && !quoted.has(node.alias.toUpperCase())
+      ? [[node.alias.toUpperCase(), label] as const] : [];
+  }));
+  return sql.replace(tokens, token => {
+    if (/^['"$]|^--|^\/\*/.test(token)) return token;
+    const [qualifier, ...parts] = token.split('.');
+    if (parts.length > 1) return token;
+    const alias = renames.get(qualifier.toUpperCase());
+    return alias ? [alias, ...parts].join('.') : token;
+  });
 }
 
 /**

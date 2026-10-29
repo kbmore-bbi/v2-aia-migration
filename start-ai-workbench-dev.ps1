@@ -3,13 +3,18 @@
 # Windows PowerShell equivalent of start-ai-workbench-dev.sh
 # ============================================================
 
+param(
+    [string]$EnvFile = "",
+    [string]$CaBundle = $env:REQUESTS_CA_BUNDLE
+)
+
 $ErrorActionPreference = "Stop"
 $ProgressPreference    = "SilentlyContinue"  # suppress progress bars in CI/logs
 
 $ROOT_DIR      = Split-Path -Parent $MyInvocation.MyCommand.Definition
-$BACKEND_PORT  = if ($env:BACKEND_PORT)  { $env:BACKEND_PORT }  else { "8000" }
+$BACKEND_PORT  = "8000"
 $FRONTEND_PORT = if ($env:FRONTEND_PORT) { $env:FRONTEND_PORT } else { "3000" }
-$BACKEND_DEV_ORIGIN = if ($env:BACKEND_DEV_ORIGIN) { $env:BACKEND_DEV_ORIGIN } else { "http://127.0.0.1:$BACKEND_PORT" }
+$BACKEND_DEV_ORIGIN = "http://127.0.0.1:$BACKEND_PORT"
 # Local Snowflake API snapshot cache (matches start-ai-workbench-dev.sh).
 # Modes: off | auto | record | replay. Default auto for credit-friendly local UI work.
 $DEV_SNAPSHOT_CACHE_MODE = if ($env:DEV_SNAPSHOT_CACHE_MODE) { $env:DEV_SNAPSHOT_CACHE_MODE } else { "auto" }
@@ -21,7 +26,8 @@ $DEV_SNAPSHOT_CACHE_DIR = if ($env:DEV_SNAPSHOT_CACHE_DIR) {
 
 $BACKEND_SERVICE_DIR = Join-Path $ROOT_DIR "services\sttm-builder"
 $VENV_DIR            = Join-Path $BACKEND_SERVICE_DIR ".venv"
-$ENV_FILE            = Join-Path $BACKEND_SERVICE_DIR ".env.local"
+$USE_EXTERNAL_ENV    = -not [string]::IsNullOrWhiteSpace($EnvFile)
+$ENV_FILE            = if ($USE_EXTERNAL_ENV) { (Resolve-Path -LiteralPath $EnvFile).Path } else { Join-Path $BACKEND_SERVICE_DIR ".env.local" }
 $ENV_EXAMPLE         = Join-Path $BACKEND_SERVICE_DIR ".env.example"
 $FRONTEND_DIR        = Join-Path $ROOT_DIR "frontend"
 
@@ -29,6 +35,34 @@ $FRONTEND_DIR        = Join-Path $ROOT_DIR "frontend"
 function Log-Backend($msg)  { Write-Host "[sttm-backend] $msg" -ForegroundColor Cyan }
 function Log-Frontend($msg) { Write-Host "[frontend]     $msg" -ForegroundColor Green }
 function Die($msg)          { Write-Host "[ERROR] $msg" -ForegroundColor Red; exit 1 }
+
+# Windows can allow overlapping listeners; never silently start a second backend.
+function Assert-PortsAvailable {
+    foreach ($port in @($BACKEND_PORT, $FRONTEND_PORT)) {
+        $listeners = @(Get-NetTCPConnection -State Listen -LocalPort ([int]$port) -ErrorAction SilentlyContinue)
+        if ($listeners.Count -gt 0) {
+            $owners = ($listeners.OwningProcess | Sort-Object -Unique) -join ", "
+            Die "Port $port is already in use (PID $owners). Stop the existing dev server before starting another."
+        }
+    }
+}
+
+function Assert-Configuration {
+    if (-not (Test-Path -LiteralPath $ENV_FILE)) {
+        Die "No configured environment file at $ENV_FILE. Pass -EnvFile with your existing configured .env.local."
+    }
+    $templateAccount = Select-String -LiteralPath $ENV_FILE -Pattern '^\s*SNOWFLAKE_ACCOUNT\s*=\s*["'']?your_org-your_account["'']?\s*$'
+    if ($templateAccount) {
+        Die "The selected .env.local still contains template values. Pass -EnvFile with your configured environment file; no server was started."
+    }
+    if (-not [string]::IsNullOrWhiteSpace($CaBundle)) {
+        if (-not (Test-Path -LiteralPath $CaBundle -PathType Leaf)) {
+            Die "CA bundle does not exist: $CaBundle"
+        }
+        $script:CaBundle = (Resolve-Path -LiteralPath $CaBundle).Path
+        Log-Backend "TLS verification uses CA bundle $CaBundle"
+    }
+}
 
 # ── find python ──────────────────────────────────────────────
 function Find-Python {
@@ -48,6 +82,10 @@ function Find-Python {
 
 # ── ensure .env.local ────────────────────────────────────────
 function Ensure-EnvFile {
+    if ($USE_EXTERNAL_ENV) {
+        Log-Backend "Using existing configuration at $ENV_FILE (not modified)"
+        return
+    }
     if (-not (Test-Path $ENV_FILE)) {
         if (-not (Test-Path $ENV_EXAMPLE)) { Die "Could not find $ENV_EXAMPLE" }
         Copy-Item $ENV_EXAMPLE $ENV_FILE
@@ -128,7 +166,7 @@ function Start-Backend {
     }
 
     $backendJob = Start-Job -ScriptBlock {
-        param($serviceDir, $venvPy, $port, $cacheMode, $cacheDir, $corsOrigins)
+        param($serviceDir, $venvPy, $port, $cacheMode, $cacheDir, $corsOrigins, $envFile, $caBundle)
         Set-Location $serviceDir
         $env:APP_ENV = "local"
         $env:APP_NAME = "BBI AI Migration Workbench API"
@@ -137,14 +175,20 @@ function Start-Backend {
         $env:CORS_ALLOWED_ORIGINS = $corsOrigins
         $env:DEV_SNAPSHOT_CACHE_MODE = $cacheMode
         $env:DEV_SNAPSHOT_CACHE_DIR = $cacheDir
-        & $venvPy -m uvicorn app.main:app --host 0.0.0.0 --port $port --reload
+        if (-not [string]::IsNullOrWhiteSpace($caBundle)) {
+            $env:REQUESTS_CA_BUNDLE = $caBundle
+        }
+        & $venvPy -m uvicorn app.main:app --app-dir $serviceDir --env-file $envFile --host 0.0.0.0 --port $port --reload --reload-dir $serviceDir
+        if ($LASTEXITCODE -ne 0) { throw "Backend exited with code $LASTEXITCODE" }
     } -ArgumentList @(
         $BACKEND_SERVICE_DIR,
         $venvPy,
         $BACKEND_PORT,
         $DEV_SNAPSHOT_CACHE_MODE,
         $DEV_SNAPSHOT_CACHE_DIR,
-        "http://127.0.0.1:$FRONTEND_PORT,http://localhost:$FRONTEND_PORT,http://127.0.0.1:8080,http://localhost:8080"
+        "http://127.0.0.1:$FRONTEND_PORT,http://localhost:$FRONTEND_PORT,http://127.0.0.1:8080,http://localhost:8080",
+        $ENV_FILE,
+        $CaBundle
     )
 
     return $backendJob
@@ -164,19 +208,24 @@ function Start-Frontend {
     Log-Frontend "Starting frontend on http://127.0.0.1:$FRONTEND_PORT"
     Log-Frontend "Using Webpack bundler (Turbopack disabled on Windows to avoid OOM)."
 
+    $localAuthLine = Select-String -LiteralPath $ENV_FILE -Pattern '^\s*LOCAL_DEV_AUTH_ENABLED\s*=\s*true\s*$'
+    $localDevAuth = if ($localAuthLine) { "true" } else { "false" }
     $frontendJob = Start-Job -ScriptBlock {
-        param($frontendDir, $port, $backendOrigin)
+        param($frontendDir, $port, $backendOrigin, $localDevAuth)
         Set-Location $frontendDir
         $env:PORT                    = $port
         $env:BACKEND_DEV_ORIGIN      = $backendOrigin
+        $env:NEXT_PUBLIC_BACKEND_DEV_ORIGIN = $backendOrigin
         $env:NEXT_PUBLIC_APP_ENV     = "local"
+        $env:LOCAL_DEV_AUTH_ENABLED  = $localDevAuth
         $env:NEXT_TELEMETRY_DISABLED = "1"
         # Give Node enough heap for Webpack HMR rebuilds on Windows.
         if (-not $env:NODE_OPTIONS) {
             $env:NODE_OPTIONS = "--max-old-space-size=4096"
         }
-        npm run dev
-    } -ArgumentList $FRONTEND_DIR, $FRONTEND_PORT, $BACKEND_DEV_ORIGIN
+        npm run dev -- --port $port
+        if ($LASTEXITCODE -ne 0) { throw "Frontend exited with code $LASTEXITCODE" }
+    } -ArgumentList $FRONTEND_DIR, $FRONTEND_PORT, $BACKEND_DEV_ORIGIN, $localDevAuth
 
     return $frontendJob
 }
@@ -185,6 +234,8 @@ function Start-Frontend {
 Write-Host "============================================" -ForegroundColor Yellow
 Write-Host "  BBI AI Migration Workbench - Dev Server  " -ForegroundColor Yellow
 Write-Host "============================================" -ForegroundColor Yellow
+Write-Host "Checkout: $ROOT_DIR"
+Write-Host "Branch: $(git -C $ROOT_DIR branch --show-current)"
 Write-Host "Snowflake snapshot cache: $DEV_SNAPSHOT_CACHE_MODE" -ForegroundColor DarkYellow
 Write-Host "  auto   = use cache, record misses from Snowflake" -ForegroundColor DarkGray
 Write-Host "  replay = cache only (no Snowflake)" -ForegroundColor DarkGray
@@ -192,6 +243,8 @@ Write-Host "  record = force refresh from Snowflake" -ForegroundColor DarkGray
 Write-Host "  Status: services/sttm-builder/.venv/Scripts/python.exe scripts/dev_snapshot_cache.py status" -ForegroundColor DarkGray
 Write-Host ""
 
+Assert-PortsAvailable
+Assert-Configuration
 Ensure-EnvFile
 Ensure-Venv
 Install-BackendDeps
@@ -210,13 +263,13 @@ try {
     while ($true) {
         # Stream output from both jobs — use Continue so INFO/stderr lines don't crash the loop
         $ErrorActionPreference = "Continue"
-        Receive-Job $backendJob  -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "[sttm-backend] $_" -ForegroundColor Cyan }
-        Receive-Job $frontendJob -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "[frontend]     $_" -ForegroundColor Green }
+        Receive-Job $backendJob  -ErrorAction Continue 2>&1 | ForEach-Object { Write-Host "[sttm-backend] $_" -ForegroundColor Cyan }
+        Receive-Job $frontendJob -ErrorAction Continue 2>&1 | ForEach-Object { Write-Host "[frontend]     $_" -ForegroundColor Green }
         $ErrorActionPreference = "Stop"
 
         # Exit if either job died unexpectedly
-        if ($backendJob.State  -eq "Failed") { Write-Host "[ERROR] Backend job failed."  -ForegroundColor Red; break }
-        if ($frontendJob.State -eq "Failed") { Write-Host "[ERROR] Frontend job failed." -ForegroundColor Red; break }
+        if ($backendJob.State -in @("Failed", "Completed", "Stopped")) { Write-Host "[ERROR] Backend job exited ($($backendJob.State))." -ForegroundColor Red; break }
+        if ($frontendJob.State -in @("Failed", "Completed", "Stopped")) { Write-Host "[ERROR] Frontend job exited ($($frontendJob.State))." -ForegroundColor Red; break }
 
         Start-Sleep -Milliseconds 500
     }

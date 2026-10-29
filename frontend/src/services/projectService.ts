@@ -1,4 +1,5 @@
 import { API_ROUTES } from "@/api/routes";
+import { getAuthenticatedReadScope } from "@/services/authService";
 import {
   buildApiEnvelope,
   deleteApiData,
@@ -79,6 +80,7 @@ export type STTMAutosaveResult = {
   project_id: string;
   sttm_id: string;
   snapshot_id: string;
+  has_unpublished_draft: boolean;
   post_save_job_id?: string | null;
   post_save_job_status?: string | null;
   [key: string]: unknown;
@@ -96,6 +98,7 @@ export type STTMPostSaveJobStatus = {
 };
 
 export type STTMPublishPayload = {
+  request_id?: string;
   revision_note?: string | null;
   workspace_snapshot?: JsonRecord | null;
   session_id?: string | null;
@@ -161,10 +164,9 @@ export type ProjectAttributeRecord = {
 };
 
 // Keep project lists, summaries, and immutable STTM snapshot pointers warm across
-// normal page navigation and same-tab refreshes. Mutations explicitly invalidate
-// the affected entries, so a short polling-style TTL only caused unnecessary
-// Snowflake round trips without improving correctness.
-const PROJECT_METADATA_CACHE_TTL_MS = Number.MAX_SAFE_INTEGER;
+// normal navigation, while periodically revalidating changes made by other tabs
+// or service instances. Local mutations patch or invalidate affected entries.
+const PROJECT_METADATA_CACHE_TTL_MS = 5 * 60 * 1000;
 const PROJECTS_SESSION_CACHE_KEY = "aia-workbench:projects:list:v2";
 const PROJECT_SUMMARY_SESSION_CACHE_KEY = "aia-workbench:projects:summary:v2";
 const STTM_DETAIL_SESSION_PREFIX = "aia-workbench:sttm:detail:v2:";
@@ -228,6 +230,7 @@ function clearSessionProjectCaches() {
 }
 
 export function invalidateProjectMetadataCache() {
+  invalidateProjectAttributeRequests();
   projectsCache = null;
   projectsInFlight = null;
   summaryCache = null;
@@ -439,6 +442,7 @@ export async function createProjectFromTemplate(params: {
   source_system_key: string;
   bootstrap_mode: "AUTO" | "EMPTY";
   idempotency_key: string;
+  selected_target_tables?: string[];
 }): Promise<ProjectBootstrapResponse> {
   const result = await postEnvelopeData<ProjectBootstrapResponse>(
     API_ROUTES.projects.createFromTemplate,
@@ -449,6 +453,7 @@ export async function createProjectFromTemplate(params: {
       source_system_key: params.source_system_key,
       bootstrap_mode: params.bootstrap_mode,
       idempotency_key: params.idempotency_key,
+      selected_target_tables: params.selected_target_tables,
       metadata: {
         theme_color_id: params.theme_color_id,
         domain: params.domain,
@@ -465,7 +470,9 @@ export async function createProjectFromTemplate(params: {
         allow_project_specific_values: false,
       })),
     }),
-    { timeout: 90000 },
+    // Bootstrap commits all selected target shells in one transaction; a ten-table
+    // project can exceed the generic 90-second write budget on a cold warehouse.
+    { timeout: 300000 },
   );
   invalidateProjectMetadataCache();
   return result;
@@ -478,13 +485,37 @@ export async function listProjectSttms(projectId: string): Promise<STTMRecord[]>
   });
 }
 
+const projectAttributeRequests = new Map<string, Promise<ProjectAttributeRecord[]>>();
+let projectAttributeRevision = 0;
+
+export function invalidateProjectAttributeRequests() {
+  projectAttributeRevision += 1;
+  projectAttributeRequests.clear();
+}
+
 export async function listProjectAttributes(projectId: string, signal?: AbortSignal): Promise<ProjectAttributeRecord[]> {
-  const payload = await getApiData<unknown>(API_ROUTES.projects.attributes(projectId), {
+  const scope = getAuthenticatedReadScope();
+  const revision = projectAttributeRevision;
+  const key = JSON.stringify([scope, projectId]);
+  // Cancelable callers own their request. SSR and unknown identities never share.
+  const share = typeof window !== "undefined" && scope !== null && !signal;
+  const existing = share ? projectAttributeRequests.get(key) : undefined;
+  if (existing) return existing.then(records => records.map(record => ({ ...record })));
+  const pending = getApiData<unknown>(API_ROUTES.projects.attributes(projectId), {
     skipGlobalError: true,
     timeout: 30000,
     signal,
+  }).then(payload => {
+    if (revision !== projectAttributeRevision) throw new Error("Project values changed during retrieval; reload them.");
+    if (share && scope !== getAuthenticatedReadScope()) throw new Error("Authenticated session changed; reload project values.");
+    return normalizeProjectAttributeRecords(payload, projectId);
   });
-  return normalizeProjectAttributeRecords(payload, projectId);
+  if (share) projectAttributeRequests.set(key, pending);
+  try {
+    return (await pending).map(record => ({ ...record }));
+  } finally {
+    if (projectAttributeRequests.get(key) === pending) projectAttributeRequests.delete(key);
+  }
 }
 
 export async function createProjectAttribute(
@@ -492,11 +523,39 @@ export async function createProjectAttribute(
   payload: { attribute_name: string; attribute_type: string; attribute_value: string },
   signal?: AbortSignal,
 ): Promise<ProjectAttributeRecord> {
-  return postEnvelopeData<ProjectAttributeRecord>(
+  const result = await postEnvelopeData<ProjectAttributeRecord>(
     API_ROUTES.projects.attributes(projectId),
     buildApiEnvelope("projects.attributes.create", payload, { project_id: projectId }),
     { signal },
   );
+  invalidateProjectAttributeRequests();
+  return result;
+}
+
+export async function upsertProjectAttributes(
+  projectId: string,
+  attributes: Array<{
+    attribute_name: string;
+    attribute_type: string;
+    attribute_value: string;
+  }>,
+  signal?: AbortSignal,
+): Promise<{
+  attributes: ProjectAttributeRecord[];
+  created_count: number;
+  unchanged_count: number;
+}> {
+  const result = await postEnvelopeData<{ attributes: ProjectAttributeRecord[]; created_count: number; unchanged_count: number }>(
+    API_ROUTES.projects.batchUpsertAttributes(projectId),
+    buildApiEnvelope(
+      "projects.attributes.batch_upsert",
+      { attributes },
+      { project_id: projectId },
+    ),
+    { signal },
+  );
+  invalidateProjectAttributeRequests();
+  return result;
 }
 
 export async function updateProjectAttribute(
@@ -509,13 +568,15 @@ export async function updateProjectAttribute(
     status?: "ACTIVE" | "INACTIVE";
   },
 ): Promise<ProjectAttributeRecord> {
-  return putEnvelopeData<ProjectAttributeRecord>(
+  const result = await putEnvelopeData<ProjectAttributeRecord>(
     API_ROUTES.projects.attribute(projectId, attributeId),
     buildApiEnvelope("projects.attributes.update", payload, {
       project_id: projectId,
       attribute_id: attributeId,
     }),
   );
+  invalidateProjectAttributeRequests();
+  return result;
 }
 
 export async function deleteProjectAttribute(
@@ -523,6 +584,7 @@ export async function deleteProjectAttribute(
   attributeId: string,
 ): Promise<void> {
   await deleteApiData(API_ROUTES.projects.attribute(projectId, attributeId));
+  invalidateProjectAttributeRequests();
 }
 
 export async function importProjectAttributes(
@@ -533,10 +595,12 @@ export async function importProjectAttributes(
     overwrite_existing?: boolean;
   },
 ): Promise<ProjectAttributeRecord[]> {
-  return postEnvelopeData<ProjectAttributeRecord[]>(
+  const result = await postEnvelopeData<ProjectAttributeRecord[]>(
     API_ROUTES.projects.importAttributes(projectId),
     buildApiEnvelope("projects.attributes.import", payload, { project_id: projectId }),
   );
+  invalidateProjectAttributeRequests();
+  return result;
 }
 
 /**
@@ -587,16 +651,28 @@ export async function createProjectSttm(
   return sttm;
 }
 
-export async function getSttm(sttmId: string, options?: { includeHistory?: boolean }): Promise<STTMDetail> {
+export async function getSttm(
+  sttmId: string,
+  options?: { includeHistory?: boolean; forceRefresh?: boolean },
+): Promise<STTMDetail> {
   if (options?.includeHistory) {
     return getApiData<STTMDetail>(`${API_ROUTES.sttms.get(sttmId)}?include_history=true`);
   }
+  if (options?.forceRefresh) {
+    sttmLatestPointers.delete(sttmId);
+    sttmDetailRequests.delete(sttmId);
+    if (typeof window !== "undefined") {
+      window.sessionStorage.removeItem(`${STTM_DETAIL_SESSION_PREFIX}${sttmId}`);
+    }
+  }
   const pointer = sttmLatestPointers.get(sttmId);
-  if (pointer && pointer.expiresAt > Date.now()) {
+  if (!options?.forceRefresh && pointer && pointer.expiresAt > Date.now()) {
     const immutableSnapshot = sttmDetailBySnapshotId.get(pointer.snapshotId);
     if (immutableSnapshot) return immutableSnapshot;
   }
-  const sessionDetail = readSessionCache<STTMDetail>(`${STTM_DETAIL_SESSION_PREFIX}${sttmId}`);
+  const sessionDetail = options?.forceRefresh
+    ? null
+    : readSessionCache<STTMDetail>(`${STTM_DETAIL_SESSION_PREFIX}${sttmId}`);
   if (isFresh(sessionDetail)) {
     const snapshot = sessionDetail.data.latest_snapshot ?? {};
     const snapshotId = String(
@@ -608,7 +684,7 @@ export async function getSttm(sttmId: string, options?: { includeHistory?: boole
   }
   const pending = sttmDetailRequests.get(sttmId);
   if (pending) return pending;
-  const request = getApiData<STTMDetail>(API_ROUTES.sttms.get(sttmId))
+  const request = getApiData<STTMDetail>(`${API_ROUTES.sttms.get(sttmId)}${options?.forceRefresh ? '?force_refresh=true' : ''}`)
     .then((detail) => {
       const snapshot = detail.latest_snapshot ?? {};
       const snapshotId = String(
@@ -646,8 +722,71 @@ export async function autosaveSttm(
     // reporting a false failure at the global 30-second request limit.
     { skipGlobalError: true, timeout: 120_000 },
   );
-  invalidateProjectMetadataCache();
-  sttmLatestPointers.delete(sttmId);
+  const pointer = sttmLatestPointers.get(sttmId);
+  const priorDetail = pointer ? sttmDetailBySnapshotId.get(pointer.snapshotId) : null;
+  if (priorDetail) {
+    const nextDetail: STTMDetail = {
+      ...priorDetail,
+      sttm: {
+        ...priorDetail.sttm,
+        last_snapshot_id: result.snapshot_id,
+        has_unpublished_draft: result.has_unpublished_draft,
+      },
+      latest_snapshot: {
+        ...(payload.workspace_snapshot ?? {}),
+        snapshot_id: result.snapshot_id,
+      },
+      sources: Array.isArray(payload.workspace_snapshot.source_tables)
+        ? payload.workspace_snapshot.source_tables
+        : priorDetail.sources,
+      mapping_rows: Array.isArray(payload.workspace_snapshot.mapping_rows)
+        ? payload.workspace_snapshot.mapping_rows
+        : priorDetail.mapping_rows,
+    };
+    sttmDetailBySnapshotId.set(result.snapshot_id, nextDetail);
+    sttmLatestPointers.set(sttmId, {
+      snapshotId: result.snapshot_id,
+      expiresAt: Date.now() + PROJECT_METADATA_CACHE_TTL_MS,
+    });
+    writeSessionCache(`${STTM_DETAIL_SESSION_PREFIX}${sttmId}`, {
+      data: nextDetail,
+      expiresAt: Date.now() + PROJECT_METADATA_CACHE_TTL_MS,
+    });
+  }
+  if (!summaryCache) {
+    getCachedProjectsSummary();
+  }
+  if (summaryCache) {
+    const mappingRows = Array.isArray(payload.workspace_snapshot.mapping_rows)
+      ? payload.workspace_snapshot.mapping_rows as JsonRecord[]
+      : null;
+    const mappedCount = mappingRows?.filter(
+      (row) => String(row.status ?? "").toUpperCase() === "MAPPED",
+    ).length;
+    const nextSummaryCache = {
+      ...summaryCache,
+      data: {
+        ...summaryCache.data,
+        sttms: summaryCache.data.sttms.map((sttm) =>
+          sttm.sttm_id === sttmId
+            ? {
+                ...sttm,
+                last_snapshot_id: result.snapshot_id,
+                has_unpublished_draft: result.has_unpublished_draft,
+                mapping_count: mappingRows?.length ?? sttm.mapping_count,
+                mapped_count: mappedCount ?? sttm.mapped_count,
+                coverage_percent: mappingRows?.length
+                  ? Math.round(((mappedCount ?? 0) / mappingRows.length) * 100)
+                  : mappingRows ? 0 : sttm.coverage_percent,
+                updated_at: new Date().toISOString(),
+              }
+            : sttm,
+        ),
+      },
+    };
+    summaryCache = nextSummaryCache;
+    writeSessionCache(PROJECT_SUMMARY_SESSION_CACHE_KEY, nextSummaryCache);
+  }
   return result;
 }
 

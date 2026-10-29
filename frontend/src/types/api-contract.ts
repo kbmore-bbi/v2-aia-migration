@@ -44,6 +44,7 @@ export type AttributeRef = {
 };
 
 export type RelationshipContextItem = {
+  sql_predicate?: string | null;
   left_table: TableRef;
   right_table: TableRef;
   constraint_name?: string | null;
@@ -64,6 +65,7 @@ export type SemanticContextItem = {
 };
 
 export type TargetAttributeItem = {
+  selected_mapping?: Record<string, unknown> | null;
   target_table: TableRef;
   target_attribute: string;
   target_data_type?: string | null;
@@ -79,6 +81,7 @@ export type RelationNode = {
   derived_source_id?: string | null;
   physical_view_name?: string | null;
   sql_text?: string | null;
+  original_cte_name?: string | null;
   output_columns?: Array<Record<string, unknown>>;
   column_semantics?: Array<Record<string, unknown>>;
   grain?: string | null;
@@ -100,6 +103,7 @@ export type RelationEdge = {
 };
 
 export type RelationGraphContext = {
+  query_modifiers?: Record<string, string>;
   nodes: RelationNode[];
   edges: RelationEdge[];
   value_bindings: Array<{
@@ -212,6 +216,8 @@ export type STTMBuilderContext = {
 };
 
 export type WorkbenchContextSnapshotV2 = {
+  auto_map_outcome?: Record<string, unknown> | null;
+  assistant_memory?: Record<string, unknown> | null;
   context_version: "2.0";
   context_hash: string;
   context_key: string;
@@ -245,8 +251,12 @@ export type WorkbenchContextSnapshotV2 = {
   mapping_lifecycle?: string | null;
   business_goal?: string | null;
   source_tables: TableRef[];
+  /** Uploaded source identifiers that still need DATABASE.SCHEMA qualification. */
+  unresolved_source_tables?: string[];
   target_table?: TableRef | null;
   driving_table?: TableRef | null;
+  /** Driving relation identity; also covers derived sources, which have no TableRef. */
+  driving_relation_id?: string | null;
   selected_columns_by_table: Record<string, string[]>;
   derived_sources: Array<{
     id: string;
@@ -282,6 +292,7 @@ export type WorkbenchContextSnapshotV2 = {
   relation_graph?: RelationGraphContext | null;
   relationships: RelationshipContextItem[];
   filters: {
+    query_modifiers?: Record<string, string>;
     filter_sql?: string | null;
     base_query_sql?: string | null;
     group_by_sql?: string | null;
@@ -289,10 +300,13 @@ export type WorkbenchContextSnapshotV2 = {
     groups?: Array<Record<string, unknown>>;
   };
   mapping_sql?: string | null;
+  authored_sql_semantic_key?: string | null;
   mapping_preview_sql?: string | null;
   mapping_sql_variant?: "original" | "optimized" | null;
   compiled_mapping_sql?: string | null;
   compiled_mapping_preview_sql?: string | null;
+  compiled_mapping_script_sql?: string | null;
+  compiled_mapping_ready?: boolean;
   compiled_mapping_context_hash?: string | null;
   semantic: {
     bundle_id?: string | null;
@@ -511,6 +525,8 @@ export type MappingIntent = {
   lifecycle?: "new" | "update" | "unknown";
   target_outcome?: string | null;
   domain_hints?: string[];
+  source_system_key?: string | null;
+  logical_target_key?: string | null;
   source?: string;
   confidence?: number | null;
   updated_at?: string | null;
@@ -630,6 +646,7 @@ export type MappingSqlMappingItem = {
 };
 
 export type MappingSqlCompileRequest = {
+  target_grain?: string | null;
   relation_graph: RelationGraphContext;
   mappings: MappingSqlMappingItem[];
   target_table?: TableRef | null;
@@ -642,20 +659,28 @@ export type MappingSqlCompileRequest = {
   validate_with_explain?: boolean;
   allow_unresolved_placeholders?: boolean;
   accepted_precedent_sttm_id?: string | null;
+  input_hash?: string | null;
+  /** Project whose firm values resolve $placeholders server-side. */
+  project_id?: string | null;
 };
 
 export type MappingSqlCompileResponse = {
   valid: boolean;
   ready: boolean;
+  script_sql?: string | null;
+  canonical_preview_sql?: string | null;
+  grain_validation?: string;
   preview_sql: string;
   generated_sql: string;
   relation_aliases: Record<string, string>;
   required_relation_ids: string[];
   unresolved_placeholders: string[];
   warnings: string[];
+  input_hash?: string | null;
 };
 
 export type MappingSqlReviewRequest = {
+  canonical_preview_sql?: string | null;
   source_tables: TableRef[];
   target_table?: TableRef | null;
   driving_table?: TableRef | null;
@@ -674,9 +699,12 @@ export type MappingSqlReviewRequest = {
   preview_limit?: number;
   attempt_ai_repair?: boolean;
   request_optimization?: boolean;
+  project_id?: string | null;
 };
 
 export type MappingSqlReviewResponse = {
+  optimized_script_sql?: string | null;
+  original_script_sql?: string | null;
   valid: boolean;
   review_agent: string;
   syntax_valid: boolean;
@@ -731,13 +759,17 @@ export type MappingSqlPreviewResponse = {
 
 export type MappingSqlParseRequest = {
   sql: string;
+  project_id?: string | null;
   current_workspace?: Record<string, unknown>;
   known_tables?: TableRef[];
 };
 
 export type MappingSqlParseResponse = {
   valid: boolean;
+  preview_sql?: string | null;
+  canonical_sql?: string | null;
   parsed_workspace: {
+    parsed_document?: import('@/features/sttm/mapping/sql-bundle-review-panel').SqlUploadResult['parsed_summary'];
     source_tables?: string[];
     target_table?: string | null;
     mapping_rows?: Array<Record<string, unknown>>;

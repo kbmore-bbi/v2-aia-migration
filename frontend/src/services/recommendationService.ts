@@ -95,6 +95,7 @@ export const recommendationService = {
       paramsSerializer: { indexes: null },
       signal: options.signal,
       timeout: 90_000,
+      skipGlobalError: true,
     });
     return response.data as ApplicableRecommendation[];
   },

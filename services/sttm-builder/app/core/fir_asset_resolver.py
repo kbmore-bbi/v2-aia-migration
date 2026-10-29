@@ -59,6 +59,20 @@ class FIRAssetTableResolver:
         except Exception:
             return "", ""
 
+    def store_resolved(self, *, asset_id: str, project_id: str, items: list[dict[str, Any]]) -> None:
+        """Replace one document's completed resolution atomically."""
+        self._session.sql("BEGIN TRANSACTION").collect()
+        try:
+            self._session.sql(
+                f"DELETE FROM {self._references_table} WHERE SQL_ASSET_ID = ? AND PROJECT_ID = ?",
+                [asset_id, project_id],
+            ).collect()
+            self._persist_many(asset_id=asset_id, project_id=project_id, items=items)
+            self._session.sql("COMMIT").collect()
+        except Exception:
+            self._session.sql("ROLLBACK").collect()
+            raise
+
     def _catalog(self, identifiers: list[str] | None = None) -> list[dict[str, Any]]:
         identifiers = identifiers or []
         semantic: list[dict[str, Any]] = []
@@ -243,6 +257,7 @@ class FIRAssetTableResolver:
         payload = [
             {
                 **item,
+                "reference_id": f"asset_ref_{uuid.uuid4().hex[:20]}",
                 "asset_id": asset_id,
                 "project_id": project_id,
             }
@@ -263,7 +278,8 @@ class FIRAssetTableResolver:
                     value:semantic_table_view_id::STRING AS SEMANTIC_TABLE_VIEW_ID,
                     value:semantic_status::STRING AS SEMANTIC_STATUS,
                     value:resolution_method::STRING AS RESOLUTION_METHOD,
-                    value:resolution_confidence::FLOAT AS RESOLUTION_CONFIDENCE
+                    value:resolution_confidence::FLOAT AS RESOLUTION_CONFIDENCE,
+                    value AS ATTRIBUTES
                 FROM TABLE(FLATTEN(INPUT => PARSE_JSON(?)))
             ) source
             ON target.REFERENCE_ID = source.REFERENCE_ID
@@ -278,6 +294,6 @@ class FIRAssetTableResolver:
                 source.RESOLUTION_STATUS, source.RESOLVED_FQN,
                 source.CANDIDATE_FQNS, source.SEMANTIC_TABLE_VIEW_ID,
                 source.SEMANTIC_STATUS, source.RESOLUTION_METHOD,
-                source.RESOLUTION_CONFIDENCE, PARSE_JSON('{{}}')
+                source.RESOLUTION_CONFIDENCE, source.ATTRIBUTES
             )
         """, [json.dumps(payload, default=str)]).collect()

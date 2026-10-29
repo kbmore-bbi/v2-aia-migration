@@ -11,7 +11,7 @@ from app.guardrails.policies.operation_policy import find_forbidden_sql_tokens
 _MODEL_TARGETS: dict[str, set[str]] = {
     "conversation.ask": {"agent"},
     "conversation.recommend": {"agent"},
-    "sttm.auto_map": {"agent"},
+    "sttm.auto_map": {"agent", "analyst"},
     "sttm.transform": {"agent"},
     "sttm.chat": {"agent", "analyst"},
     "sttm.derived_sql.generate": {"analyst"},

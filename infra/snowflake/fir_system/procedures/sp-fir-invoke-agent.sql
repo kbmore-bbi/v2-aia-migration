@@ -227,6 +227,9 @@ def _observability_complete(
             )[:2000],
             "response_metadata": result.get("response_metadata") or {},
             "work_scope": work_scope,
+            "agent_reported_metrics": metrics,
+            "pattern_counts_status": "not_verified_from_persistence",
+            "search_visibility_status": "not_verified",
         }
         session.sql(f"""
             MERGE INTO {namespace}.TBL_FIR_RUN_OBSERVABILITY target
@@ -246,11 +249,7 @@ def _observability_complete(
                 TOOL_CALL_COUNT = {tool_calls},
                 DURATION_MS = {duration_ms},
                 CIRCUIT_BREAKER_STATUS = {_sql_literal(circuit_status)},
-                RESULT_VALIDATION_STATUS = {_sql_literal(
-                    metrics.get('validation_status')
-                    or metrics.get('result_validation_status')
-                    or status
-                )},
+                RESULT_VALIDATION_STATUS = 'agent_response_unverified',
                 COMPLETED_AT = CURRENT_TIMESTAMP(),
                 METADATA = PARSE_JSON({_sql_literal(json.dumps(metadata, default=str))})
             WHEN NOT MATCHED THEN INSERT (
@@ -275,10 +274,7 @@ def _observability_complete(
                 {1 if asset_id else unprocessed_count},
                 {target_row_count},
                 {_numeric(metrics.get('duplicate_work_skipped'))},
-                {_numeric(metrics.get('patterns_extracted') or target_row_count)},
-                {_numeric(metrics.get('patterns_enriched') or target_row_count)},
-                {_numeric(metrics.get('patterns_rejected'))},
-                {_numeric(metrics.get('patterns_promoted'))},
+                NULL, NULL, NULL, NULL,
                 {1 if result.get('agent_invoked') else 0},
                 {input_tokens}, {output_tokens}, {total_tokens}, {tool_calls},
                 {duration_ms}, {_numeric(payload_opts.get('retry_count'))},
@@ -290,11 +286,7 @@ def _observability_complete(
                     or 0.0
                 )},
                 {_sql_literal(query_tag)},
-                {_sql_literal(
-                    metrics.get('validation_status')
-                    or metrics.get('result_validation_status')
-                    or status
-                )},
+                'agent_response_unverified',
                 DATEADD('millisecond', -{duration_ms}, CURRENT_TIMESTAMP()),
                 CURRENT_TIMESTAMP(),
                 PARSE_JSON({_sql_literal(json.dumps(metadata, default=str))})
@@ -460,6 +452,7 @@ def invoke_agent(session, task_payload=None) -> dict:
     response_body = {}
 
     def finish():
+        result['observability_run_id'] = observability_run_id
         _observability_complete(
             session,
             namespace,

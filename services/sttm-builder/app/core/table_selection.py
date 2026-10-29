@@ -7,6 +7,8 @@ from concurrent.futures import ThreadPoolExecutor
 from threading import Lock
 from typing import Callable, TypeVar
 
+from snowflake.connector.constants import FIELD_ID_TO_NAME
+from snowflake.connector.cursor import ResultMetadata
 from snowflake.snowpark.functions import col
 
 from app.core.config import Settings
@@ -70,7 +72,7 @@ def _cached(
     except Exception:
         with _CACHE_LOCK:
             stale = _CACHE.get(key)
-        if stale and time.monotonic() - stale[1] <= max(0.0, stale_if_error_seconds):
+        if stale and stale_if_error_seconds > 0 and time.monotonic() - stale[1] <= stale_if_error_seconds:
             increment("table_selection.cache.stale_fallback")
             logger.warning("Serving stale authorized catalog metadata for cache key %s", key)
             return stale[2]  # type: ignore[return-value]
@@ -81,6 +83,13 @@ def _cached(
                 completed = _CACHE_INFLIGHT.pop(key, None)
                 if completed is not None:
                     completed.set()
+
+
+def invalidate_relationship_cache() -> None:
+    """Drop cached relationship lists so newly learned joins appear immediately."""
+    with _CACHE_LOCK:
+        for key in [key for key in _CACHE if ":relationships:" in key]:
+            _CACHE.pop(key, None)
 
 
 class TableSelectionService:
@@ -215,10 +224,13 @@ class TableSelectionService:
         return sorted(result, key=lambda item: item.table_name)
 
     def list_attributes_for_tables(self, qualified_names: list[str]) -> list[TableAttributes]:
-        key = "attributes:" + "|".join(sorted(qn.upper() for qn in qualified_names))
-        return self._cached_catalog(
-            key,
+        # Ignore older empty-schema cache entries and never mask a new access failure.
+        key = "attributes:v2:" + "|".join(sorted(qn.upper() for qn in qualified_names))
+        return _cached(
+            self._cache_key(key),
             lambda: self._list_attributes_for_tables_uncached(qualified_names),
+            ttl_seconds=self._cache_ttl_seconds,
+            stale_if_error_seconds=0,
         )
 
     def _list_attributes_for_tables_uncached(self, qualified_names: list[str]) -> list[TableAttributes]:
@@ -244,7 +256,7 @@ class TableSelectionService:
         return [
             TableAttributes(
                 table=TableRef(database=db, schema=schema, table=table),
-                columns=columns_by_fqn.get(f"{db}.{schema}.{table}".upper(), []),
+                columns=columns_by_fqn[f"{db}.{schema}.{table}".upper()],
             )
             for db, schema, table in parsed
         ]
@@ -335,11 +347,90 @@ class TableSelectionService:
                     is_foreign_key="FOREIGN KEY" in constraints,
                 )
             )
+        for schema, table in sorted(set(tables)):
+            fqn = f"{database}.{schema}.{table}".upper()
+            if not result.get(fqn):
+                columns = self._columns_from_query_result(database, schema, table)
+                primary_keys = self._primary_key_columns(database, schema, table)
+                foreign_keys = self._foreign_key_columns(database, schema, table)
+                for column in columns:
+                    constraints = key_types.get((fqn, column.column_name.upper()), set())
+                    column.is_primary_key = (
+                        column.column_name in primary_keys or "PRIMARY KEY" in constraints
+                    )
+                    column.is_foreign_key = (
+                        column.column_name in foreign_keys or "FOREIGN KEY" in constraints
+                    )
+                result[fqn] = columns
         return result
+
+    def _columns_from_query_result(
+        self, database: str, schema: str, table: str
+    ) -> list[ColumnItem]:
+        """Recover physical columns when Information Schema filters out a readable table."""
+        qualified_name = ".".join(
+            self._quote_identifier(part) for part in (database, schema, table)
+        )
+        try:
+            # Use a dedicated cursor on the SAME caller connection. No data rows,
+            # alternate credentials, or shared Snowpark result cursor are needed.
+            with self._session.connection.cursor() as cursor:
+                cursor.execute(f"SELECT * FROM {qualified_name} WHERE 1=0")
+                fields = cursor.description
+                if not fields:
+                    raise ValueError("Snowflake returned no column definitions")
+                columns = [
+                    ColumnItem(
+                        column_name=field.name,
+                        data_type=self._query_result_type(field),
+                        is_nullable="YES" if field.is_nullable else "NO",
+                        ordinal_position=position,
+                        # Query-result metadata does not contain column comments.
+                        comment=None,
+                    )
+                    for position, field in enumerate(fields, start=1)
+                ]
+        except Exception as exc:
+            raise SnowflakeQueryError(
+                f"Column metadata unavailable for {qualified_name}: Information Schema "
+                f"returned no columns and same-caller schema discovery failed: {exc}"
+            ) from exc
+        increment("table_selection.columns.query_result_fallback")
+        logger.warning(
+            "Recovered %d columns for %s from same-caller query metadata; column comments unavailable",
+            len(columns),
+            qualified_name,
+        )
+        return columns
+
+    @staticmethod
+    def _query_result_type(field: ResultMetadata) -> str:
+        type_name = FIELD_ID_TO_NAME.get(field.type_code)
+        if not type_name:
+            raise ValueError(f"Unsupported Snowflake result type code: {field.type_code}")
+        if type_name == "FIXED":
+            if field.scale is None:
+                return "DECFLOAT"
+            if field.precision is not None:
+                return f"NUMBER({field.precision},{field.scale})"
+            return "NUMBER"
+        if type_name == "REAL":
+            return "FLOAT"
+        if type_name in {"TEXT", "BINARY"}:
+            sql_type = "VARCHAR" if type_name == "TEXT" else "BINARY"
+            return f"{sql_type}({field.internal_size})" if field.internal_size else sql_type
+        if type_name == "TIME" or type_name.startswith("TIMESTAMP"):
+            return f"{type_name}({field.scale})" if field.scale is not None else type_name
+        return type_name
 
     def list_relationships_for_tables(self, tables: list[TableRef]) -> list[RelationshipItem]:
         key = "relationships:" + "|".join(sorted(table.qualified_name.upper() for table in tables))
-        return _cached(self._cache_key(key), lambda: self._list_relationships_for_tables_uncached(tables))
+        return _cached(
+            self._cache_key(key),
+            lambda: self._list_relationships_for_tables_uncached(tables),
+            ttl_seconds=self._cache_ttl_seconds,
+            stale_if_error_seconds=self._stale_if_error_seconds,
+        )
 
     def list_relationship_discovery_for_tables(
         self,
@@ -403,7 +494,7 @@ class TableSelectionService:
                     if normalized_direction == "outgoing":
                         left_table = table
                         right_table = TableRef(
-                            database=table.database,
+                            database=str(item.get("database") or table.database),
                             schema=str(item.get("schema", "")),
                             table=str(item.get("table", "")),
                         )
@@ -411,7 +502,7 @@ class TableSelectionService:
                     else:
                         right_table = table
                         left_table = TableRef(
-                            database=table.database,
+                            database=str(item.get("database") or table.database),
                             schema=str(item.get("schema", "")),
                             table=str(item.get("table", "")),
                         )
@@ -494,7 +585,61 @@ class TableSelectionService:
             "relationships.resolve.total",
             (time.perf_counter() - started) * 1000,
         )
-        return list(relationships.values())
+        return self._with_learned_relationships(tables, list(relationships.values()))
+
+    def _with_learned_relationships(
+        self,
+        tables: list[TableRef],
+        relationships: list[RelationshipItem],
+    ) -> list[RelationshipItem]:
+        """Reinforce semantic joins that users have confirmed and add the rest."""
+        from app.core.relationship_learning import RelationshipLearningService, canonical_edge
+
+        learned = RelationshipLearningService(self._session, self._settings).learned_edges(tables)
+        if not learned:
+            return relationships
+
+        def key(item: RelationshipItem) -> str | None:
+            edge = canonical_edge(
+                item.left_table,
+                item.right_table,
+                [condition.model_dump() for condition in item.conditions],
+                item.join_type,
+            )
+            return edge["edge_key"] if edge else None
+
+        by_key = {key(item): item for item in relationships}
+        for item in learned:
+            existing = by_key.get(key(item))
+            if existing is None:
+                relationships.append(item)
+                continue
+            existing.confidence = max(existing.confidence or 0.0, item.confidence or 0.0)
+            existing.review_reason = " ".join(
+                value for value in (existing.review_reason, item.review_reason) if value
+            )
+            existing.evidence = {**(existing.evidence or {}), **(item.evidence or {})}
+        return relationships
+
+    def record_relationship_review(
+        self,
+        relationship: RelationshipItem,
+        outcome: str,
+        *,
+        sttm_id: str | None,
+        user_id: str | None,
+    ) -> None:
+        """Turn an Add Join decision into learned-edge evidence."""
+        from app.core.relationship_learning import RelationshipLearningService
+
+        store = RelationshipLearningService(self._session, self._settings)
+        edge = relationship.model_dump(mode="json")
+        if outcome == "accepted":
+            # One mapping accepting the same join repeatedly is one piece of evidence.
+            support_key = f"sttm:{sttm_id}" if sttm_id else f"user:{user_id}" if user_id else ""
+            store.record([edge], evidence_class="accepted_review", support_key=support_key)
+        elif outcome == "rejected":
+            store.record_rejection(edge)
 
     def _schema_may_have_foreign_keys(self, table: TableRef) -> bool:
         """Return a cached capability decision without calling ACCOUNT_USAGE."""
@@ -542,6 +687,7 @@ class TableSelectionService:
             cache_key,
             load,
             ttl_seconds=float(self._settings.relationship_capability_cache_seconds),
+            stale_if_error_seconds=float(self._settings.relationship_capability_cache_seconds),
         )
 
     def _get_relationships_from_semantic_views(
@@ -685,6 +831,12 @@ class TableSelectionService:
             raise SnowflakeQueryError(
                 f"Failed to list columns in {db_name!r}.{schema_name!r}.{table_name!r}: {e}"
             ) from e
+        if not rows:
+            columns = self._columns_from_query_result(db_name, schema_name, table_name)
+            for column in columns:
+                column.is_primary_key = column.column_name in primary_key_columns
+                column.is_foreign_key = column.column_name in foreign_key_columns
+            return columns
         return [
             ColumnItem(
                 column_name=r["COLUMN_NAME"],

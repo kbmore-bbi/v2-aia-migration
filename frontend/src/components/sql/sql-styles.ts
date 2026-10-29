@@ -1,7 +1,7 @@
 import { APP_FONT_FAMILY } from '@/theme/fonts';
 
 /** SQL editors and previews use the app font like the rest of the UI. */
-export const SQL_FONT = APP_FONT_FAMILY;
+export const SQL_MONO_FONT = APP_FONT_FAMILY;
 
 export const SQL_EDITOR_COLORS = {
   panelBg: '#0b1220',
@@ -90,7 +90,7 @@ export const SQL_FUNCTION_CHIP_SX = {
   borderRadius: '999px',
   bgcolor: '#f9fafb',
   border: '1px solid #e5e7eb',
-  fontFamily: SQL_FONT,
+  fontFamily: SQL_MONO_FONT,
   fontSize: '0.72rem',
   fontWeight: 600,
   color: '#374151',

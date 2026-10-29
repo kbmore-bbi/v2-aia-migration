@@ -12,16 +12,19 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager
+from contextvars import ContextVar
 from typing import Callable
 from typing import Any
 
 from snowflake.snowpark import Session
 
 from app.core.config import Settings
+from app.core.mapping_contracts import optional_identifier, published_expression
 from app.core.agent_learning_service import AgentLearningService, AgentLearning
 from app.core.exceptions import ContextPrecedentUnavailableError
 from app.core.performance import increment, observe
-from app.core.target_mapping_patterns import TargetMappingPatternService
+from app.core.target_mapping_patterns import TargetMappingPatternService, compact_candidate_for_agent
+from app.core.derived_source import PLACEHOLDER_DESCRIPTION
 from app.schema.sttm_builder import (
     LearningContext,
     FIRLearningItem,
@@ -35,17 +38,37 @@ from app.schema.sttm_builder import (
 )
 
 logger = logging.getLogger(__name__)
+_RETRIEVAL_ERRORS: ContextVar[list[str] | None] = ContextVar("retrieval_errors", default=None)
+
+
+def _record_retrieval_error(exc: Exception) -> None:
+    errors = _RETRIEVAL_ERRORS.get()
+    if errors is not None:
+        errors.append(type(exc).__name__)
 
 _LEARNING_CACHE_IDLE_SECONDS = 3600.0
 _LEARNING_DURABLE_REVALIDATE_SECONDS = 86400
 _LEARNING_CACHE_LOCK = threading.Lock()
 _LEARNING_CACHE: dict[str, tuple[float, LearningContext]] = {}
 _LEARNING_BUILD_LOCKS: dict[str, threading.Lock] = {}
+# Short-lived so another replica's publish is visible within seconds; the
+# local replica clears it immediately through invalidate_learning_context_cache.
+_FIR_EPOCH_TTL_SECONDS = 30.0
+_FIR_EPOCH_CACHE: dict[str, tuple[float, str]] = {}
+# Source CRM and logical target rarely change, so a few minutes is safe.
+_MAPPING_SCOPE_TTL_SECONDS = 300.0
+_MAPPING_SCOPE_CACHE: dict[str, tuple[float, tuple[str | None, str | None]]] = {}
+# Prepared learning contexts are immutable per handle; every warm chat hydrates one.
+_HANDLE_CACHE: dict[tuple[str, str, str], tuple[float, LearningContext]] = {}
+_HANDLE_CACHE_MAX = 256
 
 
 def invalidate_learning_context_cache() -> None:
     with _LEARNING_CACHE_LOCK:
         _LEARNING_CACHE.clear()
+        _FIR_EPOCH_CACHE.clear()
+        _MAPPING_SCOPE_CACHE.clear()
+        _HANDLE_CACHE.clear()
 
 
 class LearningRetrievalService:
@@ -78,7 +101,13 @@ class LearningRetrievalService:
         )
         self._last_fir_retrieval_error: str | None = None
         self._session_lease = session_lease
-        effective_scope = access_scope if access_scope != "default" else f"session:{id(session)}"
+        if access_scope != "default":
+            effective_scope = access_scope
+        else:
+            # Server session ids are never reused, unlike Python object ids, so
+            # two users can never share a cached context through this fallback.
+            session_id = getattr(session, "session_id", None)
+            effective_scope = f"session:{session_id}" if session_id else f"session:{id(session)}"
         self._access_fingerprint = hashlib.sha256(effective_scope.encode("utf-8")).hexdigest()
 
     def _leased_method(self, method_name: str, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
@@ -92,9 +121,119 @@ class LearningRetrievalService:
             )
             return getattr(worker, method_name)(*args, **kwargs)
 
+    def _retrieve_audited(self, method: str, args: tuple, kwargs: dict, leased: bool) -> tuple:
+        errors: list[str] = []
+        token = _RETRIEVAL_ERRORS.set(errors)
+        started = time.perf_counter()
+        try:
+            value = self._leased_method(method, args, kwargs) if leased else getattr(self, method)(*args, **kwargs)
+        except ContextPrecedentUnavailableError:
+            raise
+        except Exception as exc:
+            errors.append(type(exc).__name__)
+            value = None if method in {"_get_or_infer_mapping_intent", "_get_project_context"} else []
+        finally:
+            _RETRIEVAL_ERRORS.reset(token)
+        return value, {
+            "status": "error" if errors else "available" if value else "no_match",
+            "error_types": sorted(set(errors)),
+            "duration_ms": round((time.perf_counter() - started) * 1000, 1),
+        }
+
     @staticmethod
     def _quote(value: Any) -> str:
-        return "'" + str(value).replace("'", "''") + "'"
+        return "'" + str(value).replace("\\", "\\\\").replace("'", "''") + "'"
+
+    def _resolve_fir_epoch(self, project_id: str, target_table: str) -> str | None:
+        """Version of the target's learned patterns, part of every cache key.
+
+        Without it a durable context prepared before a publish keeps serving
+        the pre-publish patterns for up to a day.
+        """
+        if self._target_pattern_service is None or not target_table:
+            return None
+        scope = f"{project_id}:{str(target_table).upper()}"
+        now = time.monotonic()
+        with _LEARNING_CACHE_LOCK:
+            cached = _FIR_EPOCH_CACHE.get(scope)
+            if cached and now - cached[0] <= _FIR_EPOCH_TTL_SECONDS:
+                return cached[1]
+        target_leaf = str(target_table).split(".")[-1]
+        try:
+            rows = self._session.sql(
+                f"""
+                SELECT COALESCE(TO_VARCHAR(MAX(UPDATED_AT)), 'empty')
+                       || ':' || TO_VARCHAR(COUNT(*)) AS FIR_EPOCH
+                FROM {self._settings.qualify_table_name(self._settings.snowflake_target_mapping_patterns_table)}
+                WHERE STATUS = 'active'
+                  AND (
+                      UPPER(TARGET_TABLE) = UPPER({self._quote(target_table)})
+                      OR UPPER(SPLIT_PART(TARGET_TABLE, '.', -1)) = UPPER({self._quote(target_leaf)})
+                  )
+                """
+            ).collect()
+        except Exception as exc:
+            logger.debug("Unable to resolve FIR epoch for %s: %s", scope, exc)
+            return None
+        row = rows[0] if rows else None
+        values = row.as_dict() if hasattr(row, "as_dict") else row
+        epoch = str((values or {}).get("FIR_EPOCH") or "empty:0")
+        with _LEARNING_CACHE_LOCK:
+            _FIR_EPOCH_CACHE[scope] = (now, epoch)
+        return epoch
+
+    def _resolve_mapping_scope(
+        self, project_id: str | None, sttm_id: str | None
+    ) -> tuple[str | None, str | None]:
+        """Source CRM and logical target recorded when the mapping was created.
+
+        Clients do not always resend the mapping intent (Auto-map never did), and
+        without it pattern ranking cannot prefer the same source CRM.
+        """
+        if not project_id and not sttm_id:
+            return None, None
+        scope = f"{self._access_fingerprint}:{project_id or ''}:{sttm_id or ''}"
+        now = time.monotonic()
+        with _LEARNING_CACHE_LOCK:
+            cached = _MAPPING_SCOPE_CACHE.get(scope)
+            if cached and now - cached[0] <= _MAPPING_SCOPE_TTL_SECONDS:
+                return cached[1]
+        try:
+            rows = self._session.sql(
+                f"""
+                SELECT
+                    COALESCE(
+                        NULLIF(s.STTM_METADATA:source_system_key::STRING, ''),
+                        NULLIF(p.PROJECT_METADATA:source_system_key::STRING, '')
+                    ) AS SOURCE_SYSTEM_KEY,
+                    NULLIF(s.STTM_METADATA:logical_target_table_key::STRING, '') AS LOGICAL_TARGET_KEY
+                FROM (SELECT 1 AS ANCHOR) a
+                LEFT JOIN {self._settings.qualify_table_name(self._settings.snowflake_projects_table)} p
+                  ON TO_VARCHAR(p.PROJECT_ID) = ?
+                LEFT JOIN {self._settings.qualify_table_name(self._settings.snowflake_sttm_table)} s
+                  ON TO_VARCHAR(s.STTM_ID) = ?
+                LIMIT 1
+                """,
+                params=[str(project_id or ""), str(sttm_id or "")],
+            ).collect()
+        except Exception as exc:
+            logger.debug("Unable to resolve mapping scope for %s: %s", scope, exc)
+            return None, None
+        row = rows[0] if rows else None
+        values = (row.as_dict() if hasattr(row, "as_dict") else row) or {}
+        resolved = (
+            str(values.get("SOURCE_SYSTEM_KEY") or "").strip().upper() or None,
+            optional_identifier(values.get("LOGICAL_TARGET_KEY")),
+        )
+        with _LEARNING_CACHE_LOCK:
+            _MAPPING_SCOPE_CACHE[scope] = (now, resolved)
+        return resolved
+
+    @classmethod
+    def _quote_list(cls, values: list[Any] | None, *, upper: bool = False) -> str:
+        """Render an escaped SQL IN-list; an empty list matches nothing."""
+        items = [str(value).upper() if upper else str(value) for value in values or [] if value is not None]
+        return ", ".join(cls._quote(item) for item in items) if items else "NULL"
 
     def _load_durable_context(self, cache_key: str) -> LearningContext | None:
         """Hydrate a prepared learning context after a replica change or restart."""
@@ -153,6 +292,13 @@ class LearningRetrievalService:
         """
         if not learning_context_id:
             return None
+        handle_key = (learning_context_id, learning_context_hash or "", self._access_fingerprint)
+        with _LEARNING_CACHE_LOCK:
+            cached = _HANDLE_CACHE.get(handle_key)
+            if cached and time.monotonic() - cached[0] <= _LEARNING_CACHE_IDLE_SECONDS:
+                _HANDLE_CACHE[handle_key] = (time.monotonic(), cached[1])
+                increment("learning_context.handle.l1_hit")
+                return cached[1].model_copy(deep=True)
         try:
             table_name = self._settings.qualify_metadata_object_name(
                 "TBL_PREPARED_LEARNING_CONTEXTS"
@@ -182,6 +328,10 @@ class LearningRetrievalService:
                 return None
             context = LearningContext.model_validate(payload)
             context.cache_status = "l2-handle"
+            with _LEARNING_CACHE_LOCK:
+                if len(_HANDLE_CACHE) >= _HANDLE_CACHE_MAX:
+                    _HANDLE_CACHE.pop(min(_HANDLE_CACHE, key=lambda key: _HANDLE_CACHE[key][0]))
+                _HANDLE_CACHE[handle_key] = (time.monotonic(), context.model_copy(deep=True))
             return context
         except Exception as exc:
             logger.debug("Prepared FIR handle hydration unavailable: %s", exc)
@@ -264,6 +414,7 @@ class LearningRetrievalService:
         project_ids: list[str] = []
         sttm_ids: list[str] = []
         explanations: list[dict[str, Any]] = []
+        errors: list[str] = []
         try:
             rows = self._session.sql(
                 f"""
@@ -296,6 +447,7 @@ class LearningRetrievalService:
                 )
         except Exception as exc:
             logger.debug("Project precedent links unavailable: %s", exc)
+            errors.append(type(exc).__name__)
         if sttm_id:
             try:
                 rows = self._session.sql(
@@ -332,10 +484,12 @@ class LearningRetrievalService:
                     )
             except Exception as exc:
                 logger.debug("Mapping precedent links unavailable: %s", exc)
+                errors.append(type(exc).__name__)
         return {
             "project_ids": sorted(set(project_ids)),
             "sttm_ids": sorted(set(sttm_ids)),
             "explanations": explanations,
+            "errors": errors,
         }
 
     def get_comprehensive_learning_context(
@@ -361,6 +515,7 @@ class LearningRetrievalService:
         relationship_paths: list[str] | None = None,
         derived_outputs: list[str] | None = None,
         logical_target_key: str | None = None,
+        target_profiles: dict[str, str] | None = None,
     ) -> LearningContext:
         """Retrieve all relevant learning context for a mapping operation.
 
@@ -380,7 +535,25 @@ class LearningRetrievalService:
         Returns:
             LearningContext with all retrieved learning data
         """
+        if fir_epoch is None:
+            fir_epoch = self._resolve_fir_epoch(project_id, target_table)
+        if not crm_family or not logical_target_key:
+            intent = mapping_intent if isinstance(mapping_intent, dict) else {}
+            crm_family = crm_family or str(intent.get("source_system_key") or "").strip() or None
+            logical_target_key = (
+                logical_target_key or str(intent.get("logical_target_key") or "").strip() or None
+            )
+        if not crm_family or not logical_target_key:
+            stored_crm, stored_target = self._resolve_mapping_scope(project_id, sttm_id)
+            crm_family = crm_family or stored_crm
+            logical_target_key = logical_target_key or stored_target
         cache_payload = {
+            "retrieval_contract": "automap-hybrid-v5-shared-search-scopes",
+            "hybrid_search": self._settings.automap_hybrid_context_v1 is True,
+            "iterative_retrieval": getattr(self._settings, "automap_context_retrieval_v1", False),
+            "recipe_search_service": str(self._settings.automap_recipe_search_service),
+            "column_search_service": str(self._settings.automap_column_search_service),
+            "target_profiles": target_profiles or {},
             "access": self._access_fingerprint,
             "project_id": project_id,
             "sttm_id": sttm_id,
@@ -442,15 +615,20 @@ class LearningRetrievalService:
             jobs: dict[str, tuple[str, tuple[Any, ...], dict[str, Any]]] = {
                 "fir_learnings": ("_get_fir_learnings", (source_tables, target_table, target_columns, max_fir_learnings), {"context_key": context_key, "project_id": project_id, "sttm_id": sttm_id, "linked_project_ids": link_scope["project_ids"], "linked_sttm_ids": link_scope["sttm_ids"]}),
                 "similar_mappings": ("_get_similar_mappings", (project_id, source_tables, target_table, target_columns, max_similar_mappings), {"linked_project_ids": link_scope["project_ids"], "linked_sttm_ids": link_scope["sttm_ids"]}),
-                "semantic_learnings": ("_get_semantic_learnings", (target_columns,), {}),
-                "intent": ("_get_or_infer_mapping_intent", (project_id, target_table, source_tables, mapping_intent), {}),
+                "semantic_learnings": ("_get_semantic_learnings", (target_columns,), {"project_id": project_id, "target_table": target_table, "context_key": context_key}),
+                "intent": ("_get_or_infer_mapping_intent", (project_id, target_table, source_tables, mapping_intent), {"context_key": context_key}),
                 "project_context": ("_get_project_context", (project_id, source_tables, sttm_id), {}),
                 "cross_project_patterns": ("_get_cross_project_patterns", (source_tables, target_table, target_columns), {"linked_project_ids": link_scope["project_ids"]}),
-                "correction_history": ("_get_correction_history", (project_id, target_columns, max_corrections), {}),
+                "correction_history": ("_get_correction_history", (project_id, target_columns, max_corrections), {"sttm_id": sttm_id}),
                 "semantic_version_learnings": ("get_semantic_version_learnings", (all_tables,), {}),
                 "fir_recommendations": ("_get_fir_recommendations_for_context", (), {"project_id": project_id, "source_tables": source_tables, "target_table": target_table, "target_columns": target_columns, "context_key": context_key, "source_set_hash": source_set_hash, "derived_set_hash": derived_set_hash, "milestone": milestone, "target_agent": target_agent, "linked_project_ids": link_scope["project_ids"], "linked_sttm_ids": link_scope["sttm_ids"]}),
                 "mapping_precedents": ("_get_mapping_precedents", (), {"linked_sttm_ids": link_scope["sttm_ids"], "link_explanations": link_scope["explanations"], "target_columns": target_columns}),
+                "source_agent_learnings": ("_get_scoped_agent_evidence", (), {"agent_type": "SOURCE_MAPPING", "project_id": project_id, "target_table": target_table, "target_columns": target_columns}),
+                "transformation_patterns": ("_get_scoped_agent_evidence", (), {"agent_type": "TRANSFORMATION_RULE", "project_id": project_id, "target_table": target_table, "target_columns": target_columns}),
             }
+            if target_agent == "AGT_STTM_BUILDER" and project_id:
+                # Chat writes CTEs, so it needs the existing ones to reuse instead of regenerating.
+                jobs["project_derived_sources"] = ("_get_project_derived_sources", (project_id, source_tables), {})
             parallel_enabled = bool(
                 self._settings.learning_parallel_v1 and self._session_lease is not None
             )
@@ -467,7 +645,7 @@ class LearningRetrievalService:
                         )
                     ) as executor:
                         futures = {
-                            name: executor.submit(self._leased_method, method, args, kwargs)
+                            name: executor.submit(self._retrieve_audited, method, args, kwargs, True)
                             for name, (method, args, kwargs) in jobs.items()
                         }
                         values = {name: futures[name].result() for name in jobs}
@@ -479,14 +657,16 @@ class LearningRetrievalService:
                     increment("learning_context.parallel.fallback")
                     logger.warning("Parallel FIR retrieval fell back to sequential execution: %s", exc)
                     values = {
-                        name: getattr(self, method)(*args, **kwargs)
+                        name: self._retrieve_audited(method, args, kwargs, False)
                         for name, (method, args, kwargs) in jobs.items()
                     }
             else:
                 values = {
-                    name: getattr(self, method)(*args, **kwargs)
+                    name: self._retrieve_audited(method, args, kwargs, False)
                     for name, (method, args, kwargs) in jobs.items()
                 }
+            retrieval_diagnostics = {name: value[1] for name, value in values.items()}
+            values = {name: value[0] for name, value in values.items()}
             fir_learnings = values["fir_learnings"]
             similar_mappings = values["similar_mappings"]
             semantic_learnings = values["semantic_learnings"]
@@ -497,19 +677,29 @@ class LearningRetrievalService:
             semantic_version_learnings = values["semantic_version_learnings"]
             fir_recommendations = values["fir_recommendations"]
             mapping_precedents = values["mapping_precedents"]
+            project_derived_sources = values.get("project_derived_sources") or []
             if link_scope["sttm_ids"] and not mapping_precedents:
                 raise ContextPrecedentUnavailableError(
                     "The mapping is linked to completed precedent context, but that context could not be loaded."
                 )
             target_mapping_patterns: list[dict[str, Any]] = []
+            discovery = {"evidence": [], "source_candidates": {}, "diagnostics": {"status": "disabled"}}
+            if self._settings.automap_hybrid_context_v1 is True and target_table:
+                from app.core.mapping_search import MappingSearchService
+                discovery = MappingSearchService(self._session, self._settings).discover(
+                    project_id=project_id, sttm_id=sttm_id, target_table=target_table,
+                    target_columns=target_columns, source_tables=source_tables, target_profiles=target_profiles,
+                )
+            retrieval_diagnostics["search_evidence"] = discovery["diagnostics"]
+            retrieval_diagnostics["target_mapping_patterns"] = {"status": "excluded", "reason": "not_enabled_or_no_target"}
             if self._target_pattern_service is not None and target_table:
                 try:
-                    pattern_limit = min(
-                        max(len(target_columns) * 2, 20),
-                        40 if target_agent == "AGT_TRANSFORMATION_RULE" else 60,
-                    )
+                    # The per-column cap keeps wide targets from starving later
+                    # columns; the total cap only bounds the payload.
+                    per_column_limit = 2 if target_agent == "AGT_TRANSFORMATION_RULE" else 4
+                    pattern_limit = max(len(target_columns) * per_column_limit, 20)
                     target_mapping_patterns = [
-                        candidate.model_dump(mode="json")
+                        compact_candidate_for_agent(candidate.model_dump(mode="json"))
                         for candidate in self._target_pattern_service.retrieve_candidates(
                             target_table=target_table,
                             target_columns=target_columns,
@@ -521,15 +711,23 @@ class LearningRetrievalService:
                             derived_outputs=derived_outputs,
                             workspace_context_id=sttm_id,
                             project_id=project_id,
+                            linked_project_ids=link_scope["project_ids"],
                             logical_target_key=(
                                 logical_target_key
                                 or str((mapping_intent or {}).get("logical_target_key") or "")
                                 or None
                             ),
                             limit=pattern_limit,
+                            per_column_limit=per_column_limit,
+                            additional_pattern_ids=[item["pattern_id"] for item in discovery["evidence"]
+                                                    if item.get("pattern_id")],
                         )
                     ]
+                    retrieval_diagnostics["target_mapping_patterns"] = {
+                        "status": "available" if target_mapping_patterns else "no_match",
+                    }
                 except Exception as exc:
+                    retrieval_diagnostics["target_mapping_patterns"] = {"status": "error", "error_types": [type(exc).__name__]}
                     # Compatibility release: an installation may enable the
                     # service before the idempotent V2 DDL is bootstrapped.
                     logger.warning(
@@ -538,6 +736,13 @@ class LearningRetrievalService:
                     )
 
             result = LearningContext(
+                search_evidence=[item for item in discovery["evidence"] if item["knowledge_type"] != "recipe"],
+                source_candidates=discovery["source_candidates"],
+                search_diagnostics=discovery["diagnostics"],
+                retrieval_diagnostics=retrieval_diagnostics,
+                source_agent_learnings=values.get("source_agent_learnings") or [],
+                transformation_patterns=values.get("transformation_patterns") or [],
+                project_derived_sources=project_derived_sources,
                 fir_learnings=fir_learnings,
                 similar_mappings=similar_mappings,
                 semantic_learnings=semantic_learnings,
@@ -642,7 +847,7 @@ class LearningRetrievalService:
             with _LEARNING_CACHE_LOCK:
                 _LEARNING_BUILD_LOCKS.pop(cache_key, None)
             build_lock.release()
-            return LearningContext()
+            return LearningContext(retrieval_diagnostics={"context": {"status": "error", "error_types": [type(exc).__name__]}})
 
     def _get_fir_learnings(
         self,
@@ -754,6 +959,7 @@ class LearningRetrievalService:
             ]
         except Exception as exc:
             logger.debug("Failed to get FIR learnings: %s", exc)
+            _record_retrieval_error(exc)
             return []
 
     def _get_similar_mappings(
@@ -775,19 +981,28 @@ class LearningRetrievalService:
         3. Exact target column name match
         """
         try:
-            target_cols_list = ", ".join(f"'{col}'" for col in target_columns) if target_columns else "''"
+            target_cols_list = self._quote_list(target_columns, upper=True)
 
             allowed_projects = sorted(set([project_id, *(linked_project_ids or [])]))
             allowed_sttms = sorted(set(linked_sttm_ids or []))
             project_scope = ", ".join(self._quote(value) for value in allowed_projects)
             sttm_scope = ", ".join(self._quote(value) for value in allowed_sttms) or "NULL"
+            trust_filter = ""
+            if self._settings.automap_hybrid_context_v1 is True:
+                trust_filter = """
+                  AND COALESCE(a.IS_DRAFT, FALSE) = FALSE
+                  AND UPPER(COALESCE(s.STATUS, '')) IN ('COMPLETE', 'PUBLISHED')
+                  AND a.EFFECTIVE_FROM_VERSION IS NOT NULL
+                  AND a.EFFECTIVE_FROM_VERSION <= s.CURRENT_VERSION
+                  AND (a.EFFECTIVE_THROUGH_VERSION IS NULL OR a.EFFECTIVE_THROUGH_VERSION >= s.CURRENT_VERSION)
+                """
             query = f"""
             SELECT
                 a.ATTRIBUTE_ID as mapping_id,
                 s.PROJECT_ID as project_id,
-                COALESCE(p.PROJECT_NAME, s.PROJECT_ID) as project_name,
+                COALESCE(p.PROJECT_NAME, TO_VARCHAR(s.PROJECT_ID)) as project_name,
                 s.STTM_ID as sttm_id,
-                COALESCE(s.STTM_NAME, s.STTM_ID) as sttm_name,
+                COALESCE(s.STTM_NAME, TO_VARCHAR(s.STTM_ID)) as sttm_name,
                 a.ATTRIBUTE_NAME as target_column,
                 COALESCE(a.CONDITION:source_columns, TRY_PARSE_JSON(a.SOURCE_COLUMN), ARRAY_CONSTRUCT(a.SOURCE_COLUMN)) as source_columns,
                 COALESCE(
@@ -801,7 +1016,7 @@ class LearningRetrievalService:
                 COALESCE(a.CONDITION:confidence::NUMBER, 0.7) as confidence_score,
                 UPPER(COALESCE(s.STATUS, '')) IN ('PUBLISHED', 'COMPLETE') as was_published,
                 CASE
-                    WHEN s.PROJECT_ID = '{project_id}' THEN 1.0
+                    WHEN s.PROJECT_ID = {self._quote(project_id)} THEN 1.0
                     WHEN TO_VARCHAR(s.STTM_ID) IN ({sttm_scope}) THEN 0.95
                     WHEN TO_VARCHAR(s.PROJECT_ID) IN ({project_scope}) AND UPPER(s.STATUS) = 'COMPLETE' THEN 0.85
                     ELSE 0.0
@@ -809,7 +1024,9 @@ class LearningRetrievalService:
             FROM {self._settings.qualify_table_name('TBL_STTM_ATTRIBUTES')} a
             JOIN {self._settings.qualify_table_name('TBL_STTM')} s ON a.STTM_ID = s.STTM_ID
             LEFT JOIN {self._settings.qualify_table_name('TBL_PROJECTS')} p ON s.PROJECT_ID = p.PROJECT_ID
-            WHERE a.ATTRIBUTE_NAME IN ({target_cols_list})
+            WHERE UPPER(a.ATTRIBUTE_NAME) IN ({target_cols_list})
+              AND UPPER(s.TARGET_TABLE) = UPPER({self._quote(target_table)})
+              {trust_filter}
               AND (
                   TO_VARCHAR(s.PROJECT_ID) = {self._quote(project_id)}
                   OR TO_VARCHAR(s.STTM_ID) IN ({sttm_scope})
@@ -853,7 +1070,112 @@ class LearningRetrievalService:
             ]
         except Exception as exc:
             logger.debug("Failed to get similar mappings: %s", exc)
+            _record_retrieval_error(exc)
             return []
+
+    def get_auto_map_context(self, *, project_id: str, sttm_id: str | None,
+                             target_columns: list[str], target_table: str = "") -> LearningContext:
+        """Only configured precedents and mandatory local corrections, never curated channels."""
+        from app.core.automap_policy import POLICY_VERSION
+
+        links = self._get_link_scope(project_id=project_id, sttm_id=sttm_id)
+        if links.get("errors"):
+            raise ContextPrecedentUnavailableError("Configured precedent links could not be read")
+        if links["project_ids"] and target_table:
+            projects = links["project_ids"]
+            rows = self._session.sql(
+                f"SELECT STTM_ID, PROJECT_ID FROM {self._settings.qualify_table_name('TBL_STTM')} "
+                f"WHERE TO_VARCHAR(PROJECT_ID) IN ({','.join('?' for _ in projects)}) "
+                "AND UPPER(TARGET_TABLE) = UPPER(?) AND UPPER(STATUS) IN ('COMPLETE', 'PUBLISHED') "
+                "AND COALESCE(RUNTIME_SUPPRESSED, FALSE) = FALSE ORDER BY STTM_ID",
+                params=[*projects, target_table],
+            ).collect()
+            for row in rows:
+                item = row.as_dict()
+                identifier = str(item["STTM_ID"])
+                if identifier not in links["sttm_ids"]:
+                    links["sttm_ids"].append(identifier)
+                    parent = next((value for value in links["explanations"]
+                                   if str(value.get("precedent_project_id")) == str(item["PROJECT_ID"])), {})
+                    links["explanations"].append({**parent, "precedent_sttm_id": identifier})
+        precedents = self._get_mapping_precedents(
+            linked_sttm_ids=links["sttm_ids"], link_explanations=links["explanations"],
+            target_columns=target_columns, require_published_snapshot=True,
+        )
+        loaded = {item.precedent_sttm_id for item in precedents}
+        if set(links["sttm_ids"]) - loaded:
+            raise ContextPrecedentUnavailableError("A selected published precedent could not be loaded")
+        for precedent in precedents:
+            category_names = {"column_mapping": "mappings", "transformation": "transformations",
+                              "relationship": "relationships", "query_shaping": "query_shaping",
+                              "derived_lineage": "derived_lineage"}
+            categories = {category_names.get(value, value) for value in precedent.knowledge_categories}
+            if categories:
+                if not categories & {"mappings", "transformations", "all"}:
+                    precedent.mappings = []
+                elif "mappings" in categories and not categories & {"transformations", "all"}:
+                    precedent.mappings = [{key: value for key, value in row.items()
+                                           if key not in {"preprocessing_rule", "expression", "transformation_logic", "condition"}}
+                                          for row in precedent.mappings]
+                if not categories & {"relationships", "all"}:
+                    precedent.relationships = []
+                if not categories & {"query_shaping", "all"}:
+                    precedent.filters = []
+                    precedent.business_rules = []
+                if not categories & {"derived_lineage", "all"}:
+                    precedent.ctes = []
+                    precedent.derived_sources = []
+            # Preserve placeholder contracts, never offer a historical project literal
+            # as a current constant when the configured link prohibits reuse.
+            if not precedent.allow_project_specific_values:
+                for row in precedent.mappings:
+                    if row.get("constant_value") is not None and not str(row["constant_value"]).startswith("$"):
+                        row["constant_value"] = None
+                        row["historical_literal_reuse_allowed"] = False
+                    condition = row.get("condition")
+                    if isinstance(condition, dict):
+                        row["condition"] = {key: value for key, value in condition.items()
+                                            if key not in {"constant_value", "resolved_value", "attribute_value"}}
+        corrections, diagnostic = self._retrieve_audited(
+            "_get_correction_history", (project_id, target_columns), {"sttm_id": sttm_id}, False,
+        )
+        if diagnostic["status"] == "error":
+            raise ContextPrecedentUnavailableError("Mandatory correction evidence could not be loaded")
+        project, project_diagnostic = self._retrieve_audited(
+            "_get_auto_map_project_context", (project_id, sttm_id), {}, False,
+        )
+        if project_diagnostic["status"] == "error":
+            raise ContextPrecedentUnavailableError("Authoritative project context could not be loaded")
+        return LearningContext(automap_policy_version=POLICY_VERSION,
+            linked_project_ids=links["project_ids"], linked_mapping_ids=links["sttm_ids"],
+            mapping_precedents=precedents, correction_history=corrections,
+            project_context=project or None,
+            retrieval_explanations=links["explanations"],
+            retrieval_diagnostics={"correction_history": diagnostic, "project_context": project_diagnostic})
+
+    def _get_auto_map_project_context(self, project_id: str, sttm_id: str | None) -> ProjectContextItem | None:
+        """One scoped metadata read; no project-wide mapping history or profiling."""
+        rows = self._session.sql(
+            f"SELECT TO_VARCHAR(p.PROJECT_ID) AS PROJECT_ID, p.PROJECT_NAME, "
+            "p.DESCRIPTION AS PROJECT_DESCRIPTION, p.PROJECT_METADATA:domain::STRING AS DOMAIN, "
+            "p.PROJECT_METADATA:intended_outcome::STRING AS INTENDED_OUTCOME, "
+            "p.PROJECT_METADATA:business_process::STRING AS BUSINESS_PROCESS, "
+            "p.PROJECT_METADATA:source_system_key::STRING AS SOURCE_SYSTEM_KEY, "
+            "TO_VARCHAR(s.STTM_ID) AS STTM_ID, s.STTM_NAME, s.DESCRIPTION AS STTM_DESCRIPTION, s.STATUS AS STTM_STATUS "
+            f"FROM {self._settings.qualify_table_name('TBL_PROJECTS')} p "
+            f"LEFT JOIN {self._settings.qualify_table_name('TBL_STTM')} s "
+            "ON s.PROJECT_ID = p.PROJECT_ID AND TO_VARCHAR(s.STTM_ID) = ? "
+            "WHERE TO_VARCHAR(p.PROJECT_ID) = ?",
+            params=[sttm_id, project_id],
+        ).collect()
+        if not rows:
+            return None
+        if len(rows) != 1:
+            raise ValueError("Ambiguous project context")
+        data = rows[0].as_dict()
+        if str(data.get("PROJECT_ID")) != project_id or (sttm_id and str(data.get("STTM_ID")) != sttm_id):
+            raise ValueError("Mapping does not belong to the requested project")
+        return ProjectContextItem(**{key.lower(): value for key, value in data.items()})
 
     def _get_mapping_precedents(
         self,
@@ -861,6 +1183,7 @@ class LearningRetrievalService:
         linked_sttm_ids: list[str],
         link_explanations: list[dict[str, Any]],
         target_columns: list[str],
+        require_published_snapshot: bool = False,
     ) -> list[MappingPrecedentContext]:
         if not linked_sttm_ids:
             return []
@@ -872,10 +1195,16 @@ class LearningRetrievalService:
         metadata_rows = self._session.sql(
             f"""
             SELECT s.STTM_ID, s.PROJECT_ID, s.STATUS, s.CURRENT_VERSION,
-                   s.LAST_SNAPSHOT_ID, s.PARSED_MAPPING_MODEL, s.RAW_MAPPING_SQL
+                   s.LAST_SNAPSHOT_ID, s.PARSED_MAPPING_MODEL, s.RAW_MAPPING_SQL,
+                   v.VERSION_PAYLOAD AS PUBLISHED_SNAPSHOT,
+                   v.SNAPSHOT_ID AS PUBLISHED_SNAPSHOT_ID,
+                   v.PARSED_MAPPING_MODEL AS PUBLISHED_MAPPING_MODEL,
+                   v.RAW_MAPPING_SQL AS PUBLISHED_MAPPING_SQL
             FROM {self._settings.qualify_table_name('TBL_STTM')} s
             JOIN {self._settings.qualify_table_name('TBL_PROJECTS')} p
               ON p.PROJECT_ID = s.PROJECT_ID
+            LEFT JOIN {self._settings.qualify_table_name('TBL_STTM_VERSIONS')} v
+              ON v.STTM_ID = s.STTM_ID AND v.VERSION_NUMBER = s.CURRENT_VERSION
             WHERE TO_VARCHAR(s.STTM_ID) IN ({sttm_literals})
               AND UPPER(COALESCE(s.STATUS, '')) IN ('COMPLETE', 'PUBLISHED')
               AND COALESCE(s.RUNTIME_SUPPRESSED, FALSE) = FALSE
@@ -893,10 +1222,7 @@ class LearningRetrievalService:
               ON s.STTM_ID = a.STTM_ID
             WHERE TO_VARCHAR(a.STTM_ID) IN ({sttm_literals})
               {target_filter}
-              AND (
-                  COALESCE(a.IS_DRAFT, FALSE) = FALSE
-                  OR UPPER(COALESCE(s.STATUS, '')) IN ('COMPLETE', 'PUBLISHED')
-              )
+              AND COALESCE(a.IS_DRAFT, FALSE) = FALSE
               AND (a.EFFECTIVE_FROM_VERSION IS NULL OR a.EFFECTIVE_FROM_VERSION <= s.CURRENT_VERSION)
               AND (a.EFFECTIVE_THROUGH_VERSION IS NULL OR a.EFFECTIVE_THROUGH_VERSION >= s.CURRENT_VERSION)
             QUALIFY ROW_NUMBER() OVER (
@@ -925,7 +1251,9 @@ class LearningRetrievalService:
                 or ("Value" if mapping_mode in {"constant", "attribute"} else "Direct")
             ).strip()
             transformation_logic = data.get("TRANSFORMATION_LOGIC")
-            preprocessing_rule = transformation_logic or imported_rule_label or None
+            preprocessing_rule = published_expression({
+                **condition, "transformation": transformation_logic,
+            }) or ("Direct" if imported_rule_type.upper() == "DIRECT" else None)
             mappings_by_sttm.setdefault(str(data.get("STTM_ID")), []).append(
                 {
                     "mapping_id": str(data.get("ATTRIBUTE_ID") or ""),
@@ -953,9 +1281,29 @@ class LearningRetrievalService:
         for row in metadata_rows:
             data = row.as_dict()
             precedent_id = str(data.get("STTM_ID") or "")
-            parsed = self._parse_json(data.get("PARSED_MAPPING_MODEL")) or {}
+            snapshot = self._parse_json(data.get("PUBLISHED_SNAPSHOT"))
+            published = isinstance(snapshot, dict)
+            if require_published_snapshot and (not published or "mapping_rows" not in snapshot):
+                raise ContextPrecedentUnavailableError("Selected precedent has no canonical published mapping snapshot")
+            snapshot = snapshot if published else {}
+            parsed = self._parse_json(data.get("PUBLISHED_MAPPING_MODEL") if published else data.get("PARSED_MAPPING_MODEL")) or snapshot.get("parsed_mapping_model") or {}
             explanation = explanation_by_sttm.get(precedent_id, {})
-            raw_sql = str(data.get("RAW_MAPPING_SQL") or "")
+            raw_sql = str(((data.get("PUBLISHED_MAPPING_SQL") or snapshot.get("raw_mapping_sql") or snapshot.get("mapping_sql")) if published else data.get("RAW_MAPPING_SQL")) or "")
+            mappings = mappings_by_sttm.get(precedent_id, [])
+            if published:
+                targets = {str(column).upper() for column in target_columns}
+                mappings = []
+                for mapping in snapshot.get("mapping_rows") or []:
+                    if not isinstance(mapping, dict) or (targets and str(mapping.get("target_column") or "").upper() not in targets):
+                        continue
+                    rule_type = mapping.get("preprocessing_rule_type") or mapping.get("rule") or "Direct"
+                    mappings.append({
+                        **mapping,
+                        "mapping_id": mapping.get("id"),
+                        "preprocessing_rule_type": rule_type,
+                        "preprocessing_rule": published_expression(mapping) or ("Direct" if str(rule_type).upper() == "DIRECT" else None),
+                    })
+            graph = snapshot.get("relation_graph") or {}
             precedents.append(
                 MappingPrecedentContext(
                     precedent_sttm_id=precedent_id,
@@ -967,21 +1315,21 @@ class LearningRetrievalService:
                     allow_project_specific_values=bool(
                         explanation.get("allow_project_specific_values")
                     ),
-                    mappings=mappings_by_sttm.get(precedent_id, []),
-                    relationships=parsed.get("join_patterns") or parsed.get("relationships") or [],
-                    filters=parsed.get("filters") or [],
+                    mappings=mappings,
+                    relationships=graph.get("edges") or snapshot.get("relationships") or parsed.get("join_patterns") or parsed.get("relationships") or [],
+                    filters=parsed.get("filters") or (snapshot.get("filters") or {}).get("conditions") or [],
                     ctes=parsed.get("ctes") or [],
-                    derived_sources=parsed.get("derived_source_candidates")
+                    derived_sources=snapshot.get("derived_sources") or parsed.get("derived_source_candidates")
                     or parsed.get("derived_sources")
                     or [],
                     business_rules=parsed.get("business_rules") or [],
-                    alias_contract=parsed.get("table_aliases") or {},
+                    alias_contract=parsed.get("table_aliases") or {node["alias"]: node.get("relation_id") for node in graph.get("nodes") or [] if node.get("alias")},
                     raw_sql_hash=(
                         hashlib.sha256(raw_sql.encode("utf-8")).hexdigest()
                         if raw_sql
                         else None
                     ),
-                    snapshot_id=str(data.get("LAST_SNAPSHOT_ID") or "") or None,
+                    snapshot_id=optional_identifier(data.get("PUBLISHED_SNAPSHOT_ID") if published else data.get("LAST_SNAPSHOT_ID")),
                 )
             )
         return sorted(precedents, key=lambda item: (-item.priority, item.precedent_sttm_id))
@@ -990,25 +1338,53 @@ class LearningRetrievalService:
         self,
         target_columns: list[str],
         limit: int = 10,
+        *,
+        project_id: str | None = None,
+        target_table: str | None = None,
+        context_key: str | None = None,
     ) -> list[SemanticLearningItem]:
-        """Retrieve semantic learnings for column disambiguation."""
+        """Retrieve explicitly scoped semantic evidence using its stored VARIANT contract."""
         try:
-            target_cols_pattern = "%|%".join(target_columns) if target_columns else ""
+            if not target_columns or not target_table:
+                return []
+            target_literals = ", ".join(self._quote(column.upper()) for column in target_columns)
+            qualified_literals = ", ".join(self._quote(f"{target_table}.{column}".upper()) for column in target_columns)
+            scopes = []
+            if project_id:
+                scopes.append(f"learning.ATTRIBUTES:project_id::STRING = {self._quote(project_id)}")
+            if context_key:
+                scopes.append(
+                    f"(learning.ATTRIBUTES:context_key::STRING = {self._quote(context_key)} "
+                    f"AND (NULLIF(learning.ATTRIBUTES:project_id::STRING, '') IS NULL "
+                    f"OR learning.ATTRIBUTES:project_id::STRING = {self._quote(project_id or '')}))"
+                )
+            scopes.append("(LOWER(learning.ATTRIBUTES:scope::STRING) IN ('client', 'global') "
+                          "AND NULLIF(learning.ATTRIBUTES:project_id::STRING, '') IS NULL "
+                          "AND NULLIF(learning.ATTRIBUTES:context_key::STRING, '') IS NULL)")
 
             query = f"""
-            SELECT
-                LEARNING_ID as learning_id,
-                LEARNING_TYPE as learning_type,
-                SUMMARY as summary,
-                COALESCE(CONFIDENCE, 0.7) as confidence,
-                COALESCE(ATTRIBUTES:applies_to, ARRAY_CONSTRUCT()) as applies_to,
-                ATTRIBUTES:correct_interpretation::STRING as correct_interpretation,
-                ATTRIBUTES:incorrect_interpretation::STRING as incorrect_interpretation
-            FROM {self._settings.qualify_table_name(self._settings.snowflake_semantic_learnings_table)}
-            WHERE STATUS = 'active'
-              AND LEARNING_TYPE IN ('column_disambiguation', 'transformation_pattern', 'domain_vocabulary')
-            ORDER BY CONFIDENCE DESC, UPDATED_AT DESC
-            LIMIT {limit}
+            SELECT DISTINCT
+                learning.LEARNING_ID as learning_id,
+                learning.LEARNING_TYPE as learning_type,
+                learning.SUMMARY as summary,
+                COALESCE(learning.CONFIDENCE, 0.7) as confidence,
+                COALESCE(learning.ATTRIBUTES:applies_to, ARRAY_CONSTRUCT()) as applies_to,
+                learning.ATTRIBUTES:correct_interpretation::STRING as correct_interpretation,
+                learning.ATTRIBUTES:incorrect_interpretation::STRING as incorrect_interpretation,
+                learning.UPDATED_AT
+            FROM {self._settings.qualify_table_name(self._settings.snowflake_semantic_learnings_table)} learning,
+                 LATERAL FLATTEN(INPUT => learning.ATTRIBUTES:applies_to, OUTER => TRUE) item
+            WHERE COALESCE(LOWER(learning.ATTRIBUTES:status::STRING), 'active') = 'active'
+              AND COALESCE(UPPER(learning.ATTRIBUTES:trust_stage::STRING), '') NOT IN ('REJECTED', 'SUPERSEDED')
+              AND NULLIF(learning.ATTRIBUTES:superseded_by::STRING, '') IS NULL
+              AND learning.LEARNING_TYPE IN ('column_disambiguation', 'transformation_pattern', 'domain_vocabulary')
+              AND ({' OR '.join(scopes)})
+              AND (UPPER(learning.ATTRIBUTES:target_table::STRING) = {self._quote(target_table.upper())}
+                   OR NULLIF(learning.ATTRIBUTES:target_table::STRING, '') IS NULL)
+              AND (UPPER(learning.ATTRIBUTES:target_column::STRING) IN ({target_literals})
+                   OR UPPER(item.VALUE::STRING) IN ({target_literals}, {qualified_literals}))
+            ORDER BY confidence DESC, learning.UPDATED_AT DESC, learning.LEARNING_ID
+            LIMIT {max(1, min(limit, 100))}
             """
 
             rows = self._session.sql(query).collect()
@@ -1017,7 +1393,7 @@ class LearningRetrievalService:
                     learning_id=str(row["LEARNING_ID"] or ""),
                     learning_type=str(row["LEARNING_TYPE"] or ""),
                     summary=str(row["SUMMARY"] or ""),
-                    confidence=float(row["CONFIDENCE"]) if row["CONFIDENCE"] else 0.7,
+                    confidence=float(row["CONFIDENCE"]) if row["CONFIDENCE"] is not None else 0.7,
                     applies_to=self._parse_string_list(row["APPLIES_TO"]),
                     correct_interpretation=row["CORRECT_INTERPRETATION"],
                     incorrect_interpretation=row["INCORRECT_INTERPRETATION"],
@@ -1026,6 +1402,7 @@ class LearningRetrievalService:
             ]
         except Exception as exc:
             logger.debug("Failed to get semantic learnings: %s", exc)
+            _record_retrieval_error(exc)
             return []
 
     def _get_or_infer_mapping_intent(
@@ -1034,6 +1411,8 @@ class LearningRetrievalService:
         target_table: str,
         source_tables: list[str],
         provided_intent: dict[str, Any] | None,
+        *,
+        context_key: str | None = None,
     ) -> MappingIntentItem | None:
         """Get existing mapping intent or infer from context."""
         if provided_intent:
@@ -1051,19 +1430,21 @@ class LearningRetrievalService:
                 confidence=float(provided_intent.get("confidence") or 0.8),
             )
 
+        if not context_key:
+            return None
         try:
             query = f"""
             SELECT
                 INTENT_ID as intent_id,
                 BUSINESS_GOAL as business_goal,
                 TARGET_OUTCOME as target_outcome,
-                COALESCE(ATTRIBUTES:lifecycle::STRING, 'initial') as lifecycle,
-                COALESCE(ATTRIBUTES:domain_hints, ARRAY_CONSTRUCT()) as domain_hints,
+                COALESCE(LIFECYCLE, 'initial') as lifecycle,
+                COALESCE(DOMAIN_HINTS, ARRAY_CONSTRUCT()) as domain_hints,
                 COALESCE(SOURCE, 'inferred') as captured_from,
                 COALESCE(CONFIDENCE, 0.7) as confidence
             FROM {self._settings.qualify_table_name(self._settings.snowflake_mapping_intents_table)}
-            WHERE PROJECT_ID = '{project_id}'
-              AND TARGET_TABLE = '{target_table}'
+            WHERE CONTEXT_KEY = {self._quote(context_key)}
+              AND TARGET_TABLE = {self._quote(target_table)}
             ORDER BY UPDATED_AT DESC
             LIMIT 1
             """
@@ -1082,6 +1463,7 @@ class LearningRetrievalService:
                 )
         except Exception as exc:
             logger.debug("Failed to get mapping intent: %s", exc)
+            _record_retrieval_error(exc)
 
         return None
 
@@ -1098,11 +1480,18 @@ class LearningRetrievalService:
                 p.PROJECT_ID as project_id,
                 p.PROJECT_NAME as project_name,
                 p.DESCRIPTION as project_description,
+                ANY_VALUE(p.PROJECT_METADATA:domain::STRING) as project_domain,
+                ANY_VALUE(p.PROJECT_METADATA:intended_outcome::STRING) as intended_outcome,
+                ANY_VALUE(p.PROJECT_METADATA:business_process::STRING) as business_process,
+                ANY_VALUE(p.PROJECT_METADATA:source_system_key::STRING) as source_system_key,
                 COUNT(DISTINCT s.STTM_ID) as sttm_count,
-                COUNT(DISTINCT CASE WHEN s.STATUS = 'published' THEN s.STTM_ID END) as published_count
+                COUNT(DISTINCT v.STTM_ID) as published_count
             FROM {self._settings.qualify_table_name('TBL_PROJECTS')} p
             LEFT JOIN {self._settings.qualify_table_name('TBL_STTM')} s ON p.PROJECT_ID = s.PROJECT_ID
-            WHERE p.PROJECT_ID = '{project_id}'
+            LEFT JOIN (
+                SELECT DISTINCT STTM_ID FROM {self._settings.qualify_table_name('TBL_STTM_VERSIONS')}
+            ) v ON v.STTM_ID = s.STTM_ID
+            WHERE p.PROJECT_ID = {self._quote(project_id)}
             GROUP BY p.PROJECT_ID, p.PROJECT_NAME, p.DESCRIPTION
             """
 
@@ -1111,11 +1500,19 @@ class LearningRetrievalService:
                 return None
 
             row = rows[0]
+
+            def _text(key: str) -> str | None:
+                value = str(row[key] or "").strip() if row[key] is not None else ""
+                return value or None
+
             context = ProjectContextItem(
                 project_id=str(row["PROJECT_ID"] or ""),
                 project_name=str(row["PROJECT_NAME"] or ""),
-                project_description=str(row["PROJECT_DESCRIPTION"] or "") if row["PROJECT_DESCRIPTION"] else None,
-                domain=str(row["PROJECT_DESCRIPTION"] or "") if row["PROJECT_DESCRIPTION"] else None,
+                project_description=_text("PROJECT_DESCRIPTION"),
+                domain=_text("PROJECT_DOMAIN"),
+                intended_outcome=_text("INTENDED_OUTCOME"),
+                business_process=_text("BUSINESS_PROCESS"),
+                source_system_key=_text("SOURCE_SYSTEM_KEY"),
                 sttm_count=int(row["STTM_COUNT"]) if row["STTM_COUNT"] else 0,
                 published_count=int(row["PUBLISHED_COUNT"]) if row["PUBLISHED_COUNT"] else 0,
                 common_patterns=[],
@@ -1132,7 +1529,7 @@ class LearningRetrievalService:
                     DESCRIPTION,
                     STATUS
                 FROM {self._settings.qualify_table_name('TBL_STTM')}
-                WHERE STTM_ID = '{sttm_id}'
+                WHERE STTM_ID = {self._quote(sttm_id)}
                 LIMIT 1
                 """
                 sttm_rows = self._session.sql(sttm_query).collect()
@@ -1149,6 +1546,113 @@ class LearningRetrievalService:
 
         return None
 
+    def _get_project_derived_sources(
+        self,
+        project_id: str,
+        source_tables: list[str],
+        limit: int = 25,
+    ) -> list[dict[str, Any]]:
+        """Latest derived sources of the project (and legacy ones over these sources).
+
+        Compact by design: the agent needs names, purpose and outputs to decide
+        whether an existing CTE already answers the request, not the SQL itself.
+        """
+        table = self._settings.qualify_metadata_object_name(
+            self._settings.snowflake_derived_sources_table
+        )
+        sources = self._quote_list(source_tables, upper=True)
+        try:
+            rows = self._session.sql(
+                f"""
+                WITH d AS (
+                    SELECT DERIVED_SOURCE_ID, DERIVED_SOURCE_NAME, PURPOSE, BUSINESS_DESCRIPTION,
+                           SEMANTIC_PROJECTION:description::STRING AS PROJECTED_DESCRIPTION,
+                           OUTPUT_COLUMNS, SOURCE_TABLES, PHYSICAL_VIEW_NAME, UPDATED_AT,
+                           COALESCE(SEMANTIC_PROJECTION:versioning:version::NUMBER, 1) AS VERSION,
+                           COALESCE(SEMANTIC_PROJECTION:versioning:project_id::STRING, '') AS OWNER_PROJECT,
+                           COALESCE(
+                               SEMANTIC_PROJECTION:versioning:sql_hash::STRING,
+                               SHA2(TRIM(REGEXP_REPLACE(SQL_TEXT, '[[:space:]]+', ' ')), 256)
+                           ) AS SQL_HASH
+                    FROM {table}
+                    WHERE IS_ACTIVE = TRUE
+                      AND COALESCE(SEMANTIC_PROJECTION:versioning:is_latest::BOOLEAN, TRUE)
+                      AND COALESCE(SEMANTIC_PROJECTION:versioning:project_id::STRING, '')
+                          IN ({self._quote(project_id)}, '')
+                ),
+                legacy_overlap AS (
+                    SELECT DISTINCT d.DERIVED_SOURCE_ID
+                    FROM d, LATERAL FLATTEN(input => d.SOURCE_TABLES) f
+                    WHERE d.OWNER_PROJECT = ''
+                      AND UPPER(f.value:database::STRING || '.' || f.value:schema::STRING || '.'
+                                || f.value:table::STRING) IN ({sources})
+                )
+                SELECT *
+                FROM d
+                WHERE OWNER_PROJECT = {self._quote(project_id)}
+                   OR DERIVED_SOURCE_ID IN (SELECT DERIVED_SOURCE_ID FROM legacy_overlap)
+                QUALIFY ROW_NUMBER() OVER (
+                    PARTITION BY SQL_HASH
+                    ORDER BY IFF(OWNER_PROJECT = '', 1, 0), UPDATED_AT DESC
+                ) = 1
+                ORDER BY IFF(OWNER_PROJECT = '', 1, 0), UPDATED_AT DESC
+                LIMIT {max(1, int(limit))}
+                """
+            ).collect()
+        except Exception as exc:
+            logger.debug("Project derived-source catalog unavailable: %s", exc)
+            return []
+        catalog: list[dict[str, Any]] = []
+        for row in rows:
+            data = row.as_dict()
+
+            def _json(value: Any) -> Any:
+                if isinstance(value, str):
+                    try:
+                        return json.loads(value)
+                    except json.JSONDecodeError:
+                        return []
+                return value or []
+
+            outputs = [
+                str(item.get("name") or item.get("column_name"))
+                for item in _json(data.get("OUTPUT_COLUMNS"))
+                if isinstance(item, dict) and (item.get("name") or item.get("column_name"))
+            ]
+            tables = [
+                ".".join(str(item.get(key) or "") for key in ("database", "schema", "table"))
+                for item in _json(data.get("SOURCE_TABLES"))
+                if isinstance(item, dict)
+            ]
+            description = next(
+                (
+                    str(value).strip()
+                    for value in (
+                        data.get("BUSINESS_DESCRIPTION"),
+                        data.get("PURPOSE"),
+                        data.get("PROJECTED_DESCRIPTION"),
+                    )
+                    if str(value or "").strip()
+                    # Older editor builds saved placeholder text that says nothing.
+                    and not PLACEHOLDER_DESCRIPTION.match(str(value).strip())
+                ),
+                "",
+            )
+            catalog.append(
+                {
+                    "derived_source_id": str(data.get("DERIVED_SOURCE_ID") or ""),
+                    "name": str(data.get("DERIVED_SOURCE_NAME") or ""),
+                    "version": int(data.get("VERSION") or 1),
+                    "description": description[:240],
+                    "source_tables": tables,
+                    "output_columns": outputs[:20],
+                    "physical_view_name": data.get("PHYSICAL_VIEW_NAME"),
+                    "sql_hash": str(data.get("SQL_HASH") or ""),
+                    "scope": "project" if data.get("OWNER_PROJECT") else "legacy",
+                }
+            )
+        return catalog
+
     def _get_cross_project_patterns(
         self,
         source_tables: list[str],
@@ -1162,7 +1666,7 @@ class LearningRetrievalService:
         if not linked_project_ids:
             return []
         try:
-            target_cols_list = ", ".join(f"'{col}'" for col in target_columns) if target_columns else "''"
+            target_cols_list = self._quote_list(target_columns, upper=True)
             project_scope = ", ".join(self._quote(value) for value in linked_project_ids)
 
             query = f"""
@@ -1179,7 +1683,7 @@ class LearningRetrievalService:
             WHERE STATUS = 'active'
               AND INFERENCE_TYPE IN ('mapping_acceptance_learning', 'sttm_publish_learning')
               AND ATTRIBUTES:reusability::STRING IN ('highly_reusable', 'table_specific')
-              AND ATTRIBUTES:target_column::STRING IN ({target_cols_list})
+              AND UPPER(ATTRIBUTES:target_column::STRING) IN ({target_cols_list})
               AND ATTRIBUTES:project_id::STRING IN ({project_scope})
             ORDER BY avg_confidence DESC
             LIMIT {limit}
@@ -1201,6 +1705,7 @@ class LearningRetrievalService:
             ]
         except Exception as exc:
             logger.debug("Failed to get cross-project patterns: %s", exc)
+            _record_retrieval_error(exc)
             return []
 
     def _get_correction_history(
@@ -1208,10 +1713,22 @@ class LearningRetrievalService:
         project_id: str,
         target_columns: list[str],
         limit: int = 10,
+        *,
+        sttm_id: str | None = None,
     ) -> list[CorrectionHistoryItem]:
         """Get history of corrections to avoid repeating mistakes."""
+        if not project_id or not target_columns:
+            return []
         try:
-            target_cols_list = ", ".join(f"'{col}'" for col in target_columns) if target_columns else "''"
+            target_cols_list = self._quote_list(target_columns, upper=True)
+            iterative = getattr(self._settings, "automap_context_retrieval_v1", False)
+            correction_scope = (
+                f"ATTRIBUTES:project_id::STRING = {self._quote(project_id)} "
+                f"AND (ATTRIBUTES:target_column IS NULL OR UPPER(ATTRIBUTES:target_column::STRING) IN ({target_cols_list}))"
+            )
+            if sttm_id:
+                correction_scope += f" AND (ATTRIBUTES:sttm_id IS NULL OR ATTRIBUTES:sttm_id::STRING = {self._quote(sttm_id)})"
+            limit_clause = "" if iterative else f"LIMIT {limit}"
 
             query = f"""
             SELECT
@@ -1226,15 +1743,14 @@ class LearningRetrievalService:
             WHERE INFERENCE_TYPE = 'mapping_edit_learning'
               AND ATTRIBUTES:was_correction::BOOLEAN = TRUE
               AND (
-                  ATTRIBUTES:project_id::STRING = '{project_id}'
-                  OR ATTRIBUTES:target_column::STRING IN ({target_cols_list})
+                  {correction_scope}
               )
             ORDER BY CREATED_AT DESC
-            LIMIT {limit}
+            {limit_clause}
             """
 
             rows = self._session.sql(query).collect()
-            return [
+            corrections = [
                 CorrectionHistoryItem(
                     correction_id=str(row["CORRECTION_ID"] or ""),
                     target_column=str(row["TARGET_COLUMN"] or ""),
@@ -1246,9 +1762,61 @@ class LearningRetrievalService:
                 )
                 for row in rows
             ]
+            if sttm_id:
+                corrections.extend(self._get_saved_corrections(project_id, sttm_id, target_columns))
+            return corrections
         except Exception as exc:
             logger.debug("Failed to get correction history: %s", exc)
+            _record_retrieval_error(exc)
             return []
+
+    def _get_saved_corrections(self, project_id: str, sttm_id: str,
+                               target_columns: list[str]) -> list[CorrectionHistoryItem]:
+        """Read explicit negatives directly, outside positive Search quotas."""
+        from app.core.learning_evidence import capture_attributes
+
+        rows = self._session.sql(
+            f"SELECT LEARNING_ID, ATTRIBUTES, ENTITY_IDS FROM "
+            f"{self._settings.qualify_table_name('TBL_AGENT_LEARNINGS')} "
+            "WHERE AGENT_TYPE = 'SOURCE_MAPPING' AND LEARNING_TYPE = 'mapping_correction' "
+            "AND STATUS = 'active' AND SUPERSEDED_BY IS NULL AND TRUST_STAGE = 'corrected' "
+            "AND ENTITY_IDS:project_id::STRING = ? AND ENTITY_IDS:sttm_id::STRING = ? "
+            f"AND ATTRIBUTES:target_column::STRING IN ({', '.join('?' for _ in target_columns)}) "
+            "ORDER BY CREATED_AT DESC, LEARNING_ID DESC",
+            params=[project_id, sttm_id, *target_columns],
+        ).collect()
+        latest_decisions = {}
+        corrections = []
+        from app.core.learning_receipts import verify_receipts
+        records = [row.as_dict() for row in rows]
+        verified = verify_receipts(self._session, self._settings, [
+            (str(data["LEARNING_ID"]), self._parse_json(data.get("ATTRIBUTES")) or {},
+             self._parse_json(data.get("ENTITY_IDS")) or {}) for data in records])
+        for data in records:
+            if str(data["LEARNING_ID"]) not in verified:
+                continue
+            attributes = self._parse_json(data.get("ATTRIBUTES")) or {}
+            owner = self._parse_json(data.get("ENTITY_IDS")) or {}
+            if any(str(owner.get(key) or "") != value for key, value in
+                   (("project_id", project_id), ("sttm_id", sttm_id))):
+                continue
+            if capture_attributes(attributes, owner)["trust_stage"] != "corrected":
+                continue
+            before, after = attributes.get("incorrect_decision"), attributes.get("correct_decision")
+            target, scope = attributes.get("target_column"), attributes.get("scope_hash")
+            if target not in target_columns or not scope or not isinstance(before, dict) or not isinstance(after, dict):
+                continue
+            latest = latest_decisions.setdefault((target, scope), after)
+            if before == latest or before == after:
+                continue  # A later explicit reversal must not ban its newly accepted decision.
+            corrections.append(CorrectionHistoryItem(
+                correction_id=str(data["LEARNING_ID"]), target_column=target,
+                incorrect_source=before.get("source_columns") or [], correct_source=after.get("source_columns") or [],
+                incorrect_decision=before, correct_decision=after, scope_hash=scope,
+                error_category=str(attributes.get("error_category") or "explicit_saved_correction"),
+                prevention_hint=str(attributes.get("prevention_hint") or ""), correction_count=1,
+            ))
+        return corrections
 
     def _parse_source_columns(self, value: Any) -> list[str]:
         """Parse source columns from various formats."""
@@ -1379,6 +1947,32 @@ class LearningRetrievalService:
                 deduped.append(learning)
 
         return sorted(deduped, key=lambda x: -x.confidence)[:max_results]
+
+    def _get_scoped_agent_evidence(self, *, agent_type, project_id, target_table, target_columns) -> list[dict]:
+        items = self._agent_learning_service.get_scoped_mapping_learnings(
+            agent_type=agent_type, project_id=project_id, target_table=target_table,
+            target_columns=target_columns,
+        )
+        results = []
+        for item in items:
+            attributes = item.attributes
+            expression = published_expression({
+                **attributes,
+                "expression": attributes.get("rule_expression") or attributes.get("expression"),
+            })
+            results.append({
+                "learning_id": item.learning_id,
+                "learning_type": item.learning_type,
+                "rule_type": attributes.get("rule_type") or attributes.get("preprocessing_rule_type"),
+                "rule_expression": expression or None,
+                "description": item.summary,
+                "source_columns": attributes.get("source_columns") or [],
+                "target_column": attributes.get("target_column"),
+                "confidence": item.confidence,
+                "scope": "project",
+                "project_id": project_id,
+            })
+        return results
 
     def get_transformation_learnings(
         self,
@@ -1682,6 +2276,7 @@ class LearningRetrievalService:
         except Exception as exc:
             self._last_fir_retrieval_error = str(exc)
             logger.warning("Failed to get FIR recommendations: %s", exc)
+            _record_retrieval_error(exc)
             return []
         finally:
             observe(
@@ -1747,6 +2342,7 @@ class LearningRetrievalService:
             return results
         except Exception as exc:
             logger.debug("Failed to get semantic version learnings: %s", exc)
+            _record_retrieval_error(exc)
             return []
 
     def record_fir_recommendation_success(

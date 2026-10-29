@@ -73,6 +73,9 @@ class SemanticKnowledgeResolver:
         curated = self._settings.qualify_metadata_object_name(
             "TBL_SEMANTIC_VIEW_VERSIONS"
         )
+        # A validated version without relationship rules says nothing about
+        # joins; COALESCE alone treats [] as present and hid every registry
+        # join for the table, so such versions are excluded from `curated`.
         rows = session.sql(
             f"""
             WITH requested(DATABASE_NAME, SCHEMA_NAME, TABLE_NAME, FQN) AS (
@@ -97,6 +100,10 @@ class SemanticKnowledgeResolver:
                 WHERE COALESCE(LOWER(v.VALIDATION_STATUS), 'unvalidated') IN (
                     'validated', 'approved', 'active', 'confirmed'
                 )
+                  AND v.RELATIONSHIP_RULES IS NOT NULL
+                  AND TO_JSON(v.RELATIONSHIP_RULES) NOT IN (
+                      '[]', '{{}}', '""', 'null', '{{"incoming":[],"outgoing":[]}}'
+                  )
                 QUALIFY ROW_NUMBER() OVER (
                     PARTITION BY UPPER(v.SEMANTIC_VIEW_FQN)
                     ORDER BY v.VERSION_NUMBER DESC, v.CREATED_AT DESC
@@ -643,9 +650,10 @@ class SemanticKnowledgeResolver:
             "cardinality": relationship.get("cardinality"),
             "source": relationship.get("source") or "semantic_knowledge_resolver",
         }
-        outgoing = {**common, "schema": right_parts[-2], "table": right_parts[-1]}
+        outgoing = {**common, "database": right_parts[-3], "schema": right_parts[-2], "table": right_parts[-1]}
         incoming = {
             **common,
+            "database": left_parts[-3],
             "schema": left_parts[-2],
             "table": left_parts[-1],
             "column_mappings": [

@@ -190,7 +190,7 @@ function AttributesPageContent() {
           textAlign: "center",
         }}
       >
-        <AiaBox sx={{ fontSize: 16, fontWeight: 700, color: "var(--aia-text-color)" }}>
+        <AiaBox sx={{ fontSize: 16, fontWeight: 700, color: "#111827" }}>
           Project context required
         </AiaBox>
         <AiaBox sx={{ fontSize: 13, color: "#64748B", maxWidth: 420 }}>
@@ -204,7 +204,7 @@ function AttributesPageContent() {
             border: "1px solid #E5E7EB",
             borderRadius: "10px",
             bgcolor: "#FFFFFF",
-            color: "var(--aia-text-color)",
+            color: "#111827",
             fontSize: 13,
             fontWeight: 600,
             px: 2,

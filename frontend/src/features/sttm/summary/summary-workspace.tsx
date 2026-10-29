@@ -16,9 +16,11 @@ import { AiaResizeHandle } from "@/components/ui/aia-resize-handle";
 import { MappingSqlPreview } from "@/components/sql";
 import { SttmLineageWorkspacePanel } from "@/features/sttm/lineage/sttm-lineage-workspace-panel";
 import { useSttmBuilderContext } from "@/features/sttm/context/sttm-builder-context";
+import { useProjectAttributes } from "@/features/sttm/mapping/use-project-attributes";
 import { TOUR_TARGETS } from "@/features/tour/constants/tour-targets";
 import { useTour } from "@/features/tour/engine/tour-context";
 import {
+  buildCompilerRelationGraph,
   buildFallbackSourceQuerySql,
   buildMappingInsertSql,
   buildMappingSelectSql,
@@ -28,6 +30,10 @@ import {
 import { BuilderWorkspaceTabBar } from "@/features/sttm/shared/builder-workspace-tab-bar";
 import { SttmSidebarCollapsedRail } from "@/features/sttm/layout/sttm-sidebar-collapsed-rail";
 import { dbService } from "@/services/dbService";
+import {
+  buildMappingCompilerContextHash,
+  selectMappingSqlArtifact,
+} from "@/features/sttm/mapping/mapping-sql-artifact";
 import { AiSummaryPanel } from "./ai-summary-panel";
 import {
   buildDbtConversionRequestPayload,
@@ -51,8 +57,7 @@ import type { TestCaseGenerationRequest } from "@/types/api-contract";
 type SummaryTab = "sttm-sheet" | "sql-preview" | "data-lineage" | "dbt-conversion" | "test-cases";
 
 const MIN_AI_SUMMARY_WIDTH = 280;
-// Dragging can widen the AI Summary sidebar up to half of the window.
-const MAX_AI_SUMMARY_VIEWPORT_RATIO = 0.5;
+const MAX_AI_SUMMARY_WIDTH = 420;
 const COLLAPSED_AI_SUMMARY_WIDTH = 54;
 const DEFAULT_AI_SUMMARY_WIDTH = 320;
 
@@ -92,10 +97,14 @@ export function SummaryWorkspace() {
     sourceGroupBySql,
     sourceOrderBySql,
     mappingSql,
+    authoredSqlIsCurrent,
     mappingPreviewSql,
     mappingSqlVariant,
     compiledMappingSql,
+    compiledMappingScriptSql,
+    compiledMappingReady,
     compiledMappingPreviewSql,
+    compiledMappingContextHash,
     drivingTableId,
     semanticLineage,
     semanticContextItems,
@@ -106,6 +115,7 @@ export function SummaryWorkspace() {
     activeSttmId,
     activeProjectName,
   } = useSttmBuilderContext();
+  const { projectAttributes } = useProjectAttributes(activeProjectId);
 
   const [tab, setTab] = useState<SummaryTab>("sttm-sheet");
   const { notifyTourContextChanged } = useTour();
@@ -204,9 +214,8 @@ export function SummaryWorkspace() {
       if (!state) {
         return;
       }
-      const maxWidth = Math.max(MIN_AI_SUMMARY_WIDTH, Math.floor(window.innerWidth * MAX_AI_SUMMARY_VIEWPORT_RATIO));
       const nextWidth = Math.min(
-        maxWidth,
+        MAX_AI_SUMMARY_WIDTH,
         Math.max(MIN_AI_SUMMARY_WIDTH, state.startWidth + (event.clientX - state.startX)),
       );
       setAiSummaryWidth(nextWidth);
@@ -275,8 +284,10 @@ export function SummaryWorkspace() {
         sourceFilterSql,
         sourceGroupBySql,
         sourceOrderBySql,
+        projectAttributes,
       }),
     [
+      projectAttributes,
       selectedDerivedSourceRecords,
       selectedSourceTables,
       mappings,
@@ -298,8 +309,10 @@ export function SummaryWorkspace() {
         sourceFilterSql,
         sourceGroupBySql,
         sourceOrderBySql,
+        projectAttributes,
       }),
     [
+      projectAttributes,
       selectedDerivedSourceRecords,
       selectedSourceTables,
       mappings,
@@ -309,20 +322,53 @@ export function SummaryWorkspace() {
       sourceOrderBySql,
     ],
   );
-  const finalGeneratedSql = useMemo(
-    () => (mappingSql?.trim() ? mappingSql : compiledMappingSql?.trim() ? compiledMappingSql : generatedSql),
-    [compiledMappingSql, generatedSql, mappingSql],
+  const compilerRelationGraph = useMemo(
+    () => buildCompilerRelationGraph({
+      semanticContext: semanticContextItems,
+      sourceTables: selectedSourceTables,
+      sourceColumnsByTable: Object.fromEntries(
+        sourceAttributeGroups.map((group) => [group.qualifiedName, group.columns]),
+      ),
+      derivedSources: selectedDerivedSourceRecords,
+      relationships,
+      mappings,
+    }),
+    [semanticContextItems, mappings, relationships, selectedDerivedSourceRecords, selectedSourceTables, sourceAttributeGroups],
   );
-  const finalPreviewSql = useMemo(
-    () => (
-      mappingSql?.trim()
-        ? mappingPreviewSql?.trim() ? mappingPreviewSql : compiledMappingPreviewSql?.trim() ? compiledMappingPreviewSql : previewSql
-        : compiledMappingPreviewSql?.trim()
-          ? compiledMappingPreviewSql
-          : mappingPreviewSql?.trim() ? mappingPreviewSql : previewSql
-    ),
-    [compiledMappingPreviewSql, mappingPreviewSql, mappingSql, previewSql],
+  const compilerContextHash = useMemo(
+    () => buildMappingCompilerContextHash({
+      projectId: activeProjectId,
+      firmValues: projectAttributes,
+      semanticContext: semanticContextItems,
+      relationGraph: compilerRelationGraph,
+      mappings,
+      targetTable: selectedTargetTableRef,
+      drivingTableId,
+      sourceFilterSql,
+      sourceGroupBySql,
+      sourceOrderBySql,
+    }),
+    [activeProjectId, projectAttributes, semanticContextItems, compilerRelationGraph, drivingTableId, mappings, selectedTargetTableRef, sourceFilterSql, sourceGroupBySql, sourceOrderBySql],
   );
+  const currentSqlArtifact = useMemo(
+    () => selectMappingSqlArtifact({
+      authoredSql: mappingSql,
+      authoredPreviewSql: mappingPreviewSql,
+      compiledSql: compiledMappingSql,
+      compiledScriptSql: compiledMappingScriptSql,
+      compiledReady: compiledMappingReady,
+      compiledPreviewSql: compiledMappingPreviewSql,
+      compiledContextHash: compiledMappingContextHash,
+      currentContextHash: compilerContextHash,
+      authoredContextHash: compiledMappingContextHash,
+      authoredIsCurrent: authoredSqlIsCurrent,
+      fallbackSql: generatedSql,
+      fallbackPreviewSql: previewSql,
+    }),
+    [authoredSqlIsCurrent, compiledMappingContextHash, compiledMappingPreviewSql, compiledMappingSql, compiledMappingScriptSql, compiledMappingReady, compilerContextHash, generatedSql, mappingPreviewSql, mappingSql, previewSql],
+  );
+  const finalGeneratedSql = currentSqlArtifact.generatedSql;
+  const finalPreviewSql = currentSqlArtifact.previewSql;
   const sqlVariantLabel = useMemo(() => {
     if (mappingSqlVariant === "optimized") {
       return "Cortex Analyst optimized SQL";
@@ -463,7 +509,7 @@ export function SummaryWorkspace() {
     if (!finalGeneratedSql.trim()) {
       return;
     }
-    const blob = new Blob([finalGeneratedSql], { type: "text/sql;charset=utf-8" });
+    const blob = new Blob([currentSqlArtifact.scriptSql], { type: "text/sql;charset=utf-8" });
     const url = URL.createObjectURL(blob);
     const anchor = document.createElement("a");
     anchor.href = url;
@@ -702,7 +748,7 @@ export function SummaryWorkspace() {
             display: "flex",
             width: aiSummaryCollapsed ? COLLAPSED_AI_SUMMARY_WIDTH : aiSummaryWidth,
             minWidth: aiSummaryCollapsed ? COLLAPSED_AI_SUMMARY_WIDTH : MIN_AI_SUMMARY_WIDTH,
-            maxWidth: aiSummaryCollapsed ? COLLAPSED_AI_SUMMARY_WIDTH : "50vw",
+            maxWidth: aiSummaryCollapsed ? COLLAPSED_AI_SUMMARY_WIDTH : MAX_AI_SUMMARY_WIDTH,
             flexShrink: 0,
             borderRight: "1px solid #e5e7eb",
             overflow: "hidden",
@@ -793,7 +839,7 @@ export function SummaryWorkspace() {
                 tableCount={selectedInputCount}
                 filterCount={filterCount}
                 joinCount={relationships.length}
-                generatedSql={finalPreviewSql}
+                generatedSql={currentSqlArtifact.scriptSql}
               />
             </AiaBox>
           ) : null}

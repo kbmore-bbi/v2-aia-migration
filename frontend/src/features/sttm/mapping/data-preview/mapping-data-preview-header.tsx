@@ -37,7 +37,7 @@ export function MappingDataPreviewHeader({
         }}
       >
         <MappingDataPreviewIcon sx={{ fontSize: 18, color: '#64748b' }} />
-        <AiaText sx={{ fontSize: '0.95rem', fontWeight: 800, color: "var(--aia-text-color)" }}>
+        <AiaText sx={{ fontSize: '0.95rem', fontWeight: 800, color: '#111827' }}>
           Data Preview
         </AiaText>
         {targetTableName ? (

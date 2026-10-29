@@ -149,7 +149,38 @@ def test_complete_precedent_returns_all_rows_including_value_mappings() -> None:
     assert precedents[0].business_rules
     attribute_query = session.sql.call_args_list[1].args[0]
     assert "COALESCE(a.IS_DRAFT, FALSE) = FALSE" in attribute_query
-    assert "UPPER(COALESCE(s.STATUS, '')) IN ('COMPLETE', 'PUBLISHED')" in attribute_query
+    assert "OR UPPER(COALESCE(s.STATUS" not in attribute_query
+
+
+def test_published_snapshot_wins_over_current_rows_and_draft_sql() -> None:
+    session = MagicMock()
+    session.sql.side_effect = [_Query([_Row(
+        STTM_ID="6606", PROJECT_ID="101", CURRENT_VERSION=1,
+        LAST_SNAPSHOT_ID="draft", RAW_MAPPING_SQL="SELECT 'draft'",
+        PARSED_MAPPING_MODEL={"ctes": [{"name": "draft_cte"}]},
+        PUBLISHED_SNAPSHOT_ID="published", PUBLISHED_MAPPING_SQL=None,
+        PUBLISHED_SNAPSHOT={
+            "mapping_rows": [
+                {"id": "name", "target_column": "Name", "expression": "TRIM(src.NAME)", "rule": "Custom", "source_columns": ["src.NAME"]},
+                {"id": "firm", "target_column": "Firm", "mapping_mode": "attribute", "constant_value": "$FirmID", "attribute_name": "FirmID", "rule": "Value"},
+            ],
+            "raw_mapping_sql": "SELECT TRIM(src.NAME), $FirmID FROM source src",
+            "derived_sources": [{"id": "published_cte", "sql_text": "SELECT NAME FROM source"}],
+            "relation_graph": {"nodes": [{"alias": "src", "relation_id": "source"}], "edges": [{"edge_id": "published_join"}]},
+        },
+    )]), _Query([])]
+    settings = MagicMock()
+    settings.qualify_table_name.side_effect = lambda name: f"DB.META.{name}"
+    result = LearningRetrievalService(session, settings)._get_mapping_precedents(
+        linked_sttm_ids=["6606"], link_explanations=[], target_columns=["NAME", "FIRM"])[0]
+    assert len(result.mappings) == 2
+    assert result.mappings[0]["preprocessing_rule"] == "TRIM(src.NAME)"
+    assert result.mappings[1]["constant_value"] == "$FirmID"
+    assert result.snapshot_id == "published"
+    assert result.derived_sources[0]["id"] == "published_cte"
+    assert result.alias_contract == {"src": "source"}
+    assert result.ctes == []
+    assert "v.VERSION_NUMBER = s.CURRENT_VERSION" in session.sql.call_args_list[0].args[0]
 
 
 def test_provided_mapping_intent_accepts_null_confidence() -> None:

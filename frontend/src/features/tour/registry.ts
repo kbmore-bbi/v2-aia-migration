@@ -94,6 +94,7 @@ export const CONTEXTUAL_TOUR_IDS = new Set<TourId>([
   "sttm-publish",
 ]);
 
+/** Resolve the primary tour for a given pathname (prefers the most specific route). */
 const SAVED_STTM_PATH = /^\/sttm\/builder\/(?!new(?:\/|$))([^/]+)(\/.*)?$/;
 
 /**
@@ -117,7 +118,6 @@ export function localizeTourRoute(route: string, pathname: string): string {
   return `/sttm/builder/${match[1]}${route.slice("/sttm/builder/new".length)}`;
 }
 
-/** Resolve the primary tour for a given pathname (prefers the most specific route). */
 export function resolveTourForPath(pathname: string): TourDefinition | undefined {
   const normalized = normalizeTourPath(pathname);
 

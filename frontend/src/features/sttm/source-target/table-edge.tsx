@@ -90,7 +90,7 @@ export function TableEdge({
 
   return (
     <>
-      
+
       {markerEnd ? (
         <defs>
           <marker

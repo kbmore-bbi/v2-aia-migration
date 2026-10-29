@@ -6,7 +6,7 @@ from app.core.exceptions import AuthorizationError
 from app.guardrails.adapters.snowflake import strip_sample_data
 from app.guardrails.config.schema import GuardrailsConfig
 from app.guardrails.contracts.decisions import GovernanceDecision
-from app.guardrails.policies.redaction import Redactor
+from app.guardrails.policies.redaction import RedactionResult, Redactor
 from app.guardrails.policies.resolver import PolicyResolver
 from app.guardrails.runtime.trust_boundary import build_request_trust_bundle
 
@@ -59,7 +59,7 @@ class PreflightGuard:
 
         context["trace_id"] = trace_id
 
-        data_result = self._redactor.redact_value(data, path=("data",))
+        data_result = self._redact(data, path=("data",))
         sanitized["data"] = data_result.value
         decision.redaction_count += data_result.redaction_count
         decision.detected_pii.extend(data_result.detected_pii)
@@ -71,7 +71,7 @@ class PreflightGuard:
                 "Sample values and preview rows were removed before the model call.",
             )
 
-        context_result = self._redactor.redact_value(context, path=("context",))
+        context_result = self._redact(context, path=("context",))
         sanitized["context"] = context_result.value
         decision.redaction_count += context_result.redaction_count
         decision.detected_pii.extend(context_result.detected_pii)
@@ -93,3 +93,9 @@ class PreflightGuard:
         }
         sanitized["meta"] = sanitized_meta
         return sanitized, decision
+
+    def _redact(self, value: Any, *, path: tuple[str, ...]) -> RedactionResult:
+        """Pattern redaction for agent requests, when the deployment opts in."""
+        if not self._config.redaction.redact_agent_requests:
+            return RedactionResult(value, 0, [])
+        return self._redactor.redact_value(value, path=path)

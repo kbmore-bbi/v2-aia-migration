@@ -30,4 +30,5 @@ export type ProjectItem = {
   sourceSystemKey?: string;
   bootstrapMode?: "AUTO" | "EMPTY";
   bootstrapIdempotencyKey?: string;
+  selectedTargetTables?: string[];
 };

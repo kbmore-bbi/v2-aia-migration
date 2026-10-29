@@ -32,6 +32,7 @@ class MappingSqlCompileRequest(BaseModel):
     mappings: list[MappingSqlMappingItem] = Field(min_length=1)
     target_table: TableRef | None = None
     driving_relation_id: str | None = None
+    target_grain: str | None = None
     where_predicates: list[str] = Field(default_factory=list)
     group_by_expressions: list[str] = Field(default_factory=list)
     qualify_predicates: list[str] = Field(default_factory=list)
@@ -40,20 +41,31 @@ class MappingSqlCompileRequest(BaseModel):
     validate_with_explain: bool = True
     allow_unresolved_placeholders: bool = False
     accepted_precedent_sttm_id: str | None = None
+    input_hash: str | None = None
+    # Project whose firm values (project attributes) resolve $placeholders.
+    project_id: str | None = None
 
 
 class MappingSqlCompileResponse(BaseModel):
     valid: bool
     ready: bool
+    grain_validation: str = "not_checked"
     preview_sql: str
     generated_sql: str
+    # SET declarations for the firm values used, then the read-only query using
+    # $Name. None when the query uses no firm value. preview_sql stays the
+    # resolved statement that validation and preview execute.
+    script_sql: str | None = None
+    canonical_preview_sql: str | None = None
     relation_aliases: dict[str, str] = Field(default_factory=dict)
     required_relation_ids: list[str] = Field(default_factory=list)
     unresolved_placeholders: list[str] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
+    input_hash: str | None = None
 
 
 class MappingSqlReviewRequest(BaseModel):
+    canonical_preview_sql: str | None = None
     source_tables: list[TableRef] = Field(default_factory=list)
     target_table: TableRef | None = None
     driving_table: TableRef | None = None
@@ -72,6 +84,7 @@ class MappingSqlReviewRequest(BaseModel):
     preview_limit: int = Field(default=5, ge=1, le=20)
     attempt_ai_repair: bool = False
     request_optimization: bool = False
+    project_id: str | None = None
 
 
 class MappingSqlPreviewRequest(MappingSqlReviewRequest):
@@ -104,6 +117,8 @@ class MappingSqlRepairOption(BaseModel):
 
 
 class MappingSqlReviewResponse(BaseModel):
+    optimized_script_sql: str | None = None
+    original_script_sql: str | None = None
     valid: bool
     review_agent: str
     syntax_valid: bool
@@ -137,12 +152,15 @@ class MappingSqlPreviewResponse(BaseModel):
 
 class MappingSqlParseRequest(BaseModel):
     sql: str = Field(min_length=1)
+    project_id: str | None = None
     current_workspace: dict[str, Any] = Field(default_factory=dict)
     known_tables: list[TableRef] = Field(default_factory=list)
 
 
 class MappingSqlParseResponse(BaseModel):
     valid: bool
+    preview_sql: str | None = None
+    canonical_sql: str | None = None
     parsed_workspace: dict[str, Any] = Field(default_factory=dict)
     diff: dict[str, list[Any]] = Field(default_factory=dict)
     warnings: list[str] = Field(default_factory=list)

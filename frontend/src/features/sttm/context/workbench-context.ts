@@ -16,6 +16,7 @@ import type {
 } from "@/features/sttm/types/sttm.types";
 import { relationAliasFor } from "@/features/sttm/mapping/relation-alias";
 import { MAPPING_SQL_VALIDATION_KIND } from "@/features/sttm/shared/mapping-validation";
+import { selectedDerivedClosure } from "@/features/sttm/shared/derived-source-closure";
 
 export type WorkbenchCheckpoint =
   | "project.created"
@@ -58,14 +59,19 @@ export type WorkbenchSnapshotInput = {
   sourceQuerySql?: string;
   sourceGroupBySql?: string;
   sourceOrderBySql?: string;
+  sourceQueryModifiers?: Record<string, string>;
   sourceFilterGroups?: RuleGroup[];
   mappings?: MappingState[];
   selectedMappingIds?: string[];
   activeMappingId?: string | null;
   mappingSql?: string | null;
+  authoredSqlSemanticKey?: string | null;
+  unresolvedSourceTables?: string[];
   mappingPreviewSql?: string | null;
   mappingSqlVariant?: "original" | "optimized" | null;
   compiledMappingSql?: string | null;
+  compiledMappingScriptSql?: string | null;
+  compiledMappingReady?: boolean;
   compiledMappingPreviewSql?: string | null;
   compiledMappingContextHash?: string | null;
   sqlValidatedSignature?: string | null;
@@ -80,6 +86,8 @@ export type WorkbenchSnapshotInput = {
   mappingArtifacts?: Array<Record<string, unknown>>;
   validationHistory?: Array<Record<string, unknown>>;
   conversationHistory?: ChatMessage[];
+  autoMapOutcome?: Record<string, unknown> | null;
+  assistantMemory?: Record<string, unknown> | null;
   scopeType?: WorkbenchContextSnapshotV2["scope_type"];
   candidateAction?: string | null;
   browsingContext?: WorkbenchContextSnapshotV2["browsing_context"];
@@ -161,6 +169,7 @@ function relationshipItems(relationships: JoinConfig[] = []): RelationshipContex
       left_table: leftTable,
       right_table: rightTable,
       join_type: relationship.joinType,
+      sql_predicate: relationship.sqlPredicate ?? null,
       constraint_name: relationship.constraintName,
       source: relationship.source,
       locked: relationship.locked,
@@ -205,6 +214,7 @@ function relationGraph(
       derived_source_id: source.id,
       physical_view_name: source.physicalViewName ?? null,
       sql_text: source.sqlText ?? null,
+      original_cte_name: source.id.startsWith('sql-cte:') ? String(source.queryScope?.name_sql ?? source.queryScope?.name ?? source.sourceName) : null,
       output_columns: source.outputColumns ?? [],
       column_semantics: source.columnSemantics ?? [],
       grain: source.grain ?? null,
@@ -222,7 +232,7 @@ function relationGraph(
     edges: relationships.flatMap((relationship, index) => {
       const leftId = normalizeRelationId(relationship.leftTableId);
       const rightId = normalizeRelationId(relationship.rightTableId);
-      if (!nodeIds.has(leftId) || !nodeIds.has(rightId) || !relationship.conditions?.length) return [];
+      if (!nodeIds.has(leftId) || !nodeIds.has(rightId) || (!relationship.conditions?.length && !relationship.sqlPredicate)) return [];
       return [{
         edge_id: relationship.id ?? `relation-edge-${index + 1}`,
         left_relation_id: leftId,
@@ -230,7 +240,8 @@ function relationGraph(
         join_type: relationship.joinType ?? "INNER",
         provenance: relationship.source ?? "USER_DEFINED",
         validation_status: relationship.locked ? "validated" : "selected",
-        conditions: relationship.conditions.map((condition) => ({
+        additional_predicate: relationship.sqlPredicate ?? null,
+        conditions: (relationship.sqlPredicate ? [] : relationship.conditions ?? []).map((condition) => ({
           left_column: condition.leftColumn ?? "",
           operator: condition.operator ?? "=",
           right_column: condition.rightColumn ?? "",
@@ -269,6 +280,7 @@ export function buildWorkbenchContextSnapshot(
       ),
     );
   const selectedDerived = (input.derivedSources ?? []).filter((source) => source.isSelected);
+  const persistedDerived = selectedDerivedClosure(input.derivedSources ?? []);
   const relationships = relationshipItems(input.relationships);
   const unifiedRelationGraph = relationGraph(
     input.sourceTables,
@@ -276,6 +288,7 @@ export function buildWorkbenchContextSnapshot(
     input.relationships ?? [],
     input.mappings ?? [],
   );
+  unifiedRelationGraph.query_modifiers = input.sourceQueryModifiers ?? {};
 
   return {
     context_version: "2.0",
@@ -304,15 +317,22 @@ export function buildWorkbenchContextSnapshot(
     mapping_lifecycle: input.mappingLifecycle ?? null,
     business_goal: input.businessGoal ?? null,
     source_tables: sourceTables,
+    unresolved_source_tables: Array.from(new Set(input.unresolvedSourceTables ?? [])).sort(),
     target_table: input.targetTable
       ? tableRefFromQualifiedName(input.targetTable.qualifiedName)
       : null,
     driving_table: tableRefFromQualifiedName(input.drivingTableId),
+    driving_relation_id: input.drivingTableId ?? null,
     selected_columns_by_table: selectedColumns(input.sourceAttributeGroups),
-    derived_sources: selectedDerived.map((source) => ({
+    derived_sources: persistedDerived.map((source) => ({
       id: source.id,
       name: source.sourceName,
+      is_selected: Boolean(source.isSelected),
+      driving_table_id: source.drivingTableId ?? null,
       sql_text: source.sqlText ?? null,
+      definition_sql: source.definitionSql ?? null,
+      query_scope: source.queryScope ?? null,
+      parent_derived_source_ids: source.parentDerivedSourceIds ?? source.derivedSourceIds ?? [],
       physical_view_name: source.physicalViewName ?? null,
       generated_by_request_id: source.generatedByRequestId ?? null,
       semantic_bundle_id: source.semanticBundleId ?? null,
@@ -348,14 +368,16 @@ export function buildWorkbenchContextSnapshot(
       base_query_sql: input.sourceQuerySql ?? null,
       group_by_sql: input.sourceGroupBySql ?? null,
       order_by_sql: input.sourceOrderBySql ?? null,
+      query_modifiers: input.sourceQueryModifiers ?? {},
       groups: (input.sourceFilterGroups ?? []) as unknown as Array<Record<string, unknown>>,
     },
     mapping_intent: input.mappingIntent ?? null,
-    mapping_rows: (input.mappings ?? []).map((mapping) => ({
+    mapping_rows: (input.mappings ?? []).map((mapping, targetOrdinal) => ({
       id: mapping.id,
       target_column: mapping.targetColumn,
       target_type: mapping.targetType,
       source_columns: mapping.sourceColumns ?? (mapping.sourceColumn ? [mapping.sourceColumn] : []),
+      source_dependencies: mapping.sourceDependencies ?? [],
       source_type: mapping.sourceType,
       mapping_mode: mapping.mappingMode ?? "source",
       constant_value: mapping.constantValue ?? null,
@@ -367,17 +389,33 @@ export function buildWorkbenchContextSnapshot(
       load_order: mapping.loadOrder,
       confidence: mapping.confidenceScore,
       confidence_reason: mapping.confidenceReason,
+      unmatched_reason: mapping.unmatchedReason ?? null,
+      candidate_source_attributes: mapping.candidateSourceColumns ?? [],
+      target_ordinal: mapping.targetOrdinal ?? targetOrdinal,
+      manually_saved: mapping.manuallySaved ?? false,
+      learning_origin: mapping.learningOrigin ?? null,
+      manually_edited_after_auto_map: mapping.manuallyEditedAfterAutoMap ?? false,
+      value_binding_ids: mapping.valueBindingIds ?? [],
+      transformation_classification: mapping.transformationClassification ?? null,
+      precedent_decision: mapping.precedentDecision ?? null,
+      precedent_mapping_id: mapping.precedentMappingId ?? null,
+      override_evidence: mapping.overrideEvidence ?? [],
       used_inference_ids: mapping.usedInferenceIds ?? [],
       used_recommendation_ids: mapping.usedRecommendationIds ?? [],
       used_learning_ids: mapping.usedLearningIds ?? [],
-      status: mapping.status,
+      status: mapping.status === "PROCESSING" ? "UNMAPPED" : mapping.status,
     })),
     checked_mapping_row_ids: input.selectedMappingIds ?? [],
     active_mapping_row_id: input.activeMappingId ?? null,
     mapping_sql: input.mappingSql ?? null,
+    authored_sql_semantic_key: input.mappingSql?.trim()
+      ? input.authoredSqlSemanticKey ?? null
+      : null,
     mapping_preview_sql: input.mappingPreviewSql ?? null,
     mapping_sql_variant: input.mappingSqlVariant ?? null,
     compiled_mapping_sql: input.compiledMappingSql ?? null,
+    compiled_mapping_script_sql: input.compiledMappingScriptSql ?? null,
+    compiled_mapping_ready: input.compiledMappingReady ?? false,
     compiled_mapping_preview_sql: input.compiledMappingPreviewSql ?? null,
     compiled_mapping_context_hash: input.compiledMappingContextHash ?? null,
     semantic: {
@@ -403,13 +441,16 @@ export function buildWorkbenchContextSnapshot(
       derived_source_ids: selectedDerived.map((source) => source.id).sort(),
     },
     mapping_artifacts: input.mappingArtifacts ?? [],
+    auto_map_outcome: input.autoMapOutcome ?? null,
+    assistant_memory: input.assistantMemory ?? null,
     validation_history:
       input.validationHistory
       ?? (input.sqlValidatedSignature
-        ? [{ kind: MAPPING_SQL_VALIDATION_KIND, signature: input.sqlValidatedSignature }]
+        // valid: true marks a passed Compile & Validate (not a failure event).
+        ? [{ kind: MAPPING_SQL_VALIDATION_KIND, signature: input.sqlValidatedSignature, valid: true }]
         : []),
     conversation_history: (input.conversationHistory ?? [])
-      .filter((message) => !message.isStreaming && message.content.trim())
+      .filter((message) => !message.isStreaming && message.status !== "failed" && message.content.trim())
       .slice(-30)
       .map((message) => ({ role: message.role, content: message.content.trim() })),
   };

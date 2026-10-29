@@ -1,4 +1,4 @@
-CREATE OR REPLACE PROCEDURE FFP_HDP_CRM_MIG_DB_DEV.SCH_STTM_METADATA.SP_GET_CACHED_SEMANTIC_VIEW(
+CREATE OR REPLACE PROCEDURE __STTM_METADATA_NAMESPACE__.SP_GET_CACHED_SEMANTIC_VIEW(
     "DB_NAME" VARCHAR,
     "SCHEMA_NAME" VARCHAR,
     "TABLE_NAME" VARCHAR
@@ -28,7 +28,7 @@ def run(session, db_name: str, schema_name: str, table_name: str):
 
     table_sql = f"""
         SELECT VIEW_ID, SEMANTIC_VIEW
-        FROM FFP_HDP_CRM_MIG_DB_DEV.SCH_STTM_METADATA.SEM_TABLE_VIEWS
+        FROM __STTM_METADATA_NAMESPACE__.SEM_TABLE_VIEWS
         WHERE DATABASE_NAME = '{db}'
           AND SCHEMA_NAME = '{schema}'
           AND TABLE_NAME = '{table}'
@@ -48,7 +48,7 @@ def run(session, db_name: str, schema_name: str, table_name: str):
     view_id = table_rows[0]["VIEW_ID"]
     column_sql = f"""
         SELECT ATTRIBUTE_VIEW
-        FROM FFP_HDP_CRM_MIG_DB_DEV.SCH_STTM_METADATA.SEM_COLUMN_VIEWS
+        FROM __STTM_METADATA_NAMESPACE__.SEM_COLUMN_VIEWS
         WHERE DATABASE_NAME = '{db}'
           AND SCHEMA_NAME = '{schema}'
           AND TABLE_NAME = '{table}'

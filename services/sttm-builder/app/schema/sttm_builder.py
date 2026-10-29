@@ -1,7 +1,9 @@
+from copy import deepcopy
 from enum import Enum
+import math
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, Field, PrivateAttr, field_validator, model_validator
 
 from app.schema.common import AttributeRef, TableRef
 from app.schema.contracts import CONTRACT_VERSION, ApiActor, ApiError, ApiWarning, OperationContext
@@ -40,8 +42,49 @@ _INTERFACE_TO_OPERATION = {
 }
 
 
+_PRECEDENT_DECISIONS = {"accept_precedent", "override_precedent", "unresolved"}
+_PATTERN_DECISIONS = {"accept_exact_precedent", "adapt_pattern", "override_pattern", "unresolved"}
+
+
+def normalize_precedent_decision(value: Any) -> Any:
+    """Map agent synonyms onto the precedent contract instead of failing the batch.
+
+    Agents sometimes put pattern vocabulary (adapt_pattern) or "no_precedent" into
+    precedent_decision. Adapting is not accepting a linked precedent, so anything
+    outside the contract becomes "unresolved"; the precedent validator then keeps
+    the inferred mapping for review.
+    """
+    if value is None:
+        return None
+    token = str(value).strip().lower()
+    if token in _PRECEDENT_DECISIONS:
+        return token
+    return {
+        "accept_exact_precedent": "accept_precedent",
+        "accepted_precedent": "accept_precedent",
+        "override_pattern": "override_precedent",
+        "overridden_precedent": "override_precedent",
+    }.get(token, "unresolved")
+
+
+def normalize_pattern_decision(value: Any) -> Any:
+    if value is None:
+        return None
+    token = str(value).strip().lower()
+    if token in _PATTERN_DECISIONS:
+        return token
+    return {
+        "accept_precedent": "accept_exact_precedent",
+        "accept_pattern": "accept_exact_precedent",
+        "adapt_precedent": "adapt_pattern",
+        "override_precedent": "override_pattern",
+    }.get(token, "unresolved")
+
+
 class TargetAttributeItem(BaseModel):
     """One target attribute with its optional current source mapping."""
+
+    selected_mapping: dict[str, Any] | None = None
 
     target_table: TableRef = Field(description="Target table this attribute belongs to.")
     target_attribute: str = Field(description="Target column name.")
@@ -72,6 +115,7 @@ class RelationshipConditionItem(BaseModel):
 
 
 class RelationshipContextItem(BaseModel):
+    sql_predicate: str | None = None
     left_table: TableRef = Field(description="Source/left side table in the relationship.")
     right_table: TableRef = Field(description="Referenced/right side table in the relationship.")
     constraint_name: str | None = Field(
@@ -109,6 +153,7 @@ class RelationNode(BaseModel):
     derived_source_id: str | None = None
     physical_view_name: str | None = None
     sql_text: str | None = None
+    original_cte_name: str | None = None
     output_columns: list[dict[str, Any]] = Field(default_factory=list)
     column_semantics: list[dict[str, Any]] = Field(default_factory=list)
     grain: str | None = None
@@ -143,6 +188,7 @@ class ValueBinding(BaseModel):
 
 
 class RelationGraphContext(BaseModel):
+    query_modifiers: dict[str, str] = Field(default_factory=dict)
     nodes: list[RelationNode] = Field(default_factory=list)
     edges: list[RelationEdge] = Field(default_factory=list)
     value_bindings: list[ValueBinding] = Field(default_factory=list)
@@ -342,6 +388,10 @@ class ProjectContextItem(BaseModel):
     sttm_description: str | None = None
     sttm_status: str | None = None
     domain: str | None = None
+    # Captured on New Project; tells the agents what the migration is for.
+    intended_outcome: str | None = None
+    business_process: str | None = None
+    source_system_key: str | None = None
     sttm_count: int = 0
     published_count: int = 0
     common_patterns: list[dict[str, Any]] = Field(default_factory=list)
@@ -372,11 +422,21 @@ class CorrectionHistoryItem(BaseModel):
     )
     prevention_hint: str = Field(description="How to avoid this mistake")
     correction_count: int = Field(description="How many times this correction was made")
+    incorrect_decision: dict[str, Any] | None = None
+    correct_decision: dict[str, Any] | None = None
+    scope_hash: str | None = None
 
 
 class LearningContext(BaseModel):
     """Comprehensive learning context passed to agents."""
+    automap_policy_version: str | None = None
+    mandatory_negative_evidence: list[dict[str, Any]] = Field(default_factory=list)
+    search_evidence: list[dict[str, Any]] = Field(default_factory=list)
+    source_candidates: dict[str, list[str]] = Field(default_factory=dict)
+    search_diagnostics: dict[str, Any] = Field(default_factory=dict)
     fir_learnings: list[FIRLearningItem] = Field(default_factory=list)
+    source_agent_learnings: list[dict[str, Any]] = Field(default_factory=list)
+    transformation_patterns: list[dict[str, Any]] = Field(default_factory=list)
     similar_mappings: list[SimilarMappingItem] = Field(default_factory=list)
     semantic_learnings: list[SemanticLearningItem] = Field(default_factory=list)
     mapping_intent: MappingIntentItem | None = None
@@ -409,8 +469,16 @@ class LearningContext(BaseModel):
         ),
     )
     curated_relationships: list[dict[str, Any]] = Field(default_factory=list)
+    project_derived_sources: list[dict[str, Any]] = Field(
+        default_factory=list,
+        description=(
+            "Latest derived sources (CTEs) already saved in the project, with purpose and "
+            "outputs, so agents reuse them instead of generating duplicates."
+        ),
+    )
     retrieval_explanations: list[dict[str, Any]] = Field(default_factory=list)
     learning_context_id: str | None = None
+    retrieval_diagnostics: dict[str, dict[str, Any]] = Field(default_factory=dict)
     learning_context_hash: str | None = None
     cache_status: str = "miss"
 
@@ -655,7 +723,10 @@ class STTMBuilderContext(OperationContext):
                 normalized.setdefault("relationships", workspace.get("relationships") or None)
                 normalized.setdefault("relation_graph", workspace.get("relation_graph"))
                 normalized.setdefault("selected_columns_by_table", workspace.get("selected_columns_by_table") or None)
-                normalized.setdefault("mapping_intent", workspace.get("mapping_intent"))
+                # Clients send an explicit null when they have no intent;
+                # setdefault would keep it and lose the workspace intent.
+                if not normalized.get("mapping_intent"):
+                    normalized["mapping_intent"] = workspace.get("mapping_intent")
                 semantic = workspace.get("semantic")
                 if isinstance(semantic, dict):
                     normalized.setdefault("semantic_bundle_id", semantic.get("bundle_id"))
@@ -793,6 +864,54 @@ class STTMBuilderEnvelopeRequest(BaseModel):
     error: ApiError | None = None
     meta: dict[str, Any] = Field(default_factory=dict)
 
+    def to_worker_payload(self) -> dict[str, Any]:
+        """Send exact mirrored recipes once, without changing the prepared context."""
+        payload = self.model_dump(mode="json", exclude_none=True)
+        context = payload["context"]
+        learning = context.get("learning_context") or {}
+        execution = context.get("execution_context") or {}
+        patterns = learning.get("target_mapping_patterns")
+        if patterns and execution.get("target_mapping_patterns") == patterns:
+            execution.pop("target_mapping_patterns")
+            payload["meta"]["execution_patterns_from_learning_v1"] = True
+        return payload
+
+    @model_validator(mode="before")
+    @classmethod
+    def _restore_worker_patterns(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        meta = data.get("meta")
+        if not isinstance(meta, dict) or "execution_patterns_from_learning_v1" not in meta:
+            return data
+        context = data.get("context") or {}
+        if not isinstance(context, dict):
+            raise ValueError("Invalid worker execution-pattern reference")
+        learning = context.get("learning_context") or {}
+        execution = context.get("execution_context")
+        patterns = learning.get("target_mapping_patterns") if isinstance(learning, dict) else None
+        if (
+            meta["execution_patterns_from_learning_v1"] is not True
+            or not isinstance(execution, dict)
+            or "target_mapping_patterns" in execution
+            or not isinstance(patterns, list)
+            or not patterns
+        ):
+            raise ValueError("Invalid worker execution-pattern reference")
+        restored_meta = dict(meta)
+        restored_meta.pop("execution_patterns_from_learning_v1")
+        return {
+            **data,
+            "meta": restored_meta,
+            "context": {
+                **context,
+                "execution_context": {
+                    **execution,
+                    "target_mapping_patterns": deepcopy(patterns),
+                },
+            },
+        }
+
     @model_validator(mode="after")
     def _validate_operation_matches_intent(self) -> "STTMBuilderEnvelopeRequest":
         expected = _INTERFACE_TO_OPERATION[self.data.intent]
@@ -920,6 +1039,31 @@ class AttributeMapping(BaseModel):
     )
     override_evidence: list[str] = Field(default_factory=list)
 
+    @field_validator("constant_value", mode="before")
+    @classmethod
+    def _normalize_agent_constant(cls, value: Any) -> Any:
+        # The persisted/UI contract is textual; preserve JSON false and zero
+        # without silently stringifying objects or accepting nonfinite numbers.
+        if isinstance(value, bool):
+            return "TRUE" if value else "FALSE"
+        if isinstance(value, int):
+            return str(value)
+        if isinstance(value, float):
+            if not math.isfinite(value):
+                raise ValueError("constant_value must be a finite JSON scalar")
+            return str(value)
+        return value
+
+    @field_validator("precedent_decision", mode="before")
+    @classmethod
+    def _normalize_agent_precedent_decision(cls, value: Any) -> Any:
+        return normalize_precedent_decision(value)
+
+    @field_validator("pattern_decision", mode="before")
+    @classmethod
+    def _normalize_agent_pattern_decision(cls, value: Any) -> Any:
+        return normalize_pattern_decision(value)
+
     @field_validator("mapping_mode", mode="before")
     @classmethod
     def _normalize_agent_mapping_mode(cls, value: Any) -> str:
@@ -972,6 +1116,16 @@ class TransformationRule(BaseModel):
     value_binding_ids: list[str] = Field(default_factory=list)
     override_evidence: list[str] = Field(default_factory=list)
 
+    @field_validator("precedent_decision", mode="before")
+    @classmethod
+    def _normalize_precedent_decision(cls, value: Any) -> Any:
+        return normalize_precedent_decision(value)
+
+    @field_validator("pattern_decision", mode="before")
+    @classmethod
+    def _normalize_pattern_decision(cls, value: Any) -> Any:
+        return normalize_pattern_decision(value)
+
 
 class TransformationResult(BaseModel):
     """Validated result from TRANSFORMATION_AGENT."""
@@ -1010,6 +1164,7 @@ class STTMAgentResponseEnvelope(BaseModel):
 
 
 class STTMBuilderResponse(BaseModel):
+    _auto_map_admitted_evidence: dict[str, Any] = PrivateAttr(default_factory=dict)
     contract_version: Literal["1.0"] = CONTRACT_VERSION
     request_id: str | None = None
     operation: STTMOperation | None = Field(

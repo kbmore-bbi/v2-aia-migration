@@ -46,7 +46,7 @@ export default function BuilderHeader({
         </AiaBox>
 
         <AiaBox>
-          <AiaText className="text-[17px] font-bold text-[var(--aia-text-color)]">
+          <AiaText className="text-[17px] font-bold text-[#111827]">
             STTM Builder
           </AiaText>
           <AiaText className="text-[12px] text-[#6B7280]">
@@ -75,7 +75,7 @@ export default function BuilderHeader({
                   <AiaText
                     className={`text-[13px] font-medium ${
                       isActive || isCompleted
-                        ? "text-[var(--aia-text-color)]"
+                        ? "text-[#111827]"
                         : "text-[#9CA3AF]"
                     }`}
                   >
@@ -122,7 +122,7 @@ export default function BuilderHeader({
           </AiaAvatar>
 
           <AiaBox className="leading-tight">
-            <AiaText className="text-[14px] font-semibold text-[var(--aia-text-color)]">
+            <AiaText className="text-[14px] font-semibold text-[#111827]">
               {userName}
             </AiaText>
             <AiaText className="text-[12px] text-[#6B7280]">

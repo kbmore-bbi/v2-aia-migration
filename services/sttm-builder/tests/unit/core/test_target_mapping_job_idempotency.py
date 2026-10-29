@@ -17,6 +17,8 @@ class _Query:
         self._statement = statement
 
     def collect(self):
+        if "SELECT PATTERN_ID FROM" in self._statement:
+            return [_Row({"PATTERN_ID": "canonical_1"})]
         if "SELECT LEARNING_JOB_ID, ASSET_ID" in self._statement:
             return [
                 _Row(
@@ -40,7 +42,7 @@ class _Session:
         self.statements: list[str] = []
         self.job_ids: list[str] = []
 
-    def sql(self, statement: str):
+    def sql(self, statement: str, params=None):
         self.statements.append(statement)
         marker = "AS LEARNING_JOB_ID"
         if marker in statement and "MERGE INTO" in statement:
@@ -85,11 +87,37 @@ def test_identical_asset_and_extraction_reuses_learning_job() -> None:
         for statement in session.statements
         if "TBL_FIR_LEARNING_JOBS" in statement
         and "SELECT LEARNING_JOB_ID, ASSET_ID" not in statement
+        and not statement.startswith("UPDATE")
     )
+    assert "'initializing', 'target_row_extraction'" in session.statements[1]
+    activation = next(index for index, sql in enumerate(session.statements) if sql.startswith("UPDATE"))
+    assert activation == 8  # Canonical read, job plus six work items, before activation.
+    assert "STATUS = 'initializing'" in session.statements[activation]
     assert any(
         "'agent_semantic_enrichment' AS WORK_ITEM_TYPE" in statement
         for statement in session.statements
     )
+
+
+def test_queue_uses_persisted_id_instead_of_transient_extracted_id():
+    session = _Session()
+    service = TargetMappingPatternService(session, Settings())
+    service.create_learning_job(asset_id="asset", project_id="project", patterns=[_pattern()])
+    work_sql = " ".join(sql for sql in session.statements if "AS WORK_ITEM_TYPE" in sql)
+    assert '"pattern_id": "canonical_1"' in work_sql
+    assert '"pattern_id": "pattern_1"' not in work_sql
+
+
+def test_missing_canonical_pattern_does_not_enqueue_orphan_work():
+    from unittest.mock import Mock
+    import pytest
+    session = Mock()
+    session.sql.return_value.collect.return_value = []
+    service = TargetMappingPatternService(session, Settings())
+    with pytest.raises(ValueError, match="persisted canonical"):
+        service.create_learning_job(asset_id="asset", project_id="project", patterns=[_pattern()])
+    assert session.sql.call_count == 1
+    assert session.sql.call_args.args[0].startswith("SELECT")
 
 
 def test_retry_classifier_only_retries_transient_failures() -> None:

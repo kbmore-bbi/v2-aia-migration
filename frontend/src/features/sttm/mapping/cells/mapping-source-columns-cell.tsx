@@ -54,8 +54,6 @@ type MappingSourceColumnsCellProps = {
   mappingType: SourceMappingType;
   value: string | null;
   sourceColumns?: string[] | null;
-  /** Firm values used in the custom rule; counted after the source columns. */
-  firmValueNames?: string[];
   options: AiaAutocompleteOption[];
   onChange: (value: string) => void;
   attributeName?: string | null;
@@ -65,6 +63,7 @@ type MappingSourceColumnsCellProps = {
   isLoadingAttributeOptions?: boolean;
   onPreProcess?: () => void;
   onDirectSourcePick?: () => void;
+  scopeWarning?: string | null;
   disabled?: boolean;
   width?: number | string;
   minWidth?: number | string;
@@ -140,36 +139,25 @@ function resolveCustomSourceColumns(
     .filter(Boolean);
 }
 
-/** Source / CTE column leaf names, then firm value names. */
-function customSourceNames(
-  value: string | null | undefined,
-  sourceColumns?: string[] | null,
-  firmValueNames: string[] = [],
-): string[] {
-  return [...resolveCustomSourceColumns(value, sourceColumns).map(columnLeafName), ...firmValueNames];
-}
-
-/** One item → its name; multiple → first name + others count (columns and firm values). */
+/** One column → leaf name; multiple → first leaf + others count. */
 export function formatCustomSourceColumnsParts(
   value: string | null | undefined,
   sourceColumns?: string[] | null,
-  firmValueNames: string[] = [],
 ): { firstName: string; othersCount: number } | null {
-  const names = customSourceNames(value, sourceColumns, firmValueNames);
-  if (!names.length) return null;
+  const columns = resolveCustomSourceColumns(value, sourceColumns);
+  if (!columns.length) return null;
   return {
-    firstName: names[0],
-    othersCount: Math.max(0, names.length - 1),
+    firstName: columnLeafName(columns[0]),
+    othersCount: Math.max(0, columns.length - 1),
   };
 }
 
-/** One item → its name; multiple → "First +n others". */
+/** One column → leaf name; multiple → "FirstCol +n others". */
 export function formatCustomSourceColumnsLabel(
   value: string | null | undefined,
   sourceColumns?: string[] | null,
-  firmValueNames: string[] = [],
 ): string {
-  const parts = formatCustomSourceColumnsParts(value, sourceColumns, firmValueNames);
+  const parts = formatCustomSourceColumnsParts(value, sourceColumns);
   if (!parts) return '';
   if (parts.othersCount === 0) return parts.firstName;
   return `${parts.firstName} +${parts.othersCount} others`;
@@ -179,7 +167,6 @@ export const MappingSourceColumnsCell = ({
   mappingType,
   value,
   sourceColumns,
-  firmValueNames = [],
   options,
   onChange,
   attributeName,
@@ -189,6 +176,7 @@ export const MappingSourceColumnsCell = ({
   isLoadingAttributeOptions = false,
   onPreProcess,
   onDirectSourcePick,
+  scopeWarning,
   disabled = false,
   width,
   minWidth,
@@ -210,9 +198,10 @@ export const MappingSourceColumnsCell = ({
     .slice(0, 3);
   const candidateLabels = compactCandidateLabels(visibleCandidates);
   const visibleFirCandidates = firCandidates.slice(0, 3);
-  const customSourceParts = formatCustomSourceColumnsParts(value, sourceColumns, firmValueNames);
-  const plainTextValue = formatCustomSourceColumnsLabel(value, sourceColumns, firmValueNames);
-  const customSourceTooltip = customSourceNames(value, sourceColumns, firmValueNames).join(', ');
+  const customSourceColumns = resolveCustomSourceColumns(value, sourceColumns);
+  const customSourceParts = formatCustomSourceColumnsParts(value, sourceColumns);
+  const plainTextValue = formatCustomSourceColumnsLabel(value, sourceColumns);
+  const customSourceTooltip = customSourceColumns.map(columnLeafName).join(', ');
   const showCustomPlaceholder = !customSourceParts;
   const directColumnName = value?.trim() ? columnLeafName(value.trim()) : '';
   const directDisplayValue = formatDirectLikeSourceDisplay(mappingType, directColumnName);
@@ -403,6 +392,9 @@ export const MappingSourceColumnsCell = ({
             </span>
           </AiaTooltip>
         </AiaBox>
+        {scopeWarning ? <AiaTooltip title={scopeWarning} arrow>
+          <AiaText role="status" sx={{fontSize:'0.72rem', overflowWrap:'anywhere'}}>Outside source scope — review binding</AiaText>
+        </AiaTooltip> : null}
         {(visibleFirCandidates.length || visibleCandidates.length) ? (
           <AiaBox sx={{ display: 'grid', gap: 0.5 }}>
             <AiaButton

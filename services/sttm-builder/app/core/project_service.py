@@ -10,7 +10,7 @@ import time
 from datetime import datetime
 from functools import wraps
 from threading import Lock, RLock
-from typing import Any
+from typing import Any, Callable
 
 from snowflake.snowpark import Session
 
@@ -21,7 +21,9 @@ from app.core.agent_learning_service import AgentLearningService
 from app.core.async_jobs import AsyncJobService
 from app.core.mapping_knowledge_projector import MappingKnowledgeProjector
 from app.core.performance import increment, observe
+from app.core.relationship_learning import RelationshipLearningService
 from app.core.target_mapping_patterns import TargetMappingPatternService
+from app.core.mapping_contracts import column_identity, optional_identifier, semantic_column_profiles, published_expression
 from app.schema.common import TableRef
 from app.schema.project import (
     MappingPrecedentLinkInput,
@@ -32,6 +34,8 @@ from app.schema.project import (
     ProjectBootstrapResponse,
     ProjectTemplateRecord,
     ProjectTemplateTarget,
+    ProjectAttributeBatchUpsertRequest,
+    ProjectAttributeBatchUpsertResponse,
     ProjectAttributeCreateRequest,
     ProjectAttributeImportRequest,
     ProjectAttributeRecord,
@@ -54,6 +58,12 @@ logger = logging.getLogger(__name__)
 
 _autosave_locks_guard = Lock()
 _autosave_locks: dict[str, RLock] = {}
+_attribute_upsert_locks_guard = Lock()
+_attribute_upsert_locks: dict[str, RLock] = {}
+# Project business context changes rarely; caching keeps publish/save fast.
+_PROJECT_CONTEXT_TTL_SECONDS = 300.0
+_project_context_cache: dict[str, tuple[float, dict[str, Any]]] = {}
+_project_context_lock = Lock()
 
 
 def _serialize_autosave(function):
@@ -203,6 +213,106 @@ class ProjectService:
         ):
             normalized.pop(key, None)
         return ProjectService._snapshot_hash(normalized)
+
+    @staticmethod
+    def _semantic_workspace_hash(payload: dict[str, Any] | None) -> str:
+        """Hash only what defines the mapping, not how or where it was viewed.
+
+        Session, thread, conversation, page, lifecycle labels, descriptions,
+        compiled/preview SQL, semantic bundle metadata, and UI selections are
+        excluded so reopening a mapping is never mistaken for an edit. Fields are
+        read from shapes that both legacy and current snapshots retain (derived
+        SQL and joins come from relation_graph).
+        """
+        if not payload:
+            return ""
+
+        def text(value: Any) -> str:
+            return " ".join(str(value or "").split())
+
+        def sql_identity(value: Any) -> list[str] | str:
+            from sqlglot.dialects import Dialect
+            sql = str(value or "")
+            try:
+                return [sql[token.start:token.end + 1] for token in Dialect.get_or_raise("snowflake").tokenize(sql)]
+            except Exception:
+                return sql
+
+        def fqn(value: Any) -> str:
+            if isinstance(value, str):
+                return value.replace('"', "").upper()
+            if not isinstance(value, (dict, TableRef)):
+                return ""
+            return ProjectService._table_ref_to_fqn(value).replace('"', "").upper()
+
+        graph = payload.get("relation_graph") if isinstance(payload.get("relation_graph"), dict) else {}
+        nodes = [node for node in graph.get("nodes") or [] if isinstance(node, dict)]
+        edges = [edge for edge in graph.get("edges") or [] if isinstance(edge, dict)]
+        filters = payload.get("filters") if isinstance(payload.get("filters"), dict) else {}
+        driving = text(payload.get("driving_relation_id")) or fqn(payload.get("driving_table"))
+        if not driving.startswith("sql-cte:"):
+            driving = driving.upper()
+        semantic = {
+            "sources": sorted(
+                fqn(table) for table in payload.get("source_tables") or [] if fqn(table)
+            ),
+            "unresolved": sorted(
+                text(value).upper() for value in payload.get("unresolved_source_tables") or []
+            ),
+            "target": fqn(payload.get("target_table")),
+            "driving": driving,
+            "derived": sorted(
+                [text(node.get("relation_id")), sql_identity(node.get("sql_text") or node.get("physical_view_name"))]
+                for node in nodes
+                if str(node.get("kind") or "") == "DERIVED_SOURCE"
+            ),
+            "edges": sorted(
+                json.dumps(
+                    [
+                        text(edge.get("left_relation_id")),
+                        text(edge.get("right_relation_id")),
+                        text(edge.get("join_type") or "INNER").upper(),
+                        sql_identity(edge.get("additional_predicate") or edge.get("sql_predicate")),
+                        sorted(
+                            [
+                                text(condition.get("left_column")).upper(),
+                                text(condition.get("operator") or "="),
+                                text(condition.get("right_column")).upper(),
+                            ]
+                            for condition in edge.get("conditions") or []
+                            if isinstance(condition, dict)
+                        ),
+                    ],
+                    sort_keys=True,
+                )
+                for edge in edges
+            ),
+            "mappings": sorted(
+                json.dumps(
+                    {
+                        "target_column": text(row.get("target_column")).upper(),
+                        "source_columns": [text(value) for value in row.get("source_columns") or []],
+                        "mapping_mode": text(row.get("mapping_mode") or "source"),
+                        "constant_value": row.get("constant_value"),
+                        "attribute_name": text(row.get("attribute_name")),
+                        "expression": sql_identity(row.get("expression")),
+                        "rule": sql_identity(row.get("rule")),
+                        "status": text(row.get("status")).upper(),
+                    },
+                    sort_keys=True,
+                )
+                for row in payload.get("mapping_rows") or []
+                if isinstance(row, dict)
+            ),
+            "filters": [
+                sql_identity(filters.get("filter_sql")),
+                sql_identity(filters.get("group_by_sql")),
+                sql_identity(filters.get("order_by_sql")),
+            ],
+            "query_modifiers": graph.get("query_modifiers") or filters.get("query_modifiers") or {},
+            "authored_sql": sql_identity(payload.get("raw_mapping_sql") or payload.get("mapping_sql")),
+        }
+        return ProjectService._snapshot_hash(semantic)
 
     @staticmethod
     def _table_ref_to_fqn(table: TableRef | dict[str, Any] | None) -> str:
@@ -447,8 +557,13 @@ class ProjectService:
         semantic_bundle_id: str | None,
         semantic_bundle_hash: str | None,
         user_id: str | None,
+        preserve_status: bool = False,
     ) -> None:
-        """Persist large draft values as binds while retaining legacy columns."""
+        """Persist large draft values as binds while retaining legacy columns.
+
+        ``preserve_status`` records a newer snapshot of unchanged mapping
+        content without marking the mapping as having an unpublished draft.
+        """
         snapshot_json = json.dumps(
             self._normalize_json_value(snapshot), default=str, allow_nan=False
         )
@@ -465,9 +580,9 @@ class ProjectService:
                 assignments.append(f"{column} = {expression}")
                 params.append(value)
 
-        if self._has_column(self._sttm_table, "HAS_UNPUBLISHED_DRAFT"):
+        if not preserve_status and self._has_column(self._sttm_table, "HAS_UNPUBLISHED_DRAFT"):
             assignments.append("HAS_UNPUBLISHED_DRAFT = TRUE")
-        if self._has_column(self._sttm_table, "STATUS"):
+        if not preserve_status and self._has_column(self._sttm_table, "STATUS"):
             assignments.append(
                 "STATUS = IFF(STATUS = 'IMPORTING', 'IMPORTING', "
                 "IFF(STATUS = 'DRAFT', 'DRAFT', 'IN_PROGRESS'))"
@@ -505,6 +620,32 @@ class ProjectService:
     @property
     def _projects_table(self) -> str:
         return self._qualified_name(self._settings.snowflake_projects_table)
+
+    def _project_business_context(self, project_id: str) -> dict[str, Any]:
+        """Domain, outcome, process and source CRM captured on New Project."""
+        now = time.monotonic()
+        with _project_context_lock:
+            cached = _project_context_cache.get(project_id)
+            if cached and now - cached[0] <= _PROJECT_CONTEXT_TTL_SECONDS:
+                return cached[1]
+        context: dict[str, Any] = {}
+        try:
+            rows = self._session.sql(
+                f"SELECT PROJECT_METADATA FROM {self._projects_table} WHERE TO_VARCHAR(PROJECT_ID) = ?",
+                params=[str(project_id)],
+            ).collect()
+            metadata = self._coerce_json(rows[0]["PROJECT_METADATA"], {}) if rows else {}
+            context = {
+                key: str(metadata.get(key)).strip()
+                for key in ("domain", "intended_outcome", "business_process", "source_system_key")
+                if str(metadata.get(key) or "").strip()
+            }
+        except Exception as exc:
+            logger.debug("Project business context unavailable for %s: %s", project_id, exc)
+            return {}
+        with _project_context_lock:
+            _project_context_cache[project_id] = (now, context)
+        return context
 
     @property
     def _project_attributes_table(self) -> str:
@@ -916,19 +1057,8 @@ class ProjectService:
                 f"""
                 SELECT c.TABLE_NAME, c.COLUMN_NAME, c.DATA_TYPE, c.IS_NULLABLE,
                        c.ORDINAL_POSITION,
-                       IFF(pk.COLUMN_NAME IS NOT NULL, TRUE, FALSE) AS IS_PRIMARY_KEY
+                       FALSE AS IS_PRIMARY_KEY
                 FROM {self._quote_identifier(database)}.INFORMATION_SCHEMA.COLUMNS c
-                LEFT JOIN (
-                    SELECT k.TABLE_NAME, k.COLUMN_NAME
-                    FROM {self._quote_identifier(database)}.INFORMATION_SCHEMA.TABLE_CONSTRAINTS t
-                    JOIN {self._quote_identifier(database)}.INFORMATION_SCHEMA.KEY_COLUMN_USAGE k
-                      ON t.CONSTRAINT_CATALOG = k.CONSTRAINT_CATALOG
-                     AND t.CONSTRAINT_SCHEMA = k.CONSTRAINT_SCHEMA
-                     AND t.CONSTRAINT_NAME = k.CONSTRAINT_NAME
-                    WHERE t.TABLE_SCHEMA = {self._quote_literal(schema)}
-                      AND t.CONSTRAINT_TYPE = 'PRIMARY KEY'
-                ) pk
-                  ON pk.TABLE_NAME = c.TABLE_NAME AND pk.COLUMN_NAME = c.COLUMN_NAME
                 WHERE c.TABLE_SCHEMA = {self._quote_literal(schema)}
                   AND c.TABLE_NAME IN ({table_values})
                 ORDER BY c.TABLE_NAME, c.ORDINAL_POSITION
@@ -937,6 +1067,16 @@ class ProjectService:
         except Exception as exc:
             logger.warning("CRM target column discovery failed: %s", exc)
             return {}
+        primary_keys: set[tuple[str, str]] = set()
+        try:
+            for row in self._session.sql(
+                f"SHOW PRIMARY KEYS IN SCHEMA {self._quote_identifier(database)}.{self._quote_identifier(schema)}"
+            ).collect():
+                data = row.as_dict()
+                primary_keys.add((str(data.get('table_name') or data.get('TABLE_NAME') or '').upper(),
+                                  str(data.get('column_name') or data.get('COLUMN_NAME') or '')))
+        except Exception as exc:
+            logger.warning('CRM target primary-key discovery unavailable; retaining column metadata: %s', exc)
         result: dict[str, list[dict[str, Any]]] = {}
         for row in rows:
             data = row.as_dict()
@@ -949,7 +1089,7 @@ class ProjectService:
                     "name": column_name,
                     "type": str(data.get("DATA_TYPE") or data.get("data_type") or ""),
                     "nullable": str(data.get("IS_NULLABLE") or data.get("is_nullable") or "YES").upper() == "YES",
-                    "primary_key": bool(data.get("IS_PRIMARY_KEY") or data.get("is_primary_key")),
+                    "primary_key": (table_name, column_name) in primary_keys,
                     "logical_target_key": f"CRM.{table_name}.{column_name.upper()}",
                 }
             )
@@ -1010,6 +1150,13 @@ class ProjectService:
                 "No approved target tables are available in the configured target schema. "
                 "Choose Empty project or correct the CRM target binding."
             )
+        selected_targets = template.available_targets
+        if payload.bootstrap_mode == "AUTO" and payload.selected_target_tables is not None:
+            requested = {name.strip().upper() for name in payload.selected_target_tables}
+            available = {target.table_name.upper() for target in template.available_targets}
+            if not requested or requested - available:
+                raise AppValidationError("Select at least one available approved target table; unknown targets cannot be created.")
+            selected_targets = [target for target in template.available_targets if target.table_name.upper() in requested]
         source_system = payload.source_system_key.strip().upper()
         if source_system not in template.source_systems:
             raise AppValidationError(
@@ -1024,6 +1171,14 @@ class ProjectService:
             ),
             None,
         )
+        if existing_project and (
+            existing_project.metadata.get('target_database') != template.target_database
+            or existing_project.metadata.get('target_schema') != template.target_schema
+            or (existing_project.metadata.get('selected_target_tables') is not None
+                and set(existing_project.metadata['selected_target_tables']) !=
+                    ({target.table_name for target in selected_targets} if payload.bootstrap_mode == 'AUTO' else set()))
+        ):
+            raise AppValidationError('This project creation request was already used with different targets. Start a new project request.')
         metadata = {
             **payload.metadata,
             "project_template_id": template.template_id,
@@ -1033,6 +1188,7 @@ class ProjectService:
             "target_contract_version": template.target_contract_version,
             "target_database": template.target_database,
             "target_schema": template.target_schema,
+            "selected_target_tables": [target.table_name for target in selected_targets] if payload.bootstrap_mode == "AUTO" else [],
             "bootstrap_mode": payload.bootstrap_mode,
             "bootstrap_status": "COMPLETE",
             "bootstrap_idempotency_key": payload.idempotency_key,
@@ -1056,7 +1212,7 @@ class ProjectService:
             for item in mappings
         }
         if payload.bootstrap_mode == "AUTO":
-            for target in template.available_targets:
+            for target in selected_targets:
                 if target.logical_target_key.upper() in existing_target_keys:
                     continue
                 table_ref = TableRef(
@@ -1243,6 +1399,189 @@ class ProjectService:
             item for item in self.list_project_attributes(project_id)
             if item.attribute_id == attribute_id
         )
+
+    def upsert_project_attributes(
+        self,
+        project_id: str,
+        payload: ProjectAttributeBatchUpsertRequest,
+        *,
+        user_id: str | None,
+    ) -> ProjectAttributeBatchUpsertResponse:
+        with _attribute_upsert_locks_guard:
+            lock = _attribute_upsert_locks.setdefault(str(project_id), RLock())
+        with lock:
+            return self._upsert_project_attributes_locked(
+                project_id,
+                payload,
+                user_id=user_id,
+            )
+
+    def _upsert_project_attributes_locked(
+        self,
+        project_id: str,
+        payload: ProjectAttributeBatchUpsertRequest,
+        *,
+        user_id: str | None,
+    ) -> ProjectAttributeBatchUpsertResponse:
+        self.ensure_storage_exists()
+        if self.get_project(project_id) is None:
+            raise AppValidationError(
+                message=f"Project {project_id} was not found.",
+                details=[{"field": "project_id", "message": "Project does not exist."}],
+            )
+        if not payload.attributes:
+            return ProjectAttributeBatchUpsertResponse()
+        self._session.sql("BEGIN").collect()
+        try:
+            return self._upsert_project_attributes_transaction(
+                project_id,
+                payload,
+                user_id=user_id,
+            )
+        except Exception:
+            self._session.sql("ROLLBACK").collect()
+            raise
+
+    def _upsert_project_attributes_transaction(
+        self,
+        project_id: str,
+        payload: ProjectAttributeBatchUpsertRequest,
+        *,
+        user_id: str | None,
+    ) -> ProjectAttributeBatchUpsertResponse:
+        normalized: dict[str, dict[str, str]] = {}
+        for item in payload.attributes:
+            key = item.attribute_name.strip().upper()
+            candidate = {
+                "attribute_id": str(uuid.uuid4()),
+                "attribute_name": item.attribute_name.strip(),
+                "attribute_type": item.attribute_type.strip().upper(),
+                "attribute_value": item.attribute_value,
+            }
+            previous = normalized.get(key)
+            if previous and (
+                previous["attribute_value"] != candidate["attribute_value"]
+                or previous["attribute_type"] != candidate["attribute_type"]
+            ):
+                raise AppValidationError(
+                    message=f"Project value {candidate['attribute_name']} has conflicting uploaded values.",
+                    details=[{"field": "attributes", "message": "Duplicate names must have the same value."}],
+                )
+            normalized[key] = candidate
+        rows = self._session.sql(
+            f"""
+            SELECT ATTRIBUTE_NAME, ATTRIBUTE_TYPE, ATTRIBUTE_VALUE, COUNT(*) OVER (
+                PARTITION BY UPPER(ATTRIBUTE_NAME)
+            ) AS NAME_COUNT
+            FROM {self._project_attributes_table}
+            WHERE TO_VARCHAR(PROJECT_ID) = {self._quote_literal(project_id)}
+              AND UPPER(ATTRIBUTE_NAME) IN (
+                  SELECT UPPER(value::STRING)
+                  FROM TABLE(FLATTEN(INPUT => PARSE_JSON(?)))
+              )
+              AND COALESCE(STATUS, 'ACTIVE') = 'ACTIVE'
+            """,
+            [json.dumps(list(normalized))],
+        ).collect()
+        existing: dict[str, tuple[str, str]] = {}
+        for row in rows:
+            values = row.as_dict()
+            key = str(values.get("ATTRIBUTE_NAME") or "").upper()
+            if int(values.get("NAME_COUNT") or 1) > 1 or key in existing:
+                raise AppValidationError(
+                    message=f"Project value {values.get('ATTRIBUTE_NAME') or key} has duplicate active records.",
+                    details=[{"field": "attributes", "message": "Duplicate project values must be resolved before import."}],
+                )
+            existing[key] = (
+                str(values.get("ATTRIBUTE_TYPE") or "").upper(),
+                str(values.get("ATTRIBUTE_VALUE") or ""),
+            )
+        conflicts = [
+            value["attribute_name"]
+            for key, value in normalized.items()
+            if key in existing
+            and existing[key] != (value["attribute_type"], value["attribute_value"])
+        ]
+        if conflicts:
+            raise AppValidationError(
+                message=f"Project value {conflicts[0]} already exists with a different value.",
+                details=[{"field": "attributes", "message": "Existing project values are not overwritten."}],
+            )
+        pending = [value for key, value in normalized.items() if key not in existing]
+        if pending:
+            self._session.sql(
+                f"""
+                MERGE INTO {self._project_attributes_table} target
+                USING (
+                    SELECT
+                        value:attribute_id::STRING AS ATTRIBUTE_ID,
+                        {self._quote_literal(project_id)} AS PROJECT_ID,
+                        value:attribute_name::STRING AS ATTRIBUTE_NAME,
+                        value:attribute_type::STRING AS ATTRIBUTE_TYPE,
+                        value:attribute_value::STRING AS ATTRIBUTE_VALUE
+                    FROM TABLE(FLATTEN(INPUT => PARSE_JSON(?)))
+                ) source
+                ON TO_VARCHAR(target.PROJECT_ID) = source.PROJECT_ID
+                   AND UPPER(target.ATTRIBUTE_NAME) = UPPER(source.ATTRIBUTE_NAME)
+                   AND COALESCE(target.STATUS, 'ACTIVE') = 'ACTIVE'
+                WHEN NOT MATCHED THEN INSERT (
+                    ATTRIBUTE_ID, PROJECT_ID, ATTRIBUTE_NAME, ATTRIBUTE_TYPE,
+                    ATTRIBUTE_VALUE, STATUS, CREATED_BY, UPDATED_BY
+                ) VALUES (
+                    source.ATTRIBUTE_ID, source.PROJECT_ID, source.ATTRIBUTE_NAME,
+                    source.ATTRIBUTE_TYPE, source.ATTRIBUTE_VALUE, 'ACTIVE',
+                    {self._quote_literal(user_id or '')},
+                    {self._quote_literal(user_id or '')}
+                )
+                """,
+                [json.dumps(pending)],
+            ).collect()
+        names = set(normalized)
+        try:
+            attributes = [
+                item for item in self.list_project_attributes(project_id)
+                if item.attribute_name.upper() in names
+            ]
+            returned_by_name: dict[str, ProjectAttributeRecord] = {}
+            for attribute in attributes:
+                key = attribute.attribute_name.upper()
+                if key in returned_by_name:
+                    raise AppValidationError(
+                        message=f"Project value {attribute.attribute_name} has duplicate active records.",
+                        details=[{"field": "attributes", "message": "Duplicate project values must be resolved before import."}],
+                    )
+                returned_by_name[key] = attribute
+            for key, expected in normalized.items():
+                actual = returned_by_name.get(key)
+                if actual is None or (
+                    actual.attribute_type.upper(),
+                    actual.attribute_value,
+                ) != (expected["attribute_type"], expected["attribute_value"]):
+                    raise AppValidationError(
+                        message=f"Project value {expected['attribute_name']} changed during import.",
+                        details=[{"field": "attributes", "message": "Retry after reviewing the current project value."}],
+                    )
+        except AppValidationError:
+            if pending:
+                self._session.sql(
+                    f"""
+                    DELETE FROM {self._project_attributes_table}
+                    WHERE TO_VARCHAR(PROJECT_ID) = {self._quote_literal(project_id)}
+                      AND ATTRIBUTE_ID IN (
+                          SELECT value:attribute_id::STRING
+                          FROM TABLE(FLATTEN(INPUT => PARSE_JSON(?)))
+                      )
+                    """,
+                    [json.dumps(pending)],
+                ).collect()
+            raise
+        response = ProjectAttributeBatchUpsertResponse(
+            attributes=list(returned_by_name.values()),
+            created_count=len(pending),
+            unchanged_count=len(normalized) - len(pending),
+        )
+        self._session.sql("COMMIT").collect()
+        return response
 
     def update_project_attribute(
         self,
@@ -1708,7 +2047,7 @@ class ProjectService:
         ]
         return projects, sttms
 
-    def get_sttm_record(self, sttm_id: str) -> STTMRecord | None:
+    def get_sttm_record(self, sttm_id: str, *, include_counts: bool = True) -> STTMRecord | None:
         self.ensure_storage_exists()
         rows = self._session.sql(
             f"SELECT s.* FROM {self._sttm_table} s "
@@ -1719,7 +2058,7 @@ class ProjectService:
         ).collect()
         if not rows:
             return None
-        counts = self._mapping_counts_by_sttm().get(sttm_id, {})
+        counts = self._mapping_counts_by_sttm().get(sttm_id, {}) if include_counts else {}
         return self._sttm_from_row(rows[0].as_dict(), mapping_counts=counts)
 
     def get_sttm_detail(
@@ -1752,7 +2091,10 @@ class ProjectService:
         return STTMDetailResponse(
             project=project,
             sttm=sttm,
-            latest_snapshot=self._latest_snapshot(sttm_id),
+            latest_snapshot=self._latest_snapshot(
+                sttm_id,
+                snapshot_id=sttm.last_snapshot_id,
+            ),
             sources=self._list_sources(sttm_id),
             mapping_rows=self._list_mapping_rows(sttm_id),
             versions=self._list_versions(sttm_id) if include_history else [],
@@ -1766,9 +2108,49 @@ class ProjectService:
         payload: STTMAutosaveRequest,
         *,
         user_id: str | None,
+        defer_postsave: bool = False,
     ) -> STTMAutosaveResponse:
         self.ensure_storage_exists()
-        sttm = self.get_sttm_record(sttm_id)
+        self._memory.ensure_storage_exists()
+        capture_started = time.perf_counter()
+        for table in (self._sttm_table, self._sources_table, self._attributes_table):
+            self._table_columns(table)
+        self._session.sql("BEGIN TRANSACTION").collect()
+        try:
+            # Serialize mapping writers across replicas before reading the prior
+            # snapshot. The caller must supply a dedicated, non-shared session.
+            locked = self._session.sql(
+                f"UPDATE {self._sttm_table} SET LAST_SNAPSHOT_ID = LAST_SNAPSHOT_ID "
+                "WHERE TO_VARCHAR(STTM_ID) = ?",
+                params=[sttm_id],
+            ).collect()
+            if not AsyncJobService._changed(locked):
+                raise SnowflakeQueryError(f"STTM {sttm_id} was not found.")
+            result = self._capture_autosave(sttm_id, payload, user_id=user_id)
+            commit_started = time.perf_counter()
+            self._session.sql("COMMIT").collect()
+            logging.getLogger("uvicorn.error").info("Autosave committed sttm_id=%s snapshot_id=%s capture_ms=%.1f commit_ms=%.1f",
+                        sttm_id, result.snapshot_id, (commit_started - capture_started) * 1000,
+                        (time.perf_counter() - commit_started) * 1000)
+        except Exception:
+            self._session.sql("ROLLBACK").collect()
+            raise
+        if result.post_save_job_id and not defer_postsave and not self._settings.autosave_postsave_async_v1:
+            self.process_postsave_jobs(
+                worker_id=f"autosave:{sttm_id}", sttm_id=sttm_id,
+                snapshot_id=result.snapshot_id, max_jobs=1,
+            )
+            status = self._async_jobs.for_snapshot(
+                snapshot_id=result.snapshot_id, job_type="sttm_post_save_projection"
+            )
+            result = result.model_copy(update={"post_save_job_status": (status or {}).get("STATUS", "queued")})
+        return result
+
+    def _capture_autosave(
+        self, sttm_id: str, payload: STTMAutosaveRequest, *, user_id: str | None
+    ) -> STTMAutosaveResponse:
+        # Capture only needs identity/lifecycle/metadata, not dashboard counts.
+        sttm = self.get_sttm_record(sttm_id, include_counts=False)
         if sttm is None:
             raise SnowflakeQueryError(f"STTM {sttm_id} was not found.")
         snapshot = self._snapshot_to_dict(payload.workspace_snapshot)
@@ -1817,13 +2199,32 @@ class ProjectService:
             and previous_context_hash
             and previous_context_hash == context_hash
         ):
+            captured_job = self._async_jobs.for_snapshot(
+                snapshot_id=str(previous_snapshot.get("snapshot_id") or ""),
+                job_type="sttm_post_save_projection",
+            )
             return STTMAutosaveResponse(
                 project_id=sttm.project_id,
                 sttm_id=sttm_id,
                 snapshot_id=str(previous_snapshot.get("snapshot_id") or ""),
                 semantic_bundle_id=semantic_bundle_id,
                 semantic_bundle_hash=semantic_bundle_hash,
+                has_unpublished_draft=bool(sttm.has_unpublished_draft),
+                post_save_job_id=(captured_job or {}).get("JOB_ID"),
+                post_save_job_status=(captured_job or {}).get("STATUS"),
             )
+        # A save whose mapping content equals the latest snapshot (for example
+        # reopening a published mapping, or toggling UI-only state) keeps the
+        # snapshot current but is not an edit: it must not create draft rows or
+        # move a COMPLETE mapping back to IN_PROGRESS.
+        content_unchanged = (
+            normalized_action == "workspace.autosaved"
+            and not payload.agent_artifacts
+            and not payload.fir_events
+            and previous_snapshot is not None
+            and self._semantic_workspace_hash(snapshot)
+            == self._semantic_workspace_hash(previous_snapshot)
+        )
         snapshot_id = self._memory.save_workspace_snapshot(
             session_id=payload.session_id or str(snapshot.get("session_id") or ""),
             thread_id=payload.thread_id or str(snapshot.get("thread_id") or ""),
@@ -1843,6 +2244,25 @@ class ProjectService:
             user_id=user_id,
         )
         snapshot["snapshot_id"] = snapshot_id
+        if content_unchanged:
+            self._update_sttm_draft_payload(
+                sttm_id=sttm_id,
+                snapshot=snapshot,
+                snapshot_id=snapshot_id,
+                semantic_bundle_id=semantic_bundle_id,
+                semantic_bundle_hash=semantic_bundle_hash,
+                user_id=user_id,
+                preserve_status=True,
+            )
+            increment("autosave.content_unchanged")
+            return STTMAutosaveResponse(
+                project_id=sttm.project_id,
+                sttm_id=sttm_id,
+                snapshot_id=snapshot_id,
+                semantic_bundle_id=semantic_bundle_id,
+                semantic_bundle_hash=semantic_bundle_hash,
+                has_unpublished_draft=bool(sttm.has_unpublished_draft),
+            )
         saved_source_count = self._replace_sources(sttm_id, snapshot, user_id=user_id)
         saved_mapping_row_count = self._replace_mapping_rows(
             project_id=sttm.project_id,
@@ -1891,7 +2311,16 @@ class ProjectService:
         fir_count = 0
         post_save_job_id = None
         post_save_job_status = None
-        if self._settings.autosave_postsave_async_v1:
+        from app.core.learning_evidence import requires_learning_projection
+        needs_learning = requires_learning_projection(
+            snapshot, previous_snapshot, project_id=sttm.project_id,
+            sttm_id=sttm_id, actor_id=user_id,
+        )
+        if normalized_action == "sttm.publish_autosave" or not needs_learning:
+            # Publication captures its own immutable outbox job; do not learn
+            # from an intermediate draft before that capture commits.
+            pass
+        else:
             try:
                 post_save_job_id, post_save_job_status = self._async_jobs.enqueue(
                     snapshot_id=snapshot_id,
@@ -1900,24 +2329,9 @@ class ProjectService:
                     job_type="sttm_post_save_projection",
                     payload=projection_payload,
                 )
-            except Exception as exc:
-                logger.error(
-                    "Post-save job enqueue failed for STTM %s; executing inline: %s",
-                    sttm_id,
-                    exc,
-                )
+            except Exception:
                 increment("autosave.async_job.enqueue_failed")
-                artifact_count, fir_count = self._run_postsave_projections(
-                    project_id=sttm.project_id,
-                    sttm_id=sttm_id,
-                    projection_payload=projection_payload,
-                )
-        else:
-            artifact_count, fir_count = self._run_postsave_projections(
-                project_id=sttm.project_id,
-                sttm_id=sttm_id,
-                projection_payload=projection_payload,
-            )
+                raise
         return STTMAutosaveResponse(
             project_id=sttm.project_id,
             sttm_id=sttm_id,
@@ -1938,6 +2352,7 @@ class ProjectService:
         project_id: str,
         sttm_id: str,
         projection_payload: dict[str, Any],
+        renew_lease: Callable[[], None] | None = None,
     ) -> tuple[int, int]:
         payload = STTMAutosaveRequest.model_validate(
             projection_payload.get("request") or {}
@@ -1959,6 +2374,11 @@ class ProjectService:
         saved_mapping_row_count = int(
             projection_payload.get("saved_mapping_row_count") or 0
         )
+        from app.core.learning_evidence import requires_learning_projection
+        if not requires_learning_projection(snapshot, previous_snapshot, project_id=project_id,
+                                            sttm_id=sttm_id, actor_id=user_id):
+            # Also drain older queued draft-only jobs without creating learning.
+            return 0, 0
         artifact_count = self._record_agent_artifacts(
             project_id=project_id,
             sttm_id=sttm_id,
@@ -1968,6 +2388,8 @@ class ProjectService:
             semantic_bundle_id=semantic_bundle_id,
             semantic_bundle_hash=semantic_bundle_hash,
         )
+        if renew_lease:
+            renew_lease()
         fir_count = self._record_autosave_fir_events(
             project_id=project_id,
             sttm_id=sttm_id,
@@ -1975,45 +2397,53 @@ class ProjectService:
             snapshot=snapshot,
             previous_snapshot=previous_snapshot,
             user_id=user_id,
+            strict=True,
         )
-        if any(
-            marker in normalized_action
-            for marker in (
-                "mapping.accepted",
-                "mapping.corrected",
-                "mapping.edited",
-                "sql.applied",
-                "sql.validation_passed",
-                "historical_import",
-            )
-        ):
-            self._knowledge_projector.project(
-                project_id=project_id,
-                sttm_id=sttm_id,
-                snapshot=snapshot,
-                outcome="validated" if "validation_passed" in normalized_action else normalized_action,
-                user_id=user_id,
-            )
-            evidence_class = (
-                "explicit_user_correction"
-                if "corrected" in normalized_action
-                else "validated_mapping"
-                if "validation_passed" in normalized_action
-                else "accepted_mapping_row"
-            )
-            self._record_target_mapping_patterns(
-                project_id=project_id,
-                sttm_id=sttm_id,
-                snapshot=snapshot,
-                evidence_class=evidence_class,
-                validation_status=(
-                    "validated"
-                    if evidence_class in {"explicit_user_correction", "validated_mapping"}
-                    else "accepted"
-                ),
-                base_confidence=0.99
-                if evidence_class == "explicit_user_correction"
-                else 0.9,
+        from app.core.learning_evidence import changed_mapping_rows, manual_mapping_decisions
+
+        changed_rows = changed_mapping_rows(snapshot, previous_snapshot)
+        if changed_rows:
+            if renew_lease:
+                renew_lease()
+            # Only explicitly persisted decisions generate learning. Generated
+            # draft proposals remain in their immutable request/artifact audits.
+            for decision in manual_mapping_decisions(
+                snapshot, previous_snapshot, project_id=project_id, sttm_id=sttm_id, actor_id=user_id,
+            ):
+                receipt = decision["receipt"]
+                accepted_snapshot = {**snapshot, "mapping_rows": [decision["row"]]}
+                self._knowledge_projector.project(
+                    project_id=project_id, sttm_id=sttm_id, snapshot=accepted_snapshot,
+                    outcome=receipt["stage"], user_id=user_id, strict=True,
+                    evidence=receipt, rows_only=True,
+                )
+                if receipt["stage"] == "corrected":
+                    self._agent_learning.record_learning(
+                        agent_type="SOURCE_MAPPING", learning_type="mapping_correction",
+                        summary=f"Saved correction for {receipt['target_column']}; reject the prior decision only in its source/population scope.",
+                        attributes={"target_column": receipt["target_column"],
+                                    "target_table": MappingKnowledgeProjector._table_fqn(snapshot.get("target_table")),
+                                    "incorrect_source": decision["before"]["source_columns"],
+                                    "correct_source": decision["after"]["source_columns"],
+                                    "incorrect_decision": decision["before"], "correct_decision": decision["after"],
+                                    "scope_hash": decision["scope_hash"], "learning_evidence": receipt,
+                                    "error_category": "explicit_saved_correction",
+                                    "prevention_hint": "Do not repeat the exact rejected decision in the same source/population scope."},
+                        entity_type="mapping_row", entity_ids={"project_id": project_id, "sttm_id": sttm_id},
+                        user_id=user_id, strict=True,
+                    )
+                self._record_target_mapping_patterns(
+                    project_id=project_id, sttm_id=sttm_id, snapshot=accepted_snapshot,
+                    evidence_class="accepted_mapping_row", validation_status="accepted",
+                    base_confidence=0.9, strict=True,
+                )
+        from app.core.saved_mapping_validation import has_new_validation_request
+
+        if has_new_validation_request(snapshot, previous_snapshot):
+            if renew_lease:
+                renew_lease()
+            self._project_validated_mapping(
+                project_id=project_id, sttm_id=sttm_id, snapshot=snapshot, user_id=user_id,
             )
         self._memory.upsert_feature_snapshot(
             feature_key=f"sttm:{sttm_id}:latest",
@@ -2031,12 +2461,49 @@ class ProjectService:
         )
         return artifact_count, fir_count
 
+    def _project_validated_mapping(self, *, project_id: str, sttm_id: str,
+                                   snapshot: dict[str, Any], user_id: str | None) -> None:
+        from app.core.mapping_sql import MappingSqlService
+        from app.core.saved_mapping_validation import validate_saved_mapping
+
+        compiler = MappingSqlService(session=self._session, analyst_client=None, settings=self._settings)
+        # Failure propagates to the durable outbox retry/error path, never promotion.
+        validation = validate_saved_mapping(snapshot, project_id=project_id, compiler=compiler,
+                                             project_attributes=self.list_project_attributes(project_id))
+        identity = "saved-validation:" + self._snapshot_hash({
+            "project_id": project_id, "sttm_id": sttm_id, "snapshot_id": snapshot["snapshot_id"],
+            "contract_hash": validation["contract_hash"], "sql_hash": validation["sql_hash"],
+        })
+        event_id = self._record_fir(
+            event_type="mapping.compiler_validated", user_id=user_id,
+            session_id=str(snapshot.get("session_id") or ""), request_id=identity,
+            page="mapping", surface=str(snapshot.get("surface") or ""), entity_type="mapping_rows",
+            entity_ids=[project_id, sttm_id], payload={key: value for key, value in validation.items() if key != "rows"},
+            snapshot_id=str(snapshot["snapshot_id"]), context_key=str(snapshot.get("context_key") or ""), strict=True,
+        )
+        if not event_id:
+            raise ValueError("Compiler validation event did not return a durable identity")
+        evidence = {"contract_version": "mapping_evidence_v1", "stage": "validated", "project_id": project_id,
+                    "sttm_id": sttm_id, "snapshot_id": snapshot["snapshot_id"], "event_id": event_id,
+                    "validation_receipt_id": event_id, "validation_kind": "snowflake_explain",
+                    "contract_hash": validation["contract_hash"], "sql_hash": validation["sql_hash"],
+                    "target_columns": validation["target_columns"], "business_correctness_verified": False}
+        validated_snapshot = {**snapshot, "mapping_rows": validation["rows"]}
+        self._knowledge_projector.project(project_id=project_id, sttm_id=sttm_id, snapshot=validated_snapshot,
+                                          outcome="validated", user_id=user_id, strict=True,
+                                          evidence=evidence, rows_only=True)
+        self._record_target_mapping_patterns(project_id=project_id, sttm_id=sttm_id, snapshot=validated_snapshot,
+            evidence_class="validated_mapping", validation_status="validated", base_confidence=0.9, strict=True)
+
     def process_postsave_jobs(
         self,
         *,
         worker_id: str,
         max_jobs: int = 4,
         snapshot_id: str | None = None,
+        sttm_id: str | None = None,
+        project_id: str | None = None,
+        job_types: tuple[str, ...] | None = None,
     ) -> int:
         """Claim and project durable autosave jobs with retry-safe leases."""
         processed = 0
@@ -2044,27 +2511,37 @@ class ProjectService:
             job = self._async_jobs.claim_next(
                 worker_id=worker_id,
                 snapshot_id=snapshot_id,
+                sttm_id=sttm_id,
+                lease_seconds=900,
+                **({"project_id": project_id} if project_id else {}),
+                **({"job_types": job_types} if job_types is not None else {}),
             )
             if not job:
                 break
             job_id = str(job.get("JOB_ID") or "")
+            lease_owner = str(job.get("LEASE_OWNER") or worker_id)
             try:
                 payload = self._coerce_json(job.get("PAYLOAD"), {})
-                if str(job.get("JOB_TYPE") or "") != "sttm_post_save_projection":
+                self._async_jobs.renew(job_id, worker_id=lease_owner)
+                job_type = str(job.get("JOB_TYPE") or "")
+                if job_type not in {"sttm_post_save_projection", "sttm_publish_projection"}:
                     raise ValueError(f"Unsupported post-save job type: {job.get('JOB_TYPE')}")
-                self._run_postsave_projections(
+                project = self._run_publish_projections if job_type == "sttm_publish_projection" else self._run_postsave_projections
+                project(
                     project_id=str(job.get("PROJECT_ID") or ""),
                     sttm_id=str(job.get("STTM_ID") or ""),
                     projection_payload=payload,
+                    renew_lease=lambda: self._async_jobs.renew(job_id, worker_id=lease_owner),
                 )
-                self._async_jobs.mark_complete(job_id, worker_id=worker_id)
+                self._async_jobs.renew(job_id, worker_id=lease_owner)
+                self._async_jobs.mark_complete(job_id, worker_id=lease_owner)
                 processed += 1
             except Exception as exc:
                 logger.exception("Post-save job %s failed", job_id)
                 self._async_jobs.mark_failed(
                     job_id,
                     {"type": type(exc).__name__, "message": str(exc)},
-                    worker_id=worker_id,
+                    worker_id=lease_owner,
                 )
         return processed
 
@@ -2123,6 +2600,23 @@ class ProjectService:
         if sttm is None:
             raise SnowflakeQueryError(f"STTM {sttm_id} was not found.")
         snapshot_payload = self._snapshot_to_dict(payload.workspace_snapshot) or self._latest_snapshot(sttm_id) or {}
+        if not snapshot_payload:
+            raise SnowflakeQueryError("A mapping snapshot is required for publication.")
+        capture_hash = self._snapshot_hash({
+            "snapshot": self._normalized_workspace_hash(snapshot_payload),
+            "revision_note": payload.revision_note,
+            "semantic_bundle_id": payload.semantic_bundle_id,
+            "semantic_bundle_hash": payload.semantic_bundle_hash,
+            "mapping_version": payload.mapping_version,
+            "metadata": payload.metadata,
+        })
+        capture_id = self._snapshot_hash({
+            "sttm_id": sttm_id, "user_id": user_id,
+            "request_id": payload.request_id or capture_hash,
+        })
+        existing = self._published_capture(sttm, capture_id, capture_hash)
+        if existing is not None:
+            return existing
         snapshot_id: str | None = None
         if snapshot_payload:
             autosave = self.autosave_sttm(
@@ -2140,24 +2634,16 @@ class ProjectService:
                 user_id=user_id,
             )
             snapshot_id = autosave.snapshot_id
-            if (
-                self._settings.autosave_postsave_async_v1
-                and autosave.post_save_job_id
-            ):
-                self.process_postsave_jobs(
-                    worker_id=f"publish:{sttm_id}",
-                    max_jobs=20,
-                    snapshot_id=snapshot_id,
-                )
-                if self._async_jobs.incomplete_count(snapshot_id=snapshot_id):
-                    raise SnowflakeQueryError(
-                        "The current draft's learning projections are not complete. "
-                        "Retry publish after the durable post-save job succeeds."
-                    )
         semantic_bundle_id = payload.semantic_bundle_id or self._semantic_bundle_id(snapshot_payload) or sttm.semantic_bundle_id
         semantic_bundle_hash = payload.semantic_bundle_hash or self._semantic_bundle_hash(snapshot_payload) or sttm.semantic_bundle_hash
         next_version = int(sttm.current_version or 0) + 1
-        artifact_ids = [item.get("artifact_id") for item in self._list_artifacts(sttm_id) if item.get("artifact_id")]
+        artifact_ids, recommendation_ids = self._publication_provenance(sttm_id, snapshot_payload)
+        snapshot_payload["_publication_recommendation_ids"] = recommendation_ids
+        snapshot_payload["snapshot_id"] = snapshot_id
+        snapshot_payload["_publication_capture"] = {
+            "id": capture_id, "content_hash": capture_hash,
+            "version_number": next_version,
+        }
         version_payload_json = json.dumps(
             self._normalize_json_value(snapshot_payload), default=str, allow_nan=False
         )
@@ -2172,6 +2658,68 @@ class ProjectService:
             or snapshot_payload.get("mapping_sql")
             or ""
         )
+        # Resolve schema metadata before BEGIN; no DDL or projection may commit capture early.
+        self._table_columns(self._versions_table)
+        self._table_columns(self._sttm_table)
+        self._session.sql("BEGIN TRANSACTION").collect()
+        try:
+            claimed = self._session.sql(
+                f"UPDATE {self._sttm_table} SET CURRENT_VERSION = ? "
+                "WHERE TO_VARCHAR(STTM_ID) = ? AND COALESCE(CURRENT_VERSION, 0) = ? "
+                "AND LAST_SNAPSHOT_ID = ?",
+                params=[next_version, sttm_id, next_version - 1, snapshot_id],
+            ).collect()
+            changed = claimed[0].as_dict() if claimed and hasattr(claimed[0], "as_dict") else dict(claimed[0]) if claimed else {}
+            if sum(int(value) for value in changed.values() if isinstance(value, (int, float))) != 1:
+                raise SnowflakeQueryError("The draft or published version changed during publication. Reload before publishing.")
+            version_id, learning_job_id, learning_status = self._capture_publication(
+                sttm=sttm, payload=payload, user_id=user_id, snapshot_payload=snapshot_payload,
+                snapshot_id=snapshot_id, next_version=next_version,
+                semantic_bundle_id=semantic_bundle_id, semantic_bundle_hash=semantic_bundle_hash,
+                artifact_ids_json=artifact_ids_json, version_payload_json=version_payload_json,
+                parsed_mapping_json=parsed_mapping_json, raw_mapping_sql=raw_mapping_sql,
+            )
+            self._session.sql("COMMIT").collect()
+        except Exception:
+            self._session.sql("ROLLBACK").collect()
+            raise
+        return STTMPublishResponse(
+            project_id=sttm.project_id, sttm_id=sttm_id, version_id=str(version_id),
+            version_number=next_version, snapshot_id=snapshot_id, status="COMPLETE",
+            semantic_bundle_id=semantic_bundle_id, semantic_bundle_hash=semantic_bundle_hash,
+            learning_job_id=learning_job_id, learning_status=learning_status,
+        )
+
+    def _published_capture(self, sttm: STTMRecord, capture_id: str, content_hash: str) -> STTMPublishResponse | None:
+        rows = self._session.sql(
+            f"SELECT * FROM {self._versions_table} WHERE TO_VARCHAR(STTM_ID) = ? "
+            "AND VERSION_PAYLOAD:_publication_capture:id::STRING = ? LIMIT 1",
+            params=[sttm.sttm_id, capture_id],
+        ).collect()
+        if not rows:
+            return None
+        row = rows[0].as_dict()
+        snapshot = self._coerce_json(row.get("VERSION_PAYLOAD"), {})
+        if snapshot.get("_publication_capture", {}).get("content_hash") != content_hash:
+            raise SnowflakeQueryError("The publish request identity was reused with different content.")
+        job = self._async_jobs.for_snapshot(snapshot_id=str(row["SNAPSHOT_ID"]), job_type="sttm_publish_projection")
+        if not job:
+            raise SnowflakeQueryError("Published capture has no durable learning job; recovery is required.")
+        return STTMPublishResponse(
+            project_id=sttm.project_id, sttm_id=sttm.sttm_id, version_id=str(row["VERSION_ID"]),
+            version_number=int(row["VERSION_NUMBER"]), snapshot_id=str(row["SNAPSHOT_ID"]), status="COMPLETE",
+            semantic_bundle_id=row.get("SEMANTIC_BUNDLE_ID"), semantic_bundle_hash=row.get("SEMANTIC_BUNDLE_HASH"),
+            learning_job_id=str(job["JOB_ID"]), learning_status=str(job["STATUS"]),
+        )
+
+    def _capture_publication(
+        self, *, sttm: STTMRecord, payload: STTMPublishRequest, user_id: str | None,
+        snapshot_payload: dict[str, Any], snapshot_id: str, next_version: int,
+        semantic_bundle_id: str | None, semantic_bundle_hash: str | None,
+        artifact_ids_json: str, version_payload_json: str, parsed_mapping_json: str, raw_mapping_sql: str,
+    ) -> tuple[str, str, str]:
+        """DML only: caller owns the version/header/outbox transaction."""
+        sttm_id = sttm.sttm_id
         self._insert_existing_columns_bound(
             self._versions_table,
             {
@@ -2216,49 +2764,125 @@ class ProjectService:
             "TO_VARCHAR(STTM_ID) = ?",
             where_params=[sttm_id],
         )
+        learning_job_id, learning_status = self._async_jobs.enqueue(
+            snapshot_id=snapshot_id, sttm_id=sttm_id, project_id=sttm.project_id,
+            job_type="sttm_publish_projection",
+            payload={
+                "snapshot": snapshot_payload, "version_id": str(version_id),
+                "version_number": next_version, "user_id": user_id,
+                "session_id": payload.session_id,
+            },
+        )
+        return str(version_id), learning_job_id, learning_status
+
+    def _publication_provenance(
+        self, sttm_id: str, snapshot: dict[str, Any]
+    ) -> tuple[list[str], list[str]]:
+        inline = [item for item in snapshot.get("mapping_artifacts") or [] if isinstance(item, dict)]
+        mapping_rows = [item for item in snapshot.get("mapping_rows") or [] if isinstance(item, dict)]
+        artifact_ids = sorted({str(value) for item in [*inline, *mapping_rows]
+                               for value in [item.get("agent_artifact_id"), item.get("artifact_id"), item.get("ARTIFACT_ID")]
+                               if value})
+        recommendations = {str(value) for item in [*inline, *mapping_rows]
+                           for value in item.get("used_recommendation_ids") or [] if value}
+        # Only evidence actually referenced by this captured version can earn
+        # a publication outcome; the mapping's later/older artifacts cannot.
+        for offset in range(0, len(artifact_ids), 100):
+            page = artifact_ids[offset:offset + 100]
+            rows = self._session.sql(
+                f"SELECT ARTIFACT_ID, USED_RECOMMENDATION_IDS, PAYLOAD FROM {self._artifacts_table} "
+                f"WHERE ARTIFACT_ID IN ({', '.join('?' for _ in page)}) "
+                "AND (ARRAY_CONTAINS(?::VARIANT, ENTITY_IDS) OR PAYLOAD:sttm_id::STRING = ?)",
+                params=[*page, sttm_id, sttm_id],
+            ).collect()
+            found = set()
+            for row in rows:
+                record = row.as_dict() if hasattr(row, "as_dict") else dict(row)
+                found.add(str(record["ARTIFACT_ID"]))
+                details = self._coerce_json(record.get("PAYLOAD"), {})
+                recommendations.update(str(value) for value in (
+                    self._coerce_json(record.get("USED_RECOMMENDATION_IDS"), [])
+                    or details.get("used_recommendation_ids") or []
+                ) if value)
+            if found != set(page):
+                raise SnowflakeQueryError("Referenced mapping evidence is not yet available; publication was not captured.")
+        return artifact_ids, sorted(recommendations)
+
+    def _run_publish_projections(
+        self, *, project_id: str, sttm_id: str, projection_payload: dict[str, Any],
+        renew_lease: Callable[[], None] | None = None,
+    ) -> tuple[int, int]:
+        snapshot_payload = self._coerce_json(projection_payload.get("snapshot"), {})
+        next_version = int(projection_payload["version_number"])
+        user_id = projection_payload.get("user_id")
+        snapshot_id = str(snapshot_payload["snapshot_id"])
+        event_identity = f"publish:{sttm_id}:{projection_payload['version_id']}"
+        from app.core.learning_evidence import durable_event_id
+
         self._record_fir(
             event_type="sttm.published",
             user_id=user_id,
-            session_id=payload.session_id,
-            request_id=None,
+            session_id=projection_payload.get("session_id"),
+            request_id=event_identity,
             page=str(snapshot_payload.get("page") or "summary"),
             surface=str(snapshot_payload.get("surface") or "publish"),
             entity_type="sttm",
             entity_ids=[sttm_id, f"version:{next_version}"],
             payload={
-                "project_id": sttm.project_id,
+                "project_id": project_id,
                 "sttm_id": sttm_id,
                 "version_number": next_version,
-                "semantic_bundle_hash": semantic_bundle_hash,
+                "semantic_bundle_hash": self._semantic_bundle_hash(snapshot_payload),
                 "mapping_count": len(snapshot_payload.get("mapping_rows") or []),
             },
             context_key=str(snapshot_payload.get("context_key") or ""),
-            snapshot_id=snapshot_id or sttm.last_snapshot_id,
+            snapshot_id=snapshot_id,
             milestone="sttm.published",
+            strict=True,
         )
+        if renew_lease:
+            renew_lease()
         learning_count = self._record_agent_learnings(
-            project_id=sttm.project_id,
+            project_id=project_id,
             sttm_id=sttm_id,
             snapshot=snapshot_payload,
             user_id=user_id,
+            strict=True,
         )
+        if renew_lease:
+            renew_lease()
         learning_count += self._knowledge_projector.project(
-            project_id=sttm.project_id,
+            project_id=project_id,
             sttm_id=sttm_id,
             snapshot=snapshot_payload,
             outcome="published",
             user_id=user_id,
+            strict=True,
+            evidence={
+                "contract_version": "mapping_evidence_v1", "stage": "published",
+                "project_id": project_id, "sttm_id": sttm_id, "snapshot_id": snapshot_id,
+                "event_id": durable_event_id("sttm.published", event_identity), "request_id": event_identity,
+                "version_id": str(projection_payload["version_id"]),
+                "actor_id": user_id,
+            },
         )
+        if renew_lease:
+            renew_lease()
         self._record_target_mapping_patterns(
-            project_id=sttm.project_id,
+            project_id=project_id,
             sttm_id=sttm_id,
             snapshot=snapshot_payload,
             evidence_class="published_mapping",
             validation_status="published",
             base_confidence=0.97,
+            strict=True,
+            publication_version_id=str(projection_payload["version_id"]),
         )
+        if renew_lease:
+            renew_lease()
+        self._record_learned_relationships(sttm_id=sttm_id, snapshot=snapshot_payload, strict=True)
         logger.debug("Recorded %d published agent learnings for STTM %s", learning_count, sttm_id)
-        recommendation_ids: set[str] = set()
+        recommendation_ids: set[str] = set(snapshot_payload.get("_publication_recommendation_ids") or [])
         for row in snapshot_payload.get("mapping_rows") or []:
             if not isinstance(row, dict):
                 continue
@@ -2267,40 +2891,21 @@ class ProjectService:
                 for value in (row.get("used_recommendation_ids") or [])
                 if value
             )
-        for artifact in self._list_artifacts(sttm_id):
-            artifact_payload = artifact.get("PAYLOAD") if isinstance(artifact.get("PAYLOAD"), dict) else {}
-            recommendation_ids.update(
-                str(value)
-                for value in (
-                    artifact.get("USED_RECOMMENDATION_IDS")
-                    or artifact_payload.get("used_recommendation_ids")
-                    or []
-                )
-                if value
-            )
         for recommendation_id in recommendation_ids:
             self._memory.record_fir_recommendation_outcome(
                 recommendation_id=recommendation_id,
                 outcome_type="published",
                 context_key=str(snapshot_payload.get("context_key") or ""),
-                snapshot_id=snapshot_id or sttm.last_snapshot_id,
+                snapshot_id=snapshot_id,
+                request_id=event_identity,
                 user_id=user_id,
                 payload={
-                    "project_id": sttm.project_id,
+                    "project_id": project_id,
                     "sttm_id": sttm_id,
                     "version_number": next_version,
                 },
             )
-        return STTMPublishResponse(
-            project_id=sttm.project_id,
-            sttm_id=sttm_id,
-            version_id=str(version_id or ""),
-            version_number=next_version,
-            snapshot_id=snapshot_id or sttm.last_snapshot_id,
-            status="COMPLETE",
-            semantic_bundle_id=semantic_bundle_id,
-            semantic_bundle_hash=semantic_bundle_hash,
-        )
+        return learning_count, 1
 
     def _project_counts(self) -> dict[str, dict[str, Any]]:
         project_columns = self._table_columns(self._projects_table)
@@ -2593,8 +3198,48 @@ class ProjectService:
         semantic = snapshot.get("semantic") if isinstance(snapshot.get("semantic"), dict) else {}
         return str(bundle.get("bundle_hash") or semantic.get("bundle_hash") or "") or None
 
+    @staticmethod
+    def _complete_table_refs(values: list[Any]) -> list[dict[str, Any]]:
+        refs: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for value in values:
+            if isinstance(value, dict):
+                parts = [str(value.get(key) or "").strip() for key in ("database", "schema", "table")]
+                alias = value.get("alias")
+            else:
+                parts = [part.strip().strip('"') for part in str(value or "").split(".")]
+                alias = None
+            if len(parts) != 3 or not all(parts) or parts[0].startswith("sql-cte:"):
+                continue
+            key = ".".join(parts).upper()
+            if key in seen:
+                continue
+            seen.add(key)
+            refs.append({"database": parts[0], "schema": parts[1], "table": parts[2], "alias": alias})
+        return refs
+
+    def _persistable_source_tables(self, snapshot: dict[str, Any]) -> list[dict[str, Any]]:
+        """Physical sources to persist; never blank rows, never an empty set by accident.
+
+        Uploaded workspaces can carry their physical inputs only on derived
+        sources. When no complete top-level source exists, those inputs are the
+        mapping's sources rather than an empty list that erases them.
+        """
+        raw_tables = snapshot.get("source_tables") if isinstance(snapshot.get("source_tables"), list) else []
+        complete = self._complete_table_refs(raw_tables)
+        if len(complete) < len(raw_tables):
+            increment("autosave.sources.incomplete_ref_skipped", amount=len(raw_tables) - len(complete))
+        if complete:
+            return complete
+        derived_inputs: list[Any] = []
+        for derived in snapshot.get("derived_sources") or []:
+            if isinstance(derived, dict):
+                derived_inputs.extend(derived.get("base_source_tables") or [])
+                derived_inputs.extend(derived.get("table_ids") or [])
+        return self._complete_table_refs(derived_inputs)
+
     def _replace_sources(self, sttm_id: str, snapshot: dict[str, Any], *, user_id: str | None) -> int:
-        source_tables = self._snapshot_tables(snapshot, "source_tables")
+        source_tables = self._persistable_source_tables(snapshot)
         derived_sources = snapshot.get("derived_sources") if isinstance(snapshot.get("derived_sources"), list) else []
         if not self._settings.sttm_source_bulk_write_v1:
             return self._replace_sources_legacy(
@@ -3029,6 +3674,7 @@ class ProjectService:
         snapshot: dict[str, Any],
         previous_snapshot: dict[str, Any] | None,
         user_id: str | None,
+        strict: bool = False,
     ) -> int:
         events = [
             event
@@ -3037,6 +3683,19 @@ class ProjectService:
             and str(event.get("event_type") or "").strip().lower()
             in self._MEANINGFUL_AUTOSAVE_FIR_EVENTS
         ]
+        from app.core.learning_evidence import manual_mapping_decisions
+
+        for decision in manual_mapping_decisions(
+            snapshot, previous_snapshot, project_id=project_id, sttm_id=sttm_id, actor_id=user_id,
+        ):
+            receipt = decision["receipt"]
+            events.append({
+                "event_type": f"mapping.{receipt['stage']}", "entity_type": "mapping_row",
+                "entity_ids": [project_id, sttm_id], "request_id": receipt["request_id"],
+                "event_payload": {"learning_evidence": receipt, "target_column": receipt["target_column"],
+                                  "before": decision["before"], "after": decision["after"],
+                                  "scope_hash": decision["scope_hash"]},
+            })
         def validation_key(value: dict[str, Any]) -> str:
             return self._snapshot_hash(value)
 
@@ -3101,11 +3760,13 @@ class ProjectService:
                 }
             )
         for validation in new_validations:
-            status = (
-                "sql.validation_passed"
-                if validation.get("valid") is True
-                else "sql.validation_failed"
+            # The UI records a mapping_sql_validation receipt only after Compile &
+            # Validate succeeds; it is never a failure even without "valid".
+            passed = validation.get("valid") is True or (
+                str(validation.get("kind") or "").lower() == "mapping_sql_validation"
+                and validation.get("valid") is not False
             )
+            status = "sql.validation_passed" if passed else "sql.validation_failed"
             events.append(
                 {
                     "event_type": status,
@@ -3151,6 +3812,7 @@ class ProjectService:
                 context_key=str(snapshot.get("context_key") or ""),
                 snapshot_id=str(snapshot.get("snapshot_id") or ""),
                 milestone=str(snapshot.get("milestone") or payload.action or ""),
+                strict=strict,
             )
             count += 1
         return count
@@ -3170,9 +3832,10 @@ class ProjectService:
         context_key: str | None = None,
         snapshot_id: str | None = None,
         milestone: str | None = None,
-    ) -> None:
+        strict: bool = False,
+    ) -> str | None:
         try:
-            self._memory.record_fir_event(
+            return self._memory.record_fir_event(
                 event_type=event_type,
                 user_id=user_id,
                 session_id=session_id,
@@ -3188,6 +3851,8 @@ class ProjectService:
             )
         except Exception as exc:  # pragma: no cover - FIR should not block save/publish
             logger.warning("Failed to record FIR event %s: %s", event_type, exc)
+            if strict:
+                raise
 
     def _record_agent_learnings(
         self,
@@ -3196,6 +3861,7 @@ class ProjectService:
         sttm_id: str,
         snapshot: dict[str, Any],
         user_id: str | None,
+        strict: bool = False,
     ) -> int:
         """Record only explicit corrections, accepted rows, and trusted imports.
 
@@ -3254,10 +3920,13 @@ class ProjectService:
                         project_id=project_id,
                         sttm_id=sttm_id,
                         user_id=user_id,
+                        strict=strict,
                     )
                     count += 1
                 except Exception as exc:
                     logger.debug("Failed to record mapping correction learning: %s", exc)
+                    if strict:
+                        raise
                 continue
 
             if is_accepted and confidence >= 0.7:
@@ -3288,10 +3957,13 @@ class ProjectService:
                         target_table=target_table or None,
                         source_tables=source_tables,
                         provenance=provenance or None,
+                        strict=strict,
                     )
                     count += 1
                 except Exception as exc:
                     logger.debug("Failed to record mapping acceptance learning: %s", exc)
+                    if strict:
+                        raise
 
         return count
 
@@ -3304,6 +3976,8 @@ class ProjectService:
         evidence_class: str,
         validation_status: str,
         base_confidence: float,
+        strict: bool = False,
+        publication_version_id: str | None = None,
     ) -> int:
         """Persist one reusable, typed FIR pattern for each trusted mapping row.
 
@@ -3322,6 +3996,16 @@ class ProjectService:
             for item in self._snapshot_tables(snapshot, "source_tables")
             if self._table_ref_to_fqn(item)
         ]
+        # Capture contracts from the immutable published/validated snapshot,
+        # never from a later mutable draft or inferred from a column's name.
+        source_profiles: dict[tuple[str, ...], dict[str, Any]] = {}
+        for node in (snapshot.get("relation_graph") or {}).get("nodes") or []:
+            if not isinstance(node, dict):
+                continue
+            relation_names = [node.get("alias"), self._table_ref_to_fqn(node.get("table"))]
+            for relation_name in dict.fromkeys(filter(None, relation_names)):
+                for profile in semantic_column_profiles(relation_name, node):
+                    source_profiles[column_identity(profile["physical_name"])] = profile
         trusted_rows: list[dict[str, Any]] = []
         for row in rows:
             if not isinstance(row, dict):
@@ -3337,19 +4021,25 @@ class ProjectService:
             ).strip()
             if not target_column:
                 continue
+            expression = published_expression(row)
+            attribute_name = str(row.get("attribute_name") or "").lstrip("$")
+            if not expression and row.get("mapping_mode") == "attribute" and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", attribute_name):
+                expression = f"${attribute_name}"
             trusted_rows.append(
                 {
                     **row,
                     "target_alias": target_column,
                     "target_table": target_table,
                     "source_columns": self._extract_source_columns(row),
-                    "transformation": (
-                        row.get("preprocessing_rule")
-                        or row.get("rule")
-                        or row.get("expression")
-                        or row.get("source_expression")
-                        or ""
-                    ),
+                    "source_column_profiles": [
+                        source_profiles.get(column_identity(column), next((
+                            profile for profile in row.get("source_column_profiles") or []
+                            if isinstance(profile, dict) and column_identity(profile.get("physical_name")) == column_identity(column)
+                        ), {"physical_name": column}))
+                        for column in self._extract_source_columns(row)
+                    ],
+                    "transformation": expression,
+                    "constant_value": expression if row.get("mapping_mode") == "attribute" and re.fullmatch(r"\$[A-Za-z_][A-Za-z0-9_]*", expression) else row.get("constant_value"),
                     "field_definition": (
                         row.get("natural_language_rule")
                         or row.get("description")
@@ -3369,32 +4059,39 @@ class ProjectService:
             }
         )
         asset_id = f"sttm_{sttm_id}_{snapshot_hash[:20]}"
+        if evidence_class == "published_mapping":
+            project_context = {
+                key: snapshot.get(key)
+                for key in ("project_name", "project_description", "project_domain", "project_outcome")
+                if snapshot.get(key) is not None
+            }
+        else:
+            project_context = self._project_business_context(project_id) if project_id else {}
+        filters = snapshot.get("filters") or snapshot.get("query_shaping_rules") or []
+        population_rules = ([{"rule_type": "saved_population", "population_contract": filters}]
+                            if isinstance(filters, dict) else [item for item in filters if isinstance(item, dict)])
         parsed_document = {
             "target_table": target_table,
-            "logical_target_key": str(
+            "logical_target_key": optional_identifier(
                 (snapshot.get("mapping_intent") or {}).get("logical_target_key")
                 if isinstance(snapshot.get("mapping_intent"), dict)
                 else ""
-            ) or None,
+            ),
             "source_tables": source_tables,
             "source_system": (
                 str((snapshot.get("mapping_intent") or {}).get("source_system_key") or "")
                 if isinstance(snapshot.get("mapping_intent"), dict)
                 else ""
-            ) or self._infer_source_vendor(source_tables),
+            ) or str(project_context.get("source_system_key") or "").upper()
+            or self._infer_source_vendor(source_tables),
+            "project_context": {
+                key: value for key, value in project_context.items() if key != "source_system_key"
+            },
             "entity_meaning": snapshot.get("mapping_intent"),
             "column_mappings": trusted_rows,
             "join_patterns": snapshot.get("relationships") or [],
             "ctes": snapshot.get("derived_sources") or [],
-            "business_rules": [
-                item
-                for item in (
-                    snapshot.get("filters")
-                    or snapshot.get("query_shaping_rules")
-                    or []
-                )
-                if isinstance(item, dict)
-            ],
+            "business_rules": population_rules,
         }
         try:
             service = TargetMappingPatternService(self._session, self._settings)
@@ -3405,6 +4102,13 @@ class ProjectService:
                 evidence_class=evidence_class,
                 base_confidence=base_confidence,
             )
+            if strict and len(extracted) != len(trusted_rows):
+                raise ValueError("Learning projection did not capture every mapped row; published snapshot remains available for retry.")
+            sql_artifacts = {
+                key: hashlib.sha256(str(snapshot[key]).encode("utf-8")).hexdigest()
+                for key in ("raw_mapping_sql", "mapping_sql", "compiled_mapping_sql", "compiled_mapping_script_sql")
+                if snapshot.get(key)
+            }
             patterns = [
                 pattern.model_copy(
                     update={
@@ -3414,9 +4118,15 @@ class ProjectService:
                             **pattern.provenance,
                             "sttm_id": sttm_id,
                             "evidence_class": evidence_class,
+                            "snapshot_id": snapshot.get("snapshot_id"),
+                            "publication_version_id": publication_version_id,
+                            "publication_capture_id": (snapshot.get("_publication_capture") or {}).get("id"),
+                            "sql_artifact_hashes": sql_artifacts,
                         },
                         "evidence_ids": sorted(
-                            {*pattern.evidence_ids, sttm_id}
+                            {*pattern.evidence_ids, sttm_id,
+                             *([publication_version_id] if publication_version_id else []),
+                             *([str(snapshot["snapshot_id"])] if snapshot.get("snapshot_id") else [])}
                         ),
                     }
                 )
@@ -3436,6 +4146,28 @@ class ProjectService:
                 sttm_id,
                 exc,
             )
+            if strict:
+                raise
+            return 0
+
+    def _record_learned_relationships(self, *, sttm_id: str, snapshot: dict[str, Any], strict: bool = False) -> int:
+        """Remember the physical joins of a published mapping for Add Join."""
+        relationships = [
+            item for item in snapshot.get("relationships") or [] if isinstance(item, dict)
+        ]
+        if not relationships:
+            return 0
+        try:
+            return RelationshipLearningService(self._session, self._settings).record(
+                relationships,
+                evidence_class="published_mapping",
+                support_key=f"sttm:{sttm_id}",
+                strict=strict,
+            )
+        except Exception as exc:  # Learning must never block a publish.
+            logger.warning("Failed to record learned joins for STTM %s: %s", sttm_id, exc)
+            if strict:
+                raise
             return 0
 
     @staticmethod
@@ -3503,13 +4235,24 @@ class ProjectService:
             "has_sql": bool(snapshot.get("mapping_sql") or snapshot.get("mapping_preview_sql")),
         }
 
-    def _latest_snapshot(self, sttm_id: str) -> dict[str, Any] | None:
+    def _latest_snapshot(
+        self,
+        sttm_id: str,
+        *,
+        snapshot_id: str | None = None,
+    ) -> dict[str, Any] | None:
         try:
+            snapshot_filter = (
+                f"AND SNAPSHOT_ID = {self._quote_literal(snapshot_id)}"
+                if snapshot_id
+                else ""
+            )
             rows = self._session.sql(
                 f"""
                 SELECT SNAPSHOT_ID, SNAPSHOT_PAYLOAD, RAW_MAPPING_SQL, PARSED_MAPPING_MODEL
                 FROM {self._snapshots_table}
                 WHERE STTM_ID = {self._quote_literal(sttm_id)}
+                  {snapshot_filter}
                 ORDER BY CREATED_AT DESC
                 LIMIT 1
                 """
@@ -3528,7 +4271,7 @@ class ProjectService:
             parsed_mapping_model = self._coerce_json(row.get("PARSED_MAPPING_MODEL"), {})
             if parsed_mapping_model:
                 snapshot["parsed_mapping_model"] = parsed_mapping_model
-            snapshot.setdefault("snapshot_id", str(row.get("SNAPSHOT_ID") or ""))
+            snapshot["snapshot_id"] = str(row.get("SNAPSHOT_ID") or "")
             return snapshot
         except Exception as exc:
             logger.warning("Latest snapshot unavailable for STTM %s: %s", sttm_id, exc)

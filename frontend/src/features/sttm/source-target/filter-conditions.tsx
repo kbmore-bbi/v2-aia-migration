@@ -30,6 +30,8 @@ import { SqlEditor } from "@/components/sql";
 import { TOUR_TARGETS } from "@/features/tour/constants/tour-targets";
 import { getApiErrorMessage } from "@/api/axiosInstance";
 import { dbService } from "@/services/dbService";
+import { appendPreviewClauses, type PreviewClauses } from "./query-preview-clauses";
+import { readablePreviewSql } from "@/features/sttm/mapping/relation-alias";
 
 export type { RuleLogic, RuleCondition, RuleGroup, RuleNode };
 
@@ -75,16 +77,14 @@ interface FilterConditionsProps {
   initialGroupBy?: string[];
   initialOrderBy?: string[];
   previewSql?: string;
+  preservedClauses?: PreviewClauses;
   expandedPreviewSql?: string;
   expandedReferenceReplacements?: Record<string, string>;
+  previewRelations?: Array<{ identity: string; alias: string; displaySeed?: string | null }>;
   relationships?: JoinConfig[];
   drivingTableId?: string | null;
   previewLabel?: string;
   showPreview?: boolean;
-  /** `data-tour` value for the query preview editor. */
-  previewTourTarget?: string;
-  /** Extra styles for the "Filter conditions" title (Select Tables passes its title style). */
-  titleSx?: Record<string, string | number>;
   /** Validate and hydrate edited preview SQL back into the visual builder. */
   onApplySql?: (sql: string) => void | { message?: string } | Promise<void | { message?: string }>;
 }
@@ -154,15 +154,15 @@ export function FilterConditions({
   initialGroupBy,
   initialOrderBy,
   previewSql,
+  preservedClauses,
   expandedPreviewSql,
   expandedReferenceReplacements,
+  previewRelations,
   relationships = [],
   drivingTableId,
   previewLabel = "QUERY PREVIEW",
   showPreview = true,
-  previewTourTarget,
   onApplySql,
-  titleSx,
 }: FilterConditionsProps) {
   const cw = { ...DEFAULT_CONTROL_SIZES, ...controlSizes };
 
@@ -992,17 +992,16 @@ export function FilterConditions({
   const selectedPreviewSql = previewMode === "expanded" && expandedPreviewSql
     ? expandedPreviewSql
     : previewSql;
-  let resolvedPreviewSql = [
-    selectedPreviewSql?.trim() ?? "",
-    fullSql ? `WHERE\n${fullSql}` : "",
-    groupBySql ? `GROUP BY\n  ${groupBySql}` : "",
-    orderBySql ? `ORDER BY\n  ${orderBySql}` : "",
-  ]
-    .filter(Boolean)
-    .join("\n\n");
+  let resolvedPreviewSql = appendPreviewClauses(selectedPreviewSql ?? "", {
+    whereSql: fullSql || preservedClauses?.whereSql,
+    groupBySql: groupBySql || preservedClauses?.groupBySql,
+    orderBySql: orderBySql || preservedClauses?.orderBySql,
+    modifiers: preservedClauses?.modifiers,
+  });
   for (const [reference, alias] of Object.entries(expandedReferenceReplacements ?? {})) {
     resolvedPreviewSql = resolvedPreviewSql.split(reference).join(alias);
   }
+  resolvedPreviewSql = readablePreviewSql(resolvedPreviewSql, previewRelations ?? []);
   const editablePreviewSql = previewOverrides[previewMode] ?? resolvedPreviewSql;
   const hasPreviewOverride = previewOverrides[previewMode] !== undefined;
   const hasPreviewChanges = hasPreviewOverride && editablePreviewSql !== resolvedPreviewSql;
@@ -1291,7 +1290,6 @@ export function FilterConditions({
               ...textStyleCssVars("cardTitle"),
               textTransform: "capitalize",
               letterSpacing: "-0.01em",
-              ...titleSx,
             }}
           >
             Filter conditions
@@ -1562,7 +1560,7 @@ export function FilterConditions({
     </AiaBox>
 
       {showPreview && tables.length > 0 && (
-        <AiaBox className="filter-preview" data-tour={previewTourTarget}>
+        <AiaBox className="filter-preview" data-tour={TOUR_TARGETS.sttmQueryPreview}>
           <SqlEditor
             className="filter-preview__sql-editor"
             value={editablePreviewSql}

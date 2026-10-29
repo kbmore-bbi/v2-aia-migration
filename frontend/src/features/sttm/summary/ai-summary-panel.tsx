@@ -18,10 +18,6 @@ import { TOUR_TARGETS } from "@/features/tour/constants/tour-targets";
 
 import type { SummaryMetrics } from "./summary-utils";
 import { getMappedSourceColumnLabel, summaryStatusLabel } from "./summary-utils";
-import {
-  sttmSelectTablesTitleIconSx,
-  sttmSelectTablesTitleSx,
-} from "@/features/sttm/layout/sttm-sidebar-text-styles";
 
 type AiSummaryPanelProps = {
   metrics: SummaryMetrics;
@@ -83,7 +79,7 @@ function SourceTableRow({ label }: { label: string }) {
         sx={{
           fontSize: "0.78rem",
           fontWeight: 500,
-          color: "var(--aia-text-color)",
+          color: "#111827",
           lineHeight: 1.3,
           ...MONO_TEXT_SX,
         }}
@@ -169,7 +165,7 @@ function MappedColumnRow({
         sx={{
           fontSize: "0.72rem",
           fontWeight: 700,
-          color: "var(--aia-text-color)",
+          color: "#111827",
           letterSpacing: "0.04em",
           textTransform: "uppercase",
           ...MONO_TEXT_SX,
@@ -338,8 +334,8 @@ export function AiSummaryPanel({
         sx={{ px: 2, py: 1.5, borderBottom: "1px solid #e5e7eb", backgroundColor: "#fff" }}
       >
         <AiaStack direction="row" spacing={1} sx={{ alignItems: "center" }}>
-          <SttmSidebarSectionIcon kind="ai" sx={sttmSelectTablesTitleIconSx} />
-          <AiaText sx={sttmSelectTablesTitleSx}>
+          <SttmSidebarSectionIcon kind="ai" fontSize={18} />
+          <AiaText sx={{ fontSize: "0.92rem", fontWeight: 700, color: "#111827" }}>
             AI Summary
           </AiaText>
         </AiaStack>
@@ -374,7 +370,7 @@ export function AiSummaryPanel({
               <AiaText sx={{ fontSize: "0.74rem", color: "#64748b" }}>
                 Column Coverage
               </AiaText>
-              <AiaText sx={{ fontSize: "0.82rem", fontWeight: 700, color: "var(--aia-text-color)" }}>
+              <AiaText sx={{ fontSize: "0.82rem", fontWeight: 700, color: "#111827" }}>
                 {metrics.mappedCount}/{metrics.totalCount}
               </AiaText>
             </AiaBox>

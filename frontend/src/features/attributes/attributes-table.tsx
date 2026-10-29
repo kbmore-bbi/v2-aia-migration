@@ -1,6 +1,6 @@
 "use client";
+import { APP_FONT_FAMILY } from "@/theme/fonts";
 
-import { APP_FONT_FAMILY } from '@/theme/fonts';
 import {
   AiaBox,
   AiaCheckbox,
@@ -291,7 +291,7 @@ export default function AttributesTable({
                     </AiaText>
                   </AiaTableCellPrimitive>
                   <AiaTableCellPrimitive sx={columnSxByKey.attributeName}>
-                    <AiaText sx={{ ...cellTextSx, fontWeight: 700, color: "var(--aia-text-color)" }}>
+                    <AiaText sx={{ ...cellTextSx, fontWeight: 700, color: "#111827" }}>
                       {row.attributeName}
                     </AiaText>
                   </AiaTableCellPrimitive>

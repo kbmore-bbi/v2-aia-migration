@@ -15,6 +15,16 @@ export const MAPPED_ROW_CHANGE_MESSAGES = {
     'Changing the transform rule will clear all Source Column values for this row (including Direct pick and pre-process). Auto-map confidence is cleared.',
   transformRuleKeepSource:
     'Changing the transform rule will update how this source column is applied. Auto-map confidence is cleared.',
+  sourceColumn:
+    'Changing the source will replace the current mapping and clear the confidence score.',
+  projectAttribute:
+    'Changing the firm value will replace the current mapping and clear the confidence score.',
+  directPick:
+    'Selecting a new source column will replace the current mapping and clear the confidence score.',
+  preProcess:
+    'Editing pre-process will modify the current mapping and clear the confidence score.',
+  recommendation:
+    'Applying this recommendation will replace the current mapping.',
 } as const;
 
 export function hasFilledMappingSourceColumn(

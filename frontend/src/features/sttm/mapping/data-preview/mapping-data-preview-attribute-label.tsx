@@ -19,7 +19,7 @@ export function MappingDataPreviewAttributeLabel({
         sx={{
           fontSize: '0.8rem',
           fontWeight: 400,
-          color: "var(--aia-text-color)",
+          color: '#111827',
           lineHeight: 1.35,
           overflowWrap: 'anywhere',
         }}

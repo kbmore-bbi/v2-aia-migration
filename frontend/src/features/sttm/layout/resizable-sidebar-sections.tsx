@@ -17,6 +17,7 @@ import {
 } from "@/components/ui/aia-resize-handle";
 import { SIDEBAR_NAV_TOKENS } from "@/config/sidebar-nav-tokens";
 import { sttmSidebarIconSlotSx } from "@/features/sttm/layout/sttm-sidebar-icon-slot";
+import type { CSSProperties } from 'react';
 
 export type ResizableSidebarSection = {
   id: string;
@@ -32,10 +33,8 @@ type ResizableSidebarSectionsProps = {
   minBodyHeight?: number;
   /** When the whole sidebar rail is icon-only; section headers still show icon + label when false. */
   sidebarCollapsed?: boolean;
-  /** Extra styles for the section header titles (e.g. Select Tables weight/spacing). */
-  titleSx?: Record<string, string | number>;
-  /** Extra styles for the section header icons (e.g. Select Tables title-icon color/size). */
-  iconSx?: Record<string, string | number>;
+  titleSx?: CSSProperties;
+  iconSx?: CSSProperties;
 };
 
 const SECTION_HEADER_HEIGHT = SIDEBAR_NAV_TOKENS.itemHeight;

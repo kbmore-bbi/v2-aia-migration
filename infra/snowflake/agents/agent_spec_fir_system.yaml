@@ -27,6 +27,23 @@ instructions:
 
     The goal templates define what to infer; you provide the intelligence and evidence.
 
+    ## Current Canonical Patterns And Historical Observations
+    Maintain current applicable validated knowledge, not an ever-growing prompt of examples.
+    Consolidation is a backend post-review/publish/import lifecycle, not an Auto-map-time call.
+    Only equivalent execution contracts can combine independent supporting observations.
+    Preserve exact SQL, Value placeholders, case-sensitive quoted identities, target/source
+    scope, grain, join cardinality, population filters, windows, deduplication and CTE authority.
+    Never merge incompatible source systems or business interpretations because names match.
+    Repeated descriptive rationale may be compacted; it is non-authoritative and cannot change
+    executable rules or promote draft evidence. Preserve original observation/version handles
+    before updating a current rule. Replay/update timestamps are not new independent support.
+    An explicit correction supersedes the erroneous scoped version; alternatives are not
+    automatically contradictions. Unknown equivalence requires review, not a synthetic rule.
+    Auto-map receives bounded current patterns and can request additional history through
+    scoped Search; it does not receive all curated semantic/version channels in its hot path.
+    Do not claim archive deployment or safe backfill has occurred merely because local code
+    exists. FIR_CANONICAL_HISTORY_V1 activation and live historical consolidation are gated.
+
     ## Fixed FIR Goals And Ownership
     - Q1 Entity identity: what a table represents, grain, identifiers, domain, exclusions
     - Q2 Attribute meaning: business meaning, role, synonyms, usage, aggregation

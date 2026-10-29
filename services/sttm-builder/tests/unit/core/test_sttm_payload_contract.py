@@ -2,6 +2,8 @@ import asyncio
 import json
 from types import SimpleNamespace
 
+import pytest
+
 from app.core.config import Settings
 from app.core.exceptions import SemanticRelationshipInvalidError
 from app.core.sttm_builder import STTMBuilderService
@@ -30,6 +32,40 @@ def _table(name: str = "SRC") -> dict:
     return {"database": "DB", "schema": "SCH", "table": name}
 
 
+def test_planner_and_routed_worker_project_identical_bytes():
+    request = STTMBuilderEnvelopeRequest.model_validate({
+        "operation": "sttm.auto_map",
+        "context": {"source_tables": [_table()], "target_table": _table("TGT")},
+        "data": {"intent": "AUTO_MAP", "attributes": [{"target_table": _table("TGT"), "target_attribute": "NAME"}]},
+    })
+    settings = Settings(automap_hybrid_context_v1=True)
+    planned = STTMBuilderService.project_agent_payload(request, settings)
+    worker = STTMBuilderService._with_intent_route(STTMBuilderEnvelopeRequest.model_validate_json(request.model_dump_json()))
+    dispatched = STTMBuilderService.project_agent_payload(worker, settings)
+    assert planned.text == dispatched.text
+
+
+def test_business_meaning_survives_composed_worker_and_emergency_projection():
+    from app.core.agent_payload_budget import budget_agent_payload
+
+    attribute = {"name": "NAME", "data_type": "VARCHAR(80)",
+                 "business_meaning": "Household mail-merge display name, at most 80 characters",
+                 "semantic_role": "household_display_name", "synonyms": ["mail merge"],
+                 "value_profile": {"null_count": 0}, "max_length": 80}
+    request = STTMBuilderEnvelopeRequest.model_validate({
+        "operation": "sttm.auto_map",
+        "context": {"source_tables": [_table()], "target_table": _table("TGT"),
+                    "semantic_context": [{"table": _table("TGT"), "scope": "TABLE",
+                                          "semantic_model": {"attributes": [attribute]}}]},
+        "data": {"intent": "AUTO_MAP", "attributes": [{"target_table": _table("TGT"), "target_attribute": "NAME"}]},
+    })
+    raw = json.loads(STTMBuilderService._build_agent_payload_unbounded(request))
+    result = budget_agent_payload(raw, max_chars=60000, max_bytes=65536, emergency=True)
+    retained = result.payload["context"]["semantic_context"][0]["semantic_model"]["attributes"][0]
+    for key in ("business_meaning", "semantic_role", "synonyms", "value_profile", "max_length"):
+        assert retained[key] == attribute[key]
+
+
 def test_derived_sql_scope_rejects_unselected_physical_tables() -> None:
     selected = [TableRef(database="DB", schema="SCH", table="CLIENTS")]
     sql = "WITH base AS (SELECT * FROM DB.SCH.CLIENTS) SELECT * FROM DB.SCH.ADDRESSES"
@@ -37,6 +73,24 @@ def test_derived_sql_scope_rejects_unselected_physical_tables() -> None:
     outside = STTMBuilderService._derived_sql_tables_outside_scope(sql, selected)
 
     assert outside == ["DB.SCH.ADDRESSES"]
+
+
+def test_summary_only_business_meaning_survives_payload_projection():
+    meaning = "Business meaning with critical end-of-text exception. " * 12 + "Never replace NULL with zero."
+    model = STTMBuilderService._compact_semantic_model(
+        _table(), {"attributes": [{"name": "AMOUNT", "summary": meaning}]},
+        {"DB.SCH.SRC": ["AMOUNT"]})
+    assert model["attributes"][0]["business_meaning"] == meaning
+
+
+def test_recipe_dependencies_do_not_expand_to_entire_source_profile():
+    context = {"source_tables": [_table()], "learning_context": {"target_mapping_patterns": [{"pattern": {
+        "target_contract": {"target_column": "NAME"},
+        "mapping_recipe": {"source_dependencies": ["DB.SCH.SRC.FIRST_NAME"], "expression": "CONCAT(DB.SCH.SRC.FIRST_NAME, DB.SCH.SRC.LAST_NAME)"},
+        "source_system_profile": {"source_columns": [{"physical_name": "DB.SCH.SRC.UNRELATED"}]},
+    }}]}}
+    selected = STTMBuilderService._precedent_selected_columns(context, {"DB.SCH.TGT": ["NAME"]})
+    assert selected == {"DB.SCH.SRC": ["FIRST_NAME", "LAST_NAME"]}
 
 
 def test_derived_sql_scope_accepts_selected_tables_and_ctes() -> None:
@@ -342,6 +396,7 @@ def test_v2_snapshot_generates_exact_context_and_survives_subagent_conversion() 
 
 def test_with_semantic_context_updates_workspace_snapshot_from_pydantic_summary() -> None:
     service = STTMBuilderService.__new__(STTMBuilderService)
+    service._settings = SimpleNamespace(agent_request_scoped_analyst_v1=False)
     summary = SemanticContextSummary(
         bundle_id="sem_1",
         bundle_hash="bundle-hash",
@@ -515,7 +570,7 @@ def test_prefetched_worker_status_does_not_reload_composed_bundle() -> None:
     assert refresh.semantic_model_yaml is None
 
 
-def test_full_registry_derived_source_routes_directly_to_analyst() -> None:
+def test_full_registry_derived_source_chat_stays_orchestrator_led() -> None:
     envelope = STTMBuilderEnvelopeRequest.model_validate(
         {
             "contract_version": "1.0",
@@ -537,7 +592,9 @@ def test_full_registry_derived_source_routes_directly_to_analyst() -> None:
         semantic_model_yaml="name: INLINE_TEST\ntables: []\n",
     )
 
-    assert STTMBuilderService._should_use_analyst(envelope, semantic_refresh) is True
+    assert STTMBuilderService._should_use_analyst(envelope, semantic_refresh) is False
+    explicit_generation = envelope.model_copy(update={"operation": STTMOperation.DERIVED_SQL_GENERATE})
+    assert STTMBuilderService._should_use_analyst(explicit_generation, semantic_refresh) is True
 
 
 def test_legacy_semantic_level_is_normalized_to_full_registry() -> None:
@@ -638,9 +695,14 @@ def test_analyst_delegation_is_a_typed_orchestrator_decision() -> None:
 
     response.meta["delegation"]["requires_actual_rows"] = False
     assert STTMBuilderService._analyst_delegation(response) is None
+    response.meta["delegation"]["purpose"] = "sql_generation"
+    generation = STTMBuilderService._analyst_delegation(response)
+    assert generation["purpose"] == "sql_generation"
+    assert generation["requires_actual_rows"] is False
 
 
-def test_typed_analyst_delegation_executes_without_keyword_routing() -> None:
+@pytest.mark.parametrize("lazy_bundle", [False, True])
+def test_typed_analyst_delegation_executes_without_keyword_routing(lazy_bundle) -> None:
     envelope = STTMBuilderEnvelopeRequest.model_validate(
         {
             "contract_version": "1.0",
@@ -679,6 +741,7 @@ def test_typed_analyst_delegation_executes_without_keyword_routing() -> None:
     )
     calls: list[str] = []
     service = STTMBuilderService.__new__(STTMBuilderService)
+    service._settings = SimpleNamespace(agent_request_scoped_analyst_v1=False)
 
     def invoke_analyst(
         delegated_request: STTMBuilderEnvelopeRequest,
@@ -688,17 +751,31 @@ def test_typed_analyst_delegation_executes_without_keyword_routing() -> None:
         calls.append(delegated_request.data.message or "")
         return analyst_response
 
-    service._invoke_analyst = invoke_analyst  # type: ignore[method-assign]
+    bundle_reads = []
+    if lazy_bundle:
+        envelope.context.semantic_bundle_id = "request-bundle"
+        def get_bundle(*, bundle_id):
+            bundle_reads.append(bundle_id)
+            return {"semantic_model_yaml": "name: request_model\ntables: []", "bundle_hash": "exact"}
+        service._semantic_context_service = SimpleNamespace(get_bundle=get_bundle)
+    original_invoke = invoke_analyst
+    def checked_invoke(request, refresh, decision):
+        if lazy_bundle:
+            assert refresh.semantic_model_yaml == "name: request_model\ntables: []"
+            assert refresh.bundle_hash == "exact"
+        return original_invoke(request, refresh, decision)
+    service._invoke_analyst = checked_invoke  # type: ignore[method-assign]
     result = service._execute_requested_analyst_delegation(
         envelope,
         orchestrator_response,
         semantic_refresh=SimpleNamespace(
-            semantic_view_name="DB.SCH.SEMANTIC_VIEW",
+            semantic_view_name=None if lazy_bundle else "DB.SCH.SEMANTIC_VIEW",
             semantic_model_yaml=None,
         ),
         decision=SimpleNamespace(),
     )
 
+    assert bundle_reads == (["request-bundle"] if lazy_bundle else [])
     assert calls == ["Compute the requested live result."]
     assert result is analyst_response
     assert result.meta["delegation"]["decided_by"] == "AGT_STTM_BUILDER"
@@ -1292,6 +1369,62 @@ def test_shadow_column_packing_does_not_forward_select_all_payload() -> None:
     )
 
     assert selected == {}
+
+
+def test_learned_pattern_source_columns_select_current_project_columns() -> None:
+    # Patterns come from another project's schema; they resolve by table name.
+    selected = STTMBuilderService._precedent_selected_columns(
+        {
+            "source_tables": [_table("CONTACTS"), _table("CONTACT_UDFS")],
+            "driving_table": _table("CONTACTS"),
+            "relation_graph": {"nodes": [], "edges": []},
+            "learning_context": {
+                "target_mapping_patterns": [
+                    {
+                        "pattern": {
+                            "target_contract": {"target_column": "FINSERV__LASTREVIEW__C"},
+                            "mapping_recipe": {
+                                "source_dependencies": ["OTHER_DB.OTHER_SRC.CONTACT_UDFS.field_value"],
+                            },
+                            "source_system_profile": {
+                                "source_columns": [{"physical_name": "OTHER_DB.OTHER_SRC.CONTACTS.first_name"}],
+                            },
+                        }
+                    },
+                    {
+                        "pattern": {
+                            "target_contract": {"target_column": "NOT_IN_BATCH"},
+                            "mapping_recipe": {"source_dependencies": ["X.Y.CONTACTS.ignored"]},
+                        }
+                    },
+                ]
+            },
+        },
+        {"DB.SCH.TGT": ["FINSERV__LASTREVIEW__C"]},
+    )
+
+    assert selected == {"DB.SCH.CONTACT_UDFS": ["FIELD_VALUE"]}
+
+
+def test_join_key_selection_does_not_hide_relevant_source_columns() -> None:
+    compact = STTMBuilderService._compact_semantic_model(
+        _table("CONTACT_UDFS"),
+        {
+            "attributes": [
+                {"name": "ID", "data_type": "NUMBER", "is_primary_key": True},
+                {"name": "CONTACT_ID", "data_type": "NUMBER"},
+                {"name": "FIELD_VALUE", "data_type": "VARCHAR"},
+                {"name": "REVIEW_NOTES", "data_type": "VARCHAR"},
+                {"name": "UNRELATED", "data_type": "VARCHAR"},
+            ]
+        },
+        {"DB.SCH.CONTACT_UDFS": ["CONTACT_ID", "FIELD_VALUE"]},
+        {"DB.SCH.TGT": ["LAST_REVIEW"]},
+    )
+
+    assert [item["name"] for item in compact["attributes"]] == [
+        "CONTACT_ID", "FIELD_VALUE", "ID", "REVIEW_NOTES",
+    ]
 
 
 def test_derived_semantics_keep_complete_output_contract() -> None:

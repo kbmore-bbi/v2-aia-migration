@@ -39,8 +39,7 @@ const STEP_TRANSITION_PAINT_MS = 150;
 const STEP_TRANSITION_HOLD_MS = 850;
 
 const MIN_SIDEBAR_WIDTH = 248;
-// Dragging can widen the sidebar up to half of the window.
-const MAX_SIDEBAR_VIEWPORT_RATIO = 0.5;
+const MAX_SIDEBAR_WIDTH = 420;
 const COLLAPSED_SIDEBAR_WIDTH = 70;
 
 function BuilderLayoutShell({ children }: { children: ReactNode }) {
@@ -83,12 +82,8 @@ function BuilderLayoutShell({ children }: { children: ReactNode }) {
       if (!state) {
         return;
       }
-      const maxWidth = Math.max(
-        MIN_SIDEBAR_WIDTH,
-        Math.floor(window.innerWidth * MAX_SIDEBAR_VIEWPORT_RATIO),
-      );
       const nextWidth = Math.min(
-        maxWidth,
+        MAX_SIDEBAR_WIDTH,
         Math.max(MIN_SIDEBAR_WIDTH, state.startWidth + event.clientX - state.startX),
       );
       setWidth(nextWidth);

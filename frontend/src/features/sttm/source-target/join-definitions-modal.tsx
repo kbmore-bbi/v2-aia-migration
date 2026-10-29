@@ -13,8 +13,6 @@ import {
   DeleteOutlinedIcon,
   EditOutlinedIcon,
 } from "@/utils/icons";
-import { TOUR_TARGETS } from "@/features/tour/constants/tour-targets";
-import { useTour } from "@/features/tour/engine/tour-context";
 import { WorkspaceRemoveConfirmDialog } from "./workspace-remove-confirm-dialog";
 
 type JoinType = NonNullable<JoinConfig["joinType"]>;
@@ -27,6 +25,9 @@ type JoinDefinitionsModalProps = {
   joins: JoinConfig[];
   tables: TableMeta[];
   recommendations?: JoinConfig[];
+  recommendationsLoading?: boolean;
+  recommendationsError?: string;
+  onRetryRecommendations?: () => void;
   onCreateJoin: () => void;
   onEditJoin: (join: JoinConfig) => void;
   onDeleteJoin: (joinId: string) => void;
@@ -85,7 +86,7 @@ function columnDisplayInfo(
     .filter(Boolean);
 
   return {
-    column: columns[0] || "—",
+    column: columns[0] || (join.sqlPredicate ? "SQL predicate" : "—"),
     extraCount: Math.max(0, columns.length - 1),
   };
 }
@@ -124,118 +125,6 @@ function recommendationBand(join: JoinConfig): RecommendationBand {
   if (score >= 0.8) return "HIGH";
   if (score >= 0.6) return "MEDIUM";
   return "LOW";
-}
-
-function pickColumn(table: TableMeta | undefined, preferredNames: string[]): string {
-  const columns = table?.columns ?? [];
-  for (const preferred of preferredNames) {
-    const match = columns.find(
-      (column) => column.name?.toLowerCase() === preferred.toLowerCase(),
-    );
-    if (match?.name) return match.name;
-  }
-  return columns[0]?.name ?? "ID";
-}
-
-function buildMockRecommendations(tables: TableMeta[]): JoinConfig[] {
-  if (tables.length < 2) {
-    return [
-      {
-        id: "mock-rec-high-1",
-        joinType: "INNER",
-        leftTableId: tables[0]?.id ?? "SOURCE_A",
-        rightTableId: tables[0]?.id ?? "SOURCE_B",
-        source: "SEMANTIC_VIEW",
-        reviewRequired: true,
-        confidence: 0.92,
-        reviewReason: "Strong semantic key match between related entities.",
-        conditions: [
-          { leftColumn: pickColumn(tables[0], ["ID", "AGENT_ID"]), operator: "=", rightColumn: "ID" },
-        ],
-      },
-      {
-        id: "mock-rec-medium-1",
-        joinType: "LEFT",
-        leftTableId: tables[0]?.id ?? "SOURCE_A",
-        rightTableId: tables[0]?.id ?? "SOURCE_C",
-        source: "SEMANTIC_VIEW",
-        reviewRequired: true,
-        confidence: 0.71,
-        reviewReason: "Likely foreign-key style relationship from naming patterns.",
-        conditions: [
-          {
-            leftColumn: pickColumn(tables[0], ["CREATED_BY", "USER_ID"]),
-            operator: "=",
-            rightColumn: pickColumn(tables[0], ["AGENT_ID", "ID"]),
-          },
-        ],
-      },
-      {
-        id: "mock-rec-low-1",
-        joinType: "FULL",
-        leftTableId: tables[0]?.id ?? "SOURCE_A",
-        rightTableId: tables[0]?.id ?? "SOURCE_D",
-        source: "SEMANTIC_VIEW",
-        reviewRequired: true,
-        confidence: 0.48,
-        reviewReason: "Weak overlap — review column mapping before accepting.",
-        conditions: [
-          {
-            leftColumn: pickColumn(tables[0], ["NAME", "AGENT_NAME"]),
-            operator: "=",
-            rightColumn: pickColumn(tables[0], ["FULL_NAME", "NAME"]),
-          },
-        ],
-      },
-    ];
-  }
-
-  const pairs: Array<[TableMeta, TableMeta]> = [];
-  for (let i = 0; i < tables.length; i += 1) {
-    for (let j = i + 1; j < tables.length; j += 1) {
-      pairs.push([tables[i], tables[j]]);
-      if (pairs.length >= 6) break;
-    }
-    if (pairs.length >= 6) break;
-  }
-
-  const joinTypes: JoinType[] = ["INNER", "LEFT", "RIGHT", "FULL"];
-  const scores = [0.94, 0.86, 0.74, 0.65, 0.52, 0.41];
-  const reasons = [
-    "Exact semantic key alignment detected.",
-    "High-confidence foreign key pattern from column names.",
-    "Moderate overlap on shared business keys.",
-    "Possible relationship based on schema metadata.",
-    "Low confidence — columns share naming tokens only.",
-    "Weak candidate — verify join condition before use.",
-  ];
-
-  return pairs.map(([left, right], index) => {
-    const leftColumn = pickColumn(left, ["ID", "AGENT_ID", "USER_ID", "CREATED_BY"]);
-    const rightColumn = pickColumn(right, ["ID", "AGENT_ID", "USER_ID", "CREATED_BY"]);
-    return {
-      id: `mock-rec-${left.id}-${right.id}-${index}`,
-      joinType: joinTypes[index % joinTypes.length],
-      leftTableId: left.id,
-      rightTableId: right.id,
-      source: "SEMANTIC_VIEW" as const,
-      reviewRequired: true,
-      confidence: scores[index] ?? 0.5,
-      reviewReason: reasons[index] ?? "Semantic join candidate.",
-      conditions: [
-        { leftColumn, operator: "=", rightColumn },
-        ...(index % 2 === 0
-          ? [
-              {
-                leftColumn: pickColumn(left, ["NAME", "AGENT_NAME", "CODE"]),
-                operator: "=",
-                rightColumn: pickColumn(right, ["NAME", "FULL_NAME", "CODE"]),
-              },
-            ]
-          : []),
-      ],
-    };
-  });
 }
 
 function isSameJoin(left: JoinConfig, right: JoinConfig): boolean {
@@ -318,19 +207,24 @@ function JoinRelationCard({
   const isFromCte = Boolean(cteSourceName);
   const actionsDisabled = (showAddInsteadOfDelete && isAdded) || isFromCte;
   const isFromRecommendation = join.source === "SEMANTIC_VIEW";
+  const isLearned = join.source === "LEARNED";
   // Origin chips use fixed palettes so every chip of a kind matches. The CTE
   // chip also carries the read-only story, which is why these rows need no
   // extra lock marker.
   const originLabel = isFromCte
     ? "Defined inside CTE"
-    : isFromRecommendation
-      ? "AI Suggested"
-      : "User Created";
+    : isLearned
+      ? "Learned"
+      : isFromRecommendation
+        ? "AI Suggested"
+        : "User Created";
   const originPalette = isFromCte
     ? { bg: "#dcfce3", fg: "#166534" }
-    : isFromRecommendation
-      ? { bg: "#ede9fe", fg: "#5b21b6" }
-      : { bg: "#e0f2fe", fg: "#0369a1" };
+    : isLearned
+      ? { bg: "#fef3c7", fg: "#92400e" }
+      : isFromRecommendation
+        ? { bg: "#ede9fe", fg: "#5b21b6" }
+        : { bg: "#e0f2fe", fg: "#0369a1" };
   const readOnlyHint = `This join is defined inside the CTE "${cteSourceName}". Open the CTE to edit or delete it.`;
 
   return (
@@ -440,6 +334,23 @@ function JoinRelationCard({
             Added To Joins
           </AiaBox>
         ) : null}
+        {showAddInsteadOfDelete && isLearned ? (
+          <AiaBox
+            sx={{
+              px: 1,
+              py: 0.2,
+              borderRadius: 999,
+              bgcolor: originPalette.bg,
+              color: originPalette.fg,
+              fontSize: 12,
+              fontWeight: 500,
+              letterSpacing: "0.05em",
+              whiteSpace: "nowrap",
+            }}
+          >
+            {originLabel}
+          </AiaBox>
+        ) : null}
         {!showAddInsteadOfDelete ? (
           <AiaTooltip
             title={isFromCte ? readOnlyHint : ""}
@@ -473,7 +384,6 @@ function JoinRelationCard({
         <ColumnDisplayText join={join} side="right" />
       </AiaBox>
         <AiaBox
-          data-tour={!isFromCte && !showAddInsteadOfDelete ? TOUR_TARGETS.sttmJoinCardActions : undefined}
           sx={{ display: "flex", alignItems: "center", gap: 0.75, flexShrink: 0, ml: 1.5 }}
           onClick={(event) => event.stopPropagation()}
         >
@@ -531,6 +441,23 @@ function JoinRelationCard({
             </>
           )}
         </AiaBox>
+      {join.sqlPredicate ? (
+        <AiaText sx={{ gridColumn: "2 / -1", fontFamily: "monospace", fontSize: 12, ...wrapTextSx }}>
+          ON {join.sqlPredicate}
+        </AiaText>
+      ) : null}
+      {showAddInsteadOfDelete && join.reviewReason ? (
+        <AiaText
+          sx={{
+            ...textStyleCssVars("caption"),
+            gridColumn: "2 / -1",
+            color: "#64748b",
+            ...wrapTextSx,
+          }}
+        >
+          {join.reviewReason}
+        </AiaText>
+      ) : null}
     </AiaBox>
   );
 }
@@ -541,6 +468,9 @@ export function JoinDefinitionsModal({
   joins,
   tables,
   recommendations = [],
+  recommendationsLoading = false,
+  recommendationsError,
+  onRetryRecommendations,
   onCreateJoin,
   onEditJoin,
   onDeleteJoin,
@@ -550,7 +480,6 @@ export function JoinDefinitionsModal({
   cteOriginById,
   drivingTableId,
 }: JoinDefinitionsModalProps) {
-  const { startTour } = useTour();
   const [activeTab, setActiveTab] = useState<JoinDefinitionsTab>("driving");
   const [selectedJoinType, setSelectedJoinType] = useState<JoinType | "ALL">("ALL");
   const [pendingDeleteJoinId, setPendingDeleteJoinId] = useState<string | null>(null);
@@ -568,10 +497,9 @@ export function JoinDefinitionsModal({
     }
   }
 
-  const visibleRecommendations = useMemo(
-    () => (recommendations.length > 0 ? recommendations : buildMockRecommendations(tables)),
-    [recommendations, tables],
-  );
+  // Only real suggestions are shown; an empty list renders the empty state
+  // rather than invented joins.
+  const visibleRecommendations = recommendations;
 
   const groupedRecommendations = useMemo(() => {
     const groups: Record<RecommendationBand, JoinConfig[]> = {
@@ -727,34 +655,9 @@ export function JoinDefinitionsModal({
                 </AiaText>
               </AiaBox>
             </AiaBox>
-            <AiaBox sx={{ display: "flex", alignItems: "center", gap: 1, flexShrink: 0 }}>
-              <AiaButton
-                variant="contained"
-                size="small"
-                onClick={() => startTour("sttm-join-definitions")}
-                aria-label="Start Join Definitions tour guide"
-                sx={{
-                  textTransform: "none",
-                  fontWeight: 700,
-                  fontSize: 11,
-                  borderRadius: "8px",
-                  px: 1.25,
-                  py: 0.4,
-                  minHeight: 28,
-                  backgroundColor: "var(--aia-primary-bg-color)",
-                  color: "var(--aia-primary-bg-text-color)",
-                  boxShadow: "none",
-                  "&:hover": {
-                    backgroundColor: "var(--aia-primary-bg-hover-color)",
-                  },
-                }}
-              >
-                Tour Guide
-              </AiaButton>
-              <AiaButton variant="text" size="small" onClick={onClose} sx={closeButtonSx} aria-label="Close">
-                ✕
-              </AiaButton>
-            </AiaBox>
+            <AiaButton variant="text" size="small" onClick={onClose} sx={closeButtonSx} aria-label="Close">
+              ✕
+            </AiaButton>
           </AiaBox>
 
           <AiaBox sx={{ display: "flex", alignItems: "stretch", width: "100%" }}>
@@ -762,7 +665,6 @@ export function JoinDefinitionsModal({
               variant="text"
               size="medium"
               onClick={() => setActiveTab("driving")}
-              data-tour={TOUR_TARGETS.sttmJoinDrivingTab}
               sx={tabButtonSx(activeTab === "driving")}
             >
               Driving Joins ({drivingJoins.length})
@@ -771,7 +673,6 @@ export function JoinDefinitionsModal({
               variant="text"
               size="medium"
               onClick={() => setActiveTab("joins")}
-              data-tour={TOUR_TARGETS.sttmJoinAdditionalTab}
               sx={tabButtonSx(activeTab === "joins")}
             >
               Additional Joins ({otherJoins.length})
@@ -780,7 +681,6 @@ export function JoinDefinitionsModal({
               variant="text"
               size="medium"
               onClick={() => setActiveTab("recommendations")}
-              data-tour={TOUR_TARGETS.sttmJoinRecommendationsTab}
               sx={tabButtonSx(activeTab === "recommendations")}
             >
               AI Recommendations ({visibleRecommendations.length})
@@ -881,8 +781,9 @@ export function JoinDefinitionsModal({
             </>
           ) : (
             <AiaText sx={{ ...textStyleCssVars("caption"), color: "#64748b" }}>
-              Semantic join recommendations for the selected tables. Use Add to copy a
-              recommendation into Joins. Added items stay listed here without the Add action.
+              Recommendations include physical joins and verified single-table derived passthroughs.
+              Use Add to accept. Computed, aggregated, wildcard, multi-table, or ambiguous derived
+              definitions require an authored join; internal lineage is not an outer join.
             </AiaText>
           )}
         </AiaBox>
@@ -924,6 +825,15 @@ export function JoinDefinitionsModal({
                 ))}
               </AiaBox>
             )
+          ) : recommendationsLoading || recommendationsError ? (
+            <AiaBox sx={{ p: 2 }}>
+              <AiaText role={recommendationsError ? "alert" : "status"}>
+                {recommendationsLoading ? "Loading semantic join recommendations..." : recommendationsError}
+              </AiaText>
+              {!recommendationsLoading && onRetryRecommendations ? (
+                <AiaButton onClick={onRetryRecommendations}>Retry recommendations</AiaButton>
+              ) : null}
+            </AiaBox>
           ) : visibleRecommendations.length === 0 ? (
             <AiaBox sx={{ py: 6, textAlign: "center", minHeight: "100%", display: "flex", alignItems: "center", justifyContent: "center" }}>
               <AiaText sx={{ ...textStyleCssVars("secondaryText") }}>

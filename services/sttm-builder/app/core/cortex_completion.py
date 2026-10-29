@@ -29,7 +29,21 @@ def _response_value(rows: list[Any]) -> Any:
     return row[0]
 
 
-def complete_text(session: Any, *, model: str, prompt: str) -> Any:
+def _collect(query: Any, timeout_seconds: int | None) -> list[Any]:
+    if timeout_seconds:
+        return query.collect(
+            statement_params={"STATEMENT_TIMEOUT_IN_SECONDS": timeout_seconds}
+        )
+    return query.collect()
+
+
+def complete_text(
+    session: Any,
+    *,
+    model: str,
+    prompt: str,
+    timeout_seconds: int | None = None,
+) -> Any:
     """Call current AI_COMPLETE, falling back to legacy Cortex COMPLETE.
 
     AI_COMPLETE is Snowflake's current interface. The legacy function remains a
@@ -39,10 +53,11 @@ def complete_text(session: Any, *, model: str, prompt: str) -> Any:
     """
 
     try:
-        rows = session.sql(
+        query = session.sql(
             "SELECT AI_COMPLETE(?, ?) AS RESPONSE",
             params=[model, prompt],
-        ).collect()
+        )
+        rows = _collect(query, timeout_seconds)
         response = _response_value(rows)
         if response is not None:
             return response
@@ -51,10 +66,11 @@ def complete_text(session: Any, *, model: str, prompt: str) -> Any:
             raise CortexCompletionUnavailable(str(current_exc)) from current_exc
 
     try:
-        rows = session.sql(
+        query = session.sql(
             "SELECT SNOWFLAKE.CORTEX.COMPLETE(?, ?) AS RESPONSE",
             params=[model, prompt],
-        ).collect()
+        )
+        rows = _collect(query, timeout_seconds)
         return _response_value(rows)
     except Exception as legacy_exc:
         raise CortexCompletionUnavailable(

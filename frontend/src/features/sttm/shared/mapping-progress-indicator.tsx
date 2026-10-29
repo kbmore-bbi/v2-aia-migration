@@ -20,7 +20,7 @@ export function MappingProgressIndicator({ mappedCount, totalCount }: MappingPro
         sx={{
           fontSize: "0.76rem",
           fontWeight: 700,
-          color: "var(--aia-text-color)",
+          color: "#111827",
           whiteSpace: "nowrap",
         }}
       >

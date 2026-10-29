@@ -1,7 +1,10 @@
 import type { ColumnGroup, DerivedSource, MappingMode, MappingState } from '@/features/sttm/types/sttm.types';
-import type { RelationGraphContext, RelationshipContextItem, TableRef } from '@/types/api-contract';
+import type { RelationGraphContext, RelationshipContextItem, SemanticContextItem, TableRef } from '@/types/api-contract';
 import type { JoinConfig } from '@/features/sttm/types/sttm.types';
 import { relationAliasFor } from '@/features/sttm/mapping/relation-alias';
+import { isValuePlaceholder, resolveProjectValuePlaceholders } from '@/features/sttm/mapping/project-attribute-utils';
+import { sqlIdentifierParts, sqlIdentifierKey } from '@/features/sttm/shared/sql-identifiers';
+import type { ProjectAttributeRecord } from '@/services/projectService';
 
 export type SourceColumnOption = {
   label: string;
@@ -10,16 +13,86 @@ export type SourceColumnOption = {
   group: string;
 };
 
+export function derivedOutputSqlName(source: DerivedSource, name: string): string {
+  const outputs = (source.queryScope?.outputs ?? []) as Array<Record<string, unknown>>;
+  const matches = outputs.filter(output => output.name === name);
+  const output = matches.length === 1 ? matches[0] : undefined;
+  const alias = String(output?.sql ?? '').match(/\bAS\s+("(?:""|[^"])*"|[A-Za-z_][A-Za-z0-9_$]*)\s*$/i)?.[1];
+  const direct = output?.direct_column as Record<string, unknown> | undefined;
+  return alias ?? (direct?.name === name ? String(direct.name_sql || name) : name);
+}
+
+export function derivedColumnReference(source: DerivedSource, name: string): string {
+  return `${relationAliasFor(source.id, source.sourceName)}.${derivedOutputSqlName(source, name)}`;
+}
+
+/** Resolve only a unique owned CTE identity; never modify literals or nested queries. */
+export function canonicalizeCteReferences(raw: string, graph: RelationGraphContext): string {
+  const tokenPattern = /'(?:''|[^'])*'|--[^\r\n]*|\/\*[\s\S]*?\*\/|\$\$[\s\S]*?\$\$|(?:"(?:""|[^"])*"|[A-Za-z_][A-Za-z0-9_$]*)(?:\s*\.\s*(?:"(?:""|[^"])*"|[A-Za-z_][A-Za-z0-9_$]*))*/g;
+  const tokens = [...raw.matchAll(tokenPattern)];
+  if (tokens.some(match => /^(SELECT|WITH)$/i.test(match[0]))) return raw;
+  return raw.replace(tokenPattern, token => {
+    if (/^(?:'|--|\/\*|\$\$)/.test(token)) return token;
+    const parts = sqlIdentifierParts(token);
+    if (parts.length !== 2) return token;
+    const qualifier = JSON.stringify(parts.slice(0, -1));
+    const matches = graph.nodes.filter(node => [node.alias, node.original_cte_name ?? '',
+      node.table ? qualifiedTableName(node.table) : ''].some(name => sqlIdentifierKey(name) === qualifier));
+    if (matches.length !== 1 || matches[0].kind !== 'DERIVED_SOURCE') return token;
+    const node = matches[0];
+    const output = parts[1];
+    const columns = (node.output_columns ?? []).filter(column => column.sql_name
+      ? sqlIdentifierKey(String(column.sql_name)) === JSON.stringify([output])
+      : String(column.name ?? column.column_name ?? '') === output);
+    if (columns.length !== 1) return token;
+    return `${node.alias}.${columns[0].sql_name || (/^[A-Z_][A-Z0-9_$]*$/.test(output) ? output : `"${output.replaceAll('"', '""')}"`)}`;
+  });
+}
+
+export function canonicalizeMappingBindings(mapping: MappingState, graph: RelationGraphContext): MappingState {
+  const bind = (value: string) => canonicalizeCteReferences(value, graph);
+  if (mapping.mappingMode === 'constant' || mapping.mappingMode === 'attribute') return mapping;
+  return {...mapping, sourceColumn: mapping.sourceColumn ? bind(mapping.sourceColumn) : mapping.sourceColumn,
+    sourceColumns: mapping.sourceColumns?.map(bind), sourceDependencies: mapping.sourceDependencies?.map(bind),
+    expression: mapping.expression ? bind(mapping.expression) : mapping.expression};
+}
+
+export function manualSourceScopeWarning(reference: string, drivingId: string | null,
+  derivedSources: DerivedSource[], relationships: JoinConfig[]): string | null {
+  if (!derivedSources.some(source => source.id === drivingId)) return null;
+  const connected = new Set([drivingId]);
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const join of relationships) {
+      if (!join.leftTableId || !join.rightTableId) continue;
+      if (connected.has(join.leftTableId) && !connected.has(join.rightTableId)) { connected.add(join.rightTableId); changed = true; }
+      if (connected.has(join.rightTableId) && !connected.has(join.leftTableId)) { connected.add(join.leftTableId); changed = true; }
+    }
+  }
+  const parts = sqlIdentifierParts(reference);
+  const qualifier = JSON.stringify(parts.slice(0, -1));
+  const candidates = derivedSources.filter(source => [relationAliasFor(source.id, source.sourceName),
+    String(source.queryScope?.name_sql ?? source.queryScope?.name ?? source.sourceName)]
+    .some(alias => sqlIdentifierKey(alias) === qualifier));
+  if (candidates.length === 1 && connected.has(candidates[0].id)) return null;
+  if (candidates.length > 1) return 'Ambiguous CTE name. Select a uniquely identified CTE output.';
+  if ([...connected].some(id => id && sqlIdentifierKey(id) === qualifier)) return null;
+  return 'Outside the driving CTE scope: expose this column in the CTE or prepare an explicit connected relation. This row will be omitted from the draft, not from compilation.';
+}
+
 export function tableAlias(tableName: string) {
   return tableName.toLowerCase();
 }
 
 export function buildCompilerRelationGraph(params: {
+  semanticContext?: SemanticContextItem[] | null;
   sourceTables: TableRef[];
   sourceColumnsByTable?: Record<string, Array<{ name?: string | null; type?: string | null }>>;
   derivedSources: DerivedSource[];
   relationships: JoinConfig[];
   mappings: MappingState[];
+  queryModifiers?: Record<string, string>;
 }): RelationGraphContext {
   const { sourceTables, sourceColumnsByTable = {}, derivedSources, relationships, mappings } = params;
   const selectedDerived = derivedSources.filter((source) => source.isSelected);
@@ -31,6 +104,7 @@ export function buildCompilerRelationGraph(params: {
         kind: 'PHYSICAL_TABLE' as const,
         alias: relationAliasFor(relationId),
         table,
+        grain: semanticGrainForTable(params.semanticContext, table),
         output_columns: (sourceColumnsByTable[relationId] ?? []).map((column) => ({
           name: column.name,
           data_type: column.type,
@@ -44,11 +118,18 @@ export function buildCompilerRelationGraph(params: {
       derived_source_id: source.id,
       physical_view_name: source.physicalViewName ?? null,
       sql_text: source.sqlText ?? null,
-      output_columns: source.outputColumns ?? source.previewColumns?.map((column) => ({
+      original_cte_name: source.id.startsWith('sql-cte:') ? String(source.queryScope?.name_sql ?? source.queryScope?.name ?? source.sourceName) : null,
+      output_columns: (source.outputColumns ?? source.previewColumns?.map((column) => ({
         name: column.name,
         data_type: column.dataType,
         is_primary_key: column.isPrimaryKey,
-      })) ?? [],
+      })) ?? []).map((column: Record<string, unknown>) => {
+        const name = String(column.name ?? column.column_name ?? '');
+        const ownedOutputs = (source.queryScope?.outputs ?? []) as Array<Record<string, unknown>>;
+        const sqlName = ownedOutputs.filter(output => output.name === name).length === 1
+          ? derivedOutputSqlName(source, name) : '';
+        return {...column, ...(sqlName ? {sql_name: sqlName} : {})};
+      }),
       column_semantics: source.columnSemantics ?? [],
       grain: source.grain ?? null,
       keys: source.keys ?? [],
@@ -67,7 +148,8 @@ export function buildCompilerRelationGraph(params: {
       join_type: join.joinType ?? 'INNER',
       provenance: join.source ?? 'USER_DEFINED',
       validation_status: join.locked ? 'validated' : 'selected',
-      conditions: (join.conditions ?? [])
+      additional_predicate: join.sqlPredicate ?? null,
+      conditions: (join.sqlPredicate ? [] : join.conditions ?? [])
         .filter((condition) => condition.leftColumn && condition.rightColumn)
         .map((condition) => ({
           left_column: String(condition.leftColumn),
@@ -75,7 +157,7 @@ export function buildCompilerRelationGraph(params: {
           operator: condition.operator ?? '=',
         })),
     }))
-    .filter((edge) => edge.conditions.length > 0);
+    .filter((edge) => edge.conditions.length > 0 || edge.additional_predicate);
   const value_bindings = mappings
     .filter(
       (mapping) =>
@@ -85,7 +167,7 @@ export function buildCompilerRelationGraph(params: {
     .map((mapping) => {
       const placeholder = String(mapping.constantValue).trim().startsWith('$');
       return {
-        binding_id: mapping.valueBindingIds?.[0] ?? mapping.id,
+        binding_id: `value:${mapping.id}`,
         value: String(mapping.constantValue),
         data_type: mapping.targetType || null,
         is_placeholder: placeholder,
@@ -93,7 +175,17 @@ export function buildCompilerRelationGraph(params: {
         resolution_status: placeholder ? 'placeholder_contract' : 'resolved',
       };
     });
-  return { nodes, edges, value_bindings };
+  return { nodes, edges, value_bindings, query_modifiers: params.queryModifiers ?? {} };
+}
+
+export function semanticGrainForTable(items: SemanticContextItem[] | null | undefined, table: TableRef | null | undefined): string | null {
+  if (!table) return null;
+  const name = qualifiedTableName(table).toUpperCase();
+  const item = items?.find((entry) => qualifiedTableName(entry.table).toUpperCase() === name);
+  const model = item?.semantic_model;
+  if (!model || typeof model !== 'object' || Array.isArray(model)) return null;
+  const grain = (model as Record<string, unknown>).grain;
+  return typeof grain === 'string' && grain.trim() ? grain.trim() : null;
 }
 
 function qualifiedTableName(table: TableRef) {
@@ -379,11 +471,11 @@ export function buildSourceColumnOptions(
   }
 
   for (const source of derivedSources.filter((item) => item.isSelected)) {
-    const alias = tableAlias(source.sourceName.replace(/\s+/g, '_'));
+    const alias = relationAliasFor(source.id, source.sourceName);
     for (const column of getDerivedDisplayColumns(source)) {
       options.push({
         label: `${alias}.${column.name}`,
-        value: `${alias}.${column.name}`,
+        value: derivedColumnReference(source, column.name),
         dataType: column.type,
         group: source.sourceName,
       });
@@ -713,8 +805,7 @@ export function buildFallbackSourceQuerySql(params: {
     (relationship) =>
       relationship.left_table &&
       relationship.right_table &&
-      Array.isArray(relationship.conditions) &&
-      relationship.conditions.some((condition) => condition.left_column && condition.right_column),
+      (relationship.sql_predicate || relationship.conditions?.some((condition) => condition.left_column && condition.right_column)),
   );
 
   let progressed = true;
@@ -732,11 +823,13 @@ export function buildFallbackSourceQuerySql(params: {
 
       const attachingTable = leftVisited ? relationship.right_table : relationship.left_table;
       const attachingName = qualifiedTableName(attachingTable).toUpperCase();
-      const joinType = relationship.join_type?.trim() || 'INNER';
+      const selectedJoinType = relationship.join_type?.trim() || 'INNER';
+      const joinType = leftVisited ? selectedJoinType
+        : selectedJoinType === 'LEFT' ? 'RIGHT' : selectedJoinType === 'RIGHT' ? 'LEFT' : selectedJoinType;
       const validConditions = (relationship.conditions ?? []).filter(
         (condition) => condition.left_column && condition.right_column,
       );
-      if (!validConditions.length) {
+      if (!validConditions.length && !relationship.sql_predicate) {
         continue;
       }
 
@@ -744,7 +837,7 @@ export function buildFallbackSourceQuerySql(params: {
         `${joinType} JOIN ${qualifiedTableName(attachingTable)} AS ${sourceAlias(attachingTable)}`,
       );
       lines.push(
-        `  ON ${validConditions
+        `  ON ${relationship.sql_predicate || validConditions
           .map(
             (condition) =>
               `${sourceAlias(relationship.left_table)}.${condition.left_column} ${condition.operator ?? '='} ${sourceAlias(relationship.right_table)}.${condition.right_column}`,
@@ -858,6 +951,11 @@ function buildSnowflakeConstantExpression(
   if (!trimmed || trimmed.toUpperCase() === "NULL") {
     return "NULL";
   }
+  // A firm-value placeholder stays SQL code so it resolves to the project's
+  // value; quoting it would load the literal text "$Name".
+  if (isValuePlaceholder(trimmed)) {
+    return trimmed;
+  }
 
   const normalizedType = String(targetType ?? "").trim().toUpperCase();
   if (
@@ -885,7 +983,159 @@ function buildSnowflakeConstantExpression(
   return quoted;
 }
 
+export type CteDraftResult = {
+  sql: string;
+  status: 'complete' | 'partial' | 'blocked';
+  shownCount: number;
+  mappedCount: number;
+  diagnostics: Array<{targetColumn: string; reference: string; reason: string}>;
+  blockers: string[];
+};
+
+type CteDraftParams = {
+  graph: RelationGraphContext; drivingId: string | null; mappings: MappingState[];
+  filterSql?: string; groupBySql?: string; orderBySql?: string;
+};
+
+export function buildCteDraftSql(params: CteDraftParams): string | null {
+  return buildCteDraft(params)?.sql ?? null;
+}
+
+export function buildCteDraft(params: CteDraftParams): CteDraftResult | null {
+  const {graph, drivingId, mappings} = params;
+  const driver = graph.nodes.find(node => node.relation_id === drivingId);
+  if (!driver || driver.kind !== 'DERIVED_SOURCE') return null;
+  const connected = new Set([driver.relation_id]);
+  const mappedCount = mappings.filter(row => row.status === 'MAPPED').length;
+  const diagnostics: CteDraftResult['diagnostics'] = [];
+  const comment = (text: string) => `-- ${text.replace(/[\r\n]/g, ' ')}`;
+  const blocked = (blockers: string[]): CteDraftResult => ({status:'blocked', shownCount:0, mappedCount,
+    diagnostics, blockers, sql: ['-- Draft unavailable; no mapping rows were discarded.',
+      ...blockers.map(comment), ...diagnostics.map(item => comment(`${item.targetColumn}: review ${item.reference}. ${item.reason}`))].join('\n')});
+  if (Object.keys(graph.query_modifiers ?? {}).some(key => !['distinct','having','qualify','limit','offset'].includes(key))) {
+    return blocked(['This CTE uses query modifiers that require scope-aware compilation. Select Compile & Validate.']);
+  }
+  const pending = [...graph.edges];
+  const joins: string[] = [];
+  const issues: string[] = [];
+  const render = (node: typeof driver) => node.sql_text?.trim()
+    ? `${node.alias} AS ${node.alias}`
+    : node.table ? `${qualifiedTableName(node.table)} AS ${node.alias}` : null;
+  while (pending.length) {
+    const index = pending.findIndex(edge => connected.has(edge.left_relation_id) !== connected.has(edge.right_relation_id));
+    if (index < 0) { issues.push('The prepared joins need graph review.'); break; }
+    const [edge] = pending.splice(index, 1);
+    const reverse = connected.has(edge.right_relation_id);
+    const nextId = reverse ? edge.left_relation_id : edge.right_relation_id;
+    const next = graph.nodes.find(node => node.relation_id === nextId);
+    const left = graph.nodes.find(node => node.relation_id === edge.left_relation_id);
+    const right = graph.nodes.find(node => node.relation_id === edge.right_relation_id);
+    if (!next || !left || !right || !render(next)) { issues.push('A joined source needs its SQL definition.'); break; }
+    const joinType = String(edge.join_type || 'INNER').toUpperCase().replace(/\s+OUTER$/, '');
+    if (!['INNER','LEFT','RIGHT','FULL'].includes(joinType)) { issues.push('This join type needs compiler review.'); break; }
+    const type = reverse ? ({LEFT:'RIGHT',RIGHT:'LEFT'}[joinType as 'LEFT' | 'RIGHT'] ?? joinType) : joinType;
+    const predicate = edge.additional_predicate || (edge.conditions ?? []).map(condition =>
+      `${left.alias}.${condition.left_column} ${condition.operator || '='} ${right.alias}.${condition.right_column}`).join(' AND ');
+    if (!predicate) { issues.push('A prepared join has no complete predicate.'); break; }
+    joins.push(`${type} JOIN ${render(next)} ON ${predicate}`);
+    connected.add(nextId);
+  }
+  const bindDraftExpression = (raw: string): string | null => {
+    if (!raw.trim()) return null;
+    // A conservative lexical subset, not a replacement for compiler validation.
+    // Never rewrite literals/comments or accept query scopes in a row expression.
+    const tokens = /'(?:''|[^'])*'|--[^\r\n]*|\/\*[\s\S]*?\*\/|(?:"(?:""|[^"])*"|[A-Za-z_][A-Za-z0-9_$]*)(?:\s*\.\s*(?:"(?:""|[^"])*"|[A-Za-z_][A-Za-z0-9_$]*))*|\$[A-Za-z_][A-Za-z0-9_]*|\d+(?:\.\d+)?|\s+|\|\||<>|!=|<=|>=|[()+*/,=<>%-]/gy;
+    const keywords = new Set(['CASE','WHEN','THEN','ELSE','END','NULL','TRUE','FALSE','AND','OR','NOT','IS','IN','LIKE','ILIKE','BETWEEN']);
+    const functions = new Set(['TRIM','LTRIM','RTRIM','UPPER','LOWER','COALESCE','NULLIF','IFF','CONCAT','CONCAT_WS','REPLACE','SUBSTR','SUBSTRING','LENGTH','ROUND','ABS']);
+    let rendered = '', offset = 0, depth = 0;
+    while (offset < raw.length) {
+      tokens.lastIndex = offset;
+      const match = tokens.exec(raw);
+      if (!match) return null;
+      const token = match[0];
+      offset = tokens.lastIndex;
+      if (token === '(') depth++;
+      if (token === ')' && --depth < 0) return null;
+      if (/^["A-Za-z_]/.test(token)) {
+        const parts = sqlIdentifierParts(token);
+        if (parts.length >= 2) {
+          const qualifier = JSON.stringify(parts.slice(0,-1));
+          const matches = graph.nodes.filter(node => connected.has(node.relation_id) && [node.alias,
+            node.table ? qualifiedTableName(node.table) : ''].some(value => sqlIdentifierKey(value) === qualifier));
+          if (matches.length !== 1) return null;
+          const output = parts[parts.length-1];
+          const matchingOutputs = (matches[0].output_columns ?? []).filter(column => {
+            if (column.sql_name) return sqlIdentifierKey(column.sql_name) === JSON.stringify([output]);
+            return String(column.name ?? column.column_name ?? '') === output;
+          });
+          if (matchingOutputs.length !== 1) return null;
+          rendered += `${matches[0].alias}."${output.replaceAll('"','""')}"`;
+          continue;
+        }
+        const upper = token.toUpperCase();
+        if (!keywords.has(upper) && !(functions.has(upper) && /^\s*\(/.test(raw.slice(offset)))) return null;
+      }
+      rendered += token;
+    }
+    return depth === 0 ? rendered : null;
+  };
+  const selections: string[] = [];
+  for (const mapping of mappings.filter(row => row.status === 'MAPPED')) {
+    let expression: string | null = null;
+    if (mapping.mappingMode === 'constant' || mapping.mappingMode === 'attribute') {
+      expression = mapping.constantValue == null ? null : buildSnowflakeConstantExpression(mapping.constantValue, mapping.targetType);
+    } else {
+      const sources = mapping.sourceColumns?.length ? mapping.sourceColumns : parseSourceColumns(mapping.sourceColumn);
+      // Only expressions whose complete lexical binding can be checked are shown.
+      const raw = mapping.expression?.trim() || (sources.length === 1 && ['DIRECT','IDENTITY',''].includes((mapping.rule || '').toUpperCase()) ? sources[0] : '');
+      expression = bindDraftExpression(canonicalizeCteReferences(raw, graph));
+    }
+    if (expression) selections.push(`  ${expression}\n    AS ${mapping.targetColumn}`);
+    else diagnostics.push({targetColumn: mapping.targetColumn,
+      reference: mapping.expression || (mapping.sourceColumns?.length ? mapping.sourceColumns.join(', ') : mapping.sourceColumn) || mapping.attributeName || '(no value)',
+      reason: mapping.mappingMode === 'constant' || mapping.mappingMode === 'attribute'
+        ? 'Value is unavailable; configure the constant or Firm Value.'
+        : 'Binding is not uniquely available in the outer source scope, or the expression needs compiler review. Expose the column in the CTE or prepare an explicit connected relation.'});
+  }
+  if (issues.length) return blocked(issues);
+  if (!selections.length) return blocked([mappedCount ? 'No mapped projections can be shown safely.' : 'Map a target column to see SQL here.']);
+  const definitions = graph.nodes.filter(node => connected.has(node.relation_id) && node.sql_text?.trim())
+    .map(node => `${node.alias} AS (\n${node.sql_text!.trim().replace(/;\s*$/, '')}\n)`);
+  if (graph.nodes.some(node => connected.has(node.relation_id) && (node.parent_relation_ids ?? []).length)) {
+    return blocked(['This CTE has external derived dependencies. Compile to resolve their scoped definitions.']);
+  }
+  if (!definitions.length || !render(driver)) return blocked(['The CTE driver needs its SQL definition.']);
+  const modifiers = graph.query_modifiers ?? {};
+  const header = diagnostics.length ? [
+    `-- Partial draft - not compiled or validated. ${selections.length} of ${mappedCount} mapped targets shown.`,
+    '-- Omitted projections remain in the mapping and full compiler request. This incomplete projection may change DISTINCT/grouped results.',
+    ...diagnostics.map(item => comment(`${item.targetColumn}: review ${item.reference}. ${item.reason}`)),
+  ] : ['-- Draft SQL - not compiled or validated.'];
+  const sql = [...header, `WITH ${definitions.join(',\n')}`,
+    `SELECT${modifiers.distinct ? ' DISTINCT' : ''}\n${selections.join(',\n')}`, `FROM ${render(driver)}`,
+    ...joins, params.filterSql ? `WHERE ${params.filterSql}` : '', params.groupBySql ? `GROUP BY ${params.groupBySql}` : '',
+    modifiers.having ? (/^HAVING\b/i.test(modifiers.having) ? modifiers.having : `HAVING ${modifiers.having}`) : '',
+    modifiers.qualify ? (/^QUALIFY\b/i.test(modifiers.qualify) ? modifiers.qualify : `QUALIFY ${modifiers.qualify}`) : '',
+    params.orderBySql ? `ORDER BY ${params.orderBySql}` : '', modifiers.limit ? (/^LIMIT\b/i.test(modifiers.limit) ? modifiers.limit : `LIMIT ${modifiers.limit}`) : '',
+    modifiers.offset ? (/^OFFSET\b/i.test(modifiers.offset) ? modifiers.offset : `OFFSET ${modifiers.offset}`) : ''].filter(Boolean).join('\n');
+  return {sql, status: diagnostics.length ? 'partial' : 'complete', shownCount: selections.length,
+    mappedCount, diagnostics, blockers: []};
+}
+
 export function buildMappingSelectSql(params: {
+  mappings: MappingState[];
+  sourceQuerySql: string;
+  sourceTables?: TableRef[];
+  derivedSources?: DerivedSource[];
+  sourceFilterSql?: string;
+  sourceGroupBySql?: string;
+  sourceOrderBySql?: string;
+  projectAttributes?: ProjectAttributeRecord[];
+}) {
+  return resolveProjectValuePlaceholders(buildUnresolvedMappingSelectSql(params), params.projectAttributes ?? []);
+}
+
+function buildUnresolvedMappingSelectSql(params: {
   mappings: MappingState[];
   sourceQuerySql: string;
   sourceTables?: TableRef[];
@@ -955,6 +1205,7 @@ export function buildMappingInsertSql(params: {
   sourceFilterSql?: string;
   sourceGroupBySql?: string;
   sourceOrderBySql?: string;
+  projectAttributes?: ProjectAttributeRecord[];
 }) {
   const {
     mappings,
@@ -965,6 +1216,7 @@ export function buildMappingInsertSql(params: {
     sourceFilterSql,
     sourceGroupBySql,
     sourceOrderBySql,
+    projectAttributes,
   } = params;
   const selectSql = buildMappingSelectSql({
     mappings,
@@ -974,6 +1226,7 @@ export function buildMappingInsertSql(params: {
     sourceFilterSql,
     sourceGroupBySql,
     sourceOrderBySql,
+    projectAttributes,
   });
   if (selectSql.startsWith('--')) {
     return selectSql;

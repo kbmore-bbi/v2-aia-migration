@@ -1,5 +1,4 @@
 import type { TourId } from "../types/tour.types";
-import { normalizeTourPath } from "../registry";
 
 /**
  * Per-browser-session tour state (sessionStorage).
@@ -80,7 +79,7 @@ export function markToursSeen(tourIds: TourId[]) {
 
 /** Mark only the primary page tour when leaving a route (not contextual tours). */
 export function markPrimaryTourSeenForPath(pathname: string) {
-  const normalized = normalizeTourPath(pathname);
+  const normalized = pathname.replace(/\/$/, "") || "/";
 
   if (normalized.startsWith("/sttm/builder/new/mapping")) {
     markTourSeen("sttm-mapping");

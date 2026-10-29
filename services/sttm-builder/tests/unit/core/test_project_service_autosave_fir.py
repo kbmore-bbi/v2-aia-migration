@@ -94,6 +94,29 @@ def test_validation_action_does_not_duplicate_incremental_result() -> None:
     assert recorded[0]["payload"]["validation_cursor"]
 
 
+def test_publish_gate_receipt_is_recorded_as_a_passed_validation() -> None:
+    """The UI writes {kind: mapping_sql_validation, signature} only after Compile &
+    Validate succeeds; older clients omit "valid"."""
+    service, recorded = _service_with_event_recorder()
+    for receipt in (
+        {"kind": "mapping_sql_validation", "signature": "sig-1", "valid": True},
+        {"kind": "mapping_sql_validation", "signature": "sig-2"},
+    ):
+        service._record_autosave_fir_events(
+            project_id="project_1",
+            sttm_id="sttm_1",
+            payload=STTMAutosaveRequest(workspace_snapshot={}),
+            snapshot={"validation_history": [receipt]},
+            previous_snapshot={"validation_history": []},
+            user_id="user_1",
+        )
+
+    assert [event["event_type"] for event in recorded] == [
+        "sql.validation_passed",
+        "sql.validation_passed",
+    ]
+
+
 def test_meaningful_autosave_event_is_idempotency_keyed() -> None:
     service, recorded = _service_with_event_recorder()
     payload = STTMAutosaveRequest(

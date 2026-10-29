@@ -29,6 +29,7 @@ from app.core.fir_document_ingestion import (
     merge_table_hints,
     store_excel_asset,
     store_sql_asset,
+    upload_asset_id,
 )
 from app.core.project_service import ProjectService
 from app.core.semantic_context import SemanticContextService
@@ -343,6 +344,7 @@ def _persist_asset(
         f"Storing historical asset: {asset['path'].name}",
         file=sys.stderr,
     )
+    asset["asset_id"] = upload_asset_id(asset["content"], project_id)
     if asset["suffix"] == ".sql":
         store_sql_asset(
             session,
@@ -351,6 +353,7 @@ def _persist_asset(
             asset["sql_text"],
             project_id,
             asset["parsed"],
+            settings=settings,
         )
     else:
         store_excel_asset(
@@ -359,6 +362,7 @@ def _persist_asset(
             asset["path"].name,
             asset["parsed"],
             project_id,
+            settings=settings,
         )
     print(
         f"Resolving source and target tables for: {asset['path'].name}",
@@ -379,6 +383,7 @@ def _persist_asset(
         references,
         event_type=asset["event_type"],
         priority=asset["mode"] in {"learn_from_it", "auto_populate"},
+        settings=settings,
     )
     return references
 

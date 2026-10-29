@@ -110,6 +110,7 @@ class ProjectCreateFromTemplateRequest(ProjectCreateRequest):
     idempotency_key: str = Field(min_length=8, max_length=255)
     target_database: str | None = None
     target_schema: str | None = None
+    selected_target_tables: list[str] | None = Field(default=None, max_length=1000)
 
 
 class ProjectRecord(BaseModel):
@@ -137,8 +138,25 @@ class ProjectAttributeCreateRequest(BaseModel):
         max_length=255,
         pattern=r"^[A-Za-z_][A-Za-z0-9_]*$",
     )
-    attribute_type: str = Field(min_length=1, max_length=50)
+    attribute_type: str = Field(
+        min_length=1,
+        max_length=50,
+        pattern=r".*\S.*",
+    )
     attribute_value: str = Field(max_length=16777216)
+
+
+class ProjectAttributeBatchUpsertRequest(BaseModel):
+    attributes: list[ProjectAttributeCreateRequest] = Field(
+        default_factory=list,
+        max_length=500,
+    )
+
+
+class ProjectAttributeBatchUpsertResponse(BaseModel):
+    attributes: list["ProjectAttributeRecord"] = Field(default_factory=list)
+    created_count: int = 0
+    unchanged_count: int = 0
 
 
 class ProjectAttributeUpdateRequest(BaseModel):
@@ -265,6 +283,7 @@ class STTMPostSaveJobStatusResponse(BaseModel):
 
 
 class STTMPublishRequest(BaseModel):
+    request_id: str | None = Field(default=None, min_length=1, max_length=200)
     revision_note: str | None = None
     workspace_snapshot: WorkbenchContextSnapshotV1 | dict[str, Any] | None = None
     session_id: str | None = None
@@ -284,6 +303,8 @@ class STTMPublishResponse(BaseModel):
     status: str
     semantic_bundle_id: str | None = None
     semantic_bundle_hash: str | None = None
+    learning_job_id: str | None = None
+    learning_status: str = "pending"
 
 
 class STTMDetailResponse(BaseModel):

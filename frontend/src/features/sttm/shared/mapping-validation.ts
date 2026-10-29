@@ -11,6 +11,9 @@ export const MAPPING_SQL_VALIDATION_KIND = "mapping_sql_validation";
 export const OPEN_MAPPING_TAB_STORAGE_KEY = "sttm:open-mapping-tab";
 
 type ValidationSignatureInput = {
+  projectId?: string | null;
+  firmValues?: unknown;
+  semanticContext?: unknown;
   sourceDatabases: DatabaseNode[];
   sources: TableNode[];
   targetDatabases: DatabaseNode[];
@@ -67,6 +70,9 @@ export function computeMappingValidationSignature(state: ValidationSignatureInpu
     }));
   return digest(
     JSON.stringify({
+      projectId: state.projectId,
+      firmValues: state.firmValues,
+      semanticContext: state.semanticContext,
       sources,
       target,
       drivingTableId: state.drivingTableId,

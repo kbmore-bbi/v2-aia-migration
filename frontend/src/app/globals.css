@@ -24,7 +24,7 @@
 
 :root {
   /* One family for all app text; titles use the same family. Keep in sync with
-     APP_FONT_FAMILY in src/theme/theme.ts. */
+     APP_FONT_FAMILY in src/theme/fonts.ts. */
   --font-body: Inter, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
   --font-title: var(--font-body);
 

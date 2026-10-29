@@ -130,6 +130,8 @@ class ConversationContinuityService:
         hard_limit = int(context_limit * self._settings.agent_thread_hard_ratio)
 
         rollover_reason = force_rollover_reason
+        if rollover_reason is None and requested_logical_id and not requested_thread_id:
+            rollover_reason = "workspace_context_reseed"
         if rollover_reason is None and projected_tokens >= hard_limit:
             rollover_reason = "hard_context_threshold"
         elif rollover_reason is None and projected_tokens >= soft_limit:

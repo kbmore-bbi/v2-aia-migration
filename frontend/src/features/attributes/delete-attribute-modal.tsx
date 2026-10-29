@@ -74,7 +74,7 @@ export default function DeleteAttributeModal({
             borderBottom: "1px solid #F1F5F9",
           }}
         >
-          <AiaText sx={{ fontSize: 16, fontWeight: 700, color: "var(--aia-text-color)" }}>
+          <AiaText sx={{ fontSize: 16, fontWeight: 700, color: "#111827" }}>
             Delete Attribute?
           </AiaText>
           <AiaIconButton
@@ -95,7 +95,7 @@ export default function DeleteAttributeModal({
         <AiaBox sx={{ px: 2.5, py: 2.25 }}>
           <AiaText sx={{ fontSize: 14, color: "#475569", lineHeight: 1.5 }}>
             Are you sure you want to delete{" "}
-            <AiaText component="span" sx={{ fontWeight: 700, color: "var(--aia-text-color)" }}>
+            <AiaText component="span" sx={{ fontWeight: 700, color: "#111827" }}>
               {attribute.attributeName}
             </AiaText>
             ? This action cannot be undone.

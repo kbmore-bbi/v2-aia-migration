@@ -1,3 +1,4 @@
+import logging
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Query, Request
@@ -23,6 +24,7 @@ from app.schema.table_selection import (
 )
 
 router = APIRouter(prefix="/table-selection", tags=["Table Selection"])
+logger = logging.getLogger(__name__)
 
 
 @router.get("/databases", response_model=ApiResponseEnvelope[list[DatabaseItem]])
@@ -180,6 +182,19 @@ def get_relationships(
         warnings = body.warnings
         meta = body.meta
 
+    from app.core.derived_join_projection import passthrough, project_derived_relationships
+    from app.schema.common import TableRef
+    payload = body if isinstance(body, RelationshipRequest) else body.data
+    discovery_tables = list(tables)
+    for derived in payload.derived_sources:
+        resolved = passthrough(derived.sql)
+        if resolved:
+            database, schema, table = resolved[0]
+            ref = TableRef(database=database, schema=schema, table=table)
+            if ref not in discovery_tables:
+                discovery_tables.append(ref)
+    relationships = svc.list_relationships_for_tables(discovery_tables)
+    relationships += project_derived_relationships(relationships, payload.derived_sources)
     return build_response_envelope(
         operation="table_selection.list_relationships",
         request=request,
@@ -188,7 +203,7 @@ def get_relationships(
         context=context,
         warnings=warnings,
         meta=meta,
-        data=svc.list_relationships_for_tables(tables),
+        data=relationships,
     )
 
 
@@ -237,11 +252,21 @@ def review_relationship(
     body: ApiRequestEnvelope[RelationshipReviewRequest] | RelationshipReviewRequest,
     request: Request,
     memory: ConversationMemoryService = Depends(get_conversation_memory_service),
+    svc: TableSelectionService = Depends(get_table_selection_service),
 ):
     payload = body if isinstance(body, RelationshipReviewRequest) else body.data
     principal = get_current_principal(request)
     relationship = payload.relationship
     request_id = None if isinstance(body, RelationshipReviewRequest) else body.request_id
+    try:
+        svc.record_relationship_review(
+            relationship,
+            payload.outcome,
+            sttm_id=payload.sttm_id,
+            user_id=str(principal.user_id),
+        )
+    except Exception:  # Review telemetry below is still recorded.
+        logger.warning("Could not record learned join evidence", exc_info=True)
     entity_ids = [
         relationship.left_table.qualified_name,
         relationship.right_table.qualified_name,

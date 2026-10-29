@@ -48,6 +48,8 @@ export const API_ROUTES = {
     sttms: (projectId: string) => `/v1/projects/${encodeURIComponent(projectId)}/sttms`,
     attributes: (projectId: string) =>
       `/v1/projects/${encodeURIComponent(projectId)}/attributes`,
+    batchUpsertAttributes: (projectId: string) =>
+      `/v1/projects/${encodeURIComponent(projectId)}/attributes/batch-upsert`,
     attribute: (projectId: string, attributeId: string) =>
       `/v1/projects/${encodeURIComponent(projectId)}/attributes/${encodeURIComponent(attributeId)}`,
     importAttributes: (projectId: string) =>
@@ -73,6 +75,8 @@ export const API_ROUTES = {
   },
   upload: {
     sql: '/v1/upload/sql',
+    sqlReferences: (assetId: string) =>
+      `/v1/upload/sql/${encodeURIComponent(assetId)}/references`,
     sqlExplanations: (assetId: string) =>
       `/v1/upload/sql/${encodeURIComponent(assetId)}/explanations`,
     excel: '/v1/upload/excel',

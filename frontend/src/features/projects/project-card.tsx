@@ -69,7 +69,7 @@ export default function ProjectCard({
               <FolderOutlinedIcon sx={{ fontSize: 20 }} />
             </AiaBox>
             <AiaBox sx={{ minWidth: 0 }}>
-              <AiaText sx={{ fontSize: 15, fontWeight: 700, color: "var(--aia-text-color)", lineHeight: 1.25 }}>
+              <AiaText sx={{ fontSize: 15, fontWeight: 700, color: "#111827", lineHeight: 1.25 }}>
                 {project.name}
               </AiaText>
               <AiaText

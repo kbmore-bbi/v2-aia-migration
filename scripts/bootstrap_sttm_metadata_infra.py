@@ -16,7 +16,6 @@ from snowflake.connector.util_text import split_statements
 
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
-SOURCE_NAMESPACE = "FFP_HDP_CRM_MIG_DB_DEV.SCH_STTM_METADATA"
 NAMESPACE_PLACEHOLDER = "__STTM_METADATA_NAMESPACE__"
 SEMANTIC_TABLE_OBJECT_PLACEHOLDER = "__SEMANTIC_TABLE_VIEWS_OBJECT__"
 SEMANTIC_COLUMN_OBJECT_PLACEHOLDER = "__SEMANTIC_COLUMN_VIEWS_OBJECT__"
@@ -26,6 +25,7 @@ METADATA_SCHEMA_PLACEHOLDER = "__STTM_METADATA_SCHEMA__"
 SKILLS_STAGE_NAME = "STTM_AGENT_SKILLS"
 
 BASE_SQL_FILES = [
+    ROOT_DIR / "infra/snowflake/fir_system/tables/tbl_fir_agent_recommendations.sql",
     ROOT_DIR / "infra/snowflake/create-table-ddl.sql",
     ROOT_DIR
     / "infra/snowflake/migrations/20260723_warehouse_routing_conversation_artifacts.sql",
@@ -63,8 +63,8 @@ SEMANTIC_V2_SQL_FILES = [
 FIR_SQL_FILES = [
     ROOT_DIR / "infra/snowflake/fir_system/tables/tbl_agent_fir_360.sql",
     ROOT_DIR / "infra/snowflake/fir_system/tables/tbl_semantic_view_versions.sql",
-    ROOT_DIR / "infra/snowflake/fir_system/tables/tbl_fir_agent_recommendations.sql",
     ROOT_DIR / "infra/snowflake/fir_system/tables/fir_v2_schema.sql",
+    ROOT_DIR / "infra/snowflake/fir_system/tables/fir_canonical_history.sql",
     ROOT_DIR / "infra/snowflake/scripts/20260719_evernest_import_reliability.sql",
     ROOT_DIR / "infra/snowflake/fir_system/tables/fir_v2_linking_schema.sql",
     ROOT_DIR / "infra/snowflake/fir_system/streams/fir_streams.sql",
@@ -95,6 +95,7 @@ FIR_SQL_FILES = [
     ROOT_DIR / "infra/snowflake/fir_system/procedures/sp-fir-process-learning-queue.sql",
     ROOT_DIR / "infra/snowflake/fir_system/cortex_search/workbench_rag_search_service.sql",
     ROOT_DIR / "infra/snowflake/fir_system/cortex_search/fir_search_services.sql",
+    ROOT_DIR / "infra/snowflake/automap_recipe_search.sql",
 ]
 
 LINKING_MIGRATION_SQL_FILES = [
@@ -210,6 +211,14 @@ def parse_args() -> argparse.Namespace:
             "LATEST_NATIVE_VIEWS",
         ),
     )
+    parser.add_argument(
+        "--preserve-semantic-registry", action="store_true",
+        help="Validate existing registry tables without replacing its semantic objects or agent.",
+    )
+    parser.add_argument("--fir-task-policy", choices=("preserve", "enable-core"), default="preserve",
+                        help="Restore task states; optionally enable the five core FIR processing tasks.")
+    parser.add_argument("--fir-queue-interval-minutes", type=int, default=None,
+                        help="Override bounded learning queue polling interval (1-1440 minutes).")
     parser.add_argument("--warehouse", default=os.environ.get("SNOWFLAKE_WAREHOUSE", ""))
     parser.add_argument(
         "--artifact-stage",
@@ -228,6 +237,29 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--host", default=os.environ.get("SNOWFLAKE_HOST", ""))
     parser.add_argument(
+        "--private-key-file",
+        default=os.environ.get("SNOWFLAKE_PRIVATE_KEY_FILE", ""),
+        help="PEM private-key file for SNOWFLAKE_JWT authentication.",
+    )
+    parser.add_argument(
+        "--private-key-passphrase",
+        default=(
+            os.environ.get("PRIVATE_KEY_PASSPHRASE")
+            or os.environ.get("SNOWFLAKE_PRIVATE_KEY_PASSPHRASE")
+            or os.environ.get("KEY_PASSPHRASE")
+            or ""
+        ),
+        help="Passphrase for the encrypted private key.",
+    )
+    parser.add_argument(
+        "--check-release-parity", action="store_true",
+        help="Validate tracked bootstrap files and agent tool resources offline; no Snowflake changes.",
+    )
+    parser.add_argument(
+        "--restore-bundle-analyst-tools", action="store_true",
+        help="Legacy opt-in: attach every promoted bundle as a native Analyst tool. The workbench uses request-scoped backend delegation by default.",
+    )
+    parser.add_argument(
         "--linking-migration-only",
         action="store_true",
         help="Apply only the FIR project/mapping linking migration; do not deploy agents or skills.",
@@ -240,18 +272,22 @@ def parse_args() -> argparse.Namespace:
             "do not deploy agents, tasks, streams, stages, skills, or grants."
         ),
     )
-    return parser.parse_args()
+    args = parser.parse_args()
+    if args.fir_queue_interval_minutes is not None and not 1 <= args.fir_queue_interval_minutes <= 1440:
+        parser.error("--fir-queue-interval-minutes must be between 1 and 1440")
+    return args
 
 
-def connect(args: argparse.Namespace):
+def connect(args: argparse.Namespace, *, paramstyle: str = "pyformat"):
     if not args.account or not args.user:
         raise SystemExit("SNOWFLAKE_ACCOUNT and SNOWFLAKE_USER are required.")
     if not args.database or not args.schema:
         raise SystemExit("SNOWFLAKE_DATABASE and SNOWFLAKE_SCHEMA are required.")
 
-    kwargs: dict[str, str] = {
+    kwargs: dict[str, object] = {
         "account": args.account,
         "user": args.user,
+        "paramstyle": paramstyle,
     }
     if args.host:
         kwargs["host"] = args.host
@@ -265,10 +301,30 @@ def connect(args: argparse.Namespace):
     authenticator = (args.authenticator or "").strip().lower()
     if authenticator == "externalbrowser":
         kwargs["authenticator"] = "externalbrowser"
+    elif authenticator in {"snowflake_jwt", "jwt", "key_pair", "keypair"}:
+        if not args.private_key_file:
+            raise SystemExit(
+                "--private-key-file or SNOWFLAKE_PRIVATE_KEY_FILE is required "
+                "when SNOWFLAKE_AUTHENTICATOR=SNOWFLAKE_JWT."
+            )
+
+        private_key_path = Path(args.private_key_file)
+        if not private_key_path.is_file():
+            raise SystemExit(
+                f"Snowflake private-key file does not exist: {private_key_path}"
+            )
+
+        kwargs["authenticator"] = "SNOWFLAKE_JWT"
+        kwargs["private_key_file"] = str(private_key_path)
+
+        if args.private_key_passphrase:
+            kwargs["private_key_file_pwd"] = args.private_key_passphrase
+
     else:
         if not args.password:
             raise SystemExit(
-                "SNOWFLAKE_PASSWORD is required unless SNOWFLAKE_AUTHENTICATOR=externalbrowser."
+                "SNOWFLAKE_PASSWORD is required unless "
+                "SNOWFLAKE_AUTHENTICATOR is externalbrowser or SNOWFLAKE_JWT."
             )
         kwargs["password"] = args.password
 
@@ -292,7 +348,7 @@ def render_sql(
     semantic_native_object: str = "LATEST_NATIVE_VIEWS",
 ) -> str:
     rendered = raw_sql.replace(NAMESPACE_PLACEHOLDER, namespace)
-    rendered = rendered.replace(SOURCE_NAMESPACE, namespace)
+    rendered = rendered.replace("FFP_HDP_CRM_MIG_DB_DEV.SCH_STTM_METADATA", namespace)
     metadata_database, metadata_schema = namespace.split(".", 1)
     rendered = rendered.replace(METADATA_DATABASE_PLACEHOLDER, metadata_database)
     rendered = rendered.replace(METADATA_SCHEMA_PLACEHOLDER, metadata_schema)
@@ -367,6 +423,48 @@ def _skip_redundant_mime_type_add(connection, statement: str, label: str) -> boo
     return True
 
 
+def _grant_statement_role(statement: str) -> str | None:
+    """Return the grantee role name if statement is a `GRANT ... TO ROLE X`."""
+    match = re.match(
+        r'\s*GRANT\s+.+?\s+TO\s+ROLE\s+"?(?P<role>[A-Za-z0-9_$]+)"?\s*;?\s*$',
+        statement,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    return match.group("role").upper() if match else None
+
+
+def _current_session_role(connection) -> str:
+    with connection.cursor() as cursor:
+        cursor.execute("SELECT CURRENT_ROLE()")
+        return str(cursor.fetchone()[0]).upper()
+
+
+def task_update_statements(statement: str, *, exists: bool) -> list[str]:
+    """Convert only the repository's simple independent-task template to ALTER.
+
+    Refuse unsupported syntax instead of silently replacing a task and losing
+    history, grants, or graph relationships.
+    """
+    clean = re.sub(r"(?m)^\s*--[^\r\n]*", "", statement).strip().rstrip(";")
+    match = re.fullmatch(
+        r"CREATE OR REPLACE TASK ([A-Za-z0-9_$.]+)\s+(.*?)\nAS\s+(.+)",
+        clean, re.S | re.I,
+    )
+    if not match:
+        raise ValueError("Unsupported task template; explicit migration required")
+    name, header, body = match.groups()
+    if not exists:
+        return [clean.replace("CREATE OR REPLACE TASK", "CREATE TASK", 1)]
+    pieces = re.split(r"\nWHEN\s*\n", header, maxsplit=1, flags=re.I)
+    settings = pieces[0].strip()
+    for line in settings.splitlines():
+        if not re.fullmatch(r"\s*(WAREHOUSE|SCHEDULE|ALLOW_OVERLAPPING_EXECUTION|SUSPEND_TASK_AFTER_NUM_FAILURES|TASK_AUTO_RETRY_ATTEMPTS|USER_TASK_TIMEOUT_MS|COMMENT)\s*=\s*(?:'(?:[^']|'')*'|[A-Za-z0-9_$.]+)\s*", line, re.I):
+            raise ValueError("Unsupported task property; explicit migration required")
+    return [f"ALTER TASK {name} SET {settings}",
+            f"ALTER TASK {name} MODIFY WHEN {pieces[1].strip()}" if len(pieces) == 2 else f"ALTER TASK {name} REMOVE WHEN",
+            f"ALTER TASK {name} MODIFY AS {body}"]
+
+
 def execute_multi_statement(connection, sql_text: str, label: str) -> None:
     print(f"[bootstrap-sttm-metadata] Applying {label}")
     # Snowflake's execute_stream treats a trailing block of line comments after
@@ -386,9 +484,44 @@ def execute_multi_statement(connection, sql_text: str, label: str) -> None:
                 continue
             if _skip_redundant_mime_type_add(connection, statement, label):
                 continue
-            with connection.cursor() as cursor:
-                cursor.execute(statement)
-                _ = cursor.rowcount
+            try:
+                with connection.cursor() as cursor:
+                    task_text = re.sub(r"(?m)^\s*--[^\r\n]*", "", statement).lstrip()
+                    task_match = re.match(r"CREATE OR REPLACE TASK ([A-Za-z0-9_$.]+)", task_text)
+                    if task_match:
+                        task_fqn = task_match.group(1)
+                        task_namespace, task_name = task_fqn.rsplit(".", 1)
+                        cursor.execute(f"SHOW TASKS IN SCHEMA {task_namespace}")
+                        columns = [str(item[0]).lower() for item in cursor.description or []]
+                        tasks = [dict(zip(columns, row)) for row in cursor.fetchall()]
+                        existing = next((row for row in tasks if row.get("name") == task_name), None)
+                        if existing and (str(existing.get("state")).lower() != "suspended" or
+                                         str(existing.get("predecessors") or "[]") not in {"[]", ""}):
+                            raise RuntimeError("Task must be suspended and independent; graph migration requires explicit review")
+                        for update in task_update_statements(statement, exists=existing is not None):
+                            cursor.execute(update)
+                    else:
+                        cursor.execute(statement)
+                    _ = cursor.rowcount
+            except Exception as exc:
+                # A managed-access schema blocks GRANT statements from any
+                # role except the schema owner or a MANAGE GRANTS holder -
+                # even when the grantee is the exact role that just created
+                # (and already owns) the object, where the grant is a pure
+                # no-op: ownership already implies every privilege being
+                # granted. Treat only this narrow, provably-benign case as a
+                # soft skip; anything else still aborts the run.
+                grantee_role = _grant_statement_role(statement)
+                if grantee_role and "managed access schema" in str(exc).lower():
+                    if grantee_role == _current_session_role(connection):
+                        print(
+                            f"[bootstrap-sttm-metadata] Skipping self-grant to "
+                            f"{grantee_role} in {label} - already implied by "
+                            "object ownership; managed access schema blocks "
+                            "the explicit GRANT but not the creator's own access."
+                        )
+                        continue
+                raise
     except Exception as exc:
         raise RuntimeError(f"Failed while applying {label}: {exc}") from exc
 
@@ -721,8 +854,133 @@ def restore_bundle_analyst_tools(connection, *, namespace: str, warehouse: str) 
         print("[bootstrap-sttm-metadata] Cortex Analyst tools already up to date.")
 
 
+def check_release_parity() -> None:
+    """Keep new installs reproducible without running full bootstrap on upgrades."""
+    for path in [*BASE_SQL_FILES, *FIR_SQL_FILES, *SEMANTIC_V2_SQL_FILES, *POST_AGENT_SQL_FILES]:
+        if not path.is_file():
+            raise ValueError(f"Missing bootstrap source: {path.relative_to(ROOT_DIR)}")
+    for agent_name, path in [*AGENT_SPECS, SEMANTIC_V2_AGENT_SPEC]:
+        spec = yaml.safe_load(read_repository_text(path))
+        names = [item["tool_spec"]["name"] for item in spec.get("tools", [])]
+        if len(names) != len(set(names)):
+            raise ValueError(f"Duplicate tools in {agent_name}")
+        resources = spec.get("tool_resources") or {}
+        if set(resources) - set(names):
+            raise ValueError(f"Orphan tool resources in {agent_name}")
+        for item in spec.get("tools", []):
+            tool = item["tool_spec"]
+            if tool["name"] not in resources:
+                raise ValueError(f"Missing tool resource in {agent_name}: {tool['name']}")
+            if agent_name == "AGT_STTM_BUILDER" and tool["type"] == "cortex_analyst_text_to_sql":
+                raise ValueError("Bundle Analyst must be request-local, not installed on the shared agent")
+        print(f"[bootstrap-sttm-metadata] Verified {agent_name}: {', '.join(names) or 'no native tools'}")
+    print("[bootstrap-sttm-metadata] Offline release parity passed; no Snowflake objects modified.")
+
+
+def verify_existing_semantic_registry(connection, namespace: str, args) -> None:
+    """Validate the consumer contract without touching the externally managed pipeline."""
+    objects = (
+        (args.semantic_table_object, 'VIEW_ID, DATABASE_NAME, SCHEMA_NAME, TABLE_NAME, FQN, VERSION, STATUS, ROW_COUNT, COLUMN_COUNT, COLUMN_SET_HASH, LAST_ALTERED_TS, SEMANTIC_VIEW, GENERATED_AT'),
+        (args.semantic_column_object, 'VIEW_ID, DATABASE_NAME, SCHEMA_NAME, TABLE_NAME, COLUMN_NAME, ATTRIBUTE_VIEW, GENERATED_AT, STATUS'),
+        (args.semantic_native_object, 'NATIVE_VIEW_ID, DATABASE_NAME, SCHEMA_NAME, TABLE_NAME, SOURCE_FQN, TABLE_VIEW_ID, TARGET_FQN, CA_YAML_MODEL, STATUS, CREATED_AT'),
+    )
+    with connection.cursor() as cursor:
+        for name, columns in objects:
+            if not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_$]*', name):
+                raise ValueError('Preserved semantic registry object must be a simple identifier')
+            cursor.execute(f'SELECT {columns} FROM {namespace}.{name} WHERE 1=0')
+    print(f'[bootstrap-sttm-metadata] Preserved existing semantic registry and agent: {namespace}')
+
+
+def capture_fir_task_states(connection, namespace: str) -> dict[str, str]:
+    with connection.cursor() as cursor:
+        cursor.execute(f"SHOW TASKS IN SCHEMA {namespace}")
+        columns = [str(item[0]).lower() for item in cursor.description or []]
+        rows = [dict(zip(columns, row)) for row in cursor.fetchall()]
+    return {str(row["name"]): str(row["state"]).lower() for row in rows
+            if re.fullmatch(r"TSK_FIR_[A-Z0-9_]+", str(row.get("name", "")))}
+
+
+def preflight_fir_activation(connection, namespace: str, role: str, prior: dict[str, str], policy: str) -> None:
+    """Fail before suspension if the requested activation cannot safely proceed."""
+    if policy != "enable-core" and not any(state == "started" for state in prior.values()):
+        return
+    if not role:
+        raise RuntimeError("FIR activation requires an explicitly configured owner role")
+    # Existing task owners survive ALTER-based deployment. Do not infer them
+    # from the connection role, and fail before suspending any consumer.
+    if prior:
+        with connection.cursor() as cursor:
+            cursor.execute(f"SHOW TASKS IN SCHEMA {namespace}")
+            columns = [str(item[0]).lower() for item in cursor.description or []]
+            tasks = [dict(zip(columns, row)) for row in cursor.fetchall()]
+        owners = {str(row.get('owner') or '') for row in tasks if row.get('name') in prior}
+        if owners != {role}:
+            raise RuntimeError("FIR task owners differ from the configured role or are not visible; review each owner before activation")
+    pending, inspected, can_execute = [role], set(), False
+    while pending:
+        current = pending.pop()
+        if current in inspected:
+            continue
+        if len(inspected) >= 100:
+            raise RuntimeError("FIR privilege preflight exceeded role hierarchy bound")
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_$]*", current):
+            raise ValueError("FIR preflight requires a simple role identifier")
+        inspected.add(current)
+        with connection.cursor() as cursor:
+            cursor.execute(f"SHOW GRANTS TO ROLE {current}")
+            columns = [str(item[0]).lower() for item in cursor.description or []]
+            grants = [dict(zip(columns, row)) for row in cursor.fetchall()]
+        for grant in grants:
+            if str(grant.get("privilege")).upper() == "EXECUTE TASK" and str(grant.get("granted_on")).upper() == "ACCOUNT":
+                can_execute = True
+            if str(grant.get("granted_on")).upper() == "ROLE" and grant.get("name"):
+                pending.append(str(grant["name"]))
+    if not can_execute:
+        raise RuntimeError(f"FIR activation blocked: EXECUTE TASK not verified for owner role {role}; obtain administrator review before deployment")
+    with connection.cursor() as cursor:
+        cursor.execute(f"SHOW STREAMS LIKE 'STM_FIR%' IN SCHEMA {namespace}")
+        columns = [str(item[0]).lower() for item in cursor.description or []]
+        streams = [dict(zip(columns, row)) for row in cursor.fetchall()]
+    if any(str(row.get("stale")).lower() == "true" for row in streams):
+        raise RuntimeError("FIR activation blocked: stale streams require a reviewed backfill/cutover; no task was suspended")
+
+
+def restore_fir_task_states(connection, namespace: str, prior: dict[str, str],
+                            policy: str, queue_interval: int | None = None) -> None:
+    if policy not in {"preserve", "enable-core"}:
+        raise ValueError("Invalid FIR task policy")
+    if queue_interval is not None and not 1 <= queue_interval <= 1440:
+        raise ValueError("FIR queue interval must be between 1 and 1440 minutes")
+    required = {"TSK_FIR_CAPTURE", "TSK_FIR_ENRICH_CONTEXT", "TSK_FIR_PROCESS_BATCH",
+                "TSK_FIR_PROMOTE_INDEX", "TSK_FIR_LEARNING_QUEUE"} if policy == "enable-core" else set()
+    desired = required | {name for name, state in prior.items() if state == "started"}
+    installed = capture_fir_task_states(connection, namespace)
+    missing = desired - installed.keys()
+    if missing:
+        raise RuntimeError(f"Required FIR tasks missing after bootstrap: {sorted(missing)}")
+    if queue_interval is not None:
+        if not 1 <= queue_interval <= 1440:
+            raise ValueError("FIR queue interval must be between 1 and 1440 minutes")
+        with connection.cursor() as cursor:
+            cursor.execute(f"ALTER TASK {namespace}.TSK_FIR_LEARNING_QUEUE SUSPEND")
+            cursor.execute(f"ALTER TASK {namespace}.TSK_FIR_LEARNING_QUEUE SET SCHEDULE = '{queue_interval} MINUTE'")
+    for name in sorted(desired):
+        if not re.fullmatch(r"TSK_FIR_[A-Z0-9_]+", name):
+            raise ValueError("Invalid FIR task identifier")
+        with connection.cursor() as cursor:
+            cursor.execute(f"ALTER TASK {namespace}.{name} RESUME")
+    actual = capture_fir_task_states(connection, namespace)
+    if any(actual.get(name) != "started" for name in desired):
+        raise RuntimeError("FIR task activation did not match the configured runtime policy")
+    print(f"[bootstrap-sttm-metadata] FIR task policy {policy}: {len(desired)} tasks enabled.")
+
+
 def main() -> int:
     args = parse_args()
+    if args.check_release_parity:
+        check_release_parity()
+        return 0
     namespace = target_namespace(args.database, args.schema)
     semantic_namespace = target_namespace(
         args.semantic_database or args.database,
@@ -766,12 +1024,19 @@ def main() -> int:
             print(f"[bootstrap-sttm-metadata] Target namespace: {namespace}")
             return 0
         create_schema(connection, args.database, args.schema)
+        prior_fir_tasks = capture_fir_task_states(connection, namespace)
+        preflight_fir_activation(connection, namespace, args.role, prior_fir_tasks,
+                                 getattr(args, "fir_task_policy", "preserve"))
         semantic_database, semantic_schema = semantic_namespace.split(".", 1)
         if semantic_namespace.upper() != namespace.upper():
             create_schema(connection, semantic_database, semantic_schema)
         create_stage(connection, args.database, args.schema, SKILLS_STAGE_NAME)
         create_stage(connection, args.database, args.schema, args.artifact_stage)
         upload_skills(connection, args.database, args.schema)
+        for task_name, task_state in prior_fir_tasks.items():
+            if task_state == "started":
+                with connection.cursor() as cursor:
+                    cursor.execute(f"ALTER TASK {namespace}.{task_name} SUSPEND")
         apply_sql_files(
             connection,
             [*BASE_SQL_FILES, *FIR_SQL_FILES],
@@ -784,23 +1049,25 @@ def main() -> int:
             semantic_column_object=args.semantic_column_object,
             semantic_native_object=args.semantic_native_object,
         )
-        # Install V2 last so its procedures replace any legacy procedures with
-        # the same names when both registries share one schema.
-        apply_sql_files(
-            connection,
-            SEMANTIC_V2_SQL_FILES,
-            namespace=semantic_namespace,
-            warehouse=args.warehouse,
-            role=args.role,
-            database=semantic_database,
-            semantic_namespace=semantic_namespace,
-            semantic_table_object=args.semantic_table_object,
-            semantic_column_object=args.semantic_column_object,
-            semantic_native_object=args.semantic_native_object,
-        )
+        if args.preserve_semantic_registry:
+            verify_existing_semantic_registry(connection, semantic_namespace, args)
+        else:
+            # Install V2 last when bootstrap owns the semantic pipeline.
+            apply_sql_files(
+                connection,
+                SEMANTIC_V2_SQL_FILES,
+                namespace=semantic_namespace,
+                warehouse=args.warehouse,
+                role=args.role,
+                database=semantic_database,
+                semantic_namespace=semantic_namespace,
+                semantic_table_object=args.semantic_table_object,
+                semantic_column_object=args.semantic_column_object,
+                semantic_native_object=args.semantic_native_object,
+            )
+            apply_semantic_v2_agent(connection, semantic_namespace, args.warehouse)
+            verify_semantic_v2_install(connection, semantic_database, semantic_schema)
         apply_agents(connection, namespace, args.warehouse)
-        apply_semantic_v2_agent(connection, semantic_namespace, args.warehouse)
-        verify_semantic_v2_install(connection, semantic_database, semantic_schema)
         apply_sql_files(
             connection,
             POST_AGENT_SQL_FILES,
@@ -813,11 +1080,26 @@ def main() -> int:
             semantic_column_object=args.semantic_column_object,
             semantic_native_object=args.semantic_native_object,
         )
-        restore_bundle_analyst_tools(
-            connection,
-            namespace=namespace,
-            warehouse=args.warehouse,
-        )
+        if os.environ.get("FIR_RECOVER_REVIEWED_UAT") == "20261022F1A1":
+            if namespace != "FFP_HDP_DLAB_MIG_WORKBENCH_DB_UAT.SCH_STTM_METADATA":
+                raise RuntimeError("Reviewed stream recovery is UAT-only")
+            from snowflake.snowpark import Session
+            import sys
+            sys.path.insert(0, str(ROOT_DIR))
+            from scripts.fir_stream_recovery import recover_reviewed_uat
+            # Snowpark uses qmark binds; bootstrap's connector uses pyformat.
+            with connect(args, paramstyle="qmark") as recovery_connection:
+                recovery_session = Session.builder.config("connection", recovery_connection).create()
+                recover_reviewed_uat(recovery_session)
+        restore_fir_task_states(connection, namespace, prior_fir_tasks,
+                                getattr(args, "fir_task_policy", "preserve"),
+                                getattr(args, "fir_queue_interval_minutes", None))
+        if args.restore_bundle_analyst_tools:
+            restore_bundle_analyst_tools(
+                connection, namespace=namespace, warehouse=args.warehouse,
+            )
+        else:
+            print("[bootstrap-sttm-metadata] No shared bundle tools restored. CurrentBundleAnalyst is runtime-only and disabled by default.")
     print("")
     print("[bootstrap-sttm-metadata] Completed successfully.")
     print(f"[bootstrap-sttm-metadata] Target namespace: {namespace}")
@@ -828,7 +1110,7 @@ def main() -> int:
         f"{args.semantic_native_object}"
     )
     print("[bootstrap-sttm-metadata] Role grants were not modified.")
-    print("[bootstrap-sttm-metadata] FIR tasks were created suspended; resume after verification.")
+    print("[bootstrap-sttm-metadata] FIR task state verified against runtime policy.")
     return 0
 
 

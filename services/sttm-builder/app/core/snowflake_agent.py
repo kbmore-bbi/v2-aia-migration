@@ -1,4 +1,5 @@
 import json
+from copy import deepcopy
 import logging
 import os
 import threading
@@ -91,6 +92,7 @@ class SnowflakeAgentClient:
         thread_id: str | None = None,
         parent_message_id: int | None = None,
         request_timeout: float | None = None,
+        run_config: dict[str, Any] | None = None,
     ) -> tuple[str, str]:
         text, resolved_thread_id, _ = self.run_detailed(
             messages,
@@ -98,6 +100,7 @@ class SnowflakeAgentClient:
             thread_id=thread_id,
             parent_message_id=parent_message_id,
             request_timeout=request_timeout,
+            run_config=run_config,
         )
         return text, resolved_thread_id
 
@@ -108,13 +111,20 @@ class SnowflakeAgentClient:
         agent: str | None = None,
         thread_id: str | None = None,
         parent_message_id: int | None = None,
+        run_config: dict[str, Any] | None = None,
     ) -> Iterator[tuple[str, Any]]:
         payload: dict[str, Any] = {
             "messages": self._normalize_messages(messages),
             "stream": True,
         }
 
-        if not agent:
+        if run_config is not None:
+            if agent or thread_id or parent_message_id is not None:
+                raise SnowflakeAgentError(
+                    "Request-scoped agent configuration requires an objectless, stateless run."
+                )
+            payload.update(self._validated_run_config(run_config))
+        elif not agent:
             payload["models"] = {"orchestration": self.model}
 
         if thread_id:
@@ -126,6 +136,9 @@ class SnowflakeAgentClient:
         endpoint = self._build_endpoint(agent)
         client = _shared_http_client(self._base_url)
 
+        from app.core.local_model_audit import capture
+        audit_id = capture("request", {"agent": agent, "request": payload})
+        emitted_event = False
         last_error: Exception | None = None
         for attempt in range(1, self._retry_attempts + 1):
             try:
@@ -148,11 +161,16 @@ class SnowflakeAgentClient:
                             self._sleep_before_retry(attempt, error)
                             continue
                         raise error
-                    yield from self._iter_sse_events(response)
+                    for event_name, event_payload in self._iter_sse_events(response):
+                        emitted_event = True
+                        if audit_id and event_name in {"response", "error"}:
+                            capture("response", {"agent": agent, "event": event_name,
+                                "response": event_payload}, correlation_id=audit_id)
+                        yield event_name, event_payload
                     return
             except httpx.HTTPError as exc:
                 last_error = exc
-                if attempt >= self._retry_attempts or not self._is_retryable_http_error(exc):
+                if emitted_event or attempt >= self._retry_attempts or not self._is_retryable_http_error(exc):
                     raise SnowflakeAgentError(
                         f"HTTP error communicating with Cortex Agent: {exc}"
                     ) from exc
@@ -170,6 +188,7 @@ class SnowflakeAgentClient:
         thread_id: str | None = None,
         parent_message_id: int | None = None,
         request_timeout: float | None = None,
+        run_config: dict[str, Any] | None = None,
     ) -> tuple[str, str, dict[str, Any] | None]:
         """
         Send *messages* to the Cortex Agent and return
@@ -187,7 +206,13 @@ class SnowflakeAgentClient:
             "stream": False,
         }
 
-        if not agent:
+        if run_config is not None:
+            if agent or thread_id or parent_message_id is not None:
+                raise SnowflakeAgentError(
+                    "Request-scoped agent configuration requires an objectless, stateless run."
+                )
+            payload.update(self._validated_run_config(run_config))
+        elif not agent:
             payload["models"] = {"orchestration": self.model}
 
         if thread_id:
@@ -199,6 +224,8 @@ class SnowflakeAgentClient:
         endpoint = self._build_endpoint(agent)
 
         timeout = request_timeout or self._timeout
+        from app.core.local_model_audit import capture
+        audit_id = capture("request", {"agent": agent, "request": payload})
         response: httpx.Response | None = None
         last_error: Exception | None = None
         client = _shared_http_client(self._base_url)
@@ -249,7 +276,77 @@ class SnowflakeAgentClient:
             ) from exc
 
         text, resolved_thread_id = self._extract_text_and_thread(data, thread_id)
+        if audit_id:
+            capture("response", {"agent": agent, "response": data}, correlation_id=audit_id)
         return text, resolved_thread_id, data
+
+    @staticmethod
+    def _validated_run_config(config: dict[str, Any]) -> dict[str, Any]:
+        allowed = {"models", "instructions", "orchestration", "tools", "tool_resources", "tool_choice"}
+        if not isinstance(config, dict) or set(config) - allowed:
+            raise SnowflakeAgentError("Unsupported request-scoped agent configuration fields.")
+        if not isinstance(config.get("tools"), list) or not isinstance(config.get("tool_resources"), dict):
+            raise SnowflakeAgentError("Request-scoped agent configuration requires tools and tool_resources.")
+        return deepcopy(config)
+
+    def get_specification(self, agent: str) -> dict[str, Any]:
+        """Fetch with this caller's credentials; never cache across callers or change the agent."""
+        endpoint = self._build_endpoint(agent).removesuffix(":run")
+        response = _shared_http_client(self._base_url).get(
+            f"{self._base_url}{endpoint}", headers=self._build_headers(), timeout=self._timeout,
+        )
+        if response.status_code != 200:
+            raise SnowflakeAgentError(f"Cannot read agent specification: HTTP {response.status_code}")
+        data = response.json()
+        spec = data.get("agent_spec")
+        if isinstance(spec, str):
+            import yaml
+            spec = yaml.safe_load(spec)
+        if not isinstance(spec, dict):
+            raise SnowflakeAgentError("Agent response did not contain an agent_spec object.")
+        return deepcopy(spec)
+
+    @staticmethod
+    def with_bundle_analyst(spec: dict[str, Any], *, semantic_view: str, warehouse: str) -> dict[str, Any]:
+        """Build an isolated run config; the deployed spec remains untouched."""
+        if not semantic_view or not warehouse:
+            raise SnowflakeAgentError("Bundle Analyst requires a semantic view and warehouse.")
+        config = deepcopy({key: spec[key] for key in (
+            "models", "instructions", "orchestration", "tools", "tool_resources",
+        ) if key in spec})
+        SnowflakeAgentClient._validated_run_config(config)
+        tools = config["tools"]
+        resources = config["tool_resources"]
+        removed = {
+            tool["tool_spec"]["name"] for tool in tools
+            if tool.get("tool_spec", {}).get("type") == "cortex_analyst_text_to_sql"
+        }
+        config["tools"] = [tool for tool in tools if tool.get("tool_spec", {}).get("name") not in removed]
+        for name in removed:
+            resources.pop(name, None)
+        name = "CurrentBundleAnalyst"
+        if name in resources or any(tool.get("tool_spec", {}).get("name") == name for tool in config["tools"]):
+            raise SnowflakeAgentError("CurrentBundleAnalyst conflicts with an existing non-Analyst tool.")
+        config["tools"].append({"tool_spec": {
+            "type": "cortex_analyst_text_to_sql", "name": name,
+            "description": "Generate and execute SQL over the current workspace's exact semantic bundle. "
+                "Use for data questions and requested CTE/SQL generation. Resolve needed workspace context "
+                "and Search evidence first; pass a self-contained question including constraints. "
+                "SQL execution does not validate business correctness or authorize applying a mapping.",
+        }})
+        resources[name] = {"semantic_view": semantic_view, "execution_environment": {
+            "type": "warehouse", "warehouse": warehouse, "query_timeout": 60,
+        }}
+        instructions = config.setdefault("instructions", {})
+        instructions["orchestration"] = str(instructions.get("orchestration") or "") + (
+            "\nRequest-scoped integration: CurrentBundleAnalyst is an actual registered tool for "
+            "this run. Use it rather than emitting legacy CORTEX_ANALYST backend delegation JSON. "
+            "This supersedes legacy instructions describing Analyst as unavailable or backend-only. "
+            "Use Search when historical evidence is needed, then pass relevant evidence and exact "
+            "workspace constraints to CurrentBundleAnalyst. Do not claim Analyst was used without "
+            "its tool result. Missing information requires clarification, not invented joins or keys."
+        )
+        return config
 
     def _sleep_before_retry(self, attempt: int, error: Exception) -> None:
         logger.warning(

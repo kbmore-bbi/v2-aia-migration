@@ -56,7 +56,6 @@ export type SqlEditorProps = {
 
   /** Optional `data-tour` anchors for the function library panel (e.g. derived-table modal tour). */
   functionLibraryTourTargets?: {
-    root?: string;
     library?: string;
     panel?: string;
     tabs?: string;

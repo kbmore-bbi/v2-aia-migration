@@ -3,7 +3,6 @@ import { AiaBox, AiaButton, AiaStack } from '@/components/ui';
 import { AiaText } from '@/components/ui/aia-text';
 
 import { GridViewRoundedIcon } from "@/utils/icons";
-import { sttmSelectTablesTitleSx } from "@/features/sttm/layout/sttm-sidebar-text-styles";
 
 export type LineageLegendItem = {
   id: string;
@@ -49,7 +48,7 @@ export function LineageWorkspaceHeader({
       }}
     >
       <AiaBox sx={{ minWidth: 0 }}>
-        <AiaText sx={sttmSelectTablesTitleSx}>
+        <AiaText sx={{ fontSize: 15, fontWeight: 800, color: "#0f172a", lineHeight: 1.2 }}>
           Data Lineage
         </AiaText>
         <AiaText sx={{ fontSize: 12.5, color: "#64748b", mt: 0.35, lineHeight: 1.45 }}>

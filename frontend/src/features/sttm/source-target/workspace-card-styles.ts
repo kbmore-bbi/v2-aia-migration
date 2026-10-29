@@ -21,7 +21,7 @@ export function workspaceCardSx(isSelected: boolean) {
     backgroundColor: isSelected
       ? WORKSPACE_CARD_SELECTED_BG
       : "var(--color-surface, #ffffff)",
-    color: isSelected ? WORKSPACE_CARD_SELECTED_TEXT : "var(--aia-text-color)",
+    color: isSelected ? WORKSPACE_CARD_SELECTED_TEXT : "#111827",
     transition: "120ms ease",
     boxShadow: "none",
     "&:last-child": {

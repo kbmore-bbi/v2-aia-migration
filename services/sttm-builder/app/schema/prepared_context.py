@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, PrivateAttr
 
 from app.schema.workspace_context import WorkbenchContextSnapshotV1
 
@@ -27,6 +27,7 @@ class PreparedWorkspaceContextRequest(BaseModel):
 
 
 class PreparedWorkspaceContextResponse(BaseModel):
+    _semantic_context: list[dict[str, Any]] = PrivateAttr(default_factory=list)
     workspace_context_id: str
     workspace_context_hash: str
     workspace_version: str

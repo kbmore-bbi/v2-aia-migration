@@ -93,7 +93,7 @@
      ===================================================== */
 
   /* ---------- Font Family ---------- */
-  --font-family-root: var(--font-body); /* defined in app/globals.css */
+  --font-family-root: Roboto, Helvetica, Arial, sans-serif;
 
   /* ---------- Font Colors ---------- */
   --font-color-primary: #000000;

@@ -8,6 +8,7 @@ from app.api.deps import (
     get_conversation_memory_service,
     get_project_service,
     get_recommendation_action_service,
+    get_recommendation_read_service,
 )
 from app.auth.dependencies import get_current_principal
 from app.core.conversation_memory import ConversationMemoryService
@@ -160,7 +161,7 @@ def list_applicable_recommendations(
     projects: Annotated[ProjectService, Depends(get_project_service)] = None,
     actions: Annotated[
         RecommendationActionService,
-        Depends(get_recommendation_action_service),
+        Depends(get_recommendation_read_service),
     ] = None,
 ) -> list[ApplicableRecommendation]:
     principal = get_current_principal(request)

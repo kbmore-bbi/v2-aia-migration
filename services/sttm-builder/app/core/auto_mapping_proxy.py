@@ -1,4 +1,5 @@
 import json
+import hashlib
 import logging
 import re
 import threading
@@ -13,10 +14,11 @@ import httpx
 from fastapi import HTTPException, Request
 
 from app.auth.models import AppPersona
-from app.core.agent_payload_budget import budget_agent_payload
+from app.core.agent_payload_budget import AgentPayloadBudgetError, budget_agent_payload
 from app.core.config import Settings
 from app.core.exceptions import SnowflakeAgentError
-from app.core.snowflake import SnowflakeClient
+from app.core.snowflake import SnowflakeClient, get_local_transaction_pool
+from app.core.warehouse_routing import WarehouseWorkload
 from app.schema.contracts import ApiWarning
 from app.schema.common import AttributeRef, TableRef
 from app.schema.sttm_builder import (
@@ -36,10 +38,12 @@ logger = logging.getLogger(__name__)
 _AUTO_MAP_JOBS: dict[str, dict[str, Any]] = {}
 _AUTO_MAP_JOBS_LOCK = threading.Lock()
 _AUTO_MAP_ACTIVE_RUNNERS: set[str] = set()
+_AUTO_MAP_ACCEPT_LOCKS: dict[str, Any] = {}
 _AUTO_MAP_TENANT_SEMAPHORES_LOCK = threading.Lock()
 _AUTO_MAP_TENANT_SEMAPHORES: dict[str, threading.BoundedSemaphore] = {}
 _AUTO_MAP_JOB_TTL_SECONDS = 60 * 60
 _AUTO_MAP_LEASE_SECONDS = 210
+_MIN_CONTEXT_PRESERVING_BATCH = 4
 
 _FORWARDED_HEADER_NAMES = (
     "Sf-Context-Current-User",
@@ -56,6 +60,19 @@ _OAUTH_FORWARDED_HEADER_NAMES = (
 )
 
 
+class _DelegatedHeaders(dict[str, str]):
+    """Keep the verified browser session reference on the host, never on the wire."""
+
+    def __init__(self, *args, session_id: str | None = None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.session_id = session_id
+        self.refresh_lock = threading.Lock()
+
+
+class AutoMappingTransportTooLargeError(AgentPayloadBudgetError):
+    """The shared worker envelope, not the target-specific model prompt, is too large."""
+
+
 class AutoMappingProxyClient:
     def __init__(self, settings: Settings) -> None:
         self._settings = settings
@@ -64,6 +81,21 @@ class AutoMappingProxyClient:
         self._retry_attempts = max(1, settings.auto_mapping_service_retry_attempts)
         self._batch_size = max(1, settings.auto_mapping_proxy_batch_size)
         self._max_in_flight = max(1, settings.auto_mapping_proxy_max_in_flight)
+        if settings.automap_context_retrieval_v1:
+            self._max_in_flight = min(self._max_in_flight, settings.automap_context_batch_count)
+
+    def _batch_identity(self, req, attributes):
+        from app.core.automap_retrieval import digest, STRATEGY_VERSION
+        from app.core.automap_policy import POLICY_VERSION
+        return {
+            "strategy_version": STRATEGY_VERSION,
+            "policy_version": POLICY_VERSION,
+            "batch_count": self._settings.automap_context_batch_count,
+            "context_hash": digest(req.context.model_dump(mode="json", exclude_none=True)),
+            "decision_hash": digest({"data": req.data.model_dump(mode="json", exclude_none=True),
+                                     "actor": req.actor.model_dump(mode="json") if req.actor else None}),
+            "target_attributes": [item.target_attribute for item in attributes],
+        }
 
     @property
     def enabled(self) -> bool:
@@ -164,6 +196,23 @@ class AutoMappingProxyClient:
                     }
                 )
                 continue
+
+            if mapping.candidate_source_attributes and mapping.confidence_score >= 0.8:
+                recommendations.append({
+                    "target_attribute": target,
+                    "category": "alternative_candidates",
+                    "severity": "review",
+                    "title": "Compare alternative source candidates",
+                    "detail": mapping.confidence_reason or (
+                        "The selected mapping has alternative candidates that warrant semantic review."
+                    ),
+                    "recommended_action": (
+                        "Compare the alternatives with the selected source. Suggestions are not validated "
+                        "replacements; check graph connectivity and business meaning before applying one."
+                    ),
+                    "candidate_sources": candidate_sources,
+                    "evidence_ids": evidence_ids,
+                })
 
             if mapping.confidence_score < 0.8:
                 low_confidence_count += 1
@@ -271,12 +320,41 @@ class AutoMappingProxyClient:
     def should_delegate(self, req: STTMBuilderEnvelopeRequest) -> bool:
         return self.enabled and req.data.intent == Interface.AUTO_MAP
 
-    def start_job(
+    def start_job(self, request, req, *, session=None, prepare=False):
+        if not prepare:
+            return self._start_job(request, req, session=session)
+        principal = request.state.current_principal
+        owner = str(principal.snowflake_user or principal.user_id)
+        identity = str(uuid.uuid5(uuid.NAMESPACE_URL, f"automap:{owner}:{req.request_id}"))
+        with _AUTO_MAP_JOBS_LOCK:
+            lock = _AUTO_MAP_ACCEPT_LOCKS.setdefault(identity, threading.Lock())
+        if not lock.acquire(timeout=20):
+            raise HTTPException(status_code=503, detail="Auto-map acceptance is in progress; recover by request ID")
+        try:
+            fingerprint = hashlib.sha256(json.dumps(
+                {"context": req.context.model_dump(mode="json"), "data": req.data.model_dump(mode="json")},
+                sort_keys=True, separators=(",", ":"), default=str,
+            ).encode()).hexdigest()
+            headers = self._forward_headers(request)
+            existing = self._load_persisted_job(identity, owner=owner, headers=headers, session=session)
+            if existing:
+                if existing.get("acceptance_hash") != fingerprint:
+                    raise HTTPException(status_code=409, detail="Auto-map request ID already belongs to a different workspace revision")
+                return self.get_job(request, identity, session=session)
+            return self._start_job(request, req, session=session, prepare=True,
+                                   accepted_id=identity, acceptance_hash=fingerprint)
+        finally:
+            lock.release()
+
+    def _start_job(
         self,
         request: Request,
         req: STTMBuilderEnvelopeRequest,
         *,
         session: Any | None = None,
+        prepare: bool = False,
+        accepted_id: str | None = None,
+        acceptance_hash: str | None = None,
     ) -> dict[str, Any]:
         """Run long Cortex mapping work outside the public ingress request."""
         principal = getattr(request.state, "current_principal", None)
@@ -285,18 +363,22 @@ class AutoMappingProxyClient:
             or getattr(principal, "user_id", None)
             or ""
         )
+        if prepare and not self._settings.auto_map_pipeline_v2:
+            raise HTTPException(status_code=503, detail="Durable Auto-map acceptance requires pipeline v2")
         headers = self._forward_headers(request)
-        job_id = str(uuid.uuid4())
+        job_id = accepted_id or str(uuid.uuid4())
         created_at = datetime.now(UTC)
         record: dict[str, Any] = {
             "job_id": job_id,
             "request_id": req.request_id,
             "owner": owner,
+            "acceptance_hash": acceptance_hash,
             "status": "queued",
             "created_at": created_at.isoformat(),
             "updated_at": created_at.isoformat(),
             "attribute_count": len(req.data.attributes or []),
-            "batch_count": len(self._build_batches(req)),
+            "batch_count": 0 if prepare else len(self._build_batches(req)),
+            "preparation_pending": prepare,
             "completed_batch_count": 0,
             "completed_attribute_count": 0,
             "partial_responses": [],
@@ -319,6 +401,8 @@ class AutoMappingProxyClient:
                 else []
             ),
             "pipeline_version": "v2" if self._settings.auto_map_pipeline_v2 else "legacy_adapter",
+            "batch_strategy": self._batch_identity(req, list(req.data.attributes or []))
+                if self._settings.automap_context_retrieval_v1 and not prepare else None,
             "request_envelope": (
                 req.model_dump(mode="json")
                 if self._settings.auto_map_pipeline_v2
@@ -358,9 +442,13 @@ class AutoMappingProxyClient:
             _AUTO_MAP_ACTIVE_RUNNERS.add(job_id)
 
         def run() -> None:
+            nonlocal req
             started = time.perf_counter()
             durable_client: SnowflakeClient | None = None
             durable_session: Any | None = None
+            heartbeat_stop = threading.Event()
+            lease_lost = threading.Event()
+            heartbeat = None
             try:
                 if self._settings.auto_map_pipeline_v2:
                     durable_client = self._open_job_client(headers)
@@ -376,6 +464,42 @@ class AutoMappingProxyClient:
                             job_id,
                         )
                         return
+                    if record.get("acceptance_hash"):
+                        accepted = self._load_persisted_job(job_id, owner=owner, headers=headers, session=durable_session)
+                        if not accepted or accepted.get("acceptance_hash") != record["acceptance_hash"]:
+                            raise SnowflakeAgentError("Auto-map acceptance revision does not match durable storage")
+                    if self._settings.automap_context_retrieval_v1:
+                        def renew():
+                            while not heartbeat_stop.wait(_AUTO_MAP_LEASE_SECONDS / 3):
+                                try:
+                                    if not self._renew_job_lease(job_id, headers=headers):
+                                        lease_lost.set()
+                                        return
+                                except Exception:
+                                    lease_lost.set()
+                                    logger.exception("Auto-map dispatcher lost lease job_id=%s", job_id)
+                                    return
+                        heartbeat = threading.Thread(target=renew, daemon=True, name=f"auto-map-lease-{job_id[:8]}")
+                        heartbeat.start()
+                if record.get("preparation_pending"):
+                    self._update_job(job_id, headers=headers, session=durable_session,
+                                     status="running", stage="preparing")
+                    preparation_started = time.perf_counter()
+                    req = self._prepare_job_request(req, session=durable_session, owner=owner, headers=headers)
+                    self._update_job(
+                        job_id, headers=headers, session=durable_session, require_persistence=True,
+                        preparation_pending=False, request_envelope=req.model_dump(mode="json"),
+                        batch_count=len(self._build_batches(req)),
+                        batch_strategy=self._batch_identity(req, list(req.data.attributes or []))
+                            if self._settings.automap_context_retrieval_v1 else None,
+                        prepared_context_hash=req.context.prepared_context_hash,
+                        context_hash=req.context.prepared_context_hash,
+                        semantic_bundle_id=req.context.semantic_bundle_id,
+                        agent_spec_hashes=dict(req.meta.get("agent_spec_hashes") or {}),
+                        preparation_ms=round((time.perf_counter() - preparation_started) * 1000, 2),
+                    )
+                    if lease_lost.is_set():
+                        return
                 self._update_job(
                     job_id,
                     headers=headers,
@@ -384,15 +508,13 @@ class AutoMappingProxyClient:
                     stage="source_mapping",
                 )
                 try:
+                    def progress(batch_index, batch_attributes, batch_response):
+                        if lease_lost.is_set():
+                            raise SnowflakeAgentError("Auto-map dispatcher lease was lost; results were not persisted")
+                        self._record_partial_response(job_id, batch_index=batch_index, batch_attributes=batch_attributes,
+                                                      response=batch_response, headers=headers, session=durable_session)
                     invoke_kwargs: dict[str, Any] = {
-                        "progress_callback": lambda batch_index, batch_attributes, batch_response: self._record_partial_response(
-                            job_id,
-                            batch_index=batch_index,
-                            batch_attributes=batch_attributes,
-                            response=batch_response,
-                            headers=headers,
-                            session=durable_session,
-                        )
+                        "progress_callback": progress
                     }
                     persisted_partials = list(record.get("partial_responses") or [])
                     if persisted_partials:
@@ -414,6 +536,8 @@ class AutoMappingProxyClient:
                         raise
                     response = self._invoke_with_headers(req, headers=headers)
             except Exception as exc:
+                if lease_lost.is_set():
+                    return
                 logger.exception(
                     "Async Auto-map job failed: job_id=%s request_id=%s error_type=%s",
                     job_id,
@@ -434,25 +558,30 @@ class AutoMappingProxyClient:
                 )
                 return
             else:
-                self._ensure_missing_partial_responses(
-                    job_id,
-                    req=req,
-                    response=response,
-                    headers=headers,
-                    session=durable_session,
-                )
+                if lease_lost.is_set():
+                    return
+                failed_batches = set((response.meta.get("auto_mapping_dispatch") or {}).get("failed_batches") or [])
+                batches = self._build_batches(req)
+                if not failed_batches:
+                    self._ensure_missing_partial_responses(
+                        job_id, req=req, response=response, headers=headers, session=durable_session,
+                    )
                 self._update_job(
                     job_id,
                     headers=headers,
                     session=durable_session,
-                    status="completed",
+                    status="partial_failure" if failed_batches else "completed",
                     response=response.model_dump(mode="json"),
-                    completed_batch_count=record.get("batch_count"),
-                    completed_attribute_count=record.get("attribute_count"),
-                    stage="completed",
+                    completed_batch_count=len(batches) - len(failed_batches),
+                    completed_attribute_count=sum(len(batch) for index, batch in enumerate(batches)
+                                                  if index not in failed_batches),
+                    stage="partial_failure" if failed_batches else "completed",
                     timings_ms={"total": round((time.perf_counter() - started) * 1000, 2)},
                 )
             finally:
+                heartbeat_stop.set()
+                if heartbeat is not None:
+                    heartbeat.join(timeout=5)
                 if durable_client is not None:
                     durable_client.close()
                 with _AUTO_MAP_JOBS_LOCK:
@@ -464,6 +593,44 @@ class AutoMappingProxyClient:
             daemon=True,
         ).start()
         return True
+
+    def _prepare_job_request(self, req, *, session, owner, headers):
+        from app.core.datahub import DataHubAdapter
+        from app.core.derived_source import DerivedSourceService
+        from app.core.semantic_context import SemanticContextService
+        from app.core.semantic_model import SemanticModelService
+        from app.core.table_selection import TableSelectionService
+        from app.core.sttm_builder import STTMBuilderService
+        from types import SimpleNamespace
+        role = headers.get("X-Workbench-OAuth-Role") or headers.get("X-Workbench-Caller-Role") or self._settings.snowflake_role
+        scope = f"{owner}|automap-preparation|{role}"
+        model = SemanticModelService(self._settings)
+        # Preparation has no model calls. Keep its session runner-owned and its
+        # cache access-scoped; model authentication belongs to the worker.
+        semantic = SemanticContextService(
+            session=session, settings=self._settings, semantic_model_service=model,
+            table_selection_service=TableSelectionService(SimpleNamespace(session=session), self._settings, scope),
+            derived_source_service=DerivedSourceService(session, self._settings),
+            datahub_adapter=DataHubAdapter(self._settings), access_scope=scope,
+        )
+        service = STTMBuilderService(None, analyst_client=None, settings=self._settings,
+            session=session, semantic_model_service=model, semantic_context_service=semantic,
+            access_scope=scope)
+        return service.prepare_auto_map_request(req)
+
+    def find_job(self, request, request_id, *, session):
+        principal = request.state.current_principal
+        owner = str(principal.snowflake_user or principal.user_id)
+        table = self._settings.qualify_metadata_object_name("TBL_AUTO_MAP_JOBS")
+        rows = session.sql(
+            f"SELECT JOB_ID FROM {table} WHERE REQUEST_ID = ? AND OWNER_ID = ? "
+            "AND EXPIRES_AT > CURRENT_TIMESTAMP() ORDER BY CREATED_AT DESC LIMIT 1",
+            params=[request_id, owner],
+        ).collect()
+        if not rows:
+            raise HTTPException(status_code=404, detail="Auto-map request has not been accepted yet")
+        row = rows[0].as_dict() if hasattr(rows[0], "as_dict") else dict(rows[0])
+        return self.get_job(request, str(row["JOB_ID"]), session=session)
 
     def _ensure_missing_partial_responses(
         self,
@@ -567,7 +734,11 @@ class AutoMappingProxyClient:
                 )
             if record is not None:
                 with _AUTO_MAP_JOBS_LOCK:
-                    _AUTO_MAP_JOBS[job_id] = record
+                    # A poll can finish with an older database snapshot while
+                    # the dispatcher is committing preparation/progress. Never
+                    # replace its live revision or lease fence with that read.
+                    if job_id not in _AUTO_MAP_ACTIVE_RUNNERS:
+                        _AUTO_MAP_JOBS[job_id] = record
                 if record.get("status") in {"queued", "running"}:
                     raw_envelope = record.get("request_envelope")
                     if isinstance(raw_envelope, dict):
@@ -598,7 +769,7 @@ class AutoMappingProxyClient:
 
     @staticmethod
     def _public_job(record: dict[str, Any]) -> dict[str, Any]:
-        private_fields = {"owner", "request_envelope"}
+        private_fields = {"owner", "request_envelope", "acceptance_hash"}
         return {key: value for key, value in record.items() if key not in private_fields}
 
     def _claim_job_lease(
@@ -644,10 +815,34 @@ class AutoMappingProxyClient:
             if not rows:
                 return False
             row = rows[0].as_dict() if hasattr(rows[0], "as_dict") else dict(rows[0])
-            return str(row.get("LEASE_OWNER") or "") == lease_owner
+            claimed = str(row.get("LEASE_OWNER") or "") == lease_owner
+            if claimed and self._settings.automap_context_retrieval_v1:
+                with _AUTO_MAP_JOBS_LOCK:
+                    record = _AUTO_MAP_JOBS.get(job_id)
+                    if record is not None:
+                        record["dispatcher_lease_owner"] = lease_owner
+            return claimed
         finally:
             if own_client is not None:
                 own_client.close()
+
+    def _renew_job_lease(self, job_id: str, *, headers: dict[str, str]) -> bool:
+        with _AUTO_MAP_JOBS_LOCK:
+            lease_owner = (_AUTO_MAP_JOBS.get(job_id) or {}).get("dispatcher_lease_owner")
+        if not lease_owner:
+            return False
+        client = self._open_job_client(headers)
+        try:
+            table = self._settings.qualify_metadata_object_name("TBL_AUTO_MAP_JOBS")
+            rows = client.session.sql(
+                f"UPDATE {table} SET LEASE_EXPIRES_AT = DATEADD('second', ?, CURRENT_TIMESTAMP()) "
+                "WHERE JOB_ID = ? AND LEASE_OWNER = ? AND LEASE_EXPIRES_AT > CURRENT_TIMESTAMP() "
+                "AND STATUS IN ('queued', 'running')",
+                params=[_AUTO_MAP_LEASE_SECONDS, job_id, lease_owner],
+            ).collect()
+            return bool(rows and int(rows[0][0]) == 1)
+        finally:
+            client.close()
 
     def _update_job(
         self,
@@ -655,6 +850,7 @@ class AutoMappingProxyClient:
         *,
         headers: dict[str, str] | None = None,
         session: Any | None = None,
+        require_persistence: bool = False,
         **updates: Any,
     ) -> None:
         snapshot: dict[str, Any] | None = None
@@ -671,7 +867,7 @@ class AutoMappingProxyClient:
                 snapshot,
                 headers=headers or {},
                 session=session,
-                required=False,
+                required=require_persistence,
             )
 
     def _record_partial_response(
@@ -705,6 +901,7 @@ class AutoMappingProxyClient:
                         for attribute in batch_attributes
                     ],
                     "response": durable_response.model_dump(mode="json"),
+                    "batch_identity": response.meta.get("batch_identity"),
                     "completed_at": datetime.now(UTC).isoformat(),
                 }
             )
@@ -765,12 +962,23 @@ class AutoMappingProxyClient:
         return response.model_copy(update={"context": compact_context})
 
     def _open_job_client(self, headers: dict[str, str]) -> SnowflakeClient:
+        headers = self._fresh_worker_headers(headers)
         token = (
             headers.get("X-Workbench-OAuth-Access-Token")
             or headers.get("Sf-Context-Current-User-Token")
             or ""
         )
-        role = headers.get("X-Workbench-OAuth-Role") or None
+        role = headers.get("X-Workbench-OAuth-Role") or headers.get("X-Workbench-Caller-Role") or None
+        if self._settings.local_dev_auth_enabled and not token:
+            # Independent exclusive sessions for dispatcher and heartbeat; reuse
+            # only after release, avoiding interactive SSO on every heartbeat.
+            lease = get_local_transaction_pool(self._settings, role, WarehouseWorkload.AUTOMAP).lease()
+            client = lease.__enter__()
+            class LeasedClient:
+                session = client.session
+                def close(self):
+                    lease.__exit__(None, None, None)
+            return LeasedClient()
         return SnowflakeClient(self._settings, user_token=token, role=role)
 
     @staticmethod
@@ -808,8 +1016,13 @@ class AutoMappingProxyClient:
                 ) source
                 ON target.JOB_ID = source.JOB_ID
                 WHEN MATCHED
+                  AND NOT (source.JOB_STATE:acceptance_hash IS NOT NULL
+                           AND source.JOB_STATE:state_version::NUMBER = 0)
                   AND COALESCE(target.JOB_STATE:state_version::NUMBER, 0)
                       <= COALESCE(source.JOB_STATE:state_version::NUMBER, 0)
+                  AND (source.JOB_STATE:dispatcher_lease_owner IS NULL OR (
+                      target.LEASE_OWNER = source.JOB_STATE:dispatcher_lease_owner::STRING
+                      AND target.LEASE_EXPIRES_AT > CURRENT_TIMESTAMP()))
                 THEN UPDATE SET
                     REQUEST_ID = source.REQUEST_ID,
                     OWNER_ID = source.OWNER_ID,
@@ -847,8 +1060,9 @@ class AutoMappingProxyClient:
         except Exception as exc:
             logger.exception("Could not persist Auto-map job %s", record.get("job_id"))
             if required:
-                with _AUTO_MAP_JOBS_LOCK:
-                    _AUTO_MAP_JOBS.pop(str(record.get("job_id")), None)
+                if int(record.get("state_version") or 0) == 0:
+                    with _AUTO_MAP_JOBS_LOCK:
+                        _AUTO_MAP_JOBS.pop(str(record.get("job_id")), None)
                 raise HTTPException(
                     status_code=503,
                     detail="Durable Auto-map job storage is unavailable; the job was not started.",
@@ -936,13 +1150,29 @@ class AutoMappingProxyClient:
         resume_partials: list[dict[str, Any]] | None = None,
     ) -> STTMBuilderResponse:
         attributes = list(req.data.attributes or [])
+        batches = self._build_batches(req)
         resumed_responses: dict[int, STTMBuilderResponse] = {}
         for partial in resume_partials or []:
             try:
                 batch_index = int(partial.get("batch_index", -1))
+                if partial.get("batch_identity") and not self._settings.automap_context_retrieval_v1:
+                    raise SnowflakeAgentError("Retrieval job resume is disabled; start a new job after its strategy is accepted")
+                if self._settings.automap_context_retrieval_v1 and (
+                    not 0 <= batch_index < len(batches)
+                    or partial.get("batch_identity") != self._batch_identity(req, batches[batch_index])
+                ):
+                    continue
                 partial_response = STTMBuilderResponse.model_validate(
                     partial.get("response")
                 )
+                if self._settings.automap_context_retrieval_v1:
+                    result = partial_response.data.result if partial_response.data else partial_response.result
+                    if not isinstance(result, SourceMappingResult) or set(result.mappings) != {
+                        item.target_attribute for item in batches[batch_index]
+                    }:
+                        continue
+            except SnowflakeAgentError:
+                raise
             except Exception:
                 logger.warning(
                     "Ignoring invalid persisted Auto-map partial for request_id=%s",
@@ -951,21 +1181,14 @@ class AutoMappingProxyClient:
                 continue
             if batch_index >= 0:
                 resumed_responses[batch_index] = partial_response
-        precedent_response = self._exact_precedent_response(req)
+        precedent_response = None if self._settings.automap_context_retrieval_v1 else self._exact_precedent_response(req)
         if precedent_response is not None:
+            self._demote_undefined_firm_values(precedent_response, req=req)
             if 0 in resumed_responses:
                 return resumed_responses[0]
             if progress_callback is not None:
                 progress_callback(0, attributes, precedent_response)
             return precedent_response
-        batches = self._build_batches(req)
-        if len(batches) == 1:
-            if 0 in resumed_responses:
-                return resumed_responses[0]
-            response = self._invoke_complete_batch(req, headers=headers, batch_index=0)
-            if progress_callback is not None:
-                progress_callback(0, attributes, response)
-            return response
 
         logger.info(
             "Dispatching auto-map request_id=%s attributes=%s batches=%s max_in_flight=%s",
@@ -995,7 +1218,9 @@ class AutoMappingProxyClient:
                             "meta": {
                                 **req.meta,
                                 "auto_mapping_batch_index": index,
-                                "auto_map_defer_complex_transformation": True,
+                                # Each batch runs its own complex-transformation
+                                # stage; nothing resumes a deferred one, so a
+                                # deferral left CAST/CONCAT/lookup rows as Direct.
                             },
                         }
                     ),
@@ -1022,16 +1247,16 @@ class AutoMappingProxyClient:
 
         first = responses[min(responses)]
         merged_mappings: dict[str, AttributeMapping] = {}
-        merged_warnings = list(first.warnings)
+        merged_warnings = []
         for index, batch in enumerate(batches):
             response = responses.get(index)
+            if response is not None:
+                merged_warnings.extend(self._response_warnings(response))
             response_result = response.data.result if response and response.data else None
             if not isinstance(response_result, SourceMappingResult):
                 response_result = response.result if response else None
             if isinstance(response_result, SourceMappingResult):
                 merged_mappings.update(response_result.mappings)
-                if response is not first:
-                    merged_warnings.extend(response.warnings)
                 continue
             failure = failures.get(index)
             for attribute in batch:
@@ -1060,12 +1285,27 @@ class AutoMappingProxyClient:
             ordered_mappings.setdefault(target, mapping)
         merged_result = SourceMappingResult(mappings=ordered_mappings)
         review_message, mapping_review = self._build_mapping_review(ordered_mappings)
+        failed_target_count = sum(len(batches[index]) for index in failures)
+        if failures:
+            review_message = (
+                f"Auto-map partially failed: {len(failures)}/{len(batches)} worker batches "
+                f"could not process {failed_target_count} targets. Existing mappings were preserved. "
+                + review_message
+            )
+            mapping_review = {**mapping_review, "headline": review_message,
+                              "failed_batch_count": len(failures),
+                              "infrastructure_failed_count": failed_target_count}
         merged_data = first.data.model_copy(
             update={
                 "result": merged_result,
                 "message": review_message,
+                "status": STTMStatus.NEEDS_INPUT if failures or mapping_review["action_required_count"] else STTMStatus.COMPLETED,
             }
         ) if first.data else None
+        from app.core.sttm_builder import STTMBuilderService
+        merged_warnings = STTMBuilderService._auto_map_response_warnings(merged_warnings)
+        parallel = any((response.meta.get("auto_map_retrieval") or {}).get("parallel_preparation")
+                       for response in responses.values())
         merged_response = first.model_copy(
             update={
                 # Resumable partials intentionally omit the large immutable
@@ -1077,12 +1317,19 @@ class AutoMappingProxyClient:
                 "warnings": merged_warnings,
                 "meta": {
                     **first.meta,
+                    **({"assistant_context": STTMBuilderService._auto_map_assistant_context(merged_warnings)}
+                       if parallel else {}),
+                    "auto_map_retrieval_batches": [
+                        {"batch_index": index, **response.meta["auto_map_retrieval"]}
+                        for index, response in sorted(responses.items())
+                        if isinstance(response.meta.get("auto_map_retrieval"), dict)
+                    ],
                     "auto_mapping_dispatch": {
                         "attribute_count": len(attributes),
                         "batch_count": len(batches),
                         "batch_size": self._batch_size,
                         "batch_sizes": [len(batch) for batch in batches],
-                        "batching_mode": "adaptive_complexity_token_budget",
+                        "batching_mode": "balanced_exact_batch_v2" if self._settings.automap_context_retrieval_v1 else "adaptive_complexity_token_budget",
                         "max_in_flight": self._max_in_flight,
                         "resumed_batch_indices": sorted(responses.keys() & resumed_responses.keys()),
                         "failed_batches": sorted(failures),
@@ -1091,11 +1338,7 @@ class AutoMappingProxyClient:
                 },
             }
         )
-        return self._apply_global_complex_transform(
-            req,
-            merged_response,
-            headers=headers,
-        )
+        return merged_response
 
     def _apply_global_complex_transform(
         self,
@@ -1246,6 +1489,14 @@ class AutoMappingProxyClient:
         ]
 
     @staticmethod
+    def _response_warnings(response: STTMBuilderResponse) -> list[ApiWarning]:
+        from app.core.sttm_builder import STTMBuilderService
+        retrieval = response.meta.get("auto_map_retrieval") or {}
+        parallel = retrieval.get("parallel_preparation") or {}
+        return STTMBuilderService._auto_map_response_warnings(
+            response.warnings, retrieval.get("warnings", []), parallel.get("warnings", []))
+
+    @staticmethod
     def _merge_batch_responses(
         base: STTMBuilderResponse,
         addition: STTMBuilderResponse,
@@ -1264,11 +1515,26 @@ class AutoMappingProxyClient:
             if base.data is not None
             else None
         )
+        attempts = []
+        for response in (base, addition):
+            recorded = response.meta.get("agent_payload_attempts")
+            if isinstance(recorded, list):
+                attempts.extend(recorded)
+            elif response.meta.get("agent_payload"):
+                attempts.append(response.meta["agent_payload"])
+        from app.core.sttm_builder import STTMBuilderService
+        warnings = STTMBuilderService._auto_map_response_warnings(
+            AutoMappingProxyClient._response_warnings(base), AutoMappingProxyClient._response_warnings(addition))
+        parallel = any((response.meta.get("auto_map_retrieval") or {}).get("parallel_preparation")
+                       for response in (base, addition))
         return base.model_copy(
             update={
                 "data": merged_data,
                 "result": merged_result,
-                "warnings": [*base.warnings, *addition.warnings],
+                "warnings": warnings,
+                "meta": {**base.meta, "agent_payload_attempts": attempts,
+                         **({"assistant_context": STTMBuilderService._auto_map_assistant_context(warnings)}
+                            if parallel else {})},
             }
         )
 
@@ -1280,17 +1546,63 @@ class AutoMappingProxyClient:
         batch_index: int,
     ) -> STTMBuilderResponse:
         """Repair a successful-but-truncated agent batch before returning it."""
+        from app.core.sttm_builder import STTMBuilderService
+        if self._settings.automap_context_retrieval_v1:
+            projection = STTMBuilderService.project_agent_payload(req, self._settings)
+            response = self._invoke_batch(req, headers=headers, batch_index=batch_index)
+            response = response.model_copy(update={"warnings": self._response_warnings(response)})
+            response.meta = {**response.meta, "batch_identity": self._batch_identity(req, list(req.data.attributes or [])),
+                             "planned_model_payload": projection.diagnostics}
+            # The batch engine supplies explicit unresolved rows for omissions;
+            # never create hidden child worker calls or per-target retries.
+            return response
+        projection_error = None
+        try:
+            projection = STTMBuilderService.project_agent_payload(req, self._settings)
+        except AgentPayloadBudgetError as exc:
+            # Resumed jobs can have been planned with a different worker budget.
+            projection = None
+            projection_error = exc
+        planned_projection = {
+            **(projection.diagnostics if projection is not None else {"split_reason": "local_context_budget"}),
+            "sha256": hashlib.sha256(projection.text.encode("utf-8")).hexdigest() if projection is not None else None,
+            "target_count": len(req.data.attributes or []),
+            "effective_max_in_flight": self._max_in_flight,
+        }
         pending_req = req
         merged: STTMBuilderResponse | None = None
         for _attempt in range(max(1, self._retry_attempts)):
-            response = self._invoke_batch(
-                pending_req,
-                headers=headers,
-                batch_index=batch_index,
-            )
+            try:
+                if projection_error is not None:
+                    error, projection_error = projection_error, None
+                    raise error
+                response = self._invoke_batch(pending_req, headers=headers, batch_index=batch_index)
+            except AutoMappingTransportTooLargeError:
+                # Target subdivision does not shrink the shared prepared context.
+                raise
+            except (AgentPayloadBudgetError, HTTPException, SnowflakeAgentError) as exc:
+                detail = str(getattr(exc, "detail", exc)).lower()
+                oversized = isinstance(exc, AgentPayloadBudgetError) or getattr(exc, "status_code", None) == 413 or any(
+                    token in detail for token in ("payload_required_context_too_large", "context window", "too many tokens", "payload too large", "http 413")
+                )
+                pending = list(pending_req.data.attributes or [])
+                if not oversized or len(pending) < 2:
+                    raise
+                midpoint = len(pending) // 2
+                children = []
+                # Reuse the bounded host executor, without nested concurrency.
+                for group in (pending[:midpoint], pending[midpoint:]):
+                    child = pending_req.model_copy(update={
+                        "data": pending_req.data.model_copy(update={"attributes": group}),
+                    })
+                    children.append(self._invoke_complete_batch(child, headers=headers, batch_index=batch_index))
+                response = self._merge_batch_responses(children[0], children[1])
+                response.meta = {**response.meta, "automatic_context_split": True,
+                                 "recovered_target_count": len(pending)}
             merged = response if merged is None else self._merge_batch_responses(merged, response)
             missing = self._missing_batch_attributes(req, merged)
             if not missing:
+                merged.meta = {**merged.meta, "planned_model_payload": planned_projection}
                 return merged
             pending_req = req.model_copy(
                 update={
@@ -1360,6 +1672,26 @@ class AutoMappingProxyClient:
         attributes = list(req.data.attributes or [])
         if not attributes:
             return [[]]
+        if getattr(self._settings, "automap_context_retrieval_v1", False):
+            from app.core.sttm_builder import STTMBuilderService
+            batches = self._balanced_retrieval_batches(req)
+            for index, batch in enumerate(batches):
+                batch_req = req.model_copy(update={"data": req.data.model_copy(update={"attributes": batch})})
+                try:
+                    STTMBuilderService.project_agent_payload(batch_req, self._settings)
+                except AgentPayloadBudgetError as exc:
+                    raise AgentPayloadBudgetError(f"Balanced batch {index + 1} cannot fit mandatory exact evidence: {exc}") from exc
+            return batches
+        if self._exact_precedent(req) is not None:
+            return [attributes]
+        return self._build_legacy_batches(req)
+
+    def _balanced_retrieval_batches(self, req):
+        from app.core.automap_batching import dependency_batches
+        return dependency_batches(req, self._settings.automap_context_batch_count)
+
+    def _build_legacy_batches(self, req):
+        attributes = list(req.data.attributes or [])
         if self._exact_precedent(req) is not None:
             return [attributes]
         precedent_by_target: dict[str, dict[str, Any]] = {}
@@ -1408,19 +1740,22 @@ class AutoMappingProxyClient:
                 # Plan batches against the target-specific Cortex prompt that
                 # the worker will build, not against the larger internal
                 # host-to-worker transport envelope.
-                model_projection = budget_agent_payload(
-                    candidate_req.model_dump(mode="json", exclude_none=True),
-                    max_chars=self._settings.agent_outbound_message_max_chars,
-                    max_bytes=self._settings.agent_outbound_message_max_bytes,
-                    enabled=self._settings.auto_mapping_payload_budget_v1,
-                )
+                from app.core.sttm_builder import STTMBuilderService
+                model_projection = STTMBuilderService.project_agent_payload(candidate_req, self._settings)
                 candidate_fits = (
                     model_projection.diagnostics["final_chars"]
                     <= self._settings.agent_outbound_message_max_chars
                     and model_projection.diagnostics["final_bytes"]
                     <= self._settings.agent_outbound_message_max_bytes
+                    # Emergency compaction strips this batch's precedent. Prefer a
+                    # smaller parallel batch with full context, down to a floor that
+                    # keeps the number of agent calls bounded.
+                    and not (
+                        model_projection.diagnostics["emergency_compaction"]
+                        and len(candidate) > _MIN_CONTEXT_PRESERVING_BATCH
+                    )
                 )
-            except Exception:
+            except AgentPayloadBudgetError:
                 candidate_fits = False
             must_flush = bool(current) and (
                 len(current) >= max_items
@@ -1436,7 +1771,8 @@ class AutoMappingProxyClient:
                 single_req = req.model_copy(
                     update={"data": req.data.model_copy(update={"attributes": current})}
                 )
-                self._budget_batch_request(single_req)
+                from app.core.sttm_builder import STTMBuilderService
+                STTMBuilderService.project_agent_payload(single_req, self._settings)
         if current:
             batches.append(current)
         return batches
@@ -1453,13 +1789,22 @@ class AutoMappingProxyClient:
             self._settings.agent_caller_inline_fallback_limit_bytes,
             self._settings.agent_outbound_message_max_bytes,
         )
-        raw = req.model_dump(mode="json", exclude_none=True)
-        result = budget_agent_payload(
-            raw,
-            max_chars=transport_limit,
-            max_bytes=transport_limit,
-            enabled=self._settings.auto_mapping_payload_budget_v1,
-        )
+        raw = req.to_worker_payload()
+        try:
+            result = budget_agent_payload(
+                raw,
+                max_chars=transport_limit,
+                max_bytes=transport_limit,
+                enabled=False,
+            )
+        except AgentPayloadBudgetError as exc:
+            wire_text = json.dumps(raw, separators=(",", ":"), ensure_ascii=False)
+            raise AutoMappingTransportTooLargeError(
+                "Host-to-worker transport exceeds its shared-context limit "
+                f"({len(wire_text.encode('utf-8'))} bytes before artifact sanitization; "
+                f"limit {transport_limit} bytes). This is not the Cortex prompt limit; "
+                "splitting target columns does not reduce the shared context."
+            ) from exc
         budgeted = STTMBuilderEnvelopeRequest.model_validate(result.payload)
         result.diagnostics["budget_scope"] = "host_to_worker_transport"
         result.diagnostics["model_prompt_budget_applied_by_worker"] = True
@@ -1674,7 +2019,7 @@ class AutoMappingProxyClient:
         batch_index: int,
     ) -> STTMBuilderResponse:
         req, budget_diagnostics = self._budget_batch_request(req)
-        payload = req.model_dump(mode="json", exclude_none=True)
+        payload = req.to_worker_payload()
         logger.info(
             "Auto-map batch payload request_id=%s batch=%s original_chars=%s "
             "final_chars=%s final_bytes=%s compacted=%s",
@@ -1703,7 +2048,7 @@ class AutoMappingProxyClient:
                 with TestClient(worker_app) as client:
                     response = client.post(
                         "/api/v1/auto-mapping/invoke",
-                        headers=headers,
+                        headers=self._fresh_worker_headers(headers),
                         json=payload,
                     )
                 if response.status_code == 200:
@@ -1753,7 +2098,7 @@ class AutoMappingProxyClient:
                 with httpx.Client(timeout=self._timeout) as client:
                     response = client.post(
                         endpoint,
-                        headers=headers,
+                        headers=self._fresh_worker_headers(headers),
                         json=payload,
                     )
             except httpx.HTTPError as exc:
@@ -1791,6 +2136,7 @@ class AutoMappingProxyClient:
                 )
                 raise SnowflakeAgentError(
                     f"Auto-mapping worker returned HTTP {response.status_code}"
+                    + (f": {self._worker_error_detail(response)}" if self._worker_error_detail(response) else "")
                 )
 
             error_detail = self._worker_error_detail(response)
@@ -2098,6 +2444,92 @@ class AutoMappingProxyClient:
                     field="source_attributes",
                 )
             )
+        AutoMappingProxyClient._demote_undefined_firm_values(response, req=req)
+        # Deserialization creates distinct legacy and envelope result objects.
+        # All consumers must see the same validated result, not stale UUIDs or
+        # mappings from the unvalidated top-level compatibility field.
+        if response.data is not None:
+            response.result = response.data.result
+
+    @staticmethod
+    def _demote_undefined_firm_values(
+        response: STTMBuilderResponse,
+        *,
+        req: STTMBuilderEnvelopeRequest,
+    ) -> None:
+        """Leave targets unresolved when they use a firm value this project lacks.
+
+        Linked precedents from other projects carry their own ``$Name`` values.
+        Only the current project's firm values (resolved graph bindings) can be
+        compiled, so any other name would reach Snowflake as an undefined
+        session variable.
+        """
+        from app.core.mapping_sql import MappingSqlService
+
+        graph = req.context.relation_graph
+        result = response.data.result if response.data is not None else None
+        if not isinstance(result, SourceMappingResult):
+            result = response.result
+        if graph is None or not isinstance(result, SourceMappingResult):
+            return
+        defined = set(MappingSqlService._resolved_placeholder_sql(graph))
+        undefined_targets: list[str] = []
+        for target, mapping in result.mappings.items():
+            texts = [str(mapping.preprocessing_rule or "")]
+            if mapping.mapping_mode in {"constant", "attribute"}:
+                texts.append(str(mapping.constant_value or ""))
+                if mapping.mapping_mode == "attribute" and mapping.attribute_name:
+                    texts.append(f"${str(mapping.attribute_name).strip().lstrip('$')}")
+            undefined = sorted(
+                {
+                    placeholder
+                    for text in texts
+                    for placeholder in MappingSqlService._placeholders_in_sql(text)
+                    if placeholder.upper() not in defined
+                },
+                key=str.upper,
+            )
+            if not undefined:
+                # Model-generated UUIDs are not authoritative value identities.
+                # Persist the named placeholders actually used by the expression;
+                # they survive graph rebuilds and resolve against this project.
+                mapping.value_binding_ids = sorted({
+                    placeholder for text in texts
+                    for placeholder in MappingSqlService._placeholders_in_sql(text)
+                }, key=str.upper)
+                continue
+            mapping.candidate_source_attributes = list(
+                dict.fromkeys([*mapping.candidate_source_attributes, *mapping.source_attributes])
+            )[:6]
+            mapping.source_attributes = []
+            mapping.source_dependencies = []
+            mapping.value_binding_ids = []
+            mapping.mapping_mode = "source"
+            mapping.constant_value = None
+            mapping.attribute_name = None
+            mapping.preprocessing_rule = None
+            mapping.preprocessing_rule_type = None
+            mapping.transformation_classification = "unresolved"
+            mapping.precedent_decision = "unresolved"
+            mapping.precedent_mapping_id = None
+            mapping.confidence_score = 0.0
+            mapping.unmatched_reason = (
+                f"Firm value {', '.join(undefined)} is not defined for this project "
+                "(it comes from another project's mapping). Add it under the project's "
+                "firm values, or map this target to a source column."
+            )
+            undefined_targets.append(target)
+        if undefined_targets:
+            response.warnings.append(
+                ApiWarning(
+                    code="AUTO_MAPPING_FIRM_VALUE_NOT_DEFINED",
+                    message=(
+                        "Mappings that used firm values not defined for this project were "
+                        "left unresolved: " + ", ".join(undefined_targets)
+                    ),
+                    field="constant_value",
+                )
+            )
 
     def invoke_stream(
         self,
@@ -2202,8 +2634,30 @@ class AutoMappingProxyClient:
                 },
             )
 
+    def _fresh_worker_headers(self, headers: dict[str, str]) -> dict[str, str]:
+        session_id = getattr(headers, "session_id", None)
+        if not session_id or not self._settings.uses_custom_oauth:
+            return dict(headers)
+        from app.auth.custom_oauth import (
+            _session_select_row, _refresh_session_if_needed, decrypt_access_token,
+        )
+        with headers.refresh_lock:
+            record = _session_select_row(session_id, self._settings)
+            expected_user = str(headers.get("X-Workbench-OAuth-User") or "").upper()
+            expected_role = str(headers.get("X-Workbench-OAuth-Role") or "").upper()
+            if (record is None or str(record.snowflake_user).upper() != expected_user
+                    or str(record.snowflake_role or "").upper() != expected_role):
+                raise HTTPException(status_code=401, detail="Auto-map session changed or expired; sign in again.")
+            record = _refresh_session_if_needed(record, self._settings)
+            if (str(record.snowflake_user).upper() != expected_user
+                    or str(record.snowflake_role or "").upper() != expected_role):
+                raise HTTPException(status_code=401, detail="Auto-map session changed or expired; sign in again.")
+            refreshed = dict(headers)
+            refreshed["X-Workbench-OAuth-Access-Token"] = decrypt_access_token(record, self._settings)
+            return refreshed
+
     def _forward_headers(self, request: Request) -> dict[str, str]:
-        headers: dict[str, str] = {"Content-Type": "application/json"}
+        headers: dict[str, str] = _DelegatedHeaders({"Content-Type": "application/json"})
         forwarded_header_names = (
             _OAUTH_FORWARDED_HEADER_NAMES if self._settings.uses_custom_oauth else _FORWARDED_HEADER_NAMES
         )
@@ -2214,6 +2668,7 @@ class AutoMappingProxyClient:
         principal = getattr(request.state, "current_principal", None)
         if principal is not None:
             if self._settings.uses_custom_oauth and principal.snowflake_user_token:
+                headers.session_id = getattr(principal, "oauth_session_id", None)
                 headers["X-Workbench-OAuth-Access-Token"] = principal.snowflake_user_token
                 headers["X-Workbench-OAuth-User"] = principal.snowflake_user
                 headers["X-Workbench-OAuth-Email"] = principal.email
@@ -2226,6 +2681,10 @@ class AutoMappingProxyClient:
                 caller_role = self._settings.app_role_publisher
             elif principal.app_persona is AppPersona.VIEWER:
                 caller_role = self._settings.app_role_viewer
+            if self._settings.local_dev_auth_enabled and not principal.snowflake_user_token:
+                caller_role = self._settings.snowflake_role
+            elif not self._settings.spcs_execute_as_caller_enabled and not self._settings.uses_custom_oauth:
+                caller_role = self._settings.snowflake_role
             if caller_role:
                 headers["X-Workbench-Caller-Role"] = caller_role
         return headers

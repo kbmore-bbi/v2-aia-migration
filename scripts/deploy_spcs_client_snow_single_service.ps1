@@ -2,29 +2,76 @@ param(
     [string]$EnvFile = "",
     [string]$ImageTag = "",
     [switch]$SkipBuild,
-    [switch]$SkipLogin
+    [switch]$SkipLogin,
+    [switch]$EnsureComputePools
 )
 
 $ErrorActionPreference = "Stop"
 
+function Invoke-Checked {
+    param(
+        [scriptblock]$Command,
+        [string]$Description
+    )
+
+    Write-Host ""
+    Write-Host "==> $Description"
+    & $Command
+    $exitCode = $LASTEXITCODE
+
+    if ($null -ne $exitCode -and $exitCode -ne 0) {
+        throw "$Description failed with exit code $exitCode"
+    }
+}
+
+function Convert-ToDnsLabel {
+    param([string]$Value)
+
+    if ([string]::IsNullOrWhiteSpace($Value)) {
+        return ""
+    }
+
+    return $Value.Trim().ToLowerInvariant().Replace("_", "-")
+}
+
+function Require-Env {
+    param(
+        [hashtable]$Cfg,
+        [string[]]$Names
+    )
+
+    foreach ($name in $Names) {
+        if (-not $Cfg.ContainsKey($name) -or [string]::IsNullOrWhiteSpace($Cfg[$name])) {
+            throw "$name must be set in $EnvFile"
+        }
+    }
+}
+
 $RootDir = Split-Path -Parent $PSScriptRoot
 if (-not $EnvFile) {
-    $EnvFile = Join-Path $RootDir "infra\snowflake\env\client.env"
+    $EnvFile = Join-Path $RootDir "infra/snowflake/env/client.env"
 }
 
 $ToolsVenv = Join-Path $RootDir ".client-tools-venv"
 $RenderScript = Join-Path $PSScriptRoot "render_spcs_spec.py"
-$SpecTemplate = Join-Path $RootDir "infra\snowflake\service-specs\webapp.yaml.tmpl"
-$ArtifactsDir = Join-Path $RootDir "artifacts\client-spcs-single-service"
+$SpecTemplate = Join-Path $RootDir "infra/snowflake/service-specs/webapp.yaml.tmpl"
+$AutomapSpecTemplate = Join-Path $RootDir "infra/snowflake/service-specs/automap-worker.yaml.tmpl"
+$ArtifactsDir = Join-Path $RootDir "artifacts/client-spcs-single-service"
 
 function Resolve-SnowCli {
     param([string]$VenvPath)
 
-    $candidates = @(
-        (Join-Path $VenvPath "Scripts\snow.exe"),
-        (Join-Path $VenvPath "Scripts\snow.cmd"),
-        (Join-Path $VenvPath "Scripts\snow")
-    )
+    if ($IsWindows) {
+        $candidates = @(
+            (Join-Path $VenvPath "Scripts/snow.exe"),
+            (Join-Path $VenvPath "Scripts/snow.cmd"),
+            (Join-Path $VenvPath "Scripts/snow")
+        )
+    } else {
+        $candidates = @(
+            (Join-Path $VenvPath "bin/snow")
+        )
+    }
 
     foreach ($candidate in $candidates) {
         if (Test-Path $candidate) {
@@ -69,7 +116,7 @@ if (-not (Resolve-SnowCli -VenvPath $ToolsVenv)) {
 
 $SnowExe = Resolve-SnowCli -VenvPath $ToolsVenv
 if (-not $SnowExe) {
-    throw "Snow CLI is still unavailable after bootstrap. Check .client-tools-venv\\Scripts for a runnable snow command."
+    throw "Snow CLI is still unavailable after bootstrap. Check .client-tools-venv/Scripts (Windows) or .client-tools-venv/bin (Linux/macOS) for a runnable snow command."
 }
 
 $cfg = Import-ClientEnv -Path $EnvFile
@@ -101,6 +148,11 @@ foreach ($name in $required) {
     }
 }
 
+$deployAutomap = $cfg.ContainsKey("AUTO_MAPPING_SERVICE_NAME") -and -not [string]::IsNullOrWhiteSpace($cfg["AUTO_MAPPING_SERVICE_NAME"])
+if ($deployAutomap) {
+    Require-Env -Cfg $cfg -Names @("AUTO_MAPPING_COMPUTE_POOL", "AUTO_MAPPING_SERVICE_NAME")
+}
+
 if (-not $ImageTag) {
     try {
         $ImageTag = (git -C $RootDir rev-parse --short HEAD).Trim()
@@ -128,6 +180,14 @@ $webPoolMinNodes = if ($cfg.ContainsKey("WEB_COMPUTE_POOL_MIN_NODES")) { $cfg["W
 $webPoolMaxNodes = if ($cfg.ContainsKey("WEB_COMPUTE_POOL_MAX_NODES")) { $cfg["WEB_COMPUTE_POOL_MAX_NODES"] } else { "1" }
 $webPoolFamily = if ($cfg.ContainsKey("WEB_COMPUTE_POOL_INSTANCE_FAMILY")) { $cfg["WEB_COMPUTE_POOL_INSTANCE_FAMILY"] } else { "CPU_X64_S" }
 $webPoolSuspend = if ($cfg.ContainsKey("WEB_COMPUTE_POOL_AUTO_SUSPEND_SECONDS")) { $cfg["WEB_COMPUTE_POOL_AUTO_SUSPEND_SECONDS"] } else { "3600" }
+$webServiceMinInstances = if ($cfg.ContainsKey("WEB_SERVICE_MIN_INSTANCES")) { $cfg["WEB_SERVICE_MIN_INSTANCES"] } else { "1" }
+$webServiceMaxInstances = if ($cfg.ContainsKey("WEB_SERVICE_MAX_INSTANCES")) { $cfg["WEB_SERVICE_MAX_INSTANCES"] } else { "1" }
+$automapPoolMinNodes = if ($cfg.ContainsKey("AUTO_MAPPING_COMPUTE_POOL_MIN_NODES")) { $cfg["AUTO_MAPPING_COMPUTE_POOL_MIN_NODES"] } else { "1" }
+$automapPoolMaxNodes = if ($cfg.ContainsKey("AUTO_MAPPING_COMPUTE_POOL_MAX_NODES")) { $cfg["AUTO_MAPPING_COMPUTE_POOL_MAX_NODES"] } else { "2" }
+$automapPoolFamily = if ($cfg.ContainsKey("AUTO_MAPPING_COMPUTE_POOL_INSTANCE_FAMILY")) { $cfg["AUTO_MAPPING_COMPUTE_POOL_INSTANCE_FAMILY"] } else { "CPU_X64_S" }
+$automapPoolSuspend = if ($cfg.ContainsKey("AUTO_MAPPING_COMPUTE_POOL_AUTO_SUSPEND_SECONDS")) { $cfg["AUTO_MAPPING_COMPUTE_POOL_AUTO_SUSPEND_SECONDS"] } else { "300" }
+$automapServiceMinInstances = if ($cfg.ContainsKey("AUTO_MAPPING_SERVICE_MIN_INSTANCES")) { $cfg["AUTO_MAPPING_SERVICE_MIN_INSTANCES"] } else { "2" }
+$automapServiceMaxInstances = if ($cfg.ContainsKey("AUTO_MAPPING_SERVICE_MAX_INSTANCES")) { $cfg["AUTO_MAPPING_SERVICE_MAX_INSTANCES"] } else { "2" }
 $cors = if ($cfg.ContainsKey("CORS_ALLOWED_ORIGINS")) { $cfg["CORS_ALLOWED_ORIGINS"] } else { "" }
 $sourceMappingAgent = if ($cfg.ContainsKey("SNOWFLAKE_SOURCE_MAPPING_AGENT") -and $cfg["SNOWFLAKE_SOURCE_MAPPING_AGENT"]) { $cfg["SNOWFLAKE_SOURCE_MAPPING_AGENT"] } else { "{0}.{1}.AGT_SOURCE_MAPPING" -f $cfg["SNOWFLAKE_DATABASE"], $cfg["SNOWFLAKE_SCHEMA"] }
 $semanticModelAgent = if ($cfg.ContainsKey("SNOWFLAKE_SEMANTIC_MODEL_AGENT") -and $cfg["SNOWFLAKE_SEMANTIC_MODEL_AGENT"]) { $cfg["SNOWFLAKE_SEMANTIC_MODEL_AGENT"] } else { "{0}.{1}.AGT_SEMANTIC_MODEL_V2" -f $cfg["SNOWFLAKE_DATABASE"], $cfg["SNOWFLAKE_SCHEMA"] }
@@ -138,9 +198,9 @@ $relationshipsProcedure = if ($cfg.ContainsKey("SNOWFLAKE_RELATIONSHIPS_PROCEDUR
 $semanticModelTable = if ($cfg.ContainsKey("SNOWFLAKE_SEMANTIC_MODEL_TABLE") -and $cfg["SNOWFLAKE_SEMANTIC_MODEL_TABLE"]) { $cfg["SNOWFLAKE_SEMANTIC_MODEL_TABLE"] } else { "{0}.{1}.TBL_SEMANTIC_MODELS" -f $cfg["SNOWFLAKE_DATABASE"], $cfg["SNOWFLAKE_SCHEMA"] }
 $semanticViewsDatabase = if ($cfg.ContainsKey("SNOWFLAKE_SEMANTIC_VIEWS_DATABASE") -and $cfg["SNOWFLAKE_SEMANTIC_VIEWS_DATABASE"]) { $cfg["SNOWFLAKE_SEMANTIC_VIEWS_DATABASE"] } else { $cfg["SNOWFLAKE_DATABASE"] }
 $semanticViewsSchema = if ($cfg.ContainsKey("SNOWFLAKE_SEMANTIC_VIEWS_SCHEMA") -and $cfg["SNOWFLAKE_SEMANTIC_VIEWS_SCHEMA"]) { $cfg["SNOWFLAKE_SEMANTIC_VIEWS_SCHEMA"] } else { $cfg["SNOWFLAKE_SCHEMA"] }
-$semanticTableViewsTable = if ($cfg.ContainsKey("SNOWFLAKE_SEMANTIC_TABLE_VIEWS_TABLE") -and $cfg["SNOWFLAKE_SEMANTIC_TABLE_VIEWS_TABLE"]) { $cfg["SNOWFLAKE_SEMANTIC_TABLE_VIEWS_TABLE"] } else { "LATEST_TABLE_VIEWS" }
-$semanticColumnViewsTable = if ($cfg.ContainsKey("SNOWFLAKE_SEMANTIC_COLUMN_VIEWS_TABLE") -and $cfg["SNOWFLAKE_SEMANTIC_COLUMN_VIEWS_TABLE"]) { $cfg["SNOWFLAKE_SEMANTIC_COLUMN_VIEWS_TABLE"] } else { "LATEST_COLUMN_VIEWS" }
-$semanticNativeViewsTable = if ($cfg.ContainsKey("SNOWFLAKE_SEMANTIC_NATIVE_VIEWS_TABLE") -and $cfg["SNOWFLAKE_SEMANTIC_NATIVE_VIEWS_TABLE"]) { $cfg["SNOWFLAKE_SEMANTIC_NATIVE_VIEWS_TABLE"] } else { "LATEST_NATIVE_VIEWS" }
+$semanticTableViewsTable = if ($cfg.ContainsKey("SNOWFLAKE_SEMANTIC_TABLE_VIEWS_TABLE") -and $cfg["SNOWFLAKE_SEMANTIC_TABLE_VIEWS_TABLE"]) { $cfg["SNOWFLAKE_SEMANTIC_TABLE_VIEWS_TABLE"] } else { "SEM_TABLE_REGISTRY" }
+$semanticColumnViewsTable = if ($cfg.ContainsKey("SNOWFLAKE_SEMANTIC_COLUMN_VIEWS_TABLE") -and $cfg["SNOWFLAKE_SEMANTIC_COLUMN_VIEWS_TABLE"]) { $cfg["SNOWFLAKE_SEMANTIC_COLUMN_VIEWS_TABLE"] } else { "SEM_COLUMN_REGISTRY" }
+$semanticNativeViewsTable = if ($cfg.ContainsKey("SNOWFLAKE_SEMANTIC_NATIVE_VIEWS_TABLE") -and $cfg["SNOWFLAKE_SEMANTIC_NATIVE_VIEWS_TABLE"]) { $cfg["SNOWFLAKE_SEMANTIC_NATIVE_VIEWS_TABLE"] } else { "SEM_NATIVE_VIEWS" }
 $derivedSourcesTable = if ($cfg.ContainsKey("SNOWFLAKE_DERIVED_SOURCES_TABLE") -and $cfg["SNOWFLAKE_DERIVED_SOURCES_TABLE"]) { $cfg["SNOWFLAKE_DERIVED_SOURCES_TABLE"] } else { "{0}.{1}.TBL_DERIVED_SOURCES" -f $cfg["SNOWFLAKE_DATABASE"], $cfg["SNOWFLAKE_SCHEMA"] }
 $conversationTurnsTable = if ($cfg.ContainsKey("SNOWFLAKE_CONVERSATION_TURNS_TABLE") -and $cfg["SNOWFLAKE_CONVERSATION_TURNS_TABLE"]) { $cfg["SNOWFLAKE_CONVERSATION_TURNS_TABLE"] } else { "{0}.{1}.TBL_WORKBENCH_CONVERSATION_TURNS" -f $cfg["SNOWFLAKE_DATABASE"], $cfg["SNOWFLAKE_SCHEMA"] }
 $conversationSegmentsTable = if ($cfg.ContainsKey("SNOWFLAKE_CONVERSATION_SEGMENTS_TABLE") -and $cfg["SNOWFLAKE_CONVERSATION_SEGMENTS_TABLE"]) { $cfg["SNOWFLAKE_CONVERSATION_SEGMENTS_TABLE"] } else { "{0}.{1}.TBL_WORKBENCH_CONVERSATION_SEGMENTS" -f $cfg["SNOWFLAKE_DATABASE"], $cfg["SNOWFLAKE_SCHEMA"] }
@@ -175,6 +235,24 @@ $firAgentMaxPatternsPerBatch = if ($cfg.ContainsKey("FIR_AGENT_MAX_PATTERNS_PER_
 $firAgentMaxConcurrency = if ($cfg.ContainsKey("FIR_AGENT_MAX_CONCURRENCY")) { $cfg["FIR_AGENT_MAX_CONCURRENCY"] } else { "2" }
 $firAgentRetryLimit = if ($cfg.ContainsKey("FIR_AGENT_RETRY_LIMIT")) { $cfg["FIR_AGENT_RETRY_LIMIT"] } else { "2" }
 $firJobMaxRuntimeSeconds = if ($cfg.ContainsKey("FIR_JOB_MAX_RUNTIME_SECONDS")) { $cfg["FIR_JOB_MAX_RUNTIME_SECONDS"] } else { "3600" }
+$firAgentDailyRequestLimit = if ($cfg.ContainsKey("FIR_AGENT_DAILY_REQUEST_LIMIT")) { $cfg["FIR_AGENT_DAILY_REQUEST_LIMIT"] } else { "50" }
+$firAgentDailyTokenLimit = if ($cfg.ContainsKey("FIR_AGENT_DAILY_TOKEN_LIMIT")) { $cfg["FIR_AGENT_DAILY_TOKEN_LIMIT"] } else { "20000000" }
+$firAgentProcessingEnabled = if ($cfg.ContainsKey("FIR_AGENT_PROCESSING_ENABLED")) { $cfg["FIR_AGENT_PROCESSING_ENABLED"] } else { "true" }
+$firCatchupScheduleCron = if ($cfg.ContainsKey("FIR_CATCHUP_SCHEDULE_CRON")) { $cfg["FIR_CATCHUP_SCHEDULE_CRON"] } else { "USING CRON 0 2,14 * * * UTC" }
+$firDocumentLineageV3 = if ($cfg.ContainsKey("FIR_DOCUMENT_LINEAGE_V3")) { $cfg["FIR_DOCUMENT_LINEAGE_V3"] } else { "true" }
+$firPipelineEnabled = if ($cfg.ContainsKey("FIR_PIPELINE_ENABLED")) { $cfg["FIR_PIPELINE_ENABLED"] } else { "true" }
+$firProcessUploadsImmediately = if ($cfg.ContainsKey("FIR_PROCESS_UPLOADS_IMMEDIATELY")) { $cfg["FIR_PROCESS_UPLOADS_IMMEDIATELY"] } else { "true" }
+$agentCallerInlineFallbackLimit = if ($cfg.ContainsKey("AGENT_CALLER_INLINE_FALLBACK_LIMIT_BYTES")) { $cfg["AGENT_CALLER_INLINE_FALLBACK_LIMIT_BYTES"] } else { "4194304" }
+$agentPayloadBudgetV1 = if ($cfg.ContainsKey("AGENT_PAYLOAD_BUDGET_V1")) { $cfg["AGENT_PAYLOAD_BUDGET_V1"] } else { "true" }
+$autoMappingPayloadBudgetV1 = if ($cfg.ContainsKey("AUTO_MAPPING_PAYLOAD_BUDGET_V1")) { $cfg["AUTO_MAPPING_PAYLOAD_BUDGET_V1"] } else { "true" }
+$agentOversizeRetryV1 = if ($cfg.ContainsKey("AGENT_OVERSIZE_RETRY_V1")) { $cfg["AGENT_OVERSIZE_RETRY_V1"] } else { "true" }
+$agentOutboundMessageMaxChars = if ($cfg.ContainsKey("AGENT_OUTBOUND_MESSAGE_MAX_CHARS")) { $cfg["AGENT_OUTBOUND_MESSAGE_MAX_CHARS"] } else { "120000" }
+$agentOutboundMessageMaxBytes = if ($cfg.ContainsKey("AGENT_OUTBOUND_MESSAGE_MAX_BYTES")) { $cfg["AGENT_OUTBOUND_MESSAGE_MAX_BYTES"] } else { "131072" }
+$agentThreadContextMaxChars = if ($cfg.ContainsKey("AGENT_THREAD_CONTEXT_MAX_CHARS")) { $cfg["AGENT_THREAD_CONTEXT_MAX_CHARS"] } else { "80000" }
+$backendReadCacheV1 = if ($cfg.ContainsKey("BACKEND_READ_CACHE_V1")) { $cfg["BACKEND_READ_CACHE_V1"] } else { "true" }
+$backendProjectSummaryCacheSeconds = if ($cfg.ContainsKey("BACKEND_PROJECT_SUMMARY_CACHE_SECONDS")) { $cfg["BACKEND_PROJECT_SUMMARY_CACHE_SECONDS"] } else { "300" }
+$backendRecommendationCacheSeconds = if ($cfg.ContainsKey("BACKEND_RECOMMENDATION_CACHE_SECONDS")) { $cfg["BACKEND_RECOMMENDATION_CACHE_SECONDS"] } else { "15" }
+$sttmSourceBulkWriteV1 = if ($cfg.ContainsKey("STTM_SOURCE_BULK_WRITE_V1")) { $cfg["STTM_SOURCE_BULK_WRITE_V1"] } else { "true" }
 $oauthSessionsTable = if ($cfg.ContainsKey("SNOWFLAKE_OAUTH_SESSIONS_TABLE") -and $cfg["SNOWFLAKE_OAUTH_SESSIONS_TABLE"]) { $cfg["SNOWFLAKE_OAUTH_SESSIONS_TABLE"] } else { "{0}.{1}.TBL_WORKBENCH_OAUTH_SESSIONS" -f $cfg["SNOWFLAKE_DATABASE"], $cfg["SNOWFLAKE_SCHEMA"] }
 $oauthSecretObject = if ($cfg.ContainsKey("SNOWFLAKE_OAUTH_CLIENT_SECRET_OBJECT") -and $cfg["SNOWFLAKE_OAUTH_CLIENT_SECRET_OBJECT"]) { $cfg["SNOWFLAKE_OAUTH_CLIENT_SECRET_OBJECT"] } else { "{0}.{1}.STTM_BUILDER_OAUTH_CLIENT_CREDENTIALS" -f $cfg["SNOWFLAKE_DATABASE"], $cfg["SNOWFLAKE_SCHEMA"] }
 $oauthSessionSecretObject = if ($cfg.ContainsKey("SNOWFLAKE_OAUTH_SESSION_SECRET_OBJECT") -and $cfg["SNOWFLAKE_OAUTH_SESSION_SECRET_OBJECT"]) { $cfg["SNOWFLAKE_OAUTH_SESSION_SECRET_OBJECT"] } else { "{0}.{1}.STTM_BUILDER_OAUTH_SESSION_KEYS" -f $cfg["SNOWFLAKE_DATABASE"], $cfg["SNOWFLAKE_SCHEMA"] }
@@ -191,7 +269,7 @@ if ($authMode -eq "custom_oauth") { $authSessionCookieSecure = "true" }
 $authSessionCookieSameSite = if ($cfg.ContainsKey("AUTH_SESSION_COOKIE_SAMESITE") -and $cfg["AUTH_SESSION_COOKIE_SAMESITE"]) { $cfg["AUTH_SESSION_COOKIE_SAMESITE"] } else { "lax" }
 $authPostLoginRedirectPath = if ($cfg.ContainsKey("AUTH_POST_LOGIN_REDIRECT_PATH") -and $cfg["AUTH_POST_LOGIN_REDIRECT_PATH"]) { $cfg["AUTH_POST_LOGIN_REDIRECT_PATH"] } else { "/dashboard" }
 $authPostLogoutRedirectPath = if ($cfg.ContainsKey("AUTH_POST_LOGOUT_REDIRECT_PATH") -and $cfg["AUTH_POST_LOGOUT_REDIRECT_PATH"]) { $cfg["AUTH_POST_LOGOUT_REDIRECT_PATH"] } else { "/home" }
-$autoMappingServiceTimeout = if ($cfg.ContainsKey("AUTO_MAPPING_SERVICE_TIMEOUT_SECONDS") -and $cfg["AUTO_MAPPING_SERVICE_TIMEOUT_SECONDS"]) { $cfg["AUTO_MAPPING_SERVICE_TIMEOUT_SECONDS"] } else { "300" }
+$autoMappingServiceTimeout = if ($cfg.ContainsKey("AUTO_MAPPING_SERVICE_TIMEOUT_SECONDS") -and $cfg["AUTO_MAPPING_SERVICE_TIMEOUT_SECONDS"]) { $cfg["AUTO_MAPPING_SERVICE_TIMEOUT_SECONDS"] } else { "840" }
 $autoMappingServiceRetries = if ($cfg.ContainsKey("AUTO_MAPPING_SERVICE_RETRY_ATTEMPTS") -and $cfg["AUTO_MAPPING_SERVICE_RETRY_ATTEMPTS"]) { $cfg["AUTO_MAPPING_SERVICE_RETRY_ATTEMPTS"] } else { "2" }
 $autoMappingWorkerConcurrency = if ($cfg.ContainsKey("AUTO_MAPPING_WORKER_MAX_CONCURRENCY") -and $cfg["AUTO_MAPPING_WORKER_MAX_CONCURRENCY"]) { $cfg["AUTO_MAPPING_WORKER_MAX_CONCURRENCY"] } else { "5" }
 $autoMappingProxyBatchSize = if ($cfg.ContainsKey("AUTO_MAPPING_PROXY_BATCH_SIZE") -and $cfg["AUTO_MAPPING_PROXY_BATCH_SIZE"]) { $cfg["AUTO_MAPPING_PROXY_BATCH_SIZE"] } else { "16" }
@@ -206,13 +284,29 @@ $autoMappingProxyMaxInFlight = if ($cfg.ContainsKey("AUTO_MAPPING_PROXY_MAX_IN_F
 $tableSelectionCacheSeconds = if ($cfg.ContainsKey("TABLE_SELECTION_CACHE_SECONDS") -and $cfg["TABLE_SELECTION_CACHE_SECONDS"]) { $cfg["TABLE_SELECTION_CACHE_SECONDS"] } else { "28800" }
 $tableSelectionStaleIfErrorSeconds = if ($cfg.ContainsKey("TABLE_SELECTION_STALE_IF_ERROR_SECONDS") -and $cfg["TABLE_SELECTION_STALE_IF_ERROR_SECONDS"]) { $cfg["TABLE_SELECTION_STALE_IF_ERROR_SECONDS"] } else { "86400" }
 $autoMapPipelineV2 = if ($cfg.ContainsKey("AUTO_MAP_PIPELINE_V2") -and $cfg["AUTO_MAP_PIPELINE_V2"]) { $cfg["AUTO_MAP_PIPELINE_V2"] } else { "false" }
-$agentSpecSourceMappingSha256 = if ($cfg.ContainsKey("AGENT_SPEC_SOURCE_MAPPING_SHA256") -and $cfg["AGENT_SPEC_SOURCE_MAPPING_SHA256"]) { $cfg["AGENT_SPEC_SOURCE_MAPPING_SHA256"] } else { "b3a312d41aeff743a62522e7595098f9e61d9c0fd3735deb530feceb8cac91b3" }
-$agentSpecTransformationRuleSha256 = if ($cfg.ContainsKey("AGENT_SPEC_TRANSFORMATION_RULE_SHA256") -and $cfg["AGENT_SPEC_TRANSFORMATION_RULE_SHA256"]) { $cfg["AGENT_SPEC_TRANSFORMATION_RULE_SHA256"] } else { "216ce641971e55b921462f26e117ec08479505d232f64bb1107fc926c3b4a999" }
+$sourceMappingSpec = Join-Path $RootDir "infra/snowflake/agents/agent_spec_source_mapping.yaml"
+$transformationRuleSpec = Join-Path $RootDir "infra/snowflake/agents/agent_spec_transformation_rule.yaml"
+if (-not (Test-Path $sourceMappingSpec) -or -not (Test-Path $transformationRuleSpec)) {
+    throw "Agent specification files are missing from the extracted release."
+}
+$agentSpecSourceMappingSha256 = (Get-FileHash -Algorithm SHA256 $sourceMappingSpec).Hash.ToLowerInvariant()
+$agentSpecTransformationRuleSha256 = (Get-FileHash -Algorithm SHA256 $transformationRuleSpec).Hash.ToLowerInvariant()
 $snowflakeSessionRetries = if ($cfg.ContainsKey("SNOWFLAKE_SESSION_RETRY_ATTEMPTS") -and $cfg["SNOWFLAKE_SESSION_RETRY_ATTEMPTS"]) { $cfg["SNOWFLAKE_SESSION_RETRY_ATTEMPTS"] } else { "2" }
 $snowflakeSessionRetryBackoff = if ($cfg.ContainsKey("SNOWFLAKE_SESSION_RETRY_BACKOFF_SECONDS") -and $cfg["SNOWFLAKE_SESSION_RETRY_BACKOFF_SECONDS"]) { $cfg["SNOWFLAKE_SESSION_RETRY_BACKOFF_SECONDS"] } else { "1.0" }
 $snowflakeUserSessionCacheTtl = if ($cfg.ContainsKey("SNOWFLAKE_USER_SESSION_CACHE_TTL_SECONDS") -and $cfg["SNOWFLAKE_USER_SESSION_CACHE_TTL_SECONDS"]) { $cfg["SNOWFLAKE_USER_SESSION_CACHE_TTL_SECONDS"] } else { "3600" }
 $snowflakeAgentRetries = if ($cfg.ContainsKey("SNOWFLAKE_AGENT_RETRY_ATTEMPTS") -and $cfg["SNOWFLAKE_AGENT_RETRY_ATTEMPTS"]) { $cfg["SNOWFLAKE_AGENT_RETRY_ATTEMPTS"] } else { "3" }
 $snowflakeAgentRetryBackoff = if ($cfg.ContainsKey("SNOWFLAKE_AGENT_RETRY_BACKOFF_SECONDS") -and $cfg["SNOWFLAKE_AGENT_RETRY_BACKOFF_SECONDS"]) { $cfg["SNOWFLAKE_AGENT_RETRY_BACKOFF_SECONDS"] } else { "1.0" }
+
+if ($deployAutomap) {
+    $autoMappingServiceNameDns = Convert-ToDnsLabel $cfg["AUTO_MAPPING_SERVICE_NAME"]
+    $autoMappingSchemaDns = Convert-ToDnsLabel $cfg["SNOWFLAKE_SCHEMA"]
+    $autoMappingDatabaseDns = Convert-ToDnsLabel $cfg["SNOWFLAKE_DATABASE"]
+    $autoMappingInternalHost = "{0}.{1}.{2}.snowflakecomputing.internal" -f $autoMappingServiceNameDns, $autoMappingSchemaDns, $autoMappingDatabaseDns
+    $autoMappingServiceUrl = if ($cfg.ContainsKey("AUTO_MAPPING_SERVICE_URL") -and $cfg["AUTO_MAPPING_SERVICE_URL"]) { $cfg["AUTO_MAPPING_SERVICE_URL"] } else { "http://{0}:8000" -f $autoMappingInternalHost }
+} else {
+    $autoMappingServiceUrl = ""
+}
+
 $enableCustomCredentials = if ($authMode -eq "custom_oauth") { "true" } else { "false" }
 $oauthSecretMappings = ""
 
@@ -254,9 +348,44 @@ if (-not (Get-Command docker -ErrorAction SilentlyContinue)) {
 Write-Host "Testing Snow CLI connection '$($cfg["SNOWFLAKE_CONNECTION"])'"
 & $SnowExe connection test -c $cfg["SNOWFLAKE_CONNECTION"]
 
+$verifySemanticRegistry = $cfg.ContainsKey("VERIFY_SEMANTIC_REGISTRY") -and $cfg["VERIFY_SEMANTIC_REGISTRY"].ToLowerInvariant() -eq "true"
+if ($verifySemanticRegistry) {
+    Write-Host ""
+    Write-Host "Semantic registry: $semanticViewsDatabase.$semanticViewsSchema"
+    foreach ($semanticObject in @(
+        $semanticTableViewsTable,
+        $semanticColumnViewsTable,
+        $semanticNativeViewsTable
+    )) {
+        Invoke-Checked -Description "Verifying semantic object $semanticViewsDatabase.$semanticViewsSchema.$semanticObject" -Command {
+            & $SnowExe sql `
+                -c $cfg["SNOWFLAKE_CONNECTION"] `
+                -q "SELECT 1 FROM $semanticViewsDatabase.$semanticViewsSchema.$semanticObject LIMIT 0;"
+        }
+    }
+} else {
+    Write-Host ""
+    Write-Host "Skipping semantic registry pre-flight check (set VERIFY_SEMANTIC_REGISTRY=true in client.env to enable)."
+}
+
 Write-Host ""
-Write-Host "Ensuring compute pool '$($cfg["SNOWFLAKE_COMPUTE_POOL"])' exists"
-& $SnowExe sql -c $cfg["SNOWFLAKE_CONNECTION"] -q "CREATE COMPUTE POOL IF NOT EXISTS $($cfg["SNOWFLAKE_COMPUTE_POOL"]) MIN_NODES = $webPoolMinNodes MAX_NODES = $webPoolMaxNodes INSTANCE_FAMILY = $webPoolFamily AUTO_RESUME = TRUE AUTO_SUSPEND_SECS = $webPoolSuspend;"
+if ($EnsureComputePools) {
+    Invoke-Checked -Description "Ensuring compute pool '$($cfg["SNOWFLAKE_COMPUTE_POOL"])' exists" -Command {
+        & $SnowExe sql -c $cfg["SNOWFLAKE_CONNECTION"] -q "CREATE COMPUTE POOL IF NOT EXISTS $($cfg["SNOWFLAKE_COMPUTE_POOL"]) MIN_NODES = $webPoolMinNodes MAX_NODES = $webPoolMaxNodes INSTANCE_FAMILY = $webPoolFamily AUTO_RESUME = TRUE AUTO_SUSPEND_SECS = $webPoolSuspend;"
+    }
+
+    if ($deployAutomap) {
+        Invoke-Checked -Description "Ensuring auto-mapping compute pool '$($cfg["AUTO_MAPPING_COMPUTE_POOL"])' exists" -Command {
+            & $SnowExe sql -c $cfg["SNOWFLAKE_CONNECTION"] -q "CREATE COMPUTE POOL IF NOT EXISTS $($cfg["AUTO_MAPPING_COMPUTE_POOL"]) MIN_NODES = $automapPoolMinNodes MAX_NODES = $automapPoolMaxNodes INSTANCE_FAMILY = $automapPoolFamily AUTO_RESUME = TRUE AUTO_SUSPEND_SECS = $automapPoolSuspend;"
+        }
+    }
+} else {
+    Write-Host "Skipping compute pool creation. Using existing compute pool(s)."
+}
+
+Invoke-Checked -Description "Ensuring image repository '$($cfg["SNOWFLAKE_IMAGE_REPOSITORY"])' exists" -Command {
+    & $SnowExe sql -c $cfg["SNOWFLAKE_CONNECTION"] -q "CREATE IMAGE REPOSITORY IF NOT EXISTS $($cfg["SNOWFLAKE_DATABASE"]).$($cfg["SNOWFLAKE_SCHEMA"]).$($cfg["SNOWFLAKE_IMAGE_REPOSITORY"]);"
+}
 
 if (-not $SkipLogin) {
     Write-Host "Logging Docker into Snowflake image registry via Snow CLI"
@@ -271,6 +400,9 @@ $env:SNOWFLAKE_IMAGE_REPOSITORY_LOWER = $cfg["SNOWFLAKE_IMAGE_REPOSITORY"].ToLow
 $env:IMAGE_TAG = $ImageTag
 $env:APP_NAME = $appName
 $env:APP_ENV = $appEnv
+foreach ($name in @('CRM_TARGET_DATABASE', 'CRM_TARGET_SCHEMA', 'CRM_TARGET_TABLES')) {
+    if ($cfg.ContainsKey($name)) { Set-Item -Path "Env:$name" -Value $cfg[$name] }
+}
 $env:AUTH_MODE = $authMode
 $env:SPCS_EXECUTE_AS_CALLER_ENABLED = $executeAsCaller
 $env:SPCS_ENABLE_CUSTOM_CREDENTIALS = $enableCustomCredentials
@@ -328,7 +460,7 @@ $env:AUTH_SESSION_COOKIE_SECURE = $authSessionCookieSecure
 $env:AUTH_SESSION_COOKIE_SAMESITE = $authSessionCookieSameSite
 $env:AUTH_POST_LOGIN_REDIRECT_PATH = $authPostLoginRedirectPath
 $env:AUTH_POST_LOGOUT_REDIRECT_PATH = $authPostLogoutRedirectPath
-$env:AUTO_MAPPING_SERVICE_URL = ""
+$env:AUTO_MAPPING_SERVICE_URL = $autoMappingServiceUrl
 $env:AUTO_MAPPING_SERVICE_TIMEOUT_SECONDS = $autoMappingServiceTimeout
 $env:AUTO_MAPPING_SERVICE_RETRY_ATTEMPTS = $autoMappingServiceRetries
 $env:AUTO_MAPPING_WORKER_MAX_CONCURRENCY = $autoMappingWorkerConcurrency
@@ -377,81 +509,204 @@ $env:FIR_AGENT_MAX_PATTERNS_PER_BATCH = $firAgentMaxPatternsPerBatch
 $env:FIR_AGENT_MAX_CONCURRENCY = $firAgentMaxConcurrency
 $env:FIR_AGENT_RETRY_LIMIT = $firAgentRetryLimit
 $env:FIR_JOB_MAX_RUNTIME_SECONDS = $firJobMaxRuntimeSeconds
+$env:FIR_AGENT_DAILY_REQUEST_LIMIT = $firAgentDailyRequestLimit
+$env:FIR_AGENT_DAILY_TOKEN_LIMIT = $firAgentDailyTokenLimit
+$env:FIR_AGENT_PROCESSING_ENABLED = $firAgentProcessingEnabled
+$env:FIR_CATCHUP_SCHEDULE_CRON = $firCatchupScheduleCron
+$env:FIR_DOCUMENT_LINEAGE_V3 = $firDocumentLineageV3
+$env:FIR_PIPELINE_ENABLED = $firPipelineEnabled
+$env:FIR_PROCESS_UPLOADS_IMMEDIATELY = $firProcessUploadsImmediately
+$env:AGENT_CALLER_INLINE_FALLBACK_LIMIT_BYTES = $agentCallerInlineFallbackLimit
+$env:AGENT_PAYLOAD_BUDGET_V1 = $agentPayloadBudgetV1
+$env:AUTO_MAPPING_PAYLOAD_BUDGET_V1 = $autoMappingPayloadBudgetV1
+$env:AGENT_OVERSIZE_RETRY_V1 = $agentOversizeRetryV1
+$env:AGENT_OUTBOUND_MESSAGE_MAX_CHARS = $agentOutboundMessageMaxChars
+$env:AGENT_OUTBOUND_MESSAGE_MAX_BYTES = $agentOutboundMessageMaxBytes
+$env:AGENT_THREAD_CONTEXT_MAX_CHARS = $agentThreadContextMaxChars
+$env:BACKEND_READ_CACHE_V1 = $backendReadCacheV1
+$env:BACKEND_PROJECT_SUMMARY_CACHE_SECONDS = $backendProjectSummaryCacheSeconds
+$env:BACKEND_RECOMMENDATION_CACHE_SECONDS = $backendRecommendationCacheSeconds
+$env:STTM_SOURCE_BULK_WRITE_V1 = $sttmSourceBulkWriteV1
+$env:PERF_DIAGNOSTICS_V1 = if ($cfg.ContainsKey("PERF_DIAGNOSTICS_V1")) { $cfg["PERF_DIAGNOSTICS_V1"] } else { "true" }
+$env:PREPARED_CONTEXT_CACHE_V2 = if ($cfg.ContainsKey("PREPARED_CONTEXT_CACHE_V2")) { $cfg["PREPARED_CONTEXT_CACHE_V2"] } else { "true" }
+$env:CONTEXT_SINGLEFLIGHT_V1 = if ($cfg.ContainsKey("CONTEXT_SINGLEFLIGHT_V1")) { $cfg["CONTEXT_SINGLEFLIGHT_V1"] } else { "true" }
+$env:FIR_QUERY_PRUNING_V1 = if ($cfg.ContainsKey("FIR_QUERY_PRUNING_V1")) { $cfg["FIR_QUERY_PRUNING_V1"] } else { "true" }
+$env:TARGET_SCOPED_CACHE_INVALIDATION_V1 = if ($cfg.ContainsKey("TARGET_SCOPED_CACHE_INVALIDATION_V1")) { $cfg["TARGET_SCOPED_CACHE_INVALIDATION_V1"] } else { "true" }
+$env:RELATIONSHIP_CAPABILITY_CACHE_V1 = if ($cfg.ContainsKey("RELATIONSHIP_CAPABILITY_CACHE_V1")) { $cfg["RELATIONSHIP_CAPABILITY_CACHE_V1"] } else { "true" }
+$env:RELATIONSHIP_PROC_FAST_GUARDS_V1 = if ($cfg.ContainsKey("RELATIONSHIP_PROC_FAST_GUARDS_V1")) { $cfg["RELATIONSHIP_PROC_FAST_GUARDS_V1"] } else { "true" }
+$env:LOW_CONFIDENCE_JOIN_REVIEW_V1 = if ($cfg.ContainsKey("LOW_CONFIDENCE_JOIN_REVIEW_V1")) { $cfg["LOW_CONFIDENCE_JOIN_REVIEW_V1"] } else { "true" }
+$env:CONVERSATION_MEMORY_V2 = if ($cfg.ContainsKey("CONVERSATION_MEMORY_V2")) { $cfg["CONVERSATION_MEMORY_V2"] } else { "true" }
+$env:SNOWFLAKE_SESSION_LEASE_POOL_V1 = if ($cfg.ContainsKey("SNOWFLAKE_SESSION_LEASE_POOL_V1")) { $cfg["SNOWFLAKE_SESSION_LEASE_POOL_V1"] } else { "false" }
+$env:LEARNING_PARALLEL_V1 = if ($cfg.ContainsKey("LEARNING_PARALLEL_V1")) { $cfg["LEARNING_PARALLEL_V1"] } else { "false" }
+$env:PREPARE_PARALLEL_V1 = if ($cfg.ContainsKey("PREPARE_PARALLEL_V1")) { $cfg["PREPARE_PARALLEL_V1"] } else { "false" }
+$env:AUTOSAVE_SINGLEFLIGHT_V1 = if ($cfg.ContainsKey("AUTOSAVE_SINGLEFLIGHT_V1")) { $cfg["AUTOSAVE_SINGLEFLIGHT_V1"] } else { "true" }
+$env:AUTOSAVE_POSTSAVE_ASYNC_V1 = if ($cfg.ContainsKey("AUTOSAVE_POSTSAVE_ASYNC_V1")) { $cfg["AUTOSAVE_POSTSAVE_ASYNC_V1"] } else { "true" }
+$env:PREPARATION_WAREHOUSE_ROUTING_V1 = if ($cfg.ContainsKey("PREPARATION_WAREHOUSE_ROUTING_V1")) { $cfg["PREPARATION_WAREHOUSE_ROUTING_V1"] } else { "false" }
+$env:DURABLE_STTM_ROUTE_V1 = if ($cfg.ContainsKey("DURABLE_STTM_ROUTE_V1")) { $cfg["DURABLE_STTM_ROUTE_V1"] } else { "true" }
+$env:AGENT_STREAM_BATCHING_V1 = if ($cfg.ContainsKey("AGENT_STREAM_BATCHING_V1")) { $cfg["AGENT_STREAM_BATCHING_V1"] } else { "true" }
+$env:SNOWFLAKE_PREPARATION_WAREHOUSE = if ($cfg.ContainsKey("SNOWFLAKE_PREPARATION_WAREHOUSE")) { $cfg["SNOWFLAKE_PREPARATION_WAREHOUSE"] } else { $controlWarehouse }
+$env:SNOWFLAKE_PREPARATION_STATEMENT_TIMEOUT_SECONDS = if ($cfg.ContainsKey("SNOWFLAKE_PREPARATION_STATEMENT_TIMEOUT_SECONDS")) { $cfg["SNOWFLAKE_PREPARATION_STATEMENT_TIMEOUT_SECONDS"] } else { "900" }
+
+$env:PUBLICATION_RECOVERY_ENABLED = if ($cfg["PUBLICATION_RECOVERY_ENABLED"]) { $cfg["PUBLICATION_RECOVERY_ENABLED"] } elseif ($env:PUBLICATION_RECOVERY_ENABLED) { $env:PUBLICATION_RECOVERY_ENABLED } else { "false" }
+$env:PUBLICATION_RECOVERY_ROLE = $cfg["SNOWFLAKE_ROLE"]
 
 $registryBase = "{0}/{1}/{2}/{3}" -f `
-    $cfg["SNOWFLAKE_REGISTRY_HOST"], `
+    $cfg["SNOWFLAKE_REGISTRY_HOST"].ToLowerInvariant().Replace("_", "-"), `
     $env:SNOWFLAKE_DATABASE_LOWER, `
     $env:SNOWFLAKE_SCHEMA_LOWER, `
     $env:SNOWFLAKE_IMAGE_REPOSITORY_LOWER
 
+$cocoSidecarEnabled = $cfg.ContainsKey("COCO_SIDECAR_ENABLED") -and $cfg["COCO_SIDECAR_ENABLED"].ToLowerInvariant() -eq "true"
+$env:COCO_SIDECAR_ENABLED = if ($cocoSidecarEnabled) { "true" } else { "false" }
+$installCortexCli = if ($cocoSidecarEnabled) { "1" } else { "0" }
+
 function Build-AndPushImage {
     param(
         [string]$Name,
-        [string]$ContextDir
+        [string]$ContextDir,
+        [string[]]$BuildArgs = @()
     )
 
     $remoteImage = "{0}/{1}:{2}" -f $registryBase, $Name, $ImageTag
-    Write-Host ""
-    Write-Host "Building $Name -> $remoteImage"
-    docker build --platform linux/amd64 -t $remoteImage $ContextDir
-    Write-Host "Pushing $remoteImage"
-    docker push $remoteImage
+    Invoke-Checked -Description "Building $Name -> $remoteImage" -Command {
+        $buildArgFlags = $BuildArgs | ForEach-Object { "--build-arg", $_ }
+        docker build --platform linux/amd64 @buildArgFlags -t $remoteImage $ContextDir
+    }
+    Invoke-Checked -Description "Pushing $remoteImage" -Command {
+        docker push $remoteImage
+    }
 }
 
 if (-not $SkipBuild) {
-    Build-AndPushImage -Name "sttm-builder" -ContextDir (Join-Path $RootDir "services\sttm-builder")
-    Build-AndPushImage -Name "frontend" -ContextDir (Join-Path $RootDir "frontend")
-    Build-AndPushImage -Name "nginx" -ContextDir (Join-Path $RootDir "nginx")
+    Build-AndPushImage -Name "sttm-builder" -ContextDir (Join-Path $RootDir "services/sttm-builder") -BuildArgs @("PYTHON_BASE_IMAGE=python:3.12-slim", "INSTALL_CORTEX_CLI=$installCortexCli")
+    if ($deployAutomap) {
+        Build-AndPushImage -Name "sttm-automap-worker" -ContextDir (Join-Path $RootDir "services/sttm-builder") -BuildArgs @("PYTHON_BASE_IMAGE=python:3.12-slim", "INSTALL_CORTEX_CLI=0")
+    }
+    Build-AndPushImage -Name "frontend" -ContextDir (Join-Path $RootDir "frontend") -BuildArgs @("NODE_BASE_IMAGE=node:22-alpine")
+    Build-AndPushImage -Name "nginx" -ContextDir (Join-Path $RootDir "nginx") -BuildArgs @("NGINX_BASE_IMAGE=nginx:1.27-alpine")
 } else {
     Write-Host "Skipping Docker build/push"
 }
 
 New-Item -ItemType Directory -Force -Path $ArtifactsDir | Out-Null
 $RenderedSpec = Join-Path $ArtifactsDir ("webapp.{0}.yaml" -f $ImageTag)
+$AutomapRenderedSpec = Join-Path $ArtifactsDir ("automap-worker.{0}.yaml" -f $ImageTag)
 
 Write-Host ""
 Write-Host "Rendering single-service webapp spec to $RenderedSpec"
 python $RenderScript --template $SpecTemplate --output $RenderedSpec
 
-Write-Host ""
-Write-Host "Creating service '$($cfg["WEBAPP_SERVICE_NAME"])' if needed"
-& $SnowExe spcs service create $cfg["WEBAPP_SERVICE_NAME"] `
-    --connection $cfg["SNOWFLAKE_CONNECTION"] `
-    --database $cfg["SNOWFLAKE_DATABASE"] `
-    --schema $cfg["SNOWFLAKE_SCHEMA"] `
-    --role $cfg["SNOWFLAKE_ROLE"] `
-    --warehouse $cfg["SNOWFLAKE_WAREHOUSE"] `
-    --compute-pool $cfg["SNOWFLAKE_COMPUTE_POOL"] `
-    --spec-path $RenderedSpec `
-    --eai-name $cfg["SNOWFLAKE_EGRESS_INTEGRATION"] `
-    --if-not-exists `
-    --format TABLE
+if ($deployAutomap) {
+    Invoke-Checked -Description "Rendering auto-mapping worker service spec" -Command {
+        python $RenderScript --template $AutomapSpecTemplate --output $AutomapRenderedSpec
+    }
+}
 
-Write-Host ""
-Write-Host "Upgrading service '$($cfg["WEBAPP_SERVICE_NAME"])' to the latest spec"
-& $SnowExe spcs service upgrade $cfg["WEBAPP_SERVICE_NAME"] `
-    --connection $cfg["SNOWFLAKE_CONNECTION"] `
-    --database $cfg["SNOWFLAKE_DATABASE"] `
-    --schema $cfg["SNOWFLAKE_SCHEMA"] `
-    --role $cfg["SNOWFLAKE_ROLE"] `
-    --warehouse $cfg["SNOWFLAKE_WAREHOUSE"] `
-    --spec-path $RenderedSpec `
-    --format TABLE
+Invoke-Checked -Description "Creating service '$($cfg["WEBAPP_SERVICE_NAME"])' if needed" -Command {
+    & $SnowExe spcs service create $cfg["WEBAPP_SERVICE_NAME"] `
+        --connection $cfg["SNOWFLAKE_CONNECTION"] `
+        --database $cfg["SNOWFLAKE_DATABASE"] `
+        --schema $cfg["SNOWFLAKE_SCHEMA"] `
+        --role $cfg["SNOWFLAKE_ROLE"] `
+        --warehouse $cfg["SNOWFLAKE_WAREHOUSE"] `
+        --compute-pool $cfg["SNOWFLAKE_COMPUTE_POOL"] `
+        --spec-path $RenderedSpec `
+        --eai-name $cfg["SNOWFLAKE_EGRESS_INTEGRATION"] `
+        --if-not-exists `
+        --format TABLE
+}
 
-Write-Host ""
-Write-Host "Listing service endpoints"
-& $SnowExe spcs service list-endpoints $cfg["WEBAPP_SERVICE_NAME"] `
-    --connection $cfg["SNOWFLAKE_CONNECTION"] `
-    --database $cfg["SNOWFLAKE_DATABASE"] `
-    --schema $cfg["SNOWFLAKE_SCHEMA"] `
-    --role $cfg["SNOWFLAKE_ROLE"] `
-    --warehouse $cfg["SNOWFLAKE_WAREHOUSE"] `
-    --format TABLE
+Invoke-Checked -Description "Upgrading service '$($cfg["WEBAPP_SERVICE_NAME"])' to the latest spec" -Command {
+    & $SnowExe spcs service upgrade $cfg["WEBAPP_SERVICE_NAME"] `
+        --connection $cfg["SNOWFLAKE_CONNECTION"] `
+        --database $cfg["SNOWFLAKE_DATABASE"] `
+        --schema $cfg["SNOWFLAKE_SCHEMA"] `
+        --role $cfg["SNOWFLAKE_ROLE"] `
+        --warehouse $cfg["SNOWFLAKE_WAREHOUSE"] `
+        --spec-path $RenderedSpec `
+        --format TABLE
+}
+
+# 'service upgrade --spec-path' only updates the spec (ALTER SERVICE ... FROM SPECIFICATION).
+# EXTERNAL_ACCESS_INTEGRATIONS is a separate property that --eai-name only sets at CREATE time.
+# If the service already existed before --eai-name was added to this script, upgrades would
+# never attach it. Explicitly (re)set it on every deploy so it's always correct, regardless of
+# when the service was first created. Safe/idempotent: Snowflake replaces the EAI list with
+# the one given here.
+Invoke-Checked -Description "Ensuring external access integration is attached to '$($cfg["WEBAPP_SERVICE_NAME"])'" -Command {
+    & $SnowExe sql -c $cfg["SNOWFLAKE_CONNECTION"] -q "ALTER SERVICE IF EXISTS $($cfg["SNOWFLAKE_DATABASE"]).$($cfg["SNOWFLAKE_SCHEMA"]).$($cfg["WEBAPP_SERVICE_NAME"]) SET EXTERNAL_ACCESS_INTEGRATIONS = ($($cfg["SNOWFLAKE_EGRESS_INTEGRATION"]));"
+}
+
+Invoke-Checked -Description "Setting webapp scale to min=$webServiceMinInstances max=$webServiceMaxInstances" -Command {
+    & $SnowExe sql -c $cfg["SNOWFLAKE_CONNECTION"] -q "ALTER SERVICE IF EXISTS $($cfg["SNOWFLAKE_DATABASE"]).$($cfg["SNOWFLAKE_SCHEMA"]).$($cfg["WEBAPP_SERVICE_NAME"]) SET MIN_INSTANCES=$webServiceMinInstances, MAX_INSTANCES=$webServiceMaxInstances;"
+}
+
+Invoke-Checked -Description "Listing service endpoints" -Command {
+    & $SnowExe spcs service list-endpoints $cfg["WEBAPP_SERVICE_NAME"] `
+        --connection $cfg["SNOWFLAKE_CONNECTION"] `
+        --database $cfg["SNOWFLAKE_DATABASE"] `
+        --schema $cfg["SNOWFLAKE_SCHEMA"] `
+        --role $cfg["SNOWFLAKE_ROLE"] `
+        --warehouse $cfg["SNOWFLAKE_WAREHOUSE"] `
+        --format TABLE
+}
+
+if ($deployAutomap) {
+    Invoke-Checked -Description "Creating auto-mapping worker service '$($cfg["AUTO_MAPPING_SERVICE_NAME"])' if needed" -Command {
+        & $SnowExe spcs service create $cfg["AUTO_MAPPING_SERVICE_NAME"] `
+            --connection $cfg["SNOWFLAKE_CONNECTION"] `
+            --database $cfg["SNOWFLAKE_DATABASE"] `
+            --schema $cfg["SNOWFLAKE_SCHEMA"] `
+            --role $cfg["SNOWFLAKE_ROLE"] `
+            --warehouse $cfg["SNOWFLAKE_WAREHOUSE"] `
+            --compute-pool $cfg["AUTO_MAPPING_COMPUTE_POOL"] `
+            --spec-path $AutomapRenderedSpec `
+            --eai-name $cfg["SNOWFLAKE_EGRESS_INTEGRATION"] `
+            --if-not-exists `
+            --format TABLE
+    }
+
+    Invoke-Checked -Description "Upgrading auto-mapping worker service '$($cfg["AUTO_MAPPING_SERVICE_NAME"])'" -Command {
+        & $SnowExe spcs service upgrade $cfg["AUTO_MAPPING_SERVICE_NAME"] `
+            --connection $cfg["SNOWFLAKE_CONNECTION"] `
+            --database $cfg["SNOWFLAKE_DATABASE"] `
+            --schema $cfg["SNOWFLAKE_SCHEMA"] `
+            --role $cfg["SNOWFLAKE_ROLE"] `
+            --warehouse $cfg["SNOWFLAKE_WAREHOUSE"] `
+            --spec-path $AutomapRenderedSpec `
+            --format TABLE
+    }
+
+    Invoke-Checked -Description "Ensuring external access integration is attached to '$($cfg["AUTO_MAPPING_SERVICE_NAME"])'" -Command {
+        & $SnowExe sql -c $cfg["SNOWFLAKE_CONNECTION"] -q "ALTER SERVICE IF EXISTS $($cfg["SNOWFLAKE_DATABASE"]).$($cfg["SNOWFLAKE_SCHEMA"]).$($cfg["AUTO_MAPPING_SERVICE_NAME"]) SET EXTERNAL_ACCESS_INTEGRATIONS = ($($cfg["SNOWFLAKE_EGRESS_INTEGRATION"]));"
+    }
+
+    Invoke-Checked -Description "Setting auto-mapping worker scale to min=$automapServiceMinInstances max=$automapServiceMaxInstances" -Command {
+        & $SnowExe sql -c $cfg["SNOWFLAKE_CONNECTION"] -q "ALTER SERVICE IF EXISTS $($cfg["SNOWFLAKE_DATABASE"]).$($cfg["SNOWFLAKE_SCHEMA"]).$($cfg["AUTO_MAPPING_SERVICE_NAME"]) SET MIN_INSTANCES=$automapServiceMinInstances, MAX_INSTANCES=$automapServiceMaxInstances;"
+    }
+
+    Invoke-Checked -Description "Listing auto-mapping worker endpoints" -Command {
+        & $SnowExe spcs service list-endpoints $cfg["AUTO_MAPPING_SERVICE_NAME"] `
+            --connection $cfg["SNOWFLAKE_CONNECTION"] `
+            --database $cfg["SNOWFLAKE_DATABASE"] `
+            --schema $cfg["SNOWFLAKE_SCHEMA"] `
+            --role $cfg["SNOWFLAKE_ROLE"] `
+            --warehouse $cfg["SNOWFLAKE_WAREHOUSE"] `
+            --format TABLE
+    }
+} else {
+    Write-Host ""
+    Write-Host "AUTO_MAPPING_SERVICE_NAME is empty. Skipping separate Auto-map worker service deployment."
+}
 
 Write-Host ""
 Write-Host "Single-service deployment complete."
 Write-Host "Rendered spec: $RenderedSpec"
-Write-Host "Auto-mapping remains in-process inside the backend container."
+if ($deployAutomap) {
+    Write-Host "Auto-map spec: $AutomapRenderedSpec"
+} else {
+    Write-Host "Auto-mapping remains in-process inside the backend container."
+}
 Write-Host "Next checks:"
 Write-Host "  1. snow spcs service status $($cfg["WEBAPP_SERVICE_NAME"]) -c $($cfg["SNOWFLAKE_CONNECTION"]) --database $($cfg["SNOWFLAKE_DATABASE"]) --schema $($cfg["SNOWFLAKE_SCHEMA"])"
 Write-Host "  2. snow spcs service list-containers $($cfg["WEBAPP_SERVICE_NAME"]) -c $($cfg["SNOWFLAKE_CONNECTION"]) --database $($cfg["SNOWFLAKE_DATABASE"]) --schema $($cfg["SNOWFLAKE_SCHEMA"])"

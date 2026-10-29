@@ -30,7 +30,7 @@ export {
   SQL_PANEL_SCROLL_SX,
   SQL_FUNCTION_CHIP_SX,
   SQL_HIGHLIGHT_DEBOUNCE_MS,
-  SQL_FONT,
+  SQL_MONO_FONT,
 } from './sql-styles';
 export type { SqlEditorActionsProps } from './sql-editor-actions';
 export { tokenizeSql, SQL_TOKEN_COLORS } from './sql-tokenizer';

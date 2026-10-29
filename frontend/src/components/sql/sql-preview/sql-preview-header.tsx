@@ -11,6 +11,7 @@ import { SqlPreviewStatPills, type SqlPreviewStat } from './sql-preview-stat-pil
 const COPY_FEEDBACK_MS = 1500;
 
 export type SqlPreviewHeaderProps = {
+  status?: 'draft' | 'neutral';
   title: string;
   subtitle?: string;
   stats?: SqlPreviewStat[];
@@ -21,6 +22,7 @@ export type SqlPreviewHeaderProps = {
 };
 
 export function SqlPreviewHeader({
+  status = 'neutral',
   title,
   subtitle,
   stats = [],
@@ -65,6 +67,7 @@ export function SqlPreviewHeader({
         py: 1.35,
         borderBottom: '1px solid rgba(148,163,184,0.1)',
         display: 'flex',
+        flexWrap: 'wrap',
         alignItems: 'center',
         gap: 1.25,
         flexShrink: 0,
@@ -76,7 +79,7 @@ export function SqlPreviewHeader({
             width: 8,
             height: 8,
             borderRadius: '50%',
-            backgroundColor: '#4ade80',
+            backgroundColor: status === 'draft' ? '#fbbf24' : '#94a3b8',
             flexShrink: 0,
           }}
         />

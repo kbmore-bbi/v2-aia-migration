@@ -48,11 +48,13 @@ export interface TableMeta {
 
 export interface JoinConfig {
   id?: string;
+  sqlPredicate?: string;
   joinType?: "INNER" | "LEFT" | "RIGHT" | "FULL";
   leftTableId?: string;
   rightTableId?: string;
   constraintName?: string;
-  source?: "FOREIGN_KEY" | "USER_DEFINED" | "SEMANTIC_VIEW";
+  /** LEARNED: confirmed in a published mapping, validated SQL upload or an accepted join. */
+  source?: "FOREIGN_KEY" | "USER_DEFINED" | "SEMANTIC_VIEW" | "LEARNED";
   locked?: boolean;
   /** Candidate semantic join. It must not participate in SQL until approved. */
   reviewRequired?: boolean;
@@ -98,6 +100,8 @@ export interface DerivedSource {
   derivedSourceIds?: string[];
   parentDerivedSourceIds?: string[];
   sqlText?: string;
+  definitionSql?: string;
+  queryScope?: Record<string, unknown>;
   semanticBundleId?: string | null;
   semanticBundleLabel?: string | null;
   semanticViewName?: string | null;
@@ -122,6 +126,7 @@ export interface DerivedSource {
   selectedColumnsByTable?: Record<string, string[]>;
   joins: {
     id: string;
+    sqlPredicate?: string;
     joinType: "INNER" | "LEFT" | "RIGHT" | "FULL";
     leftTableId: string;
     rightTableId: string;
@@ -218,6 +223,8 @@ export type MappingSuggestion = {
 export type MappingMode = "source" | "constant" | "attribute";
 
 export type PendingAiMappingReview = {
+  generatedByRequestId?: string | null;
+  artifactType?: string | null;
   mappingId: string;
   targetColumn: string;
   sourceAttributes: string[];
@@ -287,6 +294,8 @@ export type PendingDerivedSourceDraft = {
   outputColumns?: Array<Record<string, unknown>>;
   columnSemantics?: Array<Record<string, unknown>>;
   generatedByRequestId?: string | null;
+  /** The same SQL is already saved in the project; the card offers it instead. */
+  existingDerivedSource?: { id: string; name: string; version?: number | null } | null;
 };
 
 export type LoadStatus = "idle" | "loading" | "success" | "error";
@@ -391,7 +400,7 @@ export type SttmBuilderContextValue = {
   activeSttmName: string | null;
   activeSttmDescription: string | null;
   activeSnapshotId: string | null;
-  workspacePersistenceStatus: "idle" | "saving" | "saving_details" | "saved" | "error";
+  workspacePersistenceStatus: "idle" | "saving" | "saving_details" | "details_pending" | "saved" | "error";
   workspacePersistenceError: string | null;
 
   // Saved-workspace hydration lifecycle. Navigation and autosave stay disabled
@@ -452,6 +461,7 @@ export type SttmBuilderContextValue = {
   acknowledgeSourceReconciliation: () => void;
   applyPendingAiMappingReview: () => void;
   skipPendingAiMappingReview: () => void;
+  applyAllPendingAiMappingReviews: () => void;
   applySemanticRefresh: (payload: SemanticContextBundleResponse) => void;
 
   // Computed
@@ -464,7 +474,10 @@ export type SttmBuilderContextValue = {
   relationships: JoinConfig[];
   setRelationships: (joins: JoinConfig[]) => void;
   relationshipCandidates: JoinConfig[];
+  refreshRelationships: () => void;
   approveRelationshipCandidate: (id: string) => void;
+  /** Record a recommendation the user added (possibly edited) and drop it from the list. */
+  acceptRelationshipCandidate: (join: JoinConfig) => void;
   rejectRelationshipCandidate: (id: string) => void;
   derivedSources: DerivedSource[];
   addDerivedSource: (source: DerivedSource) => void;
@@ -479,6 +492,7 @@ export type SttmBuilderContextValue = {
   sourceQuerySql: string;
   sourceGroupBySql: string;
   sourceOrderBySql: string;
+  sourceQueryModifiers?: Record<string, string>;
   setSourceFilterConditions: (payload: {
     sql: string;
     groups: RuleGroup[];
@@ -491,9 +505,16 @@ export type SttmBuilderContextValue = {
   mappings: MappingState[];
   selectedMappingIds: string[];
   mappingSql: string;
+  /** True while `mappingSql` still matches the workspace it was authored against. */
+  authoredSqlIsCurrent: boolean;
+  authoredSqlSemanticKey: string | null;
+  /** Uploaded source identifiers that still need DATABASE.SCHEMA qualification. */
+  unresolvedSourceTables: string[];
   mappingPreviewSql: string;
   mappingSqlVariant: "original" | "optimized" | null;
   compiledMappingSql: string;
+  compiledMappingScriptSql?: string;
+  compiledMappingReady?: boolean;
   compiledMappingPreviewSql: string;
   compiledMappingContextHash: string | null;
   isPreProcessModalOpen: boolean;
@@ -503,6 +524,7 @@ export type SttmBuilderContextValue = {
   
   // Mapping actions
   initializeMappings: (mappings: MappingState[]) => void;
+  ensureTargetMappings: (mappings: MappingState[]) => void;
   updateMapping: (
     id: string,
     updates: Partial<MappingState>,
@@ -519,6 +541,8 @@ export type SttmBuilderContextValue = {
   setMappingPreviewSql: (sql: string) => void;
   setMappingSqlVariant: (variant: "original" | "optimized" | null) => void;
   setCompiledMappingResult: (payload: {
+    scriptSql?: string | null;
+    ready?: boolean;
     generatedSql: string;
     previewSql: string;
     contextHash: string;
@@ -527,20 +551,37 @@ export type SttmBuilderContextValue = {
 };
 
 export type ParsedSqlWorkspaceApplyPayload = {
+  preserveMappingRows?: boolean;
+  sourceQuerySql?: string;
+  queryModifiers?: Record<string, string>;
   sourceTableFqns: string[];
+  /** Source identifiers that could not be qualified to DATABASE.SCHEMA.TABLE. */
+  unresolvedSourceTables?: string[];
   targetTableFqn?: string | null;
+  /** Relation id (physical FQN or derived-source id) of the SQL's outer FROM. */
+  drivingTableId?: string | null;
   relationships: JoinConfig[];
   mappings: MappingState[];
   derivedSources: Array<{
+    preserveExistingDefinition?: boolean;
+    id?: string;
     name: string;
     isSelected?: boolean;
     sqlText?: string | null;
+    definitionSql?: string | null;
+    queryScope?: Record<string, unknown>;
+    parentDerivedSourceIds?: string[];
+    drivingTableId?: string;
+    joins?: DerivedSource['joins'];
+    filters?: RuleGroup[];
     inputTables?: string[];
     outputColumns?: Array<Record<string, unknown>>;
     purpose?: string | null;
     candidateReasons?: string[];
   }>;
   filterSql: string;
+  groupBySql?: string;
+  orderBySql?: string;
   sql: string;
 };
 
@@ -548,6 +589,7 @@ export type MappingStatus = "MAPPED" | "UNMAPPED" | "PROCESSING";
 export type MappingRuleType = "Direct" | "Select..." | "Custom" | string;
 
 export interface MappingState {
+  learningOrigin?: { kind: "assistant_apply"; requestId: string | null; artifactType: string | null } | null;
   id: string;
   targetColumn: string;
   targetType: string;
@@ -564,6 +606,7 @@ export interface MappingState {
   loadOrder?: string | null;
   description?: string | null;
   descriptionEdited?: boolean;
+  targetOrdinal?: number;
   confidenceScore?: number | null;
   confidenceReason?: string | null;
   /**

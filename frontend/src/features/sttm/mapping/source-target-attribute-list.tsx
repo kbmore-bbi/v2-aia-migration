@@ -30,8 +30,6 @@ import {
   sttmSidebarBodyTextSx,
   sttmSidebarSearchboxSx,
   sttmSidebarSearchInputSx,
-  sttmSelectTablesTitleIconSx,
-  sttmSelectTablesTitleSx,
 } from '@/features/sttm/layout/sttm-sidebar-text-styles';
 
 const primaryActionButtonSx = {
@@ -360,8 +358,6 @@ const SourceTargetAttributeList = ({ embedded = false }: SourceTargetAttributeLi
             },
           ]}
           defaultExpanded={{ 'source-columns': true, 'target-columns': true }}
-          titleSx={sttmSelectTablesTitleSx}
-          iconSx={sttmSelectTablesTitleIconSx}
         />
       </AiaBox>
 

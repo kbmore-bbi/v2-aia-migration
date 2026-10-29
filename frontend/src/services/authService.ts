@@ -13,6 +13,13 @@ const AUTH_SESSION_CACHE_TTL_MS = 5 * 60 * 1000;
 
 let cachedUserSession: { value: UserSession; expiresAt: number } | null = null;
 let pendingUserSession: Promise<UserSession> | null = null;
+let sessionGeneration = 0;
+
+/** Non-secret scope for in-flight reads; never share across logout or identity changes. */
+export function getAuthenticatedReadScope(): string | null {
+  const session = cachedUserSession?.value;
+  return session ? `${sessionGeneration}:${session.user_id}:${session.app_persona}` : null;
+}
 
 function resolveDisplayName(session: UserSession): string {
   const fromProfile = (session.display_name || "").trim();
@@ -90,6 +97,7 @@ function clearStoredRole() {
 }
 
 export function clearBrowserWorkbenchSession() {
+  sessionGeneration += 1;
   cachedUserSession = null;
   pendingUserSession = null;
   clearStoredDisplayName();
@@ -127,10 +135,12 @@ export const authService = {
       return cachedUserSession.value;
     }
     if (pendingUserSession) return pendingUserSession;
-    pendingUserSession = getApiData<UserSession>(API_ROUTES.auth.session, {
+    const generation = sessionGeneration;
+    const pending = getApiData<UserSession>(API_ROUTES.auth.session, {
       skipGlobalError: true,
     })
       .then((value) => {
+        if (generation !== sessionGeneration) throw new Error('Authenticated session changed.');
         persistDisplayName(value);
         persistRole(value);
         cachedUserSession = {
@@ -140,9 +150,10 @@ export const authService = {
         return value;
       })
       .finally(() => {
-        pendingUserSession = null;
+        if (pendingUserSession === pending) pendingUserSession = null;
       });
-    return pendingUserSession;
+    pendingUserSession = pending;
+    return pending;
   },
 
   getPermissions: async (): Promise<PermissionSet> => {

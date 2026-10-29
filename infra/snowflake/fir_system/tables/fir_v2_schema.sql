@@ -106,8 +106,15 @@ CREATE TABLE IF NOT EXISTS __STTM_METADATA_NAMESPACE__.TBL_AGENT_LEARNINGS (
     CREATED_BY STRING,
     STATUS STRING DEFAULT 'active',
     SUPERSEDED_BY STRING,
+    TRUST_STAGE VARCHAR(64),
+    EVIDENCE_IDS VARIANT,
     CONSTRAINT PK_TBL_AGENT_LEARNINGS PRIMARY KEY (LEARNING_ID)
 );
+
+-- Existing installations are not upgraded by CREATE TABLE IF NOT EXISTS.
+-- Leave legacy trust unset so Search retains its ATTRIBUTES fallback.
+ALTER TABLE __STTM_METADATA_NAMESPACE__.TBL_AGENT_LEARNINGS ADD COLUMN IF NOT EXISTS TRUST_STAGE VARCHAR(64);
+ALTER TABLE __STTM_METADATA_NAMESPACE__.TBL_AGENT_LEARNINGS ADD COLUMN IF NOT EXISTS EVIDENCE_IDS VARIANT;
 
 CREATE TABLE IF NOT EXISTS __STTM_METADATA_NAMESPACE__.TBL_FIR_ASSET_TABLE_REFERENCES (
     REFERENCE_ID STRING NOT NULL,
@@ -1001,6 +1008,35 @@ CREATE TABLE IF NOT EXISTS __STTM_METADATA_NAMESPACE__.TBL_FIR_TARGET_MAPPING_PA
     CREATED_AT             TIMESTAMP_NTZ   DEFAULT CURRENT_TIMESTAMP(),
     UPDATED_AT             TIMESTAMP_NTZ   DEFAULT CURRENT_TIMESTAMP(),
     CONSTRAINT UQ_FIR_TARGET_PATTERN_CONTENT UNIQUE (CONTENT_HASH)
+);
+
+-- Always empty. Owner's-rights procedures cannot create temporary tables, so
+-- they advance a stream's offset with
+--   INSERT INTO TBL_FIR_STREAM_DRAIN SELECT ... FROM <stream> WHERE 0 = 1
+-- inside the transaction that read the stream. A stream that is only SELECTed
+-- never advances and goes stale after the retention extension (14 days).
+CREATE TRANSIENT TABLE IF NOT EXISTS __STTM_METADATA_NAMESPACE__.TBL_FIR_STREAM_DRAIN (
+    STREAM_NAME            STRING,
+    DRAINED_AT             TIMESTAMP_NTZ
+) DATA_RETENTION_TIME_IN_DAYS = 0;
+
+-- Joins confirmed by published mappings, validated SQL uploads and accepted
+-- Add Join suggestions. One row per edge (two tables and their column pairs,
+-- in canonical orientation). SUPPORT_KEYS lists the distinct mappings/assets
+-- that confirmed it, so re-saving the same mapping never inflates support.
+CREATE TABLE IF NOT EXISTS __STTM_METADATA_NAMESPACE__.TBL_FIR_RELATIONSHIP_LEARNINGS (
+    EDGE_KEY               STRING          NOT NULL,
+    LEFT_TABLE             STRING          NOT NULL,
+    RIGHT_TABLE            STRING          NOT NULL,
+    JOIN_TYPE              STRING,
+    CONDITIONS             VARIANT,
+    EVIDENCE_CLASS         STRING,
+    SUPPORT_KEYS           ARRAY,
+    SUPPORT_COUNT          NUMBER          DEFAULT 0,
+    REJECT_COUNT           NUMBER          DEFAULT 0,
+    CONFIDENCE             FLOAT,
+    CREATED_AT             TIMESTAMP_NTZ   DEFAULT CURRENT_TIMESTAMP(),
+    UPDATED_AT             TIMESTAMP_NTZ   DEFAULT CURRENT_TIMESTAMP()
 );
 
 CREATE TABLE IF NOT EXISTS __STTM_METADATA_NAMESPACE__.TBL_FIR_LEARNING_JOBS (

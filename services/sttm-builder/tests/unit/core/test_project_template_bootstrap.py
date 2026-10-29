@@ -133,6 +133,49 @@ def test_empty_project_is_allowed_when_target_schema_has_no_tables() -> None:
     assert result.bootstrap_status == "COMPLETE"
 
 
+def test_selected_target_subset_creates_only_chosen_mapping():
+    service = _service()
+    service.get_project_templates = lambda **kwargs: [_template()]
+    service.list_projects = lambda: []
+    service.create_project = lambda payload, **kwargs: ProjectRecord(project_id='subset',project_name=payload.project_name,metadata=payload.metadata)
+    created = []
+    def create(project_id,payload,**kwargs):
+        created.append(payload.target_table.table)
+        return STTMRecord(sttm_id='one',project_id=project_id,sttm_name=payload.sttm_name,metadata=payload.metadata)
+    service.create_sttm = create
+    result = service.create_project_from_template(ProjectCreateFromTemplateRequest(project_name='Subset',
+        source_system_key='REDTAIL',idempotency_key='subset-key',selected_target_tables=['calls']),user_id='fixture')
+    assert created == ['CALLS']
+    assert result.project.metadata['selected_target_tables'] == ['CALLS']
+
+
+def test_unknown_target_selection_is_rejected_before_project_creation():
+    import pytest
+    from app.core.exceptions import AppValidationError
+    service = _service()
+    service.get_project_templates = lambda **kwargs: [_template()]
+    for selected in [[], ['SECRET_TABLE']]:
+        with pytest.raises(AppValidationError,match='approved target'):
+            service.create_project_from_template(ProjectCreateFromTemplateRequest(project_name='Bad',
+                source_system_key='REDTAIL',idempotency_key='invalid-key',selected_target_tables=selected),user_id='fixture')
+
+
+def test_target_columns_survive_unavailable_optional_key_metadata():
+    service = _service()
+    class Session:
+        def sql(self, statement):
+            assert 'KEY_COLUMN_USAGE' not in statement
+            if statement.startswith('SHOW PRIMARY KEYS'):
+                raise RuntimeError('Optional key metadata unavailable')
+            row = SimpleNamespace(as_dict=lambda: {'TABLE_NAME':'HOUSEHOLD','COLUMN_NAME':'ID',
+                'DATA_TYPE':'TEXT','IS_NULLABLE':'YES','ORDINAL_POSITION':1})
+            return SimpleNamespace(collect=lambda: [row])
+    service._session = Session()
+    result = service._discover_target_contract_columns(database='CLIENT_DB',schema='TARGET_TABLES',table_names=['HOUSEHOLD'])
+    assert result['HOUSEHOLD'][0]['name'] == 'ID'
+    assert result['HOUSEHOLD'][0]['primary_key'] is False
+
+
 def test_json_contract_restricts_approved_tables_and_columns() -> None:
     service = ProjectService.__new__(ProjectService)
     service._settings = SimpleNamespace(

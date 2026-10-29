@@ -45,6 +45,7 @@ export function createProjectItem(params: {
   sourceSystemKey?: string;
   bootstrapMode?: "AUTO" | "EMPTY";
   bootstrapIdempotencyKey?: string;
+  selectedTargetTables?: string[];
 }): ProjectItem {
   const timestamp = formatProjectTimestamp(new Date());
   const person =
@@ -82,5 +83,6 @@ export function createProjectItem(params: {
     sourceSystemKey: params.sourceSystemKey,
     bootstrapMode: params.bootstrapMode,
     bootstrapIdempotencyKey: params.bootstrapIdempotencyKey,
+    selectedTargetTables: params.selectedTargetTables,
   };
 }

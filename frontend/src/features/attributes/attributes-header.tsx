@@ -44,7 +44,7 @@ export default function AttributesHeader({
           onClick={onImportAttributes}
           sx={{
             borderColor: "#E5E7EB",
-            color: "var(--aia-text-color)",
+            color: "#111827",
             bgcolor: "#FFFFFF",
             "&:hover": {
               borderColor: "#D1D5DB",

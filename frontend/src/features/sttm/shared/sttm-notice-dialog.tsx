@@ -1,6 +1,6 @@
 'use client';
 
-import type { ReactNode } from 'react';
+import { useEffect, type ReactNode } from 'react';
 import { AiaBox, AiaButton, AiaIconButton } from '@/components/ui';
 import { AiaText } from '@/components/ui/aia-text';
 import { CloseOutlinedIcon } from '@/utils/icons';
@@ -33,6 +33,12 @@ export function SttmNoticeDialog({
   onAction,
   onClose,
 }: SttmNoticeDialogProps) {
+  useEffect(() => {
+    if (!open) return;
+    const previous = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    return () => { document.body.style.overflow = previous; };
+  }, [open]);
   if (!open) {
     return null;
   }
@@ -62,6 +68,9 @@ export function SttmNoticeDialog({
         sx={{
           width: '100%',
           maxWidth: 520,
+          maxHeight: 'calc(100dvh - 32px)',
+          display: 'flex',
+          flexDirection: 'column',
           borderRadius: '16px',
           border: '1px solid rgba(15, 23, 42, 0.08)',
           boxShadow: '0 30px 60px rgba(15, 23, 42, 0.18)',
@@ -105,7 +114,7 @@ export function SttmNoticeDialog({
           </AiaIconButton>
         </AiaBox>
 
-        <AiaBox sx={{ px: 2.5, py: 2.25 }}>
+        <AiaBox sx={{ px: 2.5, py: 2.25, minHeight: 0, overflowY: 'auto', overscrollBehavior: 'contain' }}>
           <AiaBox
             sx={{
               px: 1.75,
@@ -133,6 +142,7 @@ export function SttmNoticeDialog({
             borderTop: '1px solid #EEF2F7',
             display: 'flex',
             alignItems: 'center',
+            flexShrink: 0,
             justifyContent: 'flex-end',
             gap: 1.25,
           }}

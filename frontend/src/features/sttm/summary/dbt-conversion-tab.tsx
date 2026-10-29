@@ -25,10 +25,6 @@ import type {
   TableRef,
 } from "@/types/api-contract";
 import { dbService } from "@/services/dbService";
-import {
-  sttmSelectTablesTitleIconSx,
-  sttmSelectTablesTitleSx,
-} from "@/features/sttm/layout/sttm-sidebar-text-styles";
 
 type DbtConversionTabProps = {
   active: boolean;
@@ -713,6 +709,7 @@ export function DbtConversionTab({
   }, [fileEntries, selectedFileId]);
 
   useEffect(() => {
+    if (!active) return;
     const payload = requestPayloadRef.current;
     if (!payload || !requestSignature) return;
     if (!validatedSql.trim() || payload.mappings.length === 0) return;
@@ -1004,7 +1001,7 @@ export function DbtConversionTab({
         reason: "component_detached",
       });
     };
-  }, [requestSignature, retryNonce, validatedSql]);
+  }, [active, requestSignature, retryNonce, validatedSql]);
 
   return (
     <AiaBox
@@ -1021,8 +1018,8 @@ export function DbtConversionTab({
     >
       <AiaBox sx={{ px: 2, py: 1.5, borderBottom: "1px solid #e5e7eb", backgroundColor: "#ffffff" }}>
         <AiaStack direction="row" spacing={1} sx={{ alignItems: "center", flexWrap: "wrap" }}>
-          <AutoAwesomeRoundedIcon sx={sttmSelectTablesTitleIconSx} />
-          <AiaText sx={sttmSelectTablesTitleSx}>
+          <AutoAwesomeRoundedIcon sx={{ fontSize: 18, color: "#2563eb" }} />
+          <AiaText sx={{ fontSize: "0.88rem", fontWeight: 700, color: "#111827" }}>
             DBT Conversion
           </AiaText>
           {result?.action ? (
@@ -1298,7 +1295,7 @@ export function DbtConversionTab({
                 p: 1.5,
               }}
             >
-              <AiaText sx={{ fontSize: "0.76rem", fontWeight: 700, color: "var(--aia-text-color)", mb: 0.9 }}>
+              <AiaText sx={{ fontSize: "0.76rem", fontWeight: 700, color: "#111827", mb: 0.9 }}>
                 Macros Used
               </AiaText>
               <AiaStack direction="row" spacing={0.75} useFlexGap sx={{ flexWrap: "wrap" }}>

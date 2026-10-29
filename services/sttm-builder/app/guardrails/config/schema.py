@@ -131,6 +131,10 @@ class RedactionConfig(BaseModel):
         default_factory=lambda: ["EMAIL", "PHONE", "SSN", "CREDIT_CARD"]
     )
     on_detection: Literal["mask", "tokenize", "suppress", "warn"] = "mask"
+    # Agent requests carry metadata and SQL (names, joins, constants such as
+    # '2026-01-01'), not row data, and stay inside Snowflake Cortex. Pattern
+    # redaction there corrupts mappings, so it is opt-in.
+    redact_agent_requests: bool = False
 
 
 class OutputConfig(BaseModel):

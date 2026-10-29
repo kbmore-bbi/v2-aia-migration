@@ -74,3 +74,36 @@ def test_replay_mode_returns_clear_miss_without_calling_backend(tmp_path):
     response = TestClient(app).get("/api/v1/projects")
     assert response.status_code == 503
     assert response.headers["x-workbench-dev-snapshot"] == "miss"
+
+
+def test_fresh_workspace_reads_never_replay_or_record_old_pointer(tmp_path):
+    app = FastAPI()
+    calls = {"count": 0}
+
+    @app.get("/api/v1/sttms/9601")
+    def detail():
+        calls["count"] += 1
+        return {"snapshot_id": str(calls["count"])}
+
+    app.add_middleware(DevSnapshotCacheMiddleware, mode="auto", directory=str(tmp_path), ttl_seconds=3600)
+    client = TestClient(app)
+    assert client.get("/api/v1/sttms/9601").json()["snapshot_id"] == "1"
+    assert client.get("/api/v1/sttms/9601").headers["x-workbench-dev-snapshot"] == "hit"
+    for expected in ("2", "3"):
+        response = client.get("/api/v1/sttms/9601?force_refresh=true")
+        assert response.json()["snapshot_id"] == expected
+        assert "x-workbench-dev-snapshot" not in response.headers
+    assert len(list(tmp_path.glob("*.json"))) == 1
+
+
+def test_replay_only_fresh_read_fails_explicitly_without_network(tmp_path):
+    app = FastAPI()
+
+    @app.get("/api/v1/sttms/9601")
+    def detail():
+        raise AssertionError("Replay-only refresh must remain offline")
+
+    app.add_middleware(DevSnapshotCacheMiddleware, mode="replay", directory=str(tmp_path), ttl_seconds=3600)
+    response = TestClient(app).get("/api/v1/sttms/9601?force_refresh=true")
+    assert response.status_code == 503
+    assert "replay-only" in response.json()["detail"]

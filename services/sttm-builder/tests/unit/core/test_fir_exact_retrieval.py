@@ -37,7 +37,8 @@ def test_fir_retrieval_ranks_context_and_structured_identity_in_one_query() -> N
     assert "DERIVED_SET_HASH = 'derived-hash'" in query_sql
     assert "MILESTONE IN ('before_auto_map', 'on_mapping_start')" in query_sql
     assert "TRIGGER_TYPE IN ('before_auto_map', 'on_mapping_start')" in query_sql
-    assert "QUALIFY MATCH_PRIORITY = MIN(MATCH_PRIORITY) OVER ()" in query_sql
+    assert "PARTITION BY COALESCE(GROUP_KEY, AGENT_RECOMMENDATION_ID)" in query_sql
+    assert "MIN(MATCH_PRIORITY) OVER ()" not in query_sql
     assert "ARRAYS_OVERLAP" not in query_sql
 
 
@@ -109,6 +110,51 @@ def test_join_checkpoint_keeps_only_its_legacy_alias_eligible() -> None:
     assert "'on_sttm_publish'" not in query_sql
     assert "WHEN QUESTION_ID = 'Q6' THEN 0" in query_sql
     assert "WHEN QUESTION_ID IS NOT NULL THEN 10 ELSE 20" in query_sql
+
+
+def test_recommendations_for_another_target_are_excluded() -> None:
+    memory, session = _memory_with_empty_results()
+
+    memory.find_fir_recommendations_for_context(
+        selected_tables=["DB.SRC.CUSTOMER"],
+        target_table="db.tgt.dim_customer",
+        source_set_hash="source-hash",
+        milestone="before_auto_map",
+    )
+
+    query_sql = session.sql.call_args.args[0]
+    assert (
+        "AND (COALESCE(r.TARGET_FQN, '') = '' OR "
+        "UPPER(r.TARGET_FQN) = 'DB.TGT.DIM_CUSTOMER')"
+    ) in query_sql
+
+
+def test_stale_unvalidated_recommendations_are_excluded() -> None:
+    memory, session = _memory_with_empty_results()
+    memory._settings.fir_recommendation_max_age_days = 30
+
+    memory.find_fir_recommendations_for_context(
+        selected_tables=["DB.SRC.CUSTOMER"],
+        source_set_hash="source-hash",
+        milestone="source_set_completed",
+    )
+
+    query_sql = session.sql.call_args.args[0]
+    assert "r.CREATED_AT >= DATEADD('day', -30, CURRENT_TIMESTAMP())" in query_sql
+    assert "IN ('validated', 'promoted', 'approved')" in query_sql
+
+
+def test_freshness_guard_can_be_disabled() -> None:
+    memory, session = _memory_with_empty_results()
+    memory._settings.fir_recommendation_max_age_days = 0
+
+    memory.find_fir_recommendations_for_context(
+        selected_tables=["DB.SRC.CUSTOMER"],
+        source_set_hash="source-hash",
+        milestone="source_set_completed",
+    )
+
+    assert "DATEADD('day'" not in session.sql.call_args.args[0]
 
 
 def test_publish_checkpoint_prioritizes_structured_questions() -> None:

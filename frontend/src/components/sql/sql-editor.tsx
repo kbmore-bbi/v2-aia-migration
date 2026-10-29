@@ -9,6 +9,7 @@ import {
   SQL_QUICK_ACTIONS,
 } from './function-library.config';
 import { insertSqlSnippet } from './sql-insert';
+import { formatSqlForDisplay } from './format-sql';
 import { SqlEditorSurface } from './sql-editor-surface';
 import { SqlEditorToolbar } from './sql-editor-toolbar';
 import { SqlFunctionLibrary } from './sql-function-library';
@@ -98,7 +99,7 @@ export function SqlEditor({
       if (readOnly || !onChange) return;
 
       const { start, end } = selectionRef.current;
-      const result = insertSqlSnippet(value, snippet, start, end, options);
+      const result = insertSqlSnippet(editorRef.current?.value ?? value, snippet, start, end, options);
       onChange(result.nextValue);
 
       requestAnimationFrame(() => {
@@ -125,7 +126,7 @@ export function SqlEditor({
         title={title}
         subtitle={subtitle}
         toolbarActions={toolbarActions}
-        value={value}
+        value={formatSqlForDisplay(value)}
         readOnly={readOnly}
         showCopy={showCopy}
         showUpload={showUpload && !readOnly}
@@ -203,7 +204,6 @@ export function SqlEditor({
             categories={functionCategories}
             functionsByCategory={functionsByCategory}
             defaultCategory={defaultFunctionCategory}
-            rootTourTarget={functionLibraryTourTargets?.root}
             libraryTourTarget={functionLibraryTourTargets?.library}
             tabsTourTarget={functionLibraryTourTargets?.tabs}
             panelTourTarget={functionLibraryTourTargets?.panel}

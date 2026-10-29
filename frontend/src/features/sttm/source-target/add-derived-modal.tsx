@@ -15,6 +15,10 @@ import {
 } from "@xyflow/react";
 
 import { dbService } from "@/services/dbService";
+import { AppError } from "@/api/errors/app-error";
+import api, { getApiErrorMessage } from "@/api/axiosInstance";
+import { DerivedSourceConflictDialog, type DerivedSourceNameConflict } from "./derived-source-conflict-dialog";
+import { bindScopeRelations, localScopeSourceTables, scopeHasIncompleteColumnCatalog, scopeProjection, scopeSelectedColumns, type QueryScope } from "./scoped-sql-editor";
 import { useSttmBuilderContext } from "@/features/sttm/context/sttm-builder-context";
 import { resolveSelectedSourceTables } from "@/features/sttm/shared/sttm-selection-utils";
 import { useAiChatLayout } from "@/features/ai-agent/ai-chat-layout-context";
@@ -30,6 +34,7 @@ import {
   suggestBusinessName,
   type ComputedColumn,
   type DetectedFunction,
+  type QueryClauseSummary,
 } from "./sql-hydration";
 import type { TableNodeData } from "./table-node";
 import { RelationshipFlowView } from "./relationship-flow-view";
@@ -161,6 +166,7 @@ function AvailableTableRow({
           <AiaBox
             sx={{
               display: "flex",
+              flexWrap: "wrap",
               alignItems: "center",
               gap: 0.75,
               minWidth: 0,
@@ -169,6 +175,7 @@ function AvailableTableRow({
             <AiaBox
               sx={{
                 display: "flex",
+                flexWrap: "wrap",
                 alignItems: "center",
                 gap: 0.75,
                 minWidth: 0,
@@ -176,14 +183,14 @@ function AvailableTableRow({
             >
               <AiaText
                 component="span"
-                title={table.name}
                 sx={{
                   ...BODY_SX,
                   color: TYPOGRAPHY_TOKENS.body.color,
-                  display: "block",
-                  overflow: "hidden",
-                  textOverflow: "ellipsis",
-                  whiteSpace: "nowrap",
+                  display: "inline-flex",
+                  alignItems: "center",
+                  whiteSpace: "normal",
+                  overflowWrap: "anywhere",
+                  wordBreak: "break-word",
                   minWidth: 0,
                 }}
               >
@@ -209,18 +216,17 @@ function AvailableTableRow({
               ) : null}
             </AiaBox>
             {isDerivedTableMeta(table) ? (
-              <AiaChip label="CTE" size="small" color="success" sx={{ alignSelf: "center", flexShrink: 0 }} />
+              <AiaChip label="CTE" size="small" color="success" sx={{ alignSelf: "center" }} />
             ) : null}
           </AiaBox>
           <AiaText
-            title={`${table.database} · ${table.schema}`}
             sx={{
               ...SECONDARY_TEXT_SX,
               color: TYPOGRAPHY_TOKENS.secondaryText.color,
               mt: 0,
-              overflow: "hidden",
-              textOverflow: "ellipsis",
-              whiteSpace: "nowrap",
+              whiteSpace: "normal",
+              overflowWrap: "anywhere",
+              wordBreak: "break-word",
             }}
           >
             {table.database} · {table.schema}
@@ -308,6 +314,7 @@ function toRelationshipPayload(join: JoinConfig) {
     right_table: toTableRef(join.rightTableId as string),
     constraint_name: join.constraintName ?? null,
     join_type: join.joinType ?? "INNER",
+    sql_predicate: join.sqlPredicate ?? null,
     source: join.source ?? "USER_DEFINED",
     locked: join.locked ?? false,
     conditions: (join.conditions ?? [])
@@ -333,11 +340,12 @@ function orientJoinAroundDrivingTable(
 
   return {
     ...join,
+    joinType: join.joinType === "LEFT" ? "RIGHT" : join.joinType === "RIGHT" ? "LEFT" : join.joinType,
     leftTableId: join.rightTableId,
     rightTableId: join.leftTableId,
     conditions: (join.conditions ?? []).map((condition) => ({
       leftColumn: condition.rightColumn,
-      operator: condition.operator ?? "=",
+      operator: ({ ">": "<", "<": ">", ">=": "<=", "<=": ">=" } as Record<string, string>)[condition.operator ?? "="] ?? condition.operator ?? "=",
       rightColumn: condition.leftColumn,
     })),
   };
@@ -361,7 +369,7 @@ export function AddDerivedModal({
   draftSource,
   onConfirm,
 }: AddDerivedModalProps) {
-  const { fullData, sources, drivingTableId, relationships, sourceAttributeGroups, derivedSources, refreshAssistantSignals, relationshipCandidates, rejectRelationshipCandidate } = useSttmBuilderContext();
+  const { fullData, sources, drivingTableId, relationships, sourceAttributeGroups, derivedSources, refreshAssistantSignals, relationshipCandidates, acceptRelationshipCandidate, activeProjectId, activeSttmId } = useSttmBuilderContext();
   const {
     isOpen: isAssistantOpen,
     effectiveSidebarWidth,
@@ -412,8 +420,18 @@ export function AddDerivedModal({
       });
     }
 
+    const dependsOnEdited = (source: DerivedSource, visited = new Set<string>()): boolean => {
+      if (!editingSource) return false;
+      if (source.id === editingSource.id) return true;
+      if (visited.has(source.id)) return false;
+      visited.add(source.id);
+      return (source.parentDerivedSourceIds ?? source.derivedSourceIds ?? []).some((id) => {
+        const parent = derivedSources.find((item) => item.id === id);
+        return parent ? dependsOnEdited(parent, visited) : id === editingSource.id;
+      });
+    };
     const derivedTables: TableMeta[] = (derivedSources ?? [])
-      .filter((source) => source.isSelected)
+      .filter((source) => !dependsOnEdited(source))
       .map((source) => ({
         id: source.id,
         name: source.sourceName,
@@ -431,7 +449,7 @@ export function AddDerivedModal({
       }));
 
     return [...selectedTables, ...derivedTables];
-  }, [derivedSources, fullData, sourceAttributeGroups, sources]);
+  }, [derivedSources, editingSource, fullData, sourceAttributeGroups, sources]);
 
   const derivedSourceMap = useMemo(
     () => new Map((derivedSources ?? []).map((source) => [source.id, source])),
@@ -467,6 +485,7 @@ export function AddDerivedModal({
   };
 
   const renderSqlSourceReference = (table: TableMeta, alias: string) => {
+    if (hydratedReferences[table.id as string]) return hydratedReferences[table.id as string];
     const derivedSource = derivedSourceMap.get(table.id as string);
     if (!derivedSource) {
       return `${table.database}.${table.schema}.${table.name} ${alias}`;
@@ -487,16 +506,29 @@ export function AddDerivedModal({
   const [activeTab, setActiveTab] = useState<"SQL" | "Preview">("SQL");
   const [detectedFunctions, setDetectedFunctions] = useState<DetectedFunction[]>([]);
   const [computedColumns, setComputedColumns] = useState<ComputedColumn[]>([]);
-  const [queryClauses, setQueryClauses] = useState<{
-    groupBy: string[];
-    having: string | null;
-    orderBy: string[];
-  }>({ groupBy: [], having: null, orderBy: [] });
+  const [queryClauses, setQueryClauses] = useState<QueryClauseSummary>({ groupBy: [], having: null, orderBy: [] });
+  const [hydratedProjection, setHydratedProjection] = useState("");
+  const [hydratedAliases, setHydratedAliases] = useState<Record<string, string>>({});
+  const [hydratedReferences, setHydratedReferences] = useState<Record<string, string>>({});
+  const [activeScope, setActiveScope] = useState<QueryScope | null>(null);
+  const [rawFilterMode, setRawFilterMode] = useState(false);
+  const [builderBaseline, setBuilderBaseline] = useState<string | null>(null);
+  const [columnBaseline, setColumnBaseline] = useState<string | null>(null);
+  const [sqlSynchronized, setSqlSynchronized] = useState(false);
+  const [isApplying, setIsApplying] = useState(false);
+  const validatedSql = useRef<string | null>(null);
+  const hydrationSequence = useRef(0);
+  const editorGeneration = useRef(0);
+  const validationSequence = useRef(0);
+  const saveSequence = useRef(0);
+  const editorInitialization = useRef<string | null>(null);
+  const executableScope = useRef<{ sql: string; scopeId: string; definitionHash: string } | null>(null);
   const [isJoinDefinitionsOpen, setIsJoinDefinitionsOpen] = useState(false);
   const [isJoinModalOpen, setIsJoinModalOpen] = useState(false);
   const [editingJoin, setEditingJoin] = useState<JoinConfig | null>(null);
   const [isValidating, setIsValidating] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
+  const [nameConflict, setNameConflict] = useState<DerivedSourceNameConflict | null>(null);
   const [previewColumnsState, setPreviewColumnsState] = useState<
     Array<{ name: string; dataType: string; isPrimaryKey?: boolean }>
   >([]);
@@ -508,6 +540,13 @@ export function AddDerivedModal({
   const [flowHostHeight, setFlowHostHeight] = useState(DERIVED_MODAL_FLOW_HOST_DEFAULT_HEIGHT);
   const relationshipHeaderRef = useRef<HTMLDivElement>(null);
   const relationshipLegendRef = useRef<HTMLDivElement>(null);
+  const allowBuilderChange = useCallback(() => {
+    if (isSaving || isApplying || Boolean(customSql && !sqlSynchronized)) {
+      setValidationState({ type: "error", message: "Apply the edited SQL before changing visual controls. Your SQL edits have not been discarded." });
+      return false;
+    }
+    return true;
+  }, [isSaving, isApplying, customSql, sqlSynchronized]);
 
   const resolveMinFlowHostHeight = useCallback(() => {
     const headerHeight = relationshipHeaderRef.current?.offsetHeight ?? 48;
@@ -545,87 +584,89 @@ export function AddDerivedModal({
     [flowHostHeight, resolveMinFlowHostHeight],
   );
 
-  const applySqlHydration = (
+  const applySqlHydration = async (
     sqlText: string,
     options?: { preserveManualName?: boolean; fallbackTableIds?: string[]; fallbackDriving?: string | null }
   ) => {
-    const hydrated = hydrateBuilderFromSql(sqlText, availableTables);
+    const sequence = ++hydrationSequence.current;
+    setIsApplying(true);
+    try {
+    const response = await api.post("/v1/derived-sources/parse", { sql: sqlText }, { skipGlobalError: true });
+    if (sequence !== hydrationSequence.current) return false;
+    const scopes = response.data.query_scopes as QueryScope[];
+    const root = scopes.find((scope) => !scope.parent_scope_id);
+    const rootRelations = root?.relations ?? [];
+    const owned = scopes.find((scope) => scope.kind === "cte" && scope.scope_id === rootRelations[0]?.source_scope_id
+      && scope.name === editingSource?.sourceName);
+    const scope = owned && rootRelations.length === 1 && root?.projection_sql === "*"
+      && !root.joins.length && !Object.entries(root.clauses).some(([key, value]) => key !== "with_" && value)
+      && rootRelations[0].source_scope_id === owned.scope_id ? owned : root;
+    if (!scope || scope.query_kind !== "select") throw new Error("This SQL is preserved in SQL mode; set operations need a scope-aware editor.");
+    const definition = String(scope.definition_sql ?? sqlText);
+    if (scope.relations.some((relation) => relation.source_scope_id)) {
+      // A local CTE is not a physical table. Preserve the complete WITH query;
+      // mapping its alias onto a base table would lose filters/ranking/projections.
+      const sourceIds = localScopeSourceTables(scope, scopes, availableTables);
+      setSelectedTableIds(sourceIds);
+      setDrivingTable(sourceIds[0] ?? null);
+      setSelectedColumnsByTable({});
+      setJoins([]);
+      setActiveScope(null);
+      setBuilderBaseline(null);
+      setColumnBaseline(null);
+      setSqlSynchronized(false);
+      setCustomSql(sqlText);
+      executableScope.current = null;
+      setValidationState({ type: "success", message: "This query uses local CTEs. The full SQL and its physical sources are preserved in SQL mode. Validate SQL to inspect its outputs; visual controls remain locked." });
+      return false;
+    }
+    const binding = bindScopeRelations(scope, availableTables);
+    const hydrated = hydrateBuilderFromSql(definition, availableTables);
     if (!hydrated) {
       setValidationState({
         type: "error",
         message: "We could not fully map this SQL back into the visual builder. You can still edit the SQL directly.",
       });
-      return;
+      return false;
     }
 
-    if (hydrated.diagnostics.unresolvedTables.length) {
-      setValidationState({
-        type: "error",
-        message: `These tables are not available in the selected source catalog: ${hydrated.diagnostics.unresolvedTables.join(", ")}.`,
-      });
-      return;
-    }
-
-    // A WITH query is saved as one derived source in this modal. Collapse its
-    // visual CTE nodes onto their underlying physical/derived inputs so the
-    // existing relationship builder remains editable while SQL_TEXT preserves
-    // the complete CTE query verbatim.
-    const cteById = new Map(hydrated.ctes.map((cte) => [cte.id, cte]));
-    const resolveCteInput = (tableId: string | null, visited = new Set<string>()): string | null => {
-      if (!tableId || visited.has(tableId)) return null;
-      const cte = cteById.get(tableId);
-      if (!cte) return tableId;
-      visited.add(tableId);
-      return resolveCteInput(cte.drivingTableId ?? cte.tableIds[0] ?? null, visited);
-    };
-    const flattenedTableIds = Array.from(new Set([
-      ...hydrated.selectedTableIds.map((id) => resolveCteInput(id)),
-      ...hydrated.ctes.flatMap((cte) => cte.tableIds.map((id) => resolveCteInput(id))),
-    ].filter(Boolean))) as string[];
-    const flattenedDriving = resolveCteInput(hydrated.drivingTableId);
-    const flattenedJoins = hydrated.joins.flatMap((join) => {
-      const leftTableId = resolveCteInput(join.leftTableId ?? null);
-      const rightTableId = resolveCteInput(join.rightTableId ?? null);
-      if (!leftTableId || !rightTableId || leftTableId === rightTableId) return [];
-      return [{ ...join, leftTableId, rightTableId }];
-    });
-    const flattenedSelectedColumns = [
-      hydrated.selectedColumnsByTable,
-      ...hydrated.ctes.map((cte) => cte.selectedColumnsByTable),
-    ].reduce<Record<string, string[]>>((accumulator, columnsByTable) => {
-      for (const [tableId, columns] of Object.entries(columnsByTable)) {
-        const resolvedTableId = resolveCteInput(tableId);
-        if (!resolvedTableId) continue;
-        accumulator[resolvedTableId] = Array.from(new Set([
-          ...(accumulator[resolvedTableId] ?? []),
-          ...columns,
-        ]));
-      }
-      return accumulator;
-    }, {});
-
-    const nextTableIds =
-      flattenedTableIds.length > 0
-        ? flattenedTableIds
-        : options?.fallbackTableIds ?? selectedTableIds;
-    const nextDriving =
-      flattenedDriving ??
-      options?.fallbackDriving ??
-      nextTableIds[0] ??
-      null;
+    const hasUnrepresentedFilter = (groups: RuleGroup[]): boolean => groups.some((group) => group.children.some((child) =>
+      child.type === "group" ? hasUnrepresentedFilter([child]) : !child.field));
+    const nextTableIds = Array.from(binding.relationIds.values());
+    const nextDriving = nextTableIds[0] ?? null;
+    const selectedColumns = scopeSelectedColumns(scope, binding, availableTables);
+    const rawWhere = scope.clauses.where?.replace(/^WHERE\s+/i, "") ?? "";
+    // The structured parser (sql-hydration.ts) now represents literals, BETWEEN,
+    // and bare CASE...END predicates as editable rows, so only fall back to raw
+    // SQL mode when it genuinely could not represent part of the WHERE clause.
+    const useRawFilter = hasUnrepresentedFilter(hydrated.filterGroups);
+    const nextFilters = useRawFilter ? [] : hydrated.filterGroups;
 
     setSelectedTableIds(nextTableIds);
     setDrivingTable(nextDriving);
-    setSelectedColumnsByTable((prev) =>
-      Object.keys(flattenedSelectedColumns).length > 0
-        ? flattenedSelectedColumns
-        : prev
-    );
-    setJoins(flattenedJoins.length > 0 ? flattenedJoins.map((join) => orientJoinAroundDrivingTable(join, nextDriving)) : []);
-    setFilterGroups(hydrated.filterGroups);
+    setSelectedColumnsByTable(selectedColumns);
+    setJoins(binding.joins);
+    setFilterGroups(nextFilters);
+    setFilterSql(rawWhere);
+    setRawFilterMode(useRawFilter);
+    setActiveScope(scope);
     setDetectedFunctions(hydrated.detectedFunctions);
     setComputedColumns(hydrated.computedColumns);
-    setQueryClauses(hydrated.clauses);
+    const clause = (key: string, prefix: RegExp) => scope.clauses[key]?.replace(prefix, "") ?? null;
+    setQueryClauses({
+      groupBy: scope.clauses.group ? [clause("group", /^GROUP BY\s+/i)!] : [],
+      having: clause("having", /^HAVING\s+/i), qualify: clause("qualify", /^QUALIFY\s+/i),
+      orderBy: scope.clauses.order ? [clause("order", /^ORDER BY\s+/i)!] : [],
+      limit: clause("limit", /^LIMIT\s+/i), offset: clause("offset", /^OFFSET\s+/i),
+    });
+    setHydratedProjection(scope.projection_sql);
+    setHydratedAliases(binding.aliases);
+    setHydratedReferences(binding.references);
+    setColumnBaseline(JSON.stringify(selectedColumns));
+    setBuilderBaseline(JSON.stringify([nextTableIds, nextDriving, selectedColumns, binding.joins, nextFilters, rawWhere]));
+    setSqlSynchronized(true);
+    setCustomSql(definition);
+    executableScope.current = scope === root ? null : { sql: sqlText, scopeId: scope.scope_id, definitionHash: scope.definition_hash };
 
     if (!options?.preserveManualName) {
       const suggestedName = suggestBusinessName(
@@ -643,10 +684,42 @@ export function AddDerivedModal({
         return prev.trim() ? prev : suggestedName;
       });
     }
+    return true;
+    } catch (error) {
+      if (sequence === hydrationSequence.current) setValidationState({ type: "error", message: getApiErrorMessage(error, "Unable to apply SQL to the builder.") });
+      return false;
+    } finally {
+      if (sequence === hydrationSequence.current) setIsApplying(false);
+    }
   };
 
   useEffect(() => {
-    if (!isOpen) return;
+    if (!isOpen) {
+      editorInitialization.current = null;
+      hydrationSequence.current += 1;
+      editorGeneration.current += 1;
+      validationSequence.current += 1;
+      saveSequence.current += 1;
+      return;
+    }
+    const editorKey = editingSource?.id ?? draftSource?.generatedByRequestId ?? "new";
+    if (editorInitialization.current === editorKey || !availableTables.length) return;
+    editorInitialization.current = editorKey;
+    editorGeneration.current += 1;
+    validationSequence.current += 1;
+    saveSequence.current += 1;
+    setIsSaving(false);
+    setIsValidating(false);
+    setBuilderBaseline(null);
+    setColumnBaseline(null);
+    setHydratedProjection("");
+    setHydratedAliases({});
+    setHydratedReferences({});
+    setActiveScope(null);
+    setRawFilterMode(false);
+    validatedSql.current = null;
+    setSqlSynchronized(false);
+    executableScope.current = null;
 
     const fallbackDriving =
       (drivingTableId && availableTables.find((table) => table.id === drivingTableId)?.id) ||
@@ -705,24 +778,13 @@ export function AddDerivedModal({
     const sqlSeed = editingSource?.sqlText ?? draftSource?.sqlText ?? "";
     if (sqlSeed.trim()) {
       queueMicrotask(() => {
-        applySqlHydration(sqlSeed, {
+        void applySqlHydration(sqlSeed, {
           fallbackTableIds: initialTableIds,
           fallbackDriving: editingSource?.drivingTableId ?? draftSource?.drivingTableId ?? fallbackDriving,
         });
       });
     }
   }, [availableTables, drivingTableId, draftSource, editingSource, isOpen]);
-
-  useEffect(() => {
-    if (!isOpen) return;
-    setPreviewColumnsState((prev) => (prev.length ? [] : prev));
-    setPreviewRowsState((prev) => (prev.length ? [] : prev));
-    setValidationState((prev) =>
-      prev?.type === "success"
-        ? { type: "success", message: "SQL changed. Re-run validation to refresh the preview." }
-        : prev
-    );
-  }, [customSql, drivingTable, filterGroups, joins, selectedColumnsByTable, selectedTableIds, isOpen]);
 
   const selectedTables = useMemo(() => {
     return availableTables.filter((table) => selectedTableIds.includes(table.id as string));
@@ -743,6 +805,7 @@ export function AddDerivedModal({
     let cancelled = false;
 
     const loadRelationships = async () => {
+      if (editingSource?.sqlText || draftSource?.sqlText || customSql || !isOpen) return;
       const physicalSelectedTableIds = selectedTableIds.filter(
         (tableId) => !isDerivedSourceId(tableId)
       );
@@ -787,7 +850,7 @@ export function AddDerivedModal({
             right_table: { database: string; schema: string; table: string };
             constraint_name?: string | null;
             join_type?: "INNER" | "LEFT" | "RIGHT" | "FULL";
-            source?: "FOREIGN_KEY" | "USER_DEFINED" | "SEMANTIC_VIEW" | null;
+            source?: "FOREIGN_KEY" | "USER_DEFINED" | "SEMANTIC_VIEW" | "LEARNED" | null;
             locked?: boolean;
             review_required?: boolean;
             conditions?: Array<{
@@ -842,18 +905,13 @@ export function AddDerivedModal({
     return () => {
       cancelled = true;
     };
-  }, [cachedRelationships, drivingTable, selectedTableIds, derivedSourceMap]);
-
-  useEffect(() => {
-    if (!drivingTable) return;
-    setJoins((prev) => prev.map((join) => orientJoinAroundDrivingTable(join, drivingTable)));
-  }, [drivingTable]);
+  }, [cachedRelationships, drivingTable, selectedTableIds, derivedSourceMap, editingSource, draftSource, customSql, isOpen]);
 
   const tableAliasById = useMemo(() => {
     return Object.fromEntries(
-      selectedTables.map((table, index) => [table.id as string, buildAlias(table, index)])
+      selectedTables.map((table, index) => [table.id as string, hydratedAliases[table.id as string] ?? buildAlias(table, index)])
     ) as Record<string, string>;
-  }, [selectedTables]);
+  }, [selectedTables, hydratedAliases]);
 
   const layoutPositions = useMemo(
     () =>
@@ -888,6 +946,7 @@ export function AddDerivedModal({
         selectedColumns: selectedColumnsByTable[table.id as string] ?? [],
         showColumnSearch: true,
         onToggleColumn: (columnName: string, checked: boolean) => {
+          if (!allowBuilderChange()) return;
           setSelectedColumnsByTable((prev) => {
             const current = new Set(prev[table.id as string] ?? []);
             if (checked) current.add(columnName);
@@ -897,7 +956,7 @@ export function AddDerivedModal({
         },
       } satisfies TableNodeData,
     }));
-  }, [drivingTable, layoutPositions, selectedColumnsByTable, selectedTables]);
+  }, [drivingTable, layoutPositions, selectedColumnsByTable, selectedTables, allowBuilderChange]);
 
   const [nodes, setNodes, onNodesChange] = useNodesState(relationshipNodes);
 
@@ -920,8 +979,8 @@ export function AddDerivedModal({
     return joins
       .map((join) => {
         const first = join.conditions?.[0];
-        if (!join.id || !join.leftTableId || !join.rightTableId || !first) return null;
-        if (!first.leftColumn || !first.rightColumn) return null;
+        if (!join.id || !join.leftTableId || !join.rightTableId) return null;
+        if ((!first?.leftColumn || !first?.rightColumn) && !join.sqlPredicate) return null;
         const leftTable = selectedTables.find((table) => table.id === join.leftTableId);
         const rightTable = selectedTables.find((table) => table.id === join.rightTableId);
         const sourceHandle = resolveTableHeaderHandleId(leftTable, "source");
@@ -982,6 +1041,7 @@ export function AddDerivedModal({
   }, [selectedTableIds]);
 
   const onConnect = (params: Connection) => {
+    if (!allowBuilderChange()) return;
     const leftTableId = params.source;
     const rightTableId = params.target;
     const leftColumn = parseRelationshipHandleId(params.sourceHandle, "source");
@@ -1011,6 +1071,11 @@ export function AddDerivedModal({
   };
 
   const toggleTableSelection = (tableId: string) => {
+    if (!allowBuilderChange()) return;
+    if (activeScope && selectedTableIds.includes(tableId)) {
+      setValidationState({ type: "error", message: "Remove an imported relation in SQL and apply it so dependent outputs and predicates can be checked together." });
+      return;
+    }
     setSelectedTableIds((prev) => {
       if (prev.includes(tableId)) {
         const next = prev.filter((id) => id !== tableId);
@@ -1025,7 +1090,6 @@ export function AddDerivedModal({
         return next;
       }
 
-      const table = availableTables.find((item) => item.id === tableId);
       setSelectedColumnsByTable((current) => ({
         ...current,
         [tableId]: current[tableId] ?? [],
@@ -1109,12 +1173,29 @@ export function AddDerivedModal({
     }));
   }, [previewRowsState]);
 
+  const projectionResult = useMemo(() => {
+    if (!activeScope || !columnBaseline) return { sql: hydratedProjection, error: null };
+    try {
+      return { sql: scopeProjection(activeScope, bindScopeRelations(activeScope, availableTables), availableTables,
+        selectedColumnsByTable, JSON.parse(columnBaseline), tableAliasById), error: null };
+    } catch (error) {
+      return { sql: hydratedProjection, error: getApiErrorMessage(error, "The output projection cannot be edited safely.") };
+    }
+  }, [activeScope, availableTables, columnBaseline, hydratedProjection, selectedColumnsByTable, tableAliasById]);
+  const incompleteColumnCatalog = activeScope
+    ? scopeHasIncompleteColumnCatalog(activeScope, selectedTableIds, availableTables) : false;
+
   const generatedSqlExpression = useMemo(() => {
     const drivingSource =
       selectedTables.find((table) => table.id === drivingTable) ?? selectedTables[0] ?? null;
-    const lines = ["SELECT"];
+    const lines = [
+      ...(activeScope?.clauses.with_ ? [activeScope.clauses.with_] : []),
+      activeScope?.clauses.distinct ? `SELECT ${activeScope.clauses.distinct}` : "SELECT",
+    ];
 
-    if (selectedColumnEntries.length > 0) {
+    if (activeScope && projectionResult.sql) {
+      lines.push(`  ${projectionResult.sql}`);
+    } else if (selectedColumnEntries.length > 0) {
       lines.push(
         selectedColumnEntries
           .map(({ table, column }) => {
@@ -1141,25 +1222,25 @@ export function AddDerivedModal({
     for (const join of joins) {
       const leftTable = selectedTables.find((table) => table.id === join.leftTableId);
       const rightTable = selectedTables.find((table) => table.id === join.rightTableId);
-      if (!leftTable || !rightTable || !join.conditions?.length) continue;
+      if (!leftTable || !rightTable || (!join.conditions?.length && !join.sqlPredicate)) continue;
 
       const rightAlias = tableAliasById[rightTable.id as string];
-      const conditions = join.conditions
+      const conditions = (join.conditions ?? [])
         .filter((condition) => condition.leftColumn && condition.rightColumn)
         .map((condition) => {
           const leftAlias = tableAliasById[leftTable.id as string];
           return `${leftAlias}.${condition.leftColumn} ${condition.operator ?? "="} ${rightAlias}.${condition.rightColumn}`;
         });
 
-      if (!conditions.length) continue;
+      if (!conditions.length && !join.sqlPredicate) continue;
 
       lines.push(
         `${join.joinType ?? "INNER"} JOIN ${renderSqlSourceReference(rightTable, rightAlias)}`
       );
-      lines.push(`  ON ${conditions.join("\n  AND ")}`);
+      lines.push(`  ON ${join.sqlPredicate || conditions.join("\n  AND ")}`);
     }
 
-    if (filterGroups.length > 0 && filterSql.trim()) {
+    if (filterSql.trim()) {
       lines.push("WHERE");
       lines.push(`  ${filterSql.split("\n").join("\n  ")}`);
     }
@@ -1173,11 +1254,18 @@ export function AddDerivedModal({
       lines.push("HAVING");
       lines.push(`  ${queryClauses.having}`);
     }
+    if (activeScope?.clauses.windows) lines.push(activeScope.clauses.windows);
 
     if (queryClauses.orderBy.length > 0) {
       lines.push("ORDER BY");
       lines.push(`  ${queryClauses.orderBy.join(",\n  ")}`);
     }
+    if (queryClauses.qualify) {
+      const orderIndex = lines.indexOf("ORDER BY");
+      lines.splice(orderIndex < 0 ? lines.length : orderIndex, 0, `QUALIFY ${queryClauses.qualify}`);
+    }
+    if (queryClauses.limit) lines.push(`LIMIT ${queryClauses.limit}`);
+    if (queryClauses.offset) lines.push(`OFFSET ${queryClauses.offset}`);
 
     return lines.join("\n");
   }, [
@@ -1192,9 +1280,41 @@ export function AddDerivedModal({
     selectedColumnEntries,
     selectedTables,
     tableAliasById,
+    hydratedProjection,
+    columnBaseline,
+    selectedColumnsByTable,
+    queryClauses.qualify,
+    queryClauses.limit,
+    queryClauses.offset,
+    activeScope,
+    projectionResult.sql,
+    hydratedReferences,
   ]);
 
-  const effectiveSqlExpression = customSql || generatedSqlExpression;
+  const builderChanged = builderBaseline !== null
+    && builderBaseline !== JSON.stringify([selectedTableIds, drivingTable, selectedColumnsByTable, joins, filterGroups, filterSql]);
+  const effectiveSqlExpression = sqlSynchronized && builderChanged ? generatedSqlExpression : customSql || generatedSqlExpression;
+  const currentEditorState = useRef({ isOpen, sql: effectiveSqlExpression, identity: editingSource?.id ?? draftSource?.generatedByRequestId ?? "new" });
+  currentEditorState.current = { isOpen, sql: effectiveSqlExpression, identity: editingSource?.id ?? draftSource?.generatedByRequestId ?? "new" };
+  useEffect(() => {
+    if (!isOpen) return;
+    setPreviewColumnsState((prev) => (prev.length ? [] : prev));
+    setPreviewRowsState((prev) => (prev.length ? [] : prev));
+    if (!validatedSql.current || validatedSql.current === effectiveSqlExpression) return;
+    validatedSql.current = null;
+    setValidationState((prev) => prev?.type === "success"
+      ? { type: "success", message: "SQL changed. Re-run validation to refresh the preview." } : prev);
+  }, [effectiveSqlExpression, isOpen]);
+  const executableSql = async () => {
+    if (sqlSynchronized && projectionResult.error) throw new Error(projectionResult.error);
+    const wrapper = executableScope.current;
+    if (!wrapper) return effectiveSqlExpression;
+    const response = await api.post("/v1/derived-sources/render", {
+      sql: wrapper.sql, scope_id: wrapper.scopeId, definition_sql: effectiveSqlExpression,
+      expected_definition_hash: wrapper.definitionHash,
+    });
+    return String(response.data.sql_text);
+  };
 
   const persistedSourceTables = useMemo(
     () =>
@@ -1206,21 +1326,28 @@ export function AddDerivedModal({
     derived_source_id: editingSource?.id ?? null,
     derived_source_name: sourceName.trim(),
     sql_text: effectiveSqlExpression,
+    definition_sql: effectiveSqlExpression,
+    query_scope: {},
     source_tables: persistedSourceTables,
     parent_derived_source_ids: selectedTableIds.filter((tableId) => derivedSourceMap.has(tableId)),
     driving_table:
       drivingTable && !isDerivedSourceId(drivingTable) ? toTableRef(drivingTable) : null,
-    relationships: joins.map(toRelationshipPayload),
+    relationships: joins.filter((join) => !isDerivedSourceId(join.leftTableId ?? "") && !isDerivedSourceId(join.rightTableId ?? ""))
+      .map(toRelationshipPayload),
     filters: filterGroups,
     selected_columns_by_table: selectedColumnsByTable,
+    // No fabricated text: when nothing was supplied the backend writes a
+    // structural description from the tables, joins and outputs.
     purpose:
       draftSource?.purpose ??
       draftSource?.requestSummary ??
-      `Reusable source relation for ${sourceName.trim()}`,
+      editingSource?.purpose ??
+      null,
     business_description:
       draftSource?.businessDescription ??
       draftSource?.requestSummary ??
-      `Derived relation ${sourceName.trim()} generated from the selected source graph.`,
+      editingSource?.businessDescription ??
+      null,
     grain: draftSource?.grain ?? editingSource?.grain ?? null,
     keys: draftSource?.keys ?? editingSource?.keys ?? [],
     output_columns:
@@ -1233,6 +1360,8 @@ export function AddDerivedModal({
           })),
     column_semantics: draftSource?.columnSemantics ?? editingSource?.columnSemantics ?? [],
     generated_by_request_id: draftSource?.generatedByRequestId ?? null,
+    project_id: activeProjectId ?? null,
+    sttm_id: activeSttmId ?? null,
   });
 
   const handleValidateSql = async () => {
@@ -1248,15 +1377,21 @@ export function AddDerivedModal({
       setValidationState({ type: "error", message: "Select one or more columns to include in the derived table." });
       return;
     }
-    if (!effectiveSqlExpression.includes("SELECT") || !effectiveSqlExpression.includes("FROM")) {
-      setValidationState({ type: "error", message: "The SQL view must include both SELECT and FROM clauses." });
-      return;
-    }
-
+    const validationRequest = currentEditorState.current;
+    const generation = editorGeneration.current;
+    const attempt = ++validationSequence.current;
+    const isCurrentValidation = () => currentEditorState.current.isOpen
+      && generation === editorGeneration.current && attempt === validationSequence.current
+      && currentEditorState.current.identity === validationRequest.identity
+      && currentEditorState.current.sql === validationRequest.sql;
     try {
       setIsValidating(true);
-      const result = await dbService.validateDerivedSource(buildDerivedPayload());
-      if (result.sql_text?.trim() && result.sql_text.trim() !== effectiveSqlExpression.trim()) {
+      const sql = await executableSql();
+      if (!isCurrentValidation()) return;
+      const result = await dbService.validateDerivedSource({ ...buildDerivedPayload(), sql_text: sql });
+      if (!isCurrentValidation()) return;
+      validatedSql.current = effectiveSqlExpression;
+      if (!executableScope.current && result.sql_text?.trim() && result.sql_text.trim() !== effectiveSqlExpression.trim()) {
         setCustomSql(result.sql_text);
       }
       setPreviewColumnsState(
@@ -1272,33 +1407,47 @@ export function AddDerivedModal({
       setValidationState({ type: "success", message: result.message ?? "SQL validated successfully." });
       setActiveTab("Preview");
     } catch (error) {
-      const fallback = "Unable to validate the SQL in Snowflake right now.";
-      const message =
-        typeof error === "object" &&
-        error !== null &&
-        "response" in error &&
-        typeof (error as { response?: { data?: { message?: string } } }).response?.data?.message === "string"
-          ? (error as { response?: { data?: { message?: string } } }).response!.data!.message!
-          : fallback;
-      setValidationState({ type: "error", message });
+      if (!isCurrentValidation()) return;
+      setValidationState({
+        type: "error",
+        message: getApiErrorMessage(error, "Unable to validate the SQL in Snowflake right now."),
+      });
     } finally {
-      setIsValidating(false);
+      if (generation === editorGeneration.current && attempt === validationSequence.current) setIsValidating(false);
     }
   };
 
-  const handleApplySqlToBuilder = () => {
+  const handleApplySqlToBuilder = async () => {
     if (!effectiveSqlExpression.trim()) {
       setValidationState({ type: "error", message: "Paste, upload, or generate SQL first." });
       return;
     }
-    applySqlHydration(effectiveSqlExpression, { preserveManualName: false });
-    setValidationState({
-      type: "success",
-      message: "SQL applied to the relationship canvas, selected columns, and filter builder.",
-    });
+    const sequence = ++hydrationSequence.current;
+    setIsApplying(true);
+    try {
+      const sql = await executableSql();
+      if (sequence !== hydrationSequence.current) return;
+      const applied = await applySqlHydration(sql, { preserveManualName: false });
+      if (applied) setValidationState({
+        type: "success",
+        message: "SQL applied to the relationship canvas, selected columns, and filter builder.",
+      });
+    } catch (error) {
+      if (sequence === hydrationSequence.current) {
+        setIsApplying(false);
+        setValidationState({ type: "error", message: getApiErrorMessage(error, "Unable to render the edited CTE scope.") });
+      }
+    }
   };
 
-  const handleConfirm = async () => {
+  const handleConfirm = async (onConflict: "ask" | "overwrite" | "new_version" = "ask") => {
+    const savedEditor = currentEditorState.current;
+    const generation = editorGeneration.current;
+    const attempt = ++saveSequence.current;
+    const isCurrentSave = () => currentEditorState.current.isOpen
+      && generation === editorGeneration.current && attempt === saveSequence.current
+      && currentEditorState.current.identity === savedEditor.identity
+      && currentEditorState.current.sql === savedEditor.sql;
     const normalizedJoins = joins
       .filter(
         (join) =>
@@ -1306,10 +1455,11 @@ export function AddDerivedModal({
           !!join.leftTableId &&
           !!join.rightTableId &&
           !!join.joinType &&
-          !!join.conditions?.length
+          (!!join.conditions?.length || !!join.sqlPredicate)
       )
       .map((join) => ({
         id: join.id as string,
+        sqlPredicate: join.sqlPredicate,
         joinType: join.joinType as "INNER" | "LEFT" | "RIGHT" | "FULL",
         leftTableId: join.leftTableId as string,
         rightTableId: join.rightTableId as string,
@@ -1327,15 +1477,21 @@ export function AddDerivedModal({
             rightColumn: condition.rightColumn as string,
           })),
       }))
-      .filter((join) => join.conditions.length > 0);
+      .filter((join) => join.conditions.length > 0 || join.sqlPredicate);
 
     try {
       setIsSaving(true);
-      const result = await dbService.saveDerivedSource(buildDerivedPayload());
+      const sql = await executableSql();
+      if (!isCurrentSave()) return;
+      const result = await dbService.saveDerivedSource({ ...buildDerivedPayload(), sql_text: sql, on_conflict: onConflict });
+      if (!isCurrentSave()) return;
+      setNameConflict(null);
       const finalSource: DerivedSource = {
         id: result.derived_source_id,
         sourceName: result.derived_source_name,
         sqlText: result.sql_text,
+        definitionSql: result.definition_sql ?? effectiveSqlExpression,
+        queryScope: result.query_scope ?? {},
         semanticBundleId: result.semantic_bundle_id ?? null,
         semanticViewName: result.semantic_view_name ?? null,
         semanticLevel: result.semantic_level ?? null,
@@ -1353,17 +1509,19 @@ export function AddDerivedModal({
         lineageDepth: result.lineage_depth ?? 0,
         drivingTableId: drivingTable ?? undefined,
         tableIds: selectedTableIds,
+        baseSourceTables: result.base_source_tables ?? result.source_tables,
+        selectedColumnsByTable,
+        parentDerivedSourceIds: selectedTableIds.filter((tableId) => derivedSourceMap.has(tableId)),
         derivedSourceIds: selectedTableIds.filter((tableId) => derivedSourceMap.has(tableId)),
         joins: normalizedJoins,
         filters: filterGroups,
-        columns:
-          selectedColumnEntries.length > 0
-            ? selectedColumnEntries.map(({ column }) => column)
-            : previewColumnsState.map((column) => ({
-                name: column.name,
-                tableId: result.derived_source_id,
-                tableName: result.derived_source_name,
-              })),
+        columns: (result.preview_columns ?? []).map((column) => ({
+          name: column.name,
+          type: column.data_type,
+          isPrimaryKey: Boolean(column.is_primary_key),
+          tableId: result.derived_source_id,
+          tableName: result.derived_source_name,
+        })),
         previewColumns: (result.preview_columns ?? []).map(
           (column: { name: string; data_type: string; is_primary_key?: boolean }) => ({
             name: column.name,
@@ -1377,17 +1535,30 @@ export function AddDerivedModal({
       window.setTimeout(() => refreshAssistantSignals("derived_source_saved"), 0);
       onClose();
     } catch (error) {
-      const fallback = "Unable to save the derived source right now.";
-      const message =
-        typeof error === "object" &&
-        error !== null &&
-        "response" in error &&
-        typeof (error as { response?: { data?: { message?: string } } }).response?.data?.message === "string"
-          ? (error as { response?: { data?: { message?: string } } }).response!.data!.message!
-          : fallback;
-      setValidationState({ type: "error", message });
+      if (!isCurrentSave()) return;
+      if (
+        error instanceof AppError &&
+        error.payload.statusCode === 409 &&
+        error.payload.code === "DERIVED_SOURCE_NAME_CONFLICT"
+      ) {
+        const details = Object.fromEntries(
+          (error.payload.details ?? []).map((item) => [item.field ?? "", item.message]),
+        );
+        setNameConflict({
+          existingId: details.existing_derived_source_id ?? "",
+          existingName: details.existing_derived_source_name ?? sourceName.trim(),
+          existingVersion: Number(details.existing_version ?? 1) || 1,
+          suggestedName: details.suggested_name ?? `${sourceName.trim()}_v2`,
+        });
+        return;
+      }
+      setNameConflict(null);
+      setValidationState({
+        type: "error",
+        message: getApiErrorMessage(error, "Unable to save the derived source right now."),
+      });
     } finally {
-      setIsSaving(false);
+      if (generation === editorGeneration.current && attempt === saveSequence.current) setIsSaving(false);
     }
   };
 
@@ -1560,6 +1731,7 @@ export function AddDerivedModal({
             <AiaInput
               fullWidth
               value={sourceName}
+              disabled={isSaving}
               onChange={setSourceName}
               placeholder="e.g. vw_customer_orders"
             />
@@ -1583,7 +1755,14 @@ export function AddDerivedModal({
                     isDriving={isDriving}
                     selectedCount={selectedCount}
                     onToggle={() => toggleTableSelection(table.id as string)}
-                    onSetDriving={() => setDrivingTable(table.id as string)}
+                    onSetDriving={() => {
+                      if (!allowBuilderChange()) return;
+                      if (activeScope && table.id !== drivingTable) {
+                        setValidationState({ type: "error", message: "Change the imported FROM relation in SQL and apply it to preserve join direction and row population." });
+                        return;
+                      }
+                      setDrivingTable(table.id as string);
+                    }}
                   />
                 );
               })}
@@ -1626,6 +1805,9 @@ export function AddDerivedModal({
             <AiaBox sx={{ flex: 1, minHeight: 0, p: 3, width: "100%" }}>
               {activeTab === "SQL" ? (
                 <AiaBox sx={{ display: "flex", flexDirection: "column", gap: 1.5, width: "100%" }}>
+                  {projectionResult.error ? <AiaText sx={{ color: "#b91c1c", fontSize: 12 }}>{projectionResult.error}</AiaText> : null}
+                  {incompleteColumnCatalog ? <AiaText sx={{ color: "#b45309", fontSize: 12 }}>Source columns are still loading. The complete SQL is preserved; output-selection edits require the complete column catalog.</AiaText> : null}
+                  {customSql && !sqlSynchronized ? <AiaText sx={{ color: "#b45309", fontSize: 12 }}>SQL has unapplied edits. Apply to builder before changing visual controls.</AiaText> : null}
                   {validationState ? (
                     <AiaBox
                       sx={{
@@ -1647,6 +1829,7 @@ export function AddDerivedModal({
                       size="small"
                       color="primary"
                       onClick={handleApplySqlToBuilder}
+                      disabled={isApplying || isSaving}
                       customBorderColor="var(--aia-primary-bg-color)"
                       customColor="var(--aia-primary-bg-color)"
                     >
@@ -1656,24 +1839,31 @@ export function AddDerivedModal({
                   <AiaBox sx={{ width: '100%', flexShrink: 0 }}>
                     <SqlEditor
                       value={effectiveSqlExpression}
-                      onChange={setCustomSql}
+                      readOnly={isSaving}
+                      onChange={(text) => {
+                        hydrationSequence.current += 1;
+                        setIsApplying(false);
+                        setSqlSynchronized(false);
+                        setCustomSql(text);
+                      }}
                       title="SQL View"
                       placeholder="-- Paste, upload, or build SQL here"
                       showCopy
                       showUpload
                       showFunctionLibrary
                       functionLibraryTourTargets={{
-                        root: TOUR_TARGETS.derivedFunctionLibraryRoot,
                         library: TOUR_TARGETS.derivedFunctionLibrary,
                         panel: TOUR_TARGETS.derivedFunctionPanel,
                       }}
                       minHeight={SQL_EDITOR_DERIVED_HEIGHT}
                       maxHeight={SQL_EDITOR_DERIVED_HEIGHT}
                       sx={{ width: '100%' }}
-                      onUpload={(content, fileName) => {
+                      onUpload={async (content, fileName) => {
                         setCustomSql(content);
-                        applySqlHydration(content, { preserveManualName: false });
-                        setValidationState({
+                        setSqlSynchronized(false);
+                        executableScope.current = null;
+                        const applied = await applySqlHydration(content, { preserveManualName: false });
+                        if (applied) setValidationState({
                           type: "success",
                           message: `Loaded SQL from ${fileName} and synced it to the builder.`,
                         });
@@ -1902,7 +2092,7 @@ export function AddDerivedModal({
                     setEditingJoin(null);
                     setIsJoinDefinitionsOpen(true);
                   }}
-                  disabled={selectedTables.length === 0}
+                  disabled={selectedTables.length === 0 || isApplying || Boolean(customSql && !sqlSynchronized)}
                   sx={{ minWidth: 0, boxShadow: "none" }}
                   customBorderColor="var(--aia-state-success-color)"
                   customColor="var(--aia-state-success-color)"
@@ -1966,22 +2156,36 @@ export function AddDerivedModal({
           </AiaBox>
 
           <AiaBox sx={{ p: 3, borderBottom: "1px solid #e2e8f0" }}>
-            <FilterConditions
+            {rawFilterMode ? <>
+              <AiaText sx={{ fontWeight: 700, mb: 1 }}>WHERE predicate</AiaText>
+              <AiaInput multiline minRows={4} fullWidth value={filterSql}
+                disabled={Boolean(customSql && !sqlSynchronized) || isApplying}
+                onChange={setFilterSql} />
+              <AiaText sx={{ fontSize: 12, color: "#64748b", mt: 1 }}>The complete scope-owned condition, including functions and literal types, is editable here.</AiaText>
+            </> : <AiaBox component="fieldset" disabled={Boolean(customSql && !sqlSynchronized) || isApplying}
+              sx={{ border: 0, m: 0, p: 0, minWidth: 0 }}><FilterConditions
               tables={selectedTables}
               initialGroups={filterGroups}
               previewSql={effectiveSqlExpression}
               previewLabel="DERIVED SOURCE SQL PREVIEW"
               showPreview={false}
               onQueryChange={({ groups, whereSql }) => {
+                if (JSON.stringify(groups) === JSON.stringify(filterGroups)) return;
                 setFilterGroups(groups);
-                setFilterSql(whereSql);
+                const qualifiers = new Map(selectedTables.map((table) => [
+                  `${table.schema}.${table.name}`.toUpperCase(), tableAliasById[table.id as string],
+                ]));
+                setFilterSql(whereSql.replace(
+                  /'(?:''|[^'])*'|--[^\r\n]*|\/\*[\s\S]*?\*\/|\b[A-Za-z_][A-Za-z0-9_$]*\.[A-Za-z_][A-Za-z0-9_$]*(?=\.)/g,
+                  (token) => qualifiers.get(token.toUpperCase()) ?? token,
+                ));
                 if (!whereSql) {
                   setValidationState((prev) =>
                     prev?.type === "success" ? { type: "success", message: "Query builder updated." } : prev
                   );
                 }
               }}
-            />
+            /></AiaBox>}
           </AiaBox>
           </AiaBox>
         </AiaBox>
@@ -2015,7 +2219,7 @@ export function AddDerivedModal({
             size="large"
             color="primary"
             onClick={handleValidateSql}
-            disabled={!selectedTableIds.length || isValidating}
+            disabled={!selectedTableIds.length || isValidating || isApplying || Boolean(sqlSynchronized && projectionResult.error)}
             startIcon={isValidating ? <AiaCircularProgress size={16} color="inherit" /> : undefined}
             data-tour={TOUR_TARGETS.derivedValidateSql}
             {...derivedPrimaryButtonColors}
@@ -2026,7 +2230,7 @@ export function AddDerivedModal({
             variant="contained"
             size="large"
             color="primary"
-            onClick={handleConfirm}
+            onClick={() => void handleConfirm()}
             data-tour={TOUR_TARGETS.derivedAddTable}
             disabled={
               !sourceName.trim() ||
@@ -2034,7 +2238,7 @@ export function AddDerivedModal({
               (selectedColumnEntries.length === 0 &&
                 computedColumns.length === 0 &&
                 previewColumnsState.length === 0) ||
-              isSaving
+              isSaving || isApplying || Boolean(sqlSynchronized && projectionResult.error)
             }
             {...derivedPrimaryButtonColors}
           >
@@ -2059,6 +2263,7 @@ export function AddDerivedModal({
           setIsJoinModalOpen(true);
         }}
         onDeleteJoin={(joinId) => {
+          if (!allowBuilderChange()) return;
           setJoins((prev) => prev.filter((item) => item.id !== joinId));
         }}
         onAcceptRecommendation={(join) => {
@@ -2074,9 +2279,7 @@ export function AddDerivedModal({
               },
             ];
           });
-          if (join.id) {
-            rejectRelationshipCandidate(String(join.id));
-          }
+          acceptRelationshipCandidate(join);
         }}
       />
 
@@ -2094,16 +2297,26 @@ export function AddDerivedModal({
         tables={selectedTables}
         drivingTableIdOverride={drivingTable}
         editingJoin={editingJoin}
+        allowSqlPredicate
         confirmAddsJoin={
           !!editingJoin && !joins.some((item) => item.id === editingJoin.id)
         }
         onConfirm={(join: JoinConfig) => {
-          const normalizedJoin = orientJoinAroundDrivingTable(join, drivingTable);
+          if (!allowBuilderChange()) return;
+          const normalizedJoin = join.sqlPredicate ? join : orientJoinAroundDrivingTable(join, drivingTable);
           setJoins((prev) => {
-            const next = prev.filter((item) => item.id !== join.id);
-            return [...next, normalizedJoin];
+            if (prev.some((item) => item.id === join.id)) return prev.map((item) => item.id === join.id ? normalizedJoin : item);
+            return [...prev, normalizedJoin];
           });
         }}
+      />
+
+      <DerivedSourceConflictDialog
+        conflict={nameConflict}
+        busy={isSaving}
+        onClose={() => setNameConflict(null)}
+        onSaveAsNewVersion={() => void handleConfirm("new_version")}
+        onOverwrite={() => void handleConfirm("overwrite")}
       />
     </AiaDialog>
   );

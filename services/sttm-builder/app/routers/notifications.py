@@ -13,6 +13,10 @@ from app.api.deps import get_snowflake_client
 from app.auth.dependencies import get_current_principal
 from app.core.config import Settings, get_settings
 from app.core.conversation_memory import ConversationMemoryService
+from app.core.learned_recommendations import (
+    evidence_for as learned_evidence_for,
+    learned_evidence_recommendations,
+)
 from app.core.read_cache import invalidate_read_cache, read_through
 from app.core.snowflake import SnowflakeClient
 from app.schema.workspace_context import WorkbenchContextSnapshotV2
@@ -556,7 +560,7 @@ def _format_recommendations(
 
 
 @router.post("/recommendations/evaluate")
-async def evaluate_recommendations(
+def evaluate_recommendations(
     request: Request,
     body: RecommendationEvaluateRequest,
     client: Annotated[SnowflakeClient, Depends(get_snowflake_client)],
@@ -624,14 +628,23 @@ async def evaluate_recommendations(
             allow_search_fallback=body.include_search_fallback,
             limit=body.limit,
         )
+        learned = learned_evidence_recommendations(
+            client.session,
+            settings,
+            target_table=target_fqn,
+            selected_tables=selected_tables,
+            checkpoint=checkpoint,
+            user_id=user_id,
+        )
         rec_ids = [
             str(item.get("recommendation_id"))
             for item in recommendations
             if item.get("recommendation_id")
         ]
+        evidence = _load_evidence(client, settings, rec_ids) if body.include_evidence else {}
         items = _format_recommendations(
-            recommendations,
-            _load_evidence(client, settings, rec_ids) if body.include_evidence else {},
+            [*learned, *recommendations],
+            {**evidence, **learned_evidence_for(learned)},
         )
         checkpoint_definition = (
             recommendations[0].get("checkpoint_definition")
@@ -673,7 +686,7 @@ async def evaluate_recommendations(
 
 
 @router.get("/recommendations")
-async def list_recommendations(
+def list_recommendations(
     request: Request,
     client: Annotated[SnowflakeClient, Depends(get_snowflake_client)],
     settings: Annotated[Settings, Depends(get_settings)],
@@ -737,7 +750,7 @@ async def list_recommendations(
 
 
 @router.get("/recommendations/{recommendation_id}")
-async def get_recommendation(
+def get_recommendation(
     recommendation_id: str,
     request: Request,
     client: Annotated[SnowflakeClient, Depends(get_snowflake_client)],
@@ -781,7 +794,7 @@ async def get_recommendation(
 
 
 @router.post("/recommendations/{recommendation_id}/outcomes")
-async def record_recommendation_outcome(
+def record_recommendation_outcome(
     recommendation_id: str,
     body: RecommendationOutcomeRequest,
     request: Request,
@@ -807,7 +820,7 @@ async def record_recommendation_outcome(
 
 
 @router.post("/recommendations/outcomes/batch")
-async def record_recommendation_outcomes_batch(
+def record_recommendation_outcomes_batch(
     body: RecommendationOutcomeBatchRequest,
     request: Request,
     client: Annotated[SnowflakeClient, Depends(get_snowflake_client)],
@@ -826,7 +839,7 @@ async def record_recommendation_outcomes_batch(
 
 # Compatibility adapter used by older clients.
 @router.get("/notifications/pending")
-async def get_pending_notifications(
+def get_pending_notifications(
     request: Request,
     client: Annotated[SnowflakeClient, Depends(get_snowflake_client)],
     settings: Annotated[Settings, Depends(get_settings)],

@@ -1,5 +1,5 @@
 "use client";
-import { AiaBox, AiaButton, AiaCircularProgress, AiaCollapse, AiaIconButton, AiaTooltip } from '@/components/ui';
+import { AiaBox, AiaButton, AiaCircularProgress, AiaCollapse, AiaIconButton } from '@/components/ui';
 import { AiaText } from '@/components/ui/aia-text';
 import { useState } from "react";
 import {
@@ -8,9 +8,11 @@ import {
   KeyboardArrowRightRoundedIcon,
   TableChartOutlinedIcon,
 } from '@/utils/icons';
-import { BODY_SX, TYPOGRAPHY_TOKENS } from "@/config/typography-tokens";
+import { BODY_SX, SECONDARY_TEXT_SX, TYPOGRAPHY_TOKENS } from "@/config/typography-tokens";
 import { HierarchyIcon } from '@/features/sttm/shared/hierarchy-icons';
 
+import { AiaCheckbox } from "@/components/ui/aia-checkbox";
+import { getDerivedSourceCounts } from "./derived-source-counts";
 import { AiaSearchbox } from "@/components/ui/aia-searchbox";
 import { useSttmBuilderContext } from "@/features/sttm/context/sttm-builder-context";
 import { ResizableSidebarSections } from "@/features/sttm/layout/resizable-sidebar-sections";
@@ -41,42 +43,6 @@ import {
   writeWorkspaceDragPayload,
 } from "@/features/sttm/source-target/source-workspace-dnd";
 
-/**
- * Full database / schema / table name on hover (Source and Target Selection). Names stay
- * on one line with an ellipsis in the sidebar; only the tooltip wraps long names.
- */
-function SidebarNameTooltip({
-  title,
-  children,
-}: {
-  title: string;
-  children: React.ReactElement;
-}) {
-  return (
-    <AiaTooltip
-      title={title}
-      placement="right"
-      arrow
-      enterDelay={300}
-      slotProps={{
-        tooltip: {
-          sx: {
-            maxWidth: 360,
-            fontSize: 13,
-            lineHeight: 1.45,
-            whiteSpace: "normal",
-            overflowWrap: "anywhere",
-          },
-        },
-      }}
-    >
-      {children}
-    </AiaTooltip>
-  );
-}
-
-// Keeps a section's search box pinned to the top of its scroll area while the list
-// below it scrolls. The background hides list rows scrolling underneath.
 const STICKY_SEARCH_SX = {
   position: "sticky",
   top: 0,
@@ -108,6 +74,7 @@ export default function DataSelectionPanel() {
   const {
     fullData,
     derivedSources,
+    toggleDerivedSource,
     updateDerivedSource,
     loadState,
     errorState,
@@ -321,23 +288,21 @@ export default function DataSelectionPanel() {
             }}
           />
 
-          <SidebarNameTooltip title={schema.schemaName}>
-            <AiaText
-              sx={{
-                ...sttmSidebarBodyTextSx,
-                flex: 1,
-                fontWeight: 400,
-                color: schema.isSelected
-                  ? "var(--color-primary-save)"
-                  : "var(--color-text)",
-                whiteSpace: "nowrap",
-                overflow: "hidden",
-                textOverflow: "ellipsis",
-              }}
-            >
-              {schema.schemaName}
-            </AiaText>
-          </SidebarNameTooltip>
+          <AiaText
+            sx={{
+              ...sttmSidebarBodyTextSx,
+              flex: 1,
+              fontWeight: 400,
+              color: schema.isSelected
+                ? "var(--color-primary-save)"
+                : "var(--color-text)",
+              whiteSpace: "nowrap",
+              overflow: "hidden",
+              textOverflow: "ellipsis",
+            }}
+          >
+            {schema.schemaName}
+          </AiaText>
 
           {isTablesLoading ? (
             <AiaCircularProgress size={18} />
@@ -403,18 +368,16 @@ export default function DataSelectionPanel() {
                   }}
                 >
                   <HierarchyIcon level="table" sx={sttmSidebarHierarchyIconSx} />
-                  <SidebarNameTooltip title={table.tableName}>
-                    <AiaText
-                      sx={{
-                        ...sttmSidebarBodyTextSx,
-                        whiteSpace: "nowrap",
-                        overflow: "hidden",
-                        textOverflow: "ellipsis",
-                      }}
-                    >
-                      {table.tableName}
-                    </AiaText>
-                  </SidebarNameTooltip>
+                  <AiaText
+                    sx={{
+                      ...sttmSidebarBodyTextSx,
+                      whiteSpace: "nowrap",
+                      overflow: "hidden",
+                      textOverflow: "ellipsis",
+                    }}
+                  >
+                    {table.tableName}
+                  </AiaText>
                 </AiaBox>
               ))
             ) : (
@@ -505,20 +468,18 @@ export default function DataSelectionPanel() {
                 }}
               />
 
-              <SidebarNameTooltip title={db.dbName}>
-                <AiaText
-                  sx={{
-                    ...sttmSidebarBodyTextSx,
-                    flex: 1,
-                    fontWeight: 400,
-                    whiteSpace: "nowrap",
-                    overflow: "hidden",
-                    textOverflow: "ellipsis",
-                  }}
-                >
-                  {db.dbName}
-                </AiaText>
-              </SidebarNameTooltip>
+              <AiaText
+                sx={{
+                  ...sttmSidebarBodyTextSx,
+                  flex: 1,
+                  fontWeight: 400,
+                  whiteSpace: "nowrap",
+                  overflow: "hidden",
+                  textOverflow: "ellipsis",
+                }}
+              >
+                {db.dbName}
+              </AiaText>
 
               {isSchemasLoading ? <AiaCircularProgress size={18} /> : null}
             </AiaBox>
@@ -616,6 +577,7 @@ export default function DataSelectionPanel() {
               ...sttmSidebarBodyTextMutedSx,
               px: 1,
               pb: 0.75,
+              fontSize: 11,
             }}
           >
             Drag a CTE into CTE Sources to use it.
@@ -633,6 +595,7 @@ export default function DataSelectionPanel() {
           ) : null}
           {visibleDerivedSources.map((source) => {
             const inWorkspace = !!source.isSelected;
+            const { sourceTableCount, outputColumnCount, selectedColumnCount } = getDerivedSourceCounts(source);
 
             return (
               <AiaBox
@@ -665,10 +628,17 @@ export default function DataSelectionPanel() {
                   "&:active": { cursor: "grabbing" },
                 }}
               >
+                <AiaCheckbox
+                  checked={inWorkspace}
+                  checkHandler={() => toggleDerivedSource(source.id)}
+                  uncheckedColor="var(--aia-primary-bg-color)"
+                  checkedColor="var(--aia-primary-bg-color)"
+                />
                 <TableChartOutlinedIcon
                   sx={{
-                    ...sttmSidebarHierarchyIconSx,
                     color: "#9ca3af",
+                    fontSize: 20,
+                    flexShrink: 0,
                   }}
                 />
 
@@ -684,6 +654,14 @@ export default function DataSelectionPanel() {
                   >
                     {source.sourceName}
                   </AiaText>
+                  <AiaText sx={{ ...SECONDARY_TEXT_SX, display: "block", mt: 0 }}>
+                    {sourceTableCount} source tables · {outputColumnCount || selectedColumnCount} columns
+                  </AiaText>
+                  {inWorkspace ? (
+                    <AiaText sx={{ ...SECONDARY_TEXT_SX, display: "block", mt: 0 }}>
+                      In CTE Sources
+                    </AiaText>
+                  ) : null}
                 </AiaBox>
 
                 <AiaIconButton

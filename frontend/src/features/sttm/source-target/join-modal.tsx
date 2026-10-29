@@ -1,5 +1,6 @@
 "use client";
 import { AiaBox } from '@/components/ui';
+import { SqlEditor } from '@/components/sql/sql-editor';
 import { AiaText } from '@/components/ui/aia-text';
 import React, { useEffect, useState } from "react";
 
@@ -45,10 +46,17 @@ interface JoinModalProps {
   drivingTableIdOverride?: string | null;
   editingJoin?: JoinConfig | null;
   confirmAddsJoin?: boolean;
+  allowSqlPredicate?: boolean;
   onConfirm: (join: JoinConfig) => void;
 }
 
-export function JoinModal({
+export function JoinModal(props: JoinModalProps) {
+  if (!props.isOpen) return null;
+  const identity = JSON.stringify([props.editingJoin ?? null, props.initialLeftTableId, props.initialRightTableId]);
+  return <JoinModalContent key={identity} {...props} />;
+}
+
+function JoinModalContent({
   isOpen,
   onClose,
   onBack,
@@ -58,10 +66,11 @@ export function JoinModal({
   drivingTableIdOverride,
   editingJoin,
   confirmAddsJoin = false,
+  allowSqlPredicate = false,
   onConfirm,
 }: JoinModalProps) {
   const [joinType, setJoinType] = useState<"INNER" | "LEFT" | "RIGHT" | "FULL">(
-    "INNER"
+    editingJoin?.joinType ?? "INNER"
   );
 
   type PairRow = {
@@ -70,39 +79,22 @@ export function JoinModal({
     operator: string;
     rightColumn: string;
   };
-  const [leftTableId, setLeftTableId] = useState<string>("");
-  const [rightTableId, setRightTableId] = useState<string>("");
-  const [rows, setRows] = useState<PairRow[]>([]);
-
-  useEffect(() => {
-    if (isOpen) {
-      if (editingJoin) {
-        setJoinType(editingJoin.joinType ?? "INNER");
-        setLeftTableId(editingJoin.leftTableId ?? "");
-        setRightTableId(editingJoin.rightTableId ?? "");
-        const conds = editingJoin.conditions?.length ? editingJoin.conditions : [];
-        setRows(
-          conds.length
-            ? conds.map((c, idx) => ({
-                id: `row-${idx + 1}`,
-                leftColumn: c.leftColumn ?? "",
-                operator: c.operator ?? "",
-                rightColumn: c.rightColumn ?? "",
-              }))
-            : [{ id: "row-1", leftColumn: "", operator: "=", rightColumn: "" }]
-        );
-      } else {
-        setJoinType("INNER");
-        setLeftTableId(initialLeftTableId ?? "");
-        setRightTableId(initialRightTableId ?? "");
-        setRows([
-          { id: "row-1", leftColumn: "", operator: "=", rightColumn: "" },
-        ]);
-      }
-    }
-  }, [editingJoin, initialLeftTableId, initialRightTableId, isOpen]);
+  const [leftTableId, setLeftTableId] = useState(editingJoin?.leftTableId ?? initialLeftTableId ?? "");
+  const [rightTableId, setRightTableId] = useState(editingJoin?.rightTableId ?? initialRightTableId ?? "");
+  const [rows, setRows] = useState<PairRow[]>(() => editingJoin?.conditions?.length
+    ? editingJoin.conditions.map((condition, index) => ({ id: `row-${index + 1}`,
+      leftColumn: condition.leftColumn ?? "", operator: condition.operator ?? "=", rightColumn: condition.rightColumn ?? "" }))
+    : [{ id: "row-1", leftColumn: "", operator: "=", rightColumn: "" }]);
+  const [sqlPredicate, setSqlPredicate] = useState(editingJoin?.sqlPredicate ?? "");
+  const [predicateMode, setPredicateMode] = useState(Boolean(editingJoin?.sqlPredicate));
 
   if (!isOpen) return null;
+
+  useEffect(() => {
+    const previous = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    return () => { document.body.style.overflow = previous; };
+  }, []);
 
   const drivingTableId = drivingTableIdOverride ?? null;
 
@@ -120,7 +112,7 @@ export function JoinModal({
 
   const handleConfirm = () => {
     const validRows = rows.filter((r) => r.leftColumn && r.operator && r.rightColumn);
-    if (validRows.length === 0) return;
+    if (predicateMode ? !sqlPredicate.trim() : validRows.length === 0) return;
     if (!leftTableId || !rightTableId) return;
 
     const out: JoinConfig = {
@@ -133,7 +125,8 @@ export function JoinModal({
       constraintName: editingJoin?.constraintName,
       source: editingJoin?.source ?? "USER_DEFINED",
       locked: false,
-      conditions: validRows.map((r) => ({
+      sqlPredicate: predicateMode ? sqlPredicate.trim() : undefined,
+      conditions: predicateMode ? [] : validRows.map((r) => ({
         leftColumn: r.leftColumn,
         operator: r.operator,
         rightColumn: r.rightColumn,
@@ -147,7 +140,7 @@ export function JoinModal({
   const isFormValid =
     !!leftTableId &&
     !!rightTableId &&
-    rows.some((r) => r.leftColumn && r.operator && r.rightColumn);
+    (predicateMode ? Boolean(sqlPredicate.trim()) : rows.some((r) => r.leftColumn && r.operator && r.rightColumn));
 
   const updateRow = (idx: number, patch: Partial<PairRow>) => {
     setRows((prev) => prev.map((r, i) => (i === idx ? { ...r, ...patch } : r)));
@@ -199,12 +192,12 @@ export function JoinModal({
     textTransform: "uppercase" as const,
   };
 
-  const joinFieldGap = 2.5;
-  const joinFieldsWidth = "90%";
+  const joinFieldGap = 1.5;
+  const joinFieldsWidth = "100%";
   const joinConditionColumnWidth = 108;
   const joinTableGridSx = {
     display: "grid",
-    gridTemplateColumns: "1fr 1fr",
+    gridTemplateColumns: { xs: "1fr", sm: "1fr 1fr" },
     gap: joinFieldGap,
     width: "100%",
   } as const;
@@ -262,7 +255,7 @@ export function JoinModal({
 
   return (
     <div className="join-modal-overlay">
-      <div className="join-modal">
+      <div className="join-modal" role="dialog" aria-modal="true" aria-label="Establish Join">
         <AiaBox sx={{ p: 3, borderBottom: "1px solid #f1f5f9" }}>
           <AiaBox sx={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 2 }}>
             <AiaBox sx={{ display: "flex", alignItems: "center", gap: 1.5, minWidth: 0 }}>
@@ -307,7 +300,7 @@ export function JoinModal({
           </AiaBox>
         </AiaBox>
 
-        <AiaBox sx={{ p: 3 }}>
+        <AiaBox sx={{ p: 2, minHeight: 0, overflowY: "auto", '& .MuiInputBase-root': { fontSize: 13 }, '& .MuiAutocomplete-input': { padding: '4px !important' } }}>
           <AiaText sx={{ ...sectionLabelSx, mb: 1.25 }}>
             JOIN TYPE
           </AiaText>
@@ -349,6 +342,7 @@ export function JoinModal({
                   hideLabel
                   options={tableOptions}
                   value={leftTableId}
+                  disabled={predicateMode}
                   placeholder="Search table…"
                   onChange={(val) => {
                     setLeftTableId(Array.isArray(val) ? val[0] ?? "" : String(val));
@@ -356,7 +350,7 @@ export function JoinModal({
                   }}
                 />
                 <AiaText sx={{ mt: 0.65, fontSize: 11, color: "#64748b", overflowWrap: "anywhere" }}>
-                  {leftTable ? `${leftTable.database ?? ""}.${leftTable.schema ?? ""}.${leftTable.name ?? ""}`.replace(/\.+/g, ".") : "Select a table"}
+                  {leftIsDerived ? `CTE: ${leftTable?.name ?? ""}` : leftTable ? `${leftTable.database ?? ""}.${leftTable.schema ?? ""}.${leftTable.name ?? ""}`.replace(/\.+/g, ".") : "Select a table"}
                 </AiaText>
                 {leftIsDerived ? (
                   <AiaBox sx={{ mt: 0.9 }}>
@@ -373,6 +367,7 @@ export function JoinModal({
                   hideLabel
                   options={tableOptions}
                   value={rightTableId}
+                  disabled={predicateMode}
                   placeholder="Search table…"
                   onChange={(val) => {
                     setRightTableId(Array.isArray(val) ? val[0] ?? "" : String(val));
@@ -380,7 +375,7 @@ export function JoinModal({
                   }}
                 />
                 <AiaText sx={{ mt: 0.65, fontSize: 11, color: "#64748b", overflowWrap: "anywhere" }}>
-                  {rightTable ? `${rightTable.database ?? ""}.${rightTable.schema ?? ""}.${rightTable.name ?? ""}`.replace(/\.+/g, ".") : "Select a related table"}
+                  {rightIsDerived ? `CTE: ${rightTable?.name ?? ""}` : rightTable ? `${rightTable.database ?? ""}.${rightTable.schema ?? ""}.${rightTable.name ?? ""}`.replace(/\.+/g, ".") : "Select a related table"}
                 </AiaText>
                 {rightIsDerived ? (
                   <AiaBox sx={{ mt: 0.9 }}>
@@ -399,7 +394,24 @@ export function JoinModal({
             }}
           />
 
-          <AiaBox
+          {editingJoin?.sqlPredicate && (
+            <AiaBox sx={{ mb: 2 }}>
+              <AiaButton size="small" variant="outlined" onClick={() => setPredicateMode(!predicateMode)}>
+                {predicateMode ? 'Replace predicate with column conditions' : 'Restore original SQL predicate'}
+              </AiaButton>
+              {!predicateMode && <AiaText sx={{ fontSize: 12, mt: 1 }}>Saving will replace the original ON expression with the column conditions below.</AiaText>}
+            </AiaBox>
+          )}
+          {(allowSqlPredicate || editingJoin?.sqlPredicate) && predicateMode ? (
+            <AiaBox>
+              <AiaText sx={{ ...sectionLabelSx, mb: 1 }}>Complete ON predicate</AiaText>
+              <SqlEditor value={sqlPredicate} onChange={setSqlPredicate}
+                title="ON predicate" minHeight={160} maxHeight={240} showCopy />
+              <AiaText sx={{ fontSize: 12, color: "#64748b", mt: 1 }}>
+                Keep the SQL relation aliases shown here. This expression needs SQL editing to preserve all its terms.
+              </AiaText>
+            </AiaBox>
+          ) : <AiaBox
             sx={{
               maxHeight: 300,
               overflowY: "auto",
@@ -511,7 +523,7 @@ export function JoinModal({
                 </AiaBox>
               ))}
             </AiaBox>
-          </AiaBox>
+          </AiaBox>}
         </AiaBox>
 
         <AiaBox sx={{ px: 3, py: 2.25, borderTop: "1px solid #f1f5f9", display: "flex", justifyContent: "space-between", alignItems: "center", gap: 1.5 }}>

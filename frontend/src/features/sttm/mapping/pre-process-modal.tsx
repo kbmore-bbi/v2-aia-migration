@@ -1,7 +1,7 @@
 'use client';
 import { AiaAccordion, AiaAccordionDetails, AiaAccordionSummary, AiaBox, AiaButton, AiaCheckbox, AiaChip, AiaDialog } from '@/components/ui';
 import { AiaText } from '@/components/ui/aia-text';
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { ExpandMoreIcon, KeyIcon, LinkIcon, StorageRoundedIcon } from '@/utils/icons';
 
 import {
@@ -18,25 +18,18 @@ import { useTour } from '@/features/tour/engine/tour-context';
 import { TOUR_TARGETS } from '@/features/tour/constants/tour-targets';
 import type { ColumnGroup, DerivedSource } from '@/features/sttm/types/sttm.types';
 import { withPreservedAutoMapConfidence } from './mapping-confidence-groups';
-import { useProjectAttributes } from './use-project-attributes';
-import { firmValueLiteral, firmValueLiteralPattern } from './firm-value-literal';
-import type { ProjectAttributeRecord } from '@/services/projectService';
-import { AiaResizeHandle } from '@/components/ui/aia-resize-handle';
-import { SttmSidebarCollapseFooter } from '@/features/sttm/layout/sttm-sidebar-collapse-footer';
-import { SttmSidebarCollapsedRail } from '@/features/sttm/layout/sttm-sidebar-collapsed-rail';
-import { ResizableSidebarSections } from '@/features/sttm/layout/resizable-sidebar-sections';
-import { SttmSidebarSectionIcon } from '@/features/sttm/layout/sttm-sidebar-icons';
 import {
   formatSqlType,
   generateMappingDescription,
   getDerivedDisplayColumns,
+  derivedColumnReference,
   parseSourceColumns,
 } from './mapping-utils';
+import { sqlIdentifierParts } from '@/features/sttm/shared/sql-identifiers';
 import { relationAliasFor } from './relation-alias';
 import {
   sttmSidebarBodyTextSx,
   sttmSidebarColumnTypeSx,
-  sttmSidebarSearchboxSx,
   sttmSidebarSearchInputSx,
   sttmSidebarSecondaryTextSx,
 } from '@/features/sttm/layout/sttm-sidebar-text-styles';
@@ -82,41 +75,10 @@ function schemaCategory(qualifiedName: string) {
 
 type PreProcessColumnGroup = ColumnGroup & {
   matchNames?: string[];
+  derivedSource?: DerivedSource;
 };
 
 const CTE_SECTION_LABEL = 'CTE Sources';
-
-// Each sidebar section's search bar stays pinned at the top while its list scrolls.
-const STICKY_SEARCH_SX = {
-  position: 'sticky',
-  top: 0,
-  zIndex: 1,
-  flexShrink: 0,
-  backgroundColor: 'var(--color-surface)',
-} as const;
-
-const sectionCategorySx = {
-  px: 1,
-  py: 0.5,
-  ...sttmSidebarSecondaryTextSx,
-  letterSpacing: '0.08em',
-  textTransform: 'uppercase',
-} as const;
-
-function filterColumnGroups<T extends ColumnGroup>(groups: T[], search: string): T[] {
-  const query = search.trim().toLowerCase();
-  if (!query) return groups;
-  return groups
-    .map((group) => ({
-      ...group,
-      columns: group.columns.filter(
-        (col) =>
-          col.name?.toLowerCase().includes(query) ||
-          group.table.toLowerCase().includes(query),
-      ),
-    }))
-    .filter((group) => group.columns.length > 0);
-}
 
 function derivedColumnsForPicker(source: DerivedSource) {
   const displayColumns = getDerivedDisplayColumns(source);
@@ -144,9 +106,10 @@ function buildDerivedColumnGroups(derivedSources: DerivedSource[]): PreProcessCo
     .map((source) => {
       const normalize = (value: string | null | undefined) =>
         String(value ?? '').trim().replace(/\s+/g, '_');
-      const alias = normalize(source.alias || source.sourceName || source.id);
+      const alias = relationAliasFor(source.id, source.sourceName);
       return {
         table: alias,
+        derivedSource: source,
         qualifiedName: `CTE.CTE.${alias}`,
         columns: derivedColumnsForPicker(source),
         matchNames: [
@@ -160,23 +123,18 @@ function buildDerivedColumnGroups(derivedSources: DerivedSource[]): PreProcessCo
 }
 
 function sourceColumnMatches(item: string, group: PreProcessColumnGroup, columnName: string) {
-  const parts = item.trim().toLowerCase().split('.');
-  if (parts.length < 2 || parts[parts.length - 1] !== columnName.toLowerCase()) return false;
-  const relation = parts[parts.length - 2];
+  const parts = sqlIdentifierParts(item);
+  const expected = group.derivedSource ? sqlIdentifierParts(derivedColumnReference(group.derivedSource, columnName)).at(-1)
+    : columnName.toUpperCase();
+  if (parts.length < 2 || parts[parts.length - 1] !== expected) return false;
+  const qualifier = JSON.stringify(parts.slice(0, -1));
   return [group.table, ...(group.matchNames ?? [])].some(
-    (name) => name.toLowerCase() === relation,
+    name => JSON.stringify(sqlIdentifierParts(name)) === qualifier,
   );
 }
 
-const DEFAULT_SOURCE_SIDEBAR_WIDTH = 340;
-const MIN_SOURCE_SIDEBAR_WIDTH = 248;
-const COLLAPSED_SOURCE_SIDEBAR_WIDTH = 70;
-const FOOTER_ROW_HEIGHT = 76;
-// Dragging can widen the source sidebar up to half of the window.
-const MAX_SOURCE_SIDEBAR_VIEWPORT_RATIO = 0.5;
-
-function groupBySchema<T extends ColumnGroup>(groups: T[]) {
-  const map = new Map<string, T[]>();
+function groupBySchema(groups: ColumnGroup[]) {
+  const map = new Map<string, ColumnGroup[]>();
   for (const group of groups) {
     const key = schemaCategory(group.qualifiedName);
     const bucket = map.get(key) ?? [];
@@ -223,12 +181,7 @@ export default function PreProcessModal() {
     derivedSources,
     relationships,
     refreshAssistantSignals,
-    activeProjectId,
   } = useSttmBuilderContext();
-  // Firm values (project attributes) of the mapping's project; loaded only while open.
-  const { projectAttributes: firmValues } = useProjectAttributes(
-    isPreProcessModalOpen ? activeProjectId : null,
-  );
   const {
     isOpen: isAssistantOpen,
     effectiveSidebarWidth,
@@ -239,39 +192,8 @@ export default function PreProcessModal() {
 
   const [expression, setExpression] = useState('');
   const [selectedColumns, setSelectedColumns] = useState<string[]>([]);
-  const [sourceSearch, setSourceSearch] = useState('');
-  const [cteSearch, setCteSearch] = useState('');
-  const [firmSearch, setFirmSearch] = useState('');
+  const [columnSearch, setColumnSearch] = useState('');
   const [expandedTables, setExpandedTables] = useState<Record<string, boolean>>({});
-  // Collapsing keeps the dragged width, so expanding reopens the sidebar at the same size.
-  const [sourceSidebarCollapsed, setSourceSidebarCollapsed] = useState(false);
-  const [sourceSidebarWidth, setSourceSidebarWidth] = useState(DEFAULT_SOURCE_SIDEBAR_WIDTH);
-  const sourceSidebarResizeRef = useRef<{ startX: number; startWidth: number } | null>(null);
-
-  useEffect(() => {
-    const handlePointerMove = (event: MouseEvent) => {
-      const state = sourceSidebarResizeRef.current;
-      if (!state) {
-        return;
-      }
-      const maxWidth = Math.max(
-        MIN_SOURCE_SIDEBAR_WIDTH,
-        Math.floor(window.innerWidth * MAX_SOURCE_SIDEBAR_VIEWPORT_RATIO),
-      );
-      setSourceSidebarWidth(
-        Math.min(maxWidth, Math.max(MIN_SOURCE_SIDEBAR_WIDTH, state.startWidth + event.clientX - state.startX)),
-      );
-    };
-    const handlePointerUp = () => {
-      sourceSidebarResizeRef.current = null;
-    };
-    window.addEventListener('mousemove', handlePointerMove);
-    window.addEventListener('mouseup', handlePointerUp);
-    return () => {
-      window.removeEventListener('mousemove', handlePointerMove);
-      window.removeEventListener('mouseup', handlePointerUp);
-    };
-  }, []);
 
   const activeMapping = mappings.find((m) => m.id === activeMappingId);
   const joinCount = relationships.length;
@@ -297,6 +219,15 @@ export default function PreProcessModal() {
     [physicalColumnGroups, derivedColumnGroups],
   );
 
+  // Source tables grouped by schema, then the CTE Sources section always last.
+  const groupedSources = useMemo(
+    () => [
+      ...groupBySchema(physicalColumnGroups),
+      [CTE_SECTION_LABEL, derivedColumnGroups] as [string, ColumnGroup[]],
+    ],
+    [physicalColumnGroups, derivedColumnGroups],
+  );
+
   // Prefill from the saved mapping once per open (or when switching rows). Keying on the
   // mapping object instead would re-run on every `mappings` update and overwrite edits.
   const prefillKey = isPreProcessModalOpen ? activeMappingId : null;
@@ -318,9 +249,7 @@ export default function PreProcessModal() {
       setExpression('');
       setSelectedColumns([]);
     }
-    setSourceSearch('');
-    setCteSearch('');
-    setFirmSearch('');
+    setColumnSearch('');
   }
 
   useEffect(() => {
@@ -362,8 +291,6 @@ export default function PreProcessModal() {
 
     const updates = {
       expression: trimmedExpression || null,
-      // The NL Rule column mirrors the SQL Preview at the time the rule is applied.
-      nlRule: trimmedExpression || null,
       sourceColumns: selectedColumns,
       sourceColumn: selectedColumns.join(', ') || null,
       mappingMode: 'source' as const,
@@ -397,7 +324,8 @@ export default function PreProcessModal() {
     columnName: string,
     checked?: boolean,
   ) => {
-    const fullValue = `${tableAlias(group.table)}.${columnName}`;
+    const fullValue = group.derivedSource ? derivedColumnReference(group.derivedSource, columnName)
+      : `${tableAlias(group.table)}.${columnName}`;
     const isCurrentlySelected = selectedColumns.some((item) =>
       sourceColumnMatches(item, group, columnName),
     );
@@ -425,265 +353,39 @@ export default function PreProcessModal() {
     );
   };
 
-  const selectedCteCount = selectedColumns.filter((item) =>
-    derivedColumnGroups.some((group) =>
-      group.columns.some((col) => sourceColumnMatches(item, group, col.name ?? '')),
-    ),
-  ).length;
-  const selectedSourceCount = selectedColumns.length - selectedCteCount;
-  const selectionSummary = `${selectedSourceCount} ${selectedSourceCount === 1 ? 'column' : 'columns'}, ${selectedCteCount} CTE selected`;
-
   const isColumnSelected = (group: PreProcessColumnGroup, columnName: string) =>
     selectedColumns.some((item) => sourceColumnMatches(item, group, columnName));
 
-  // Clicking a firm value inserts its value (as a SQL literal) into the expression; the
-  // checkbox reflects whether that literal is present.
-  const isFirmValueSelected = (literal: string) =>
-    firmValueLiteralPattern(literal).test(expression);
-
-  const toggleFirmValue = (literal: string, checked?: boolean) => {
-    const shouldSelect = checked !== undefined ? checked : !isFirmValueSelected(literal);
-    if (shouldSelect) {
-      if (!isFirmValueSelected(literal)) insertText(literal);
-      return;
+  const filteredGroups = useMemo(() => {
+    const query = columnSearch.trim().toLowerCase();
+    if (!query) {
+      // Keep the CTE Sources section (with its empty message) under the source tables.
+      return groupedSources.filter(
+        ([category, groups]) =>
+          groups.length > 0
+          || (category === CTE_SECTION_LABEL && physicalColumnGroups.length > 0),
+      );
     }
-    setExpression((prev) =>
-      prev
-        .replace(firmValueLiteralPattern(literal, 'g'), '$1')
-        .replace(/\s{2,}/g, ' ')
-        .trim(),
-    );
-  };
 
-  const filteredFirmValues = useMemo(() => {
-    const query = firmSearch.trim().toLowerCase();
-    if (!query) return firmValues;
-    return firmValues.filter(
-      (attribute) =>
-        attribute.attribute_name.toLowerCase().includes(query)
-        || String(attribute.attribute_value ?? '').toLowerCase().includes(query),
-    );
-  }, [firmSearch, firmValues]);
-
-  const filteredSourceSchemas = useMemo(
-    () => groupBySchema(filterColumnGroups(physicalColumnGroups, sourceSearch)),
-    [physicalColumnGroups, sourceSearch],
-  );
-
-  const filteredCteGroups = useMemo(
-    () => filterColumnGroups(derivedColumnGroups, cteSearch),
-    [derivedColumnGroups, cteSearch],
-  );
-
-  const renderSectionSearch = (
-    value: string,
-    onChange: (value: string) => void,
-    placeholder: string,
-  ) => (
-    <AiaBox sx={{ ...STICKY_SEARCH_SX, px: 1, pb: 1 }}>
-      <AiaSearchbox
-        value={value}
-        onChange={onChange}
-        placeholder={placeholder}
-        sx={sttmSidebarSearchboxSx}
-        inputSx={sttmSidebarSearchInputSx}
-      />
-    </AiaBox>
-  );
-
-  const renderSectionEmpty = (message: string) => (
-    <AiaText sx={{ px: 1, py: 0.5, ...sttmSidebarSecondaryTextSx, fontStyle: 'italic' }}>
-      {message}
-    </AiaText>
-  );
-
-  const renderColumnGroup = (group: PreProcessColumnGroup, isCte: boolean) => {
-    const isExpanded = expandedTables[group.qualifiedName] ?? true;
-    return (
-      <AiaAccordion
-        key={group.qualifiedName}
-        expanded={isExpanded}
-        onChange={(_, expanded) =>
-          setExpandedTables((prev) => ({
-            ...prev,
-            [group.qualifiedName]: expanded,
+    return groupedSources
+      .map(([category, groups]) => {
+        const filtered = groups
+          .map((group) => ({
+            ...group,
+            columns: group.columns.filter(
+              (col) =>
+                col.name?.toLowerCase().includes(query) ||
+                group.table.toLowerCase().includes(query),
+            ),
           }))
-        }
-        disableGutters
-        elevation={0}
-        sx={{
-          bgcolor: 'transparent',
-          '&:before': { display: 'none' },
-          boxShadow: 'none',
-        }}
-      >
-        <AiaAccordionSummary
-          expandIcon={<ExpandMoreIcon sx={{ fontSize: 18, color: '#6b7280' }} />}
-          sx={{
-            minHeight: 34,
-            px: 0.5,
-            '& .MuiAccordionSummary-content': {
-              my: 0.5,
-              display: 'flex',
-              alignItems: 'center',
-              gap: 0.75,
-              minWidth: 0,
-            },
-          }}
-        >
-          <StorageRoundedIcon sx={{ fontSize: 14, color: '#6b7280', flexShrink: 0 }} />
-          <AiaText
-            title={group.table}
-            sx={{ ...sttmSidebarBodyTextSx, ...singleLineNameSx, fontWeight: 400 }}
-          >
-            {group.table}
-          </AiaText>
-        </AiaAccordionSummary>
-        <AiaAccordionDetails sx={{ p: 0, pb: 0.5 }}>
-          {group.columns.length === 0 && isCte ? (
-            <AiaText sx={{ px: 1.25, py: 0.45, ...sttmSidebarSecondaryTextSx, fontStyle: 'italic' }}>
-              No output columns available for this CTE.
-            </AiaText>
-          ) : null}
-          {group.columns.map((col) => {
-            const colName = col.name ?? '';
-            const isSelected = isColumnSelected(group, colName);
-            const typeLabel = (col.type ? formatSqlType(col.type) : '—').toLowerCase();
+          .filter((group) => group.columns.length > 0);
+        return [category, filtered] as const;
+      })
+      .filter(([, groups]) => groups.length > 0);
+  }, [groupedSources, columnSearch, physicalColumnGroups.length]);
 
-            return (
-              <AiaBox
-                key={`${group.qualifiedName}-${colName}`}
-                onClick={() => toggleColumnSelection(group, colName)}
-                sx={{
-                  px: 1.25,
-                  py: 0.45,
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
-                  gap: 1,
-                  cursor: 'pointer',
-                  borderRadius: '6px',
-                  '&:hover': { bgcolor: '#f3f4f6' },
-                }}
-              >
-                <AiaBox
-                  sx={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    gap: 0.75,
-                    minWidth: 0,
-                    flex: 1,
-                  }}
-                >
-                  <AiaCheckbox
-                    checked={isSelected}
-                    checkHandler={(checked) =>
-                      toggleColumnSelection(group, colName, checked)
-                    }
-                    uncheckedColor="var(--aia-primary-bg-color)"
-                    checkedColor="var(--aia-primary-bg-color)"
-                  />
-                  <AiaBox
-                    sx={{
-                      display: 'flex',
-                      alignItems: 'center',
-                      gap: 0.5,
-                      flex: 1,
-                      minWidth: 0,
-                    }}
-                  >
-                    <AiaText
-                      title={colName}
-                      sx={{
-                        ...sttmSidebarSecondaryTextSx,
-                        ...singleLineNameSx,
-                        color: 'var(--color-text)',
-                      }}
-                    >
-                      {colName}
-                    </AiaText>
-                    {col.isPrimaryKey ? (
-                      <KeyIcon sx={{ fontSize: 16, color: '#ca8a04', flexShrink: 0 }} />
-                    ) : null}
-                    {col.isForeignKey ? (
-                      <LinkIcon sx={{ fontSize: 16, color: '#9ca3af', flexShrink: 0 }} />
-                    ) : null}
-                  </AiaBox>
-                </AiaBox>
-                <AiaText
-                  sx={{
-                    ...sttmSidebarColumnTypeSx,
-                    display: 'block',
-                    mt: 0,
-                    flexShrink: 0,
-                    textAlign: 'right',
-                  }}
-                >
-                  {typeLabel}
-                </AiaText>
-              </AiaBox>
-            );
-          })}
-        </AiaAccordionDetails>
-      </AiaAccordion>
-    );
-  };
-
-  const renderFirmValue = (attribute: ProjectAttributeRecord) => {
-    const name = attribute.attribute_name;
-    const value = String(attribute.attribute_value ?? '');
-    const literal = firmValueLiteral(attribute.attribute_value, attribute.attribute_type);
-    const isSelected = isFirmValueSelected(literal);
-    return (
-      <AiaBox
-        key={attribute.attribute_id}
-        onClick={() => toggleFirmValue(literal)}
-        sx={{
-          px: 1.25,
-          py: 0.6,
-          display: 'flex',
-          alignItems: 'flex-start',
-          gap: 0.75,
-          cursor: 'pointer',
-          borderRadius: '6px',
-          '&:hover': { bgcolor: '#f3f4f6' },
-        }}
-      >
-        <AiaCheckbox
-          checked={isSelected}
-          checkHandler={(checked) => toggleFirmValue(literal, checked)}
-          uncheckedColor="var(--aia-primary-bg-color)"
-          checkedColor="var(--aia-primary-bg-color)"
-        />
-        {/* Name on one line; the value wraps on the line below it. */}
-        <AiaBox sx={{ minWidth: 0, flex: 1 }}>
-          <AiaText
-            title={name}
-            sx={{
-              ...sttmSidebarSecondaryTextSx,
-              ...singleLineNameSx,
-              color: 'var(--color-text)',
-            }}
-          >
-            {name}
-          </AiaText>
-          <AiaText
-            sx={{
-              ...sttmSidebarColumnTypeSx,
-              display: 'block',
-              mt: 0.25,
-              textTransform: 'none',
-              whiteSpace: 'normal',
-              overflowWrap: 'anywhere',
-            }}
-          >
-            {value || '—'}
-          </AiaText>
-        </AiaBox>
-      </AiaBox>
-    );
-  };
-
+  // Ghost-text completions: the aliased columns the left panel inserts, plus the
+  // keywords and function names shared with the other SQL editors.
   const sqlCompletionCandidates = useMemo(() => {
     const identifiers = sourceAttributeGroups.flatMap((group) => {
       const alias = tableAlias(group.table);
@@ -759,7 +461,7 @@ export default function PreProcessModal() {
                 <AiaBox sx={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 1.25, mt: 0.25 }}>
                   <AiaText sx={{ ...textStyleCssVars('secondaryText') }}>
                     Target:{' '}
-                    <AiaBox component="span" sx={{ fontWeight: 700, color: "var(--aia-text-color)" }}>
+                    <AiaBox component="span" sx={{ fontWeight: 700, color: '#111827' }}>
                       {activeMapping.targetColumn}
                     </AiaBox>
                   </AiaText>
@@ -821,143 +523,206 @@ export default function PreProcessModal() {
         <AiaBox
           data-tour={TOUR_TARGETS.preprocessSourceTables}
           sx={{
-            width: sourceSidebarCollapsed ? COLLAPSED_SOURCE_SIDEBAR_WIDTH : sourceSidebarWidth,
-            minWidth: sourceSidebarCollapsed ? COLLAPSED_SOURCE_SIDEBAR_WIDTH : MIN_SOURCE_SIDEBAR_WIDTH,
-            maxWidth: sourceSidebarCollapsed ? COLLAPSED_SOURCE_SIDEBAR_WIDTH : '50vw',
+            width: 340,
             flexShrink: 0,
             borderRight: '1px solid #e5e7eb',
             display: 'flex',
-            minHeight: 0,
-            overflow: 'hidden',
+            flexDirection: 'column',
             bgcolor: '#fff',
           }}
         >
-          {sourceSidebarCollapsed ? (
-            <AiaBox sx={{ width: '100%', minHeight: 0, display: 'flex', flexDirection: 'column' }}>
-              <AiaBox sx={{ flex: 1, minHeight: 0, overflow: 'hidden' }}>
-                <SttmSidebarCollapsedRail
-                  items={[
-                    { kind: 'source', label: 'Source Tables' },
-                    { kind: 'derived', label: CTE_SECTION_LABEL },
-                    ...(activeProjectId ? [{ kind: 'firm' as const, label: 'Firm Values' }] : []),
-                  ]}
-                />
-              </AiaBox>
-              <SttmSidebarCollapseFooter
-                collapsed
-                centered
-                height={FOOTER_ROW_HEIGHT}
-                expandLabel="Expand source sidebar"
-                onToggle={() => setSourceSidebarCollapsed(false)}
-              />
-            </AiaBox>
-          ) : null}
-          {/* Hidden rather than unmounted while collapsed, so search and expanded tables are kept. */}
           <AiaBox
             sx={{
-              display: sourceSidebarCollapsed ? 'none' : 'flex',
-              flexDirection: 'column',
-              flex: 1,
-              minWidth: 0,
-              minHeight: 0,
+              px: 2,
+              py: 1.25,
+              borderBottom: '1px solid #e5e7eb',
             }}
           >
-          <AiaBox sx={{ flex: 1, minHeight: 0, overflow: 'hidden', display: 'flex', flexDirection: 'column' }}>
-            <ResizableSidebarSections
-              // Only Source Tables starts open in this popup.
-              defaultExpanded={{ source: true, cte: false, firm: false }}
-              sections={[
-                {
-                  id: 'source',
-                  title: 'Source Tables',
-                  icon: <SttmSidebarSectionIcon kind="source" />,
-                  content: (
-                    <>
-                      {renderSectionSearch(sourceSearch, setSourceSearch, 'Search tables, columns...')}
-                      <AiaBox sx={{ px: 0.5 }}>
-                        {filteredSourceSchemas.map(([schema, groups]) => (
-                          <AiaBox key={schema} sx={{ mb: 1 }}>
-                            <AiaText sx={sectionCategorySx}>{schema}</AiaText>
-                            {groups.map((group) => renderColumnGroup(group, false))}
-                          </AiaBox>
-                        ))}
-                        {filteredSourceSchemas.length === 0
-                          ? renderSectionEmpty(
-                              physicalColumnGroups.length === 0
-                                ? 'No source tables available. Select tables first.'
-                                : 'No columns match your search.',
-                            )
-                          : null}
-                      </AiaBox>
-                    </>
-                  ),
-                },
-                {
-                  id: 'cte',
-                  title: CTE_SECTION_LABEL,
-                  icon: <SttmSidebarSectionIcon kind="derived" />,
-                  content: (
-                    <>
-                      {renderSectionSearch(cteSearch, setCteSearch, 'Search CTEs, columns...')}
-                      <AiaBox sx={{ px: 0.5 }}>
-                        {filteredCteGroups.map((group) => renderColumnGroup(group, true))}
-                        {filteredCteGroups.length === 0
-                          ? renderSectionEmpty(
-                              derivedColumnGroups.length === 0
-                                ? 'No CTE sources selected in Select Tables.'
-                                : 'No CTEs or columns match your search.',
-                            )
-                          : null}
-                      </AiaBox>
-                    </>
-                  ),
-                },
-                ...(activeProjectId
-                  ? [
-                      {
-                        id: 'firm',
-                        title: 'Firm Values',
-                        icon: <SttmSidebarSectionIcon kind="firm" />,
-                        content: (
-                          <>
-                            {renderSectionSearch(firmSearch, setFirmSearch, 'Search firm values...')}
-                            <AiaBox sx={{ px: 0.5 }}>
-                              {filteredFirmValues.map((attribute) => renderFirmValue(attribute))}
-                              {filteredFirmValues.length === 0
-                                ? renderSectionEmpty(
-                                    firmValues.length === 0
-                                      ? 'No firm values in this project.'
-                                      : 'No firm values match your search.',
-                                  )
-                                : null}
+            <AiaBox sx={{ display: 'flex', alignItems: 'center', gap: 0.75 }}>
+              <StorageRoundedIcon sx={{ fontSize: 16, color: '#374151' }} />
+              <AiaText sx={{ ...sttmSidebarBodyTextSx, fontWeight: 600 }}>Source Tables</AiaText>
+            </AiaBox>
+          </AiaBox>
+
+          <AiaBox sx={{ p: 1.5, borderBottom: '1px solid #e5e7eb' }}>
+            <AiaSearchbox
+              value={columnSearch}
+              onChange={setColumnSearch}
+              placeholder="Search columns..."
+              inputSx={sttmSidebarSearchInputSx}
+            />
+          </AiaBox>
+
+          <AiaBox sx={{ flex: 1, overflowY: 'auto', overflowX: 'hidden', px: 1, py: 1 }}>
+            {filteredGroups.map(([category, groups]) => (
+              <AiaBox key={category} sx={{ mb: 1.5 }}>
+                <AiaText
+                  sx={{
+                    px: 1,
+                    py: 0.5,
+                    ...sttmSidebarSecondaryTextSx,
+                    letterSpacing: '0.08em',
+                    textTransform: 'uppercase',
+                  }}
+                >
+                  {category}
+                </AiaText>
+                {groups.length === 0 ? (
+                  <AiaText sx={{ px: 1, py: 0.5, ...sttmSidebarSecondaryTextSx, fontStyle: 'italic' }}>
+                    No CTE sources selected in Select Tables.
+                  </AiaText>
+                ) : null}
+                {groups.map((group) => {
+                  const isExpanded = expandedTables[group.qualifiedName] ?? true;
+                  return (
+                    <AiaAccordion
+                      key={group.qualifiedName}
+                      expanded={isExpanded}
+                      onChange={(_, expanded) =>
+                        setExpandedTables((prev) => ({
+                          ...prev,
+                          [group.qualifiedName]: expanded,
+                        }))
+                      }
+                      disableGutters
+                      elevation={0}
+                      sx={{
+                        bgcolor: 'transparent',
+                        '&:before': { display: 'none' },
+                        boxShadow: 'none',
+                      }}
+                    >
+                      <AiaAccordionSummary
+                        expandIcon={<ExpandMoreIcon sx={{ fontSize: 18, color: '#6b7280' }} />}
+                        sx={{
+                          minHeight: 34,
+                          px: 0.5,
+                          '& .MuiAccordionSummary-content': {
+                            my: 0.5,
+                            display: 'flex',
+                            alignItems: 'center',
+                            gap: 0.75,
+                            minWidth: 0,
+                          },
+                        }}
+                      >
+                        <StorageRoundedIcon sx={{ fontSize: 14, color: '#6b7280', flexShrink: 0 }} />
+                        <AiaText
+                          title={group.table}
+                          sx={{ ...sttmSidebarBodyTextSx, ...singleLineNameSx, fontWeight: 400 }}
+                        >
+                          {group.table}
+                        </AiaText>
+                      </AiaAccordionSummary>
+                      <AiaAccordionDetails sx={{ p: 0, pb: 0.5 }}>
+                        {group.columns.length === 0 && derivedColumnGroups.includes(group) ? (
+                          <AiaText sx={{ px: 1.25, py: 0.45, ...sttmSidebarSecondaryTextSx, fontStyle: 'italic' }}>
+                            No output columns available for this CTE.
+                          </AiaText>
+                        ) : null}
+                        {group.columns.map((col) => {
+                          const colName = col.name ?? '';
+                          const isSelected = isColumnSelected(group, colName);
+                          const typeLabel = (col.type ? formatSqlType(col.type) : '—').toLowerCase();
+
+                          return (
+                            <AiaBox
+                              key={`${group.qualifiedName}-${colName}`}
+                              onClick={() => toggleColumnSelection(group, colName)}
+                              sx={{
+                                px: 1.25,
+                                py: 0.45,
+                                display: 'flex',
+                                alignItems: 'center',
+                                justifyContent: 'space-between',
+                                gap: 1,
+                                cursor: 'pointer',
+                                borderRadius: '6px',
+                                '&:hover': { bgcolor: '#f3f4f6' },
+                              }}
+                            >
+                              <AiaBox
+                                sx={{
+                                  display: 'flex',
+                                  alignItems: 'center',
+                                  gap: 0.75,
+                                  minWidth: 0,
+                                  flex: 1,
+                                }}
+                              >
+                                <AiaCheckbox
+                                  checked={isSelected}
+                                  checkHandler={(checked) =>
+                                    toggleColumnSelection(group, colName, checked)
+                                  }
+                                  uncheckedColor="var(--aia-primary-bg-color)"
+                                  checkedColor="var(--aia-primary-bg-color)"
+                                />
+                                <AiaBox
+                                  sx={{
+                                    display: 'flex',
+                                    alignItems: 'center',
+                                    gap: 0.5,
+                                    flex: 1,
+                                    minWidth: 0,
+                                  }}
+                                >
+                                  <AiaText
+                                    title={colName}
+                                    sx={{
+                                      ...sttmSidebarSecondaryTextSx,
+                                      ...singleLineNameSx,
+                                      color: 'var(--color-text)',
+                                    }}
+                                  >
+                                    {colName}
+                                  </AiaText>
+                                  {col.isPrimaryKey ? (
+                                    <KeyIcon sx={{ fontSize: 16, color: '#ca8a04', flexShrink: 0 }} />
+                                  ) : null}
+                                  {col.isForeignKey ? (
+                                    <LinkIcon sx={{ fontSize: 16, color: '#9ca3af', flexShrink: 0 }} />
+                                  ) : null}
+                                </AiaBox>
+                              </AiaBox>
+                              <AiaText
+                                sx={{
+                                  ...sttmSidebarColumnTypeSx,
+                                  display: 'block',
+                                  mt: 0,
+                                  flexShrink: 0,
+                                  textAlign: 'right',
+                                }}
+                              >
+                                {typeLabel}
+                              </AiaText>
                             </AiaBox>
-                          </>
-                        ),
-                      },
-                    ]
-                  : []),
-              ]}
-            />
+                          );
+                        })}
+                      </AiaAccordionDetails>
+                    </AiaAccordion>
+                  );
+                })}
+              </AiaBox>
+            ))}
+            {filteredGroups.length === 0 && (
+              <AiaText
+                sx={{
+                  p: 2,
+                  fontSize: '0.8rem',
+                  color: '#9ca3af',
+                  fontStyle: 'italic',
+                  textAlign: 'center',
+                }}
+              >
+                {sourceAttributeGroups.length === 0
+                  ? 'No source attributes available. Select tables first.'
+                  : 'No columns match your search.'}
+              </AiaText>
+            )}
           </AiaBox>
-          <SttmSidebarCollapseFooter
-            collapsed={false}
-            height={FOOTER_ROW_HEIGHT}
-            collapseLabel="Collapse source sidebar"
-            onToggle={() => setSourceSidebarCollapsed(true)}
-          />
-          </AiaBox>
-          {sourceSidebarCollapsed ? null : (
-            <AiaResizeHandle
-              direction="horizontal"
-              onMouseDown={(event) => {
-                event.preventDefault();
-                sourceSidebarResizeRef.current = { startX: event.clientX, startWidth: sourceSidebarWidth };
-              }}
-            />
-          )}
         </AiaBox>
 
-        <AiaBox sx={{ flex: 1, minWidth: 0, minHeight: 0, display: 'flex', flexDirection: 'column' }}>
         <AiaBox
           data-tour={TOUR_TARGETS.preprocessSqlEditor}
           sx={{
@@ -980,7 +745,6 @@ export default function PreProcessModal() {
             showFunctionLibrary
             showCopy
             functionLibraryTourTargets={{
-              root: TOUR_TARGETS.preprocessFunctionLibraryRoot,
               library: TOUR_TARGETS.preprocessFunctionLibrary,
               tabs: TOUR_TARGETS.preprocessFunctionTabs,
               panel: TOUR_TARGETS.preprocessFunctionLibrary,
@@ -991,23 +755,22 @@ export default function PreProcessModal() {
             sx={{ width: '100%', flex: 1, minHeight: 0 }}
           />
         </AiaBox>
+      </AiaBox>
 
       <AiaBox
         sx={{
           px: 3,
-          height: FOOTER_ROW_HEIGHT,
-          flexShrink: 0,
+          py: 2.25,
           borderTop: '1px solid #f1f5f9',
           display: 'flex',
           justifyContent: 'space-between',
           alignItems: 'center',
-          gap: 2,
         }}
       >
-        <AiaText title={selectionSummary} sx={{ fontSize: 12, color: '#64748b', ...singleLineNameSx }}>
-          {selectionSummary}
+        <AiaText sx={{ fontSize: 12, color: '#64748b' }}>
+          {selectedColumns.length} columns selected
         </AiaText>
-        <AiaBox sx={{ display: 'flex', gap: 1.5, flexShrink: 0 }}>
+        <AiaBox sx={{ display: 'flex', gap: 1.5 }}>
           <AiaButton
             variant="outlined"
             size="large"
@@ -1029,8 +792,6 @@ export default function PreProcessModal() {
           >
             Apply Rule
           </AiaButton>
-        </AiaBox>
-      </AiaBox>
         </AiaBox>
       </AiaBox>
     </AiaDialog>

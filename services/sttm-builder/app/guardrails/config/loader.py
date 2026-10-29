@@ -186,7 +186,8 @@ def build_default_config(settings: Settings | None = None) -> GuardrailsConfig:
         grounding_policy=GroundingPolicyConfig(),
         managed_safety=ManagedSafetyConfig(),
         redaction=RedactionConfig(
-            engine="presidio" if settings and settings.guardrails_presidio_enabled else "internal"
+            engine="presidio" if settings and settings.guardrails_presidio_enabled else "internal",
+            redact_agent_requests=bool(settings and settings.guardrails_redact_agent_requests),
         ),
         output=OutputConfig(reject_if_contains_raw_pii=settings.guardrails_reject_raw_pii if settings else False),
         audit=AuditConfig(backend="logger", async_enabled=True),

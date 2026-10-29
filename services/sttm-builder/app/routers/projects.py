@@ -4,7 +4,7 @@ from typing import Annotated
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request
 
-from app.api.deps import get_project_service
+from app.api.deps import get_project_service, get_transactional_project_service, get_postsave_projection_runner
 from app.auth.dependencies import get_current_principal
 from app.core.config import Settings, get_settings
 from app.core.exceptions import SnowflakeQueryError
@@ -14,6 +14,8 @@ from app.schema.contracts import ApiActor, ApiRequestEnvelope, ApiResponseEnvelo
 from app.schema.project import (
     MappingPrecedentLinkRecord,
     MappingPrecedentLinksUpdate,
+    ProjectAttributeBatchUpsertRequest,
+    ProjectAttributeBatchUpsertResponse,
     ProjectAttributeCreateRequest,
     ProjectAttributeImportRequest,
     ProjectAttributeRecord,
@@ -193,7 +195,7 @@ def create_project(
 def create_project_from_template(
     request: Request,
     body: ApiRequestEnvelope[ProjectCreateFromTemplateRequest] | ProjectCreateFromTemplateRequest,
-    service: Annotated[ProjectService, Depends(get_project_service)],
+    service: Annotated[ProjectService, Depends(get_transactional_project_service)],
 ) -> ApiResponseEnvelope[ProjectBootstrapResponse]:
     _require_edit(request)
     payload = _unwrap(body, ProjectCreateFromTemplateRequest)
@@ -249,6 +251,28 @@ def create_project_attribute(
         actor=_actor_from_request(request),
         context={"project_id": project_id},
         data=service.create_project_attribute(project_id, payload, user_id=_user_id(request)),
+    )
+
+
+@router.post(
+    "/projects/{project_id}/attributes/batch-upsert",
+    response_model=ApiResponseEnvelope[ProjectAttributeBatchUpsertResponse],
+)
+def upsert_project_attributes(
+    request: Request,
+    project_id: str,
+    body: ApiRequestEnvelope[ProjectAttributeBatchUpsertRequest] | ProjectAttributeBatchUpsertRequest,
+    service: Annotated[ProjectService, Depends(get_project_service)],
+) -> ApiResponseEnvelope[ProjectAttributeBatchUpsertResponse]:
+    _require_edit(request)
+    payload = _unwrap(body, ProjectAttributeBatchUpsertRequest)
+    return build_response_envelope(
+        operation="projects.attributes.batch_upsert",
+        request=request,
+        request_id=getattr(body, "request_id", None),
+        actor=_actor_from_request(request),
+        context={"project_id": project_id},
+        data=service.upsert_project_attributes(project_id, payload, user_id=_user_id(request)),
     )
 
 
@@ -344,7 +368,7 @@ def create_project_sttm(
     request: Request,
     project_id: str,
     body: ApiRequestEnvelope[STTMCreateRequest] | STTMCreateRequest,
-    service: Annotated[ProjectService, Depends(get_project_service)],
+    service: Annotated[ProjectService, Depends(get_transactional_project_service)],
 ) -> ApiResponseEnvelope[STTMRecord]:
     _require_edit(request)
     payload = _unwrap(body, STTMCreateRequest)
@@ -456,6 +480,7 @@ def get_sttm(
     sttm_id: str,
     service: Annotated[ProjectService, Depends(get_project_service)],
     settings: Annotated[Settings, Depends(get_settings)],
+    force_refresh: bool = False,
     include_history: Annotated[
         bool,
         Query(
@@ -467,7 +492,7 @@ def get_sttm(
     ] = False,
 ) -> ApiResponseEnvelope[STTMDetailResponse]:
     principal = get_current_principal(request)
-    if settings.backend_read_cache_v1 and not include_history:
+    if settings.backend_read_cache_v1 and not include_history and not force_refresh:
         cache_key = (
             "projects:sttm-detail:"
             f"{principal.snowflake_user or principal.user_id}:"
@@ -477,7 +502,7 @@ def get_sttm(
             cache_key,
             ttl_seconds=settings.backend_project_summary_cache_seconds,
             loader=lambda: service.get_sttm_detail(sttm_id, include_history=False),
-            sliding=True,
+            sliding=False,
         )
     else:
         # Full audit history can be tens of megabytes, so it is always fetched on
@@ -500,20 +525,25 @@ def autosave_sttm(
     background_tasks: BackgroundTasks,
     sttm_id: str,
     body: ApiRequestEnvelope[STTMAutosaveRequest] | STTMAutosaveRequest,
-    service: Annotated[ProjectService, Depends(get_project_service)],
+    service: Annotated[ProjectService, Depends(get_transactional_project_service, scope="function")],
+    projection_runner=Depends(get_postsave_projection_runner),
 ) -> ApiResponseEnvelope[STTMAutosaveResponse]:
     _require_edit(request)
     payload = _unwrap(body, STTMAutosaveRequest)
     try:
-        data = service.autosave_sttm(sttm_id, payload, user_id=_user_id(request))
+        # Snapshot, rows, header and outbox commit before acknowledgment.
+        # Background projection owns a separate caller-scoped session.
+        data = service.autosave_sttm(sttm_id, payload, user_id=_user_id(request), defer_postsave=True)
     except SnowflakeQueryError as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
     if data.post_save_job_id:
         background_tasks.add_task(
-            service.process_postsave_jobs,
+            projection_runner,
             worker_id=f"autosave:{sttm_id}",
+            sttm_id=sttm_id,
             max_jobs=4,
         )
+    invalidate_read_cache("projects:", "recommendations:")
     return build_response_envelope(
         operation="sttms.autosave",
         request=request,
@@ -562,9 +592,11 @@ def get_sttm_post_save_job(
 @router.post("/sttms/{sttm_id}/publish", response_model=ApiResponseEnvelope[STTMPublishResponse])
 def publish_sttm(
     request: Request,
+    background_tasks: BackgroundTasks,
     sttm_id: str,
     body: ApiRequestEnvelope[STTMPublishRequest] | STTMPublishRequest,
-    service: Annotated[ProjectService, Depends(get_project_service)],
+    service: Annotated[ProjectService, Depends(get_transactional_project_service, scope="function")],
+    projection_runner=Depends(get_postsave_projection_runner),
 ) -> ApiResponseEnvelope[STTMPublishResponse]:
     _require_publish(request)
     payload = _unwrap(body, STTMPublishRequest)
@@ -572,6 +604,15 @@ def publish_sttm(
         data = service.publish_sttm(sttm_id, payload, user_id=_user_id(request))
     except SnowflakeQueryError as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
+    if data.learning_job_id and data.learning_status in {"queued", "running"}:
+        background_tasks.add_task(
+            projection_runner,
+            worker_id=f"publish:{sttm_id}",
+            sttm_id=sttm_id,
+            snapshot_id=data.snapshot_id,
+            max_jobs=4,
+        )
+    invalidate_read_cache("projects:", "recommendations:")
     return build_response_envelope(
         operation="sttms.publish",
         request=request,

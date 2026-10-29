@@ -1,5 +1,8 @@
 import logging
 import time
+from contextlib import asynccontextmanager
+
+from app.core.snowflake import close_write_pools
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
@@ -28,7 +31,16 @@ from app.routers.upload import router as upload_router
 _settings = get_settings()
 logger = logging.getLogger(__name__)
 
+@asynccontextmanager
+async def lifespan(app):
+    try:
+        yield
+    finally:
+        close_write_pools()
+
+
 app = FastAPI(
+    lifespan=lifespan,
     title=_settings.app_name,
     version=_settings.app_version,
     docs_url=None,

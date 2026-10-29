@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
@@ -10,6 +11,7 @@ from app.auth.dependencies import get_current_principal
 from app.auth.models import AppPersona
 from app.core.config import Settings, get_settings
 from app.core.bundle_curation import BundleCurationError, BundleCurationService
+from app.core.fir_pipeline_health import fir_pipeline_health
 from app.core.snowflake import SnowflakeClient
 from app.core.target_mapping_patterns import TargetMappingPatternService
 from app.schema.bundle_curation import BundleCurationPromotionRequest
@@ -227,6 +229,89 @@ def approve_generated_learning(
     )
 
 
+@router.get("/retrieval-health")
+def retrieval_health(
+    request: Request,
+    client: Annotated[SnowflakeClient, Depends(get_snowflake_client)],
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> ApiResponseEnvelope[dict]:
+    """Probe configured Search services with the same authenticated caller session."""
+    _require_admin(request)
+    from app.core.snowflake_search import SearchUnavailableError, search_service
+    results = []
+    from app.core.snowflake import SnowflakeClient as SessionWrapper
+    wrapper = SessionWrapper.__new__(SessionWrapper)
+    wrapper._session = client.session
+    search_context = getattr(client.session, "_workbench_search_context", None)
+    caller = {"auth_mode": "caller_oauth" if isinstance(search_context, dict) else "connector_session_token"}
+    if isinstance(search_context, dict):
+        caller["search_host"] = search_context.get("host")
+    try:
+        transport = wrapper.get_rest_session_context()
+        identity_rows = client.session.sql("SELECT CURRENT_ROLE() AS ROLE_NAME, CURRENT_USER() AS USER_NAME").collect()
+        caller.update({"role": str(identity_rows[0]["ROLE_NAME"]), "user": str(identity_rows[0]["USER_NAME"]),
+                       "transport_host": transport.host})
+    except Exception as context_error:
+        caller["context_error_type"] = type(context_error).__name__
+    for name, columns in ((settings.automap_recipe_search_service, ["PATTERN_ID"]),
+                          ("CSS_FIR_KNOWLEDGE", ["KNOWLEDGE_ID"])):
+        service = settings.qualify_metadata_object_name(name)
+        try:
+            hits = search_service(client.session, service, query="retrieval health check",
+                                  columns=columns, filters={}, limit=1)
+            results.append({"service": service, "status": "available", "returned_hit_count": len(hits)})
+        except Exception as exc:
+            error = {"service": service, "status": "unavailable", "error_type": type(exc).__name__}
+            if isinstance(exc, SearchUnavailableError):
+                error.update(exc.diagnostics())
+            # DESCRIBE uses exactly the failing caller session, not the IDE or
+            # task-owner role. Return metadata only, never indexed contents.
+            if all(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_$]*", part) for part in service.split(".")):
+                try:
+                    rows = client.session.sql(f"DESCRIBE CORTEX SEARCH SERVICE {service}").collect()
+                    row = rows[0].as_dict() if rows else {}
+                    row = {str(key).lower(): value for key, value in row.items()}
+                    error["caller_visibility"] = "visible" if row else "unknown"
+                    error["service_query_url"] = row.get("service_query_url")
+                    error["serving_state"] = row.get("serving_state")
+                except Exception as describe_error:
+                    error["caller_visibility"] = "unavailable"
+                    error["metadata_error_type"] = type(describe_error).__name__
+                    error["metadata_error_code"] = str(getattr(describe_error, "sql_error_code", "") or "")
+                    error["metadata_sqlstate"] = str(getattr(describe_error, "sql_state", "") or "")
+            public_host = getattr(settings, "rest_snowflake_host", "")
+            if public_host and public_host != caller.get("transport_host"):
+                try:
+                    alternative = search_service(client.session, service, query="retrieval health check",
+                        columns=columns, filters={}, limit=1, diagnostic_host=public_host)
+                    error["public_host_probe"] = {"host": public_host, "status": "available", "returned_hit_count": len(alternative)}
+                except Exception as alternate_error:
+                    error["public_host_probe"] = {"host": public_host, "status": "unavailable", "error_type": type(alternate_error).__name__}
+                    if isinstance(alternate_error, SearchUnavailableError):
+                        error["public_host_probe"].update(alternate_error.diagnostics())
+            if public_host and getattr(settings, "uses_custom_oauth", False):
+                # Match the existing Agent/Analyst caller auth contract, not a
+                # service token or another identity. Diagnostic only.
+                try:
+                    from app.api.deps import _custom_oauth_principal
+                    principal = _custom_oauth_principal(request)
+                    headers = {"Authorization": f"Bearer {principal.snowflake_user_token}",
+                               "X-Snowflake-Authorization-Token-Type": "OAUTH", "Content-Type": "application/json"}
+                    if principal.snowflake_role:
+                        headers["X-Snowflake-Role"] = principal.snowflake_role
+                    hits = search_service(client.session, service, query="retrieval health check", columns=columns,
+                                          filters={}, limit=1, diagnostic_host=public_host, diagnostic_headers=headers)
+                    error["caller_oauth_probe"] = {"status": "available", "returned_hit_count": len(hits)}
+                except Exception as oauth_error:
+                    error["caller_oauth_probe"] = {"status": "unavailable", "error_type": type(oauth_error).__name__}
+                    if isinstance(oauth_error, SearchUnavailableError):
+                        error["caller_oauth_probe"].update(oauth_error.diagnostics())
+            results.append(error)
+    return build_response_envelope(operation="fir.retrieval.health", request=request,
+                                   data={"healthy": all(item["status"] == "available" for item in results),
+                                         "caller": caller, "services": results})
+
+
 @router.get("/jobs")
 def list_learning_jobs(
     request: Request,
@@ -405,6 +490,20 @@ def get_mapping_knowledge_graph(
         operation="fir.mapping_knowledge_graph.get",
         request=request,
         data=graph,
+    )
+
+
+@router.get("/admin/pipeline-health")
+def get_pipeline_health(
+    request: Request,
+    client: Annotated[SnowflakeClient, Depends(get_snowflake_client)],
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> ApiResponseEnvelope[dict]:
+    _require_admin(request)
+    return build_response_envelope(
+        operation="fir.pipeline.health",
+        request=request,
+        data=fir_pipeline_health(client.session, settings),
     )
 
 

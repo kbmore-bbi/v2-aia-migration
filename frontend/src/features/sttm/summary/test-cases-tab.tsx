@@ -1,6 +1,6 @@
 "use client";
 
-import { APP_FONT_FAMILY } from '@/theme/fonts';
+import { APP_FONT_FAMILY } from "@/theme/fonts";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   Alert,
@@ -55,6 +55,7 @@ import {
   type TestSuiteKey,
 } from "./test-cases-data";
 
+const MONO_FONT = APP_FONT_FAMILY;
 
 const PANEL_WIDTH = 224;
 const PANEL_COLLAPSED_WIDTH = 44;
@@ -249,7 +250,7 @@ function MappingRuleChips({ rules }: { rules: string[] }) {
             borderRadius: "4px",
             backgroundColor: "#EEF2FF",
             border: "1px solid #E0E7FF",
-            fontFamily: APP_FONT_FAMILY,
+            fontFamily: MONO_FONT,
             fontSize: "0.64rem",
             fontWeight: 600,
             color: "#4F46E5",
@@ -330,7 +331,7 @@ function SampleDataView() {
                       fontSize: "0.68rem",
                       fontWeight: 700,
                       color: "#0f172a",
-                      fontFamily: APP_FONT_FAMILY,
+                      fontFamily: MONO_FONT,
                       lineHeight: 1.4,
                     }}
                   >
@@ -341,7 +342,7 @@ function SampleDataView() {
                       fontSize: "0.62rem",
                       fontWeight: 500,
                       color: "#94a3b8",
-                      fontFamily: APP_FONT_FAMILY,
+                      fontFamily: MONO_FONT,
                       lineHeight: 1.4,
                       textTransform: "none",
                     }}
@@ -362,11 +363,11 @@ function SampleDataView() {
                   const cell = row[column.key];
                   return (
                     <TableCell key={column.key}>
-                      <Typography sx={{ fontSize: "0.72rem", color: "#0f172a", fontFamily: APP_FONT_FAMILY, lineHeight: 1.45 }}>
+                      <Typography sx={{ fontSize: "0.72rem", color: "#0f172a", fontFamily: MONO_FONT, lineHeight: 1.45 }}>
                         {cell?.raw ?? ""}
                       </Typography>
                       {cell?.transformed ? (
-                        <Typography sx={{ fontSize: "0.66rem", color: "#7C3AED", fontFamily: APP_FONT_FAMILY, lineHeight: 1.45 }}>
+                        <Typography sx={{ fontSize: "0.66rem", color: "#7C3AED", fontFamily: MONO_FONT, lineHeight: 1.45 }}>
                           {cell.transformed}
                         </Typography>
                       ) : null}
@@ -454,10 +455,10 @@ export function TestCasesTab({
   );
 
   useEffect(() => {
-    if (requestPayload && payloadKey && !result && !loading && !errorMessage) {
+    if (active && requestPayload && payloadKey && !result && !loading && !errorMessage) {
       void generate(false);
     }
-  }, [errorMessage, generate, loading, payloadKey, requestPayload, result]);
+  }, [active, errorMessage, generate, loading, payloadKey, requestPayload, result]);
 
   const testCases = useMemo(
     () => (result?.test_case_document ?? []).map(toUiTestCase),
@@ -835,7 +836,7 @@ export function TestCasesTab({
                             borderRadius: "4px",
                             backgroundColor: "#EEF2FF",
                             border: "1px solid #C7D2FE",
-                            fontFamily: APP_FONT_FAMILY,
+                            fontFamily: MONO_FONT,
                             fontSize: "0.66rem",
                             fontWeight: 700,
                             color: "#4338CA",
@@ -851,14 +852,14 @@ export function TestCasesTab({
                         </Typography>
                       </TableCell>
                       <TableCell>
-                        <Typography sx={{ fontSize: "0.72rem", fontWeight: 700, color: "#0f172a", fontFamily: APP_FONT_FAMILY }}>
+                        <Typography sx={{ fontSize: "0.72rem", fontWeight: 700, color: "#0f172a", fontFamily: MONO_FONT }}>
                           {row.targetAttribute}
                         </Typography>
                       </TableCell>
                       <TableCell>
                         <Box sx={{ display: "inline-flex", alignItems: "center", gap: 0.6 }}>
                           <Box sx={{ width: 7, height: 7, borderRadius: "50%", backgroundColor: "#10B981", flexShrink: 0 }} />
-                          <Typography sx={{ fontSize: "0.72rem", color: "#334155", fontFamily: APP_FONT_FAMILY }}>
+                          <Typography sx={{ fontSize: "0.72rem", color: "#334155", fontFamily: MONO_FONT }}>
                             {row.sourceColumn}
                           </Typography>
                         </Box>
@@ -885,12 +886,12 @@ export function TestCasesTab({
                         <TestTypeChip type={row.testType} />
                       </TableCell>
                       <TableCell>
-                        <Typography sx={{ fontSize: "0.72rem", color: "#0f172a", fontFamily: APP_FONT_FAMILY }}>
+                        <Typography sx={{ fontSize: "0.72rem", color: "#0f172a", fontFamily: MONO_FONT }}>
                           {row.sampleSourceInput}
                         </Typography>
                       </TableCell>
                       <TableCell>
-                        <Typography sx={{ fontSize: "0.72rem", color: "#059669", fontFamily: APP_FONT_FAMILY, lineHeight: 1.45 }}>
+                        <Typography sx={{ fontSize: "0.72rem", color: "#059669", fontFamily: MONO_FONT, lineHeight: 1.45 }}>
                           {row.expectedTargetValue}
                         </Typography>
                       </TableCell>

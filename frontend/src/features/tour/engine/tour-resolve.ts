@@ -1,4 +1,4 @@
-import { getTourById, normalizeTourPath, resolveTourForPath } from "../registry";
+import { getTourById, resolveTourForPath } from "../registry";
 import type { TourId } from "../types/tour.types";
 
 export function hasVisibleTourAnchor(dataTourValue: string) {
@@ -21,7 +21,7 @@ export function resolveActiveTabTourId(): TourId | null {
  * Ensures revisiting a page does not pick a different unseen contextual tour id.
  */
 export function resolvePrimaryTourIdForPath(effectivePath: string): TourId | null {
-  const normalized = normalizeTourPath(effectivePath);
+  const normalized = effectivePath.replace(/\/$/, "") || "/";
 
   if (normalized.startsWith("/sttm/builder/new/mapping")) return "sttm-mapping";
   if (normalized.startsWith("/sttm/builder/new/summary")) return "sttm-summary";
@@ -37,11 +37,10 @@ export function resolveTourIdForContext(
 ): TourId | null {
   if (modalTourId) return modalTourId;
 
-  const normalized = normalizeTourPath(effectivePath);
-  const resolved = resolveTourForPath(normalized);
+  const resolved = resolveTourForPath(effectivePath);
   if (!resolved) return null;
 
-  if (normalized.startsWith("/sttm/builder/new/mapping")) {
+  if (effectivePath.startsWith("/sttm/builder/new/mapping")) {
     const tabTourId = resolveActiveTabTourId();
     if (tabTourId) return tabTourId;
     if (hasVisibleTourAnchor("sttm-row-selection-bar")) return "sttm-publish";
@@ -51,7 +50,7 @@ export function resolveTourIdForContext(
     return "sttm-mapping";
   }
 
-  if (normalized.startsWith("/sttm/builder/new/summary")) {
+  if (effectivePath.startsWith("/sttm/builder/new/summary")) {
     const tabTourId = resolveActiveTabTourId();
     if (tabTourId) return tabTourId;
     if (hasVisibleTourAnchor("sttm-dbt-conversion-panel")) return "sttm-dbt-conversion";

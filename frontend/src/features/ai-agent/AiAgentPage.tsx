@@ -411,6 +411,7 @@ function AiAgentPageContent() {
         template_id: project.projectTemplateId || "CRM_MIGRATION",
         source_system_key: project.sourceSystemKey || "OTHER",
         bootstrap_mode: project.bootstrapMode || "AUTO",
+        selected_target_tables: project.selectedTargetTables,
         idempotency_key: project.bootstrapIdempotencyKey || `project-${Date.now()}`,
       });
       setProjects((current) => [result.project, ...current]);
@@ -424,6 +425,7 @@ function AiAgentPageContent() {
       if (process.env.NODE_ENV === "development") {
         console.warn("Project creation failed from AI Agent page.", error);
       }
+      throw error;
     }
   };
 
@@ -700,6 +702,10 @@ function AiAgentPageContent() {
         open={isNewProjectOpen}
         onClose={() => setIsNewProjectOpen(false)}
         onCreate={handleCreateProject}
+        availableProjects={projects.map((project) => ({
+          id: project.project_id,
+          name: project.project_name || project.project_id,
+        }))}
       />
     </AiaBox>
   );

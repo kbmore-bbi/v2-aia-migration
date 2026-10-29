@@ -144,7 +144,7 @@ class AgentLearningService:
                   AND STATUS = 'active'
                   AND (
                       ATTRIBUTES:target_column::STRING IN ({target_cols_sql})
-                      OR ARRAY_CONTAINS(ATTRIBUTES:target_columns::ARRAY, '{target_columns[0]}'::VARIANT)
+                      OR ARRAY_CONTAINS('{self._escape_sql(target_columns[0])}'::VARIANT, ATTRIBUTES:target_columns::ARRAY)
                   )
                 ORDER BY CONFIDENCE DESC, CREATED_AT DESC
                 LIMIT {max_results}
@@ -197,35 +197,52 @@ class AgentLearningService:
         tags: list[str] | None = None,
         confidence: float = 0.7,
         user_id: str | None = None,
+        strict: bool = False,
     ) -> str:
         """Record a new learning for an agent.
 
         Returns:
             The learning_id of the created or updated learning
         """
+        from app.core.learning_evidence import capture_attributes, captured_learning_key
+
+        attributes = capture_attributes(attributes, entity_ids)
+        if attributes["trust_stage"] != "observation":
+            from app.core.learning_receipts import verify_receipts
+            if "capture" not in verify_receipts(self._session, self._settings, [("capture", attributes, entity_ids or {})]):
+                raise ValueError("Learning receipt does not match durable capture authority")
         learning_id = f"lrn_{uuid4().hex[:16]}"
-        learning_key = self._generate_learning_key(agent_type, learning_type, attributes)
+        learning_key = captured_learning_key(agent_type, learning_type, attributes) or self._generate_learning_key(
+            agent_type, learning_type, {"attributes": attributes, "entity_ids": entity_ids},
+        )
+
+        if strict:
+            # Retryable projections use deterministic DML, not a procedure that
+            # may increase support on every replay or hide a failed write.
+            resolved_id = self._record_learning_direct(
+                f"lrn_{learning_key[:24]}", agent_type, learning_type, learning_key,
+                summary, attributes, entity_type, entity_ids, tags, confidence, user_id,
+            )
+            self._invalidate_prepared_learning_contexts()
+            return resolved_id
 
         if self._record_procedure_available is not False:
             try:
                 result = self._session.sql(f"""
                     CALL {self._schema}.SP_RECORD_AGENT_LEARNING(
-                        '{agent_type}',
-                        '{learning_type}',
-                        '{self._escape_sql(summary)}',
-                        PARSE_JSON('{self._escape_sql(json.dumps(attributes))}'),
-                        {self._quote_or_null(entity_type)},
-                        {self._json_or_null(entity_ids)},
-                        {self._array_or_null(tags)},
-                        {confidence},
-                        {self._quote_or_null(user_id)}
+                        ?, ?, ?, PARSE_JSON(?), ?, PARSE_JSON(?),
+                        PARSE_JSON(?)::ARRAY, ?, ?
                     )
-                """).collect()
+                """, params=[
+                    agent_type, learning_type, summary, json.dumps(attributes),
+                    entity_type, json.dumps(entity_ids) if entity_ids is not None else None,
+                    json.dumps(tags) if tags is not None else None, confidence, user_id,
+                ]).collect()
                 self._record_procedure_available = True
-                if result:
+                if result and result[0][0]:
                     resolved_id = str(result[0][0])
                 else:
-                    resolved_id = learning_id
+                    raise ValueError("Learning procedure did not return a persisted active record")
                 self._invalidate_prepared_learning_contexts()
                 return resolved_id
             except Exception as exc:
@@ -319,6 +336,7 @@ class AgentLearningService:
         target_table: str | None = None,
         source_tables: list[str] | None = None,
         provenance: str | None = None,
+        strict: bool = False,
     ) -> str:
         """Record a mapping acceptance as a SOURCE_MAPPING learning."""
         target_label = (
@@ -356,6 +374,7 @@ class AgentLearningService:
             tags=tags,
             confidence=min(1.0, confidence_score + 0.1),
             user_id=user_id,
+            strict=strict,
         )
 
     def record_mapping_correction(
@@ -368,6 +387,7 @@ class AgentLearningService:
         project_id: str,
         sttm_id: str,
         user_id: str | None = None,
+        strict: bool = False,
     ) -> str:
         """Record a mapping correction to avoid repeating mistakes."""
         summary = f"Correction for {target_column}: avoid {incorrect_source}, use {correct_source}. {prevention_hint}"
@@ -390,6 +410,7 @@ class AgentLearningService:
             tags=[f"error:{error_category}", f"target:{target_column}"],
             confidence=0.9,
             user_id=user_id,
+            strict=strict,
         )
 
     def record_transformation_pattern(
@@ -453,6 +474,42 @@ class AgentLearningService:
             parts.append(str(query_context["intent"]))
 
         return " ".join(filter(None, parts))
+
+    def get_scoped_mapping_learnings(
+        self, *, agent_type: str, project_id: str, target_table: str,
+        target_columns: list[str], max_results: int = 30,
+    ) -> list[AgentLearning]:
+        """Strict local evidence; reusable cross-project recipes use the pattern service.
+
+        Unlike the legacy search fallback this fails visibly and never retrieves
+        another project's values based solely on a shared target column name.
+        """
+        if not project_id or not target_columns:
+            return []
+        columns = ", ".join("'" + self._escape_sql(column.upper()) + "'" for column in target_columns)
+        rows = self._session.sql(f"""
+            SELECT * FROM {self._schema}.TBL_AGENT_LEARNINGS
+            WHERE AGENT_TYPE = '{self._escape_sql(agent_type)}'
+              AND STATUS = 'active' AND SUPERSEDED_BY IS NULL
+              AND LOWER(COALESCE(NULLIF(TRUST_STAGE, ''), ATTRIBUTES:validation_status::STRING, ''))
+                  IN ('accepted', 'corrected', 'validated', 'published', 'approved')
+              AND ENTITY_IDS:project_id::STRING = '{self._escape_sql(project_id)}'
+              AND UPPER(ATTRIBUTES:target_column::STRING) IN ({columns})
+              AND (UPPER(ATTRIBUTES:target_table::STRING) = '{self._escape_sql(target_table.upper())}'
+                   OR ATTRIBUTES:target_table IS NULL)
+            ORDER BY CONFIDENCE DESC, CREATED_AT DESC
+            LIMIT {max(1, min(max_results, 100))}
+        """).collect()
+        from app.core.learning_receipts import verify_receipts
+        records = [row.as_dict() for row in rows]
+        def as_object(value):
+            return json.loads(value) if isinstance(value, str) else value or {}
+        versioned = [(str(row["LEARNING_ID"]), as_object(row.get("ATTRIBUTES")), as_object(row.get("ENTITY_IDS")))
+                     for row in records if as_object(row.get("ATTRIBUTES")).get("learning_contract_version")]
+        verified = verify_receipts(self._session, self._settings, versioned)
+        versioned_ids = {identity for identity, _, _ in versioned}
+        return [self._parse_learning(row) for row in records
+                if str(row["LEARNING_ID"]) not in versioned_ids or str(row["LEARNING_ID"]) in verified]
 
     def _get_learnings_sql(
         self,
@@ -573,26 +630,30 @@ class AgentLearningService:
         user_id: str | None,
     ) -> str:
         """Direct deduplicating MERGE when the helper procedure is unavailable."""
+        from app.core.learning_evidence import capture_attributes, capture_evidence_ids
+
+        attributes = capture_attributes(attributes, entity_ids)
         try:
             self._session.sql(f"""
                 MERGE INTO {self._schema}.TBL_AGENT_LEARNINGS target
                 USING (
                     SELECT
-                        '{learning_id}' AS LEARNING_ID,
-                        '{self._escape_sql(agent_type)}' AS AGENT_TYPE,
-                        '{self._escape_sql(learning_type)}' AS LEARNING_TYPE,
-                        '{learning_key}' AS LEARNING_KEY,
-                        '{self._escape_sql(summary)}' AS SUMMARY,
-                        {confidence}::FLOAT AS CONFIDENCE,
-                        {self._quote_or_null(entity_type)} AS ENTITY_TYPE,
-                        {self._json_or_null(entity_ids)} AS ENTITY_IDS,
-                        PARSE_JSON('{self._escape_sql(json.dumps(attributes))}') AS ATTRIBUTES,
-                        {self._array_or_null(tags)} AS TAGS,
-                        {self._quote_or_null(user_id)} AS CREATED_BY
+                        ? AS LEARNING_ID,
+                        ? AS AGENT_TYPE,
+                        ? AS LEARNING_TYPE,
+                        ? AS LEARNING_KEY,
+                        ? AS SUMMARY,
+                        ?::FLOAT AS CONFIDENCE,
+                        ? AS ENTITY_TYPE,
+                        PARSE_JSON(?) AS ENTITY_IDS,
+                        PARSE_JSON(?) AS ATTRIBUTES,
+                        ? AS TRUST_STAGE,
+                        PARSE_JSON(?) AS EVIDENCE_IDS,
+                        PARSE_JSON(?)::ARRAY AS TAGS,
+                        ? AS CREATED_BY
                 ) source
                 ON target.LEARNING_KEY = source.LEARNING_KEY
-                   AND target.STATUS = 'active'
-                WHEN MATCHED THEN UPDATE SET
+                WHEN MATCHED AND target.STATUS = 'active' AND target.SUPERSEDED_BY IS NULL THEN UPDATE SET
                     SUMMARY = source.SUMMARY,
                     CONFIDENCE = GREATEST(
                         COALESCE(target.CONFIDENCE, 0),
@@ -601,32 +662,42 @@ class AgentLearningService:
                     ENTITY_TYPE = COALESCE(source.ENTITY_TYPE, target.ENTITY_TYPE),
                     ENTITY_IDS = COALESCE(source.ENTITY_IDS, target.ENTITY_IDS),
                     ATTRIBUTES = source.ATTRIBUTES,
+                    TRUST_STAGE = source.TRUST_STAGE,
+                    EVIDENCE_IDS = source.EVIDENCE_IDS,
                     TAGS = COALESCE(source.TAGS, target.TAGS),
-                    USAGE_COUNT = COALESCE(target.USAGE_COUNT, 0) + 1,
                     LAST_USED_AT = CURRENT_TIMESTAMP()
                 WHEN NOT MATCHED THEN INSERT (
                     LEARNING_ID, AGENT_TYPE, LEARNING_TYPE, LEARNING_KEY, SUMMARY,
                     CONFIDENCE, ENTITY_TYPE, ENTITY_IDS, ATTRIBUTES, TAGS,
-                    CREATED_BY, STATUS
+                    CREATED_BY, STATUS, TRUST_STAGE, EVIDENCE_IDS
                 ) VALUES (
                     source.LEARNING_ID, source.AGENT_TYPE, source.LEARNING_TYPE,
                     source.LEARNING_KEY, source.SUMMARY, source.CONFIDENCE,
                     source.ENTITY_TYPE, source.ENTITY_IDS, source.ATTRIBUTES,
-                    source.TAGS, source.CREATED_BY, 'active'
+                    source.TAGS, source.CREATED_BY, 'active', source.TRUST_STAGE, source.EVIDENCE_IDS
                 )
-            """).collect()
+            """, params=[
+                learning_id, agent_type, learning_type, learning_key, summary, confidence,
+                entity_type, json.dumps(entity_ids) if entity_ids is not None else None,
+                json.dumps(attributes), attributes['trust_stage'],
+                json.dumps(capture_evidence_ids(attributes)),
+                json.dumps(tags) if tags is not None else None, user_id,
+            ]).collect()
             rows = self._session.sql(f"""
                 SELECT LEARNING_ID
                 FROM {self._schema}.TBL_AGENT_LEARNINGS
-                WHERE LEARNING_KEY = '{learning_key}'
+                WHERE LEARNING_KEY = ?
                   AND STATUS = 'active'
+                  AND SUPERSEDED_BY IS NULL
                 ORDER BY CREATED_AT DESC
                 LIMIT 1
-            """).collect()
-            return str(rows[0][0]) if rows else learning_id
+            """, params=[learning_key]).collect()
+            if not rows or not rows[0][0]:
+                raise ValueError("Learning was not persisted as an active record; it may have been revoked")
+            return str(rows[0][0])
         except Exception as exc:
             logger.error("Direct learning insert failed: %s", exc)
-            return learning_id
+            raise
 
     @staticmethod
     def _is_missing_procedure(exc: Exception, procedure_name: str) -> bool:

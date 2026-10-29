@@ -2,12 +2,11 @@
 
 import { AiaBox, AiaChip, AiaTableCellPrimitive, AiaTableRowPrimitive } from '@/components/ui';
 import { AiaText } from '@/components/ui/aia-text';
+import { TOUR_TARGETS } from '@/features/tour/constants/tour-targets';
 import {
   KeyboardArrowDownRoundedIcon,
   KeyboardArrowRightRoundedIcon,
 } from '@/utils/icons';
-
-import { TOUR_TARGETS } from '@/features/tour/constants/tour-targets';
 
 import {
   CONFIDENCE_GROUP_CONFIG,

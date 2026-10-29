@@ -42,7 +42,7 @@ def _principal() -> CurrentPrincipal:
     )
 
 
-def test_workbench_invoke_redacts_free_text_and_strips_samples(monkeypatch) -> None:
+def test_workbench_invoke_keeps_query_text_and_strips_samples(monkeypatch) -> None:
     client = TestClient(app)
     service = _FakeService()
     app.dependency_overrides[get_sttm_builder_service] = lambda: service
@@ -74,7 +74,8 @@ def test_workbench_invoke_redacts_free_text_and_strips_samples(monkeypatch) -> N
 
     assert response.status_code == 200
     assert service.captured_request is not None
-    assert service.captured_request.data.message == "Please email [REDACTED_EMAIL]"
+    # Agent requests are metadata inside Snowflake Cortex; redaction is opt-in.
+    assert service.captured_request.data.message == "Please email person@example.com"
     semantic_model = service.captured_request.context.semantic_context[0].semantic_model
     assert semantic_model["attributes"][0]["sample_values"] == []
     assert service.captured_decision is not None

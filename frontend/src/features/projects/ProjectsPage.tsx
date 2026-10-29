@@ -77,6 +77,7 @@ export default function ProjectsPage() {
         template_id: project.projectTemplateId || "CRM_MIGRATION",
         source_system_key: project.sourceSystemKey || "OTHER",
         bootstrap_mode: project.bootstrapMode || "AUTO",
+        selected_target_tables: project.selectedTargetTables,
         idempotency_key: project.bootstrapIdempotencyKey || `project-${Date.now()}`,
       });
       setProjects((current) => [projectRecordToItem(result.project), ...current]);
@@ -85,6 +86,7 @@ export default function ProjectsPage() {
       if (process.env.NODE_ENV === "development") {
         console.warn("Project creation failed; backend did not persist the project.", error);
       }
+      throw error;
     }
   };
 

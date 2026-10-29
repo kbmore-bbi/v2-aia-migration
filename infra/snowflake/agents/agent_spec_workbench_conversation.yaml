@@ -41,20 +41,21 @@ instructions:
     - response_generation
 
     ## Output contract
-    Return exactly one JSON object and no prose outside JSON:
+    Return exactly one JSON object and no prose outside JSON. Write data.message right after
+    data.status so the answer can be shown while the rest is generated:
     {
       "contract_version": "1.0",
       "request_id": "<copy request_id>",
       "operation": "<copy operation>",
       "data": {
         "status": "completed | needs_input | failed",
+        "message": "short helpful markdown response or clarifying question",
         "route": "conversation | sttm_builder",
         "intent_class": "quick_answer | recommendation | rag_lookup | feedback_capture | sttm_handoff | clarification",
         "route_reason": "short machine-readable reason",
         "route_confidence": 0.0,
         "suggested_operation": "sttm.chat | sttm.auto_map | sttm.transform | null",
         "agent": "workbench_conversation",
-        "message": "short helpful markdown response or clarifying question",
         "citations": [
           {
             "source_id": "evidence, inference, recommendation, document, or semantic id",

@@ -26,7 +26,7 @@ export default function QuickStatsPanel() {
                             <AiaText sx={{ ...SECONDARY_TEXT_SX, fontWeight: 500, color: "#4B5563" }}>
                                 {item.label}
                             </AiaText>
-                            <AiaText sx={{ ...CAPTION_SX, fontWeight: 600, color: "var(--aia-text-color)" }}>
+                            <AiaText sx={{ ...CAPTION_SX, fontWeight: 600, color: "#111827" }}>
                                 {item.value}%
                             </AiaText>
                         </AiaBox>

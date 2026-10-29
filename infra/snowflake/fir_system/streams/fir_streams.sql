@@ -115,7 +115,13 @@ APPEND_ONLY = TRUE
 SHOW_INITIAL_ROWS = FALSE
 COMMENT = 'Captures new recommendations for notification bridge delivery to users via WebSocket.';
 
-CREATE OR REPLACE VIEW __STTM_METADATA_NAMESPACE__.VW_FIR_STREAM_HEALTH AS
+-- SHOW STREAMS is the live metadata interface; INFORMATION_SCHEMA has no STREAMS
+-- view. SHOW results cannot back a persistent view. Preserve the existing view
+-- contract with unknown metadata (NULL), not fabricated healthy values. The
+-- application's fir_pipeline_health() reads SHOW STREAMS for actual staleness.
+CREATE OR REPLACE VIEW __STTM_METADATA_NAMESPACE__.VW_FIR_STREAM_HEALTH
+COMMENT = 'Live pending-data signals only. NULL metadata is unknown; use SHOW STREAMS IN SCHEMA for source, mode, stale and stale_after.'
+AS
 WITH pending AS (
     SELECT 'STM_FIR_WORKBENCH_FEEDBACK' AS STREAM_NAME, SYSTEM$STREAM_HAS_DATA('__STTM_METADATA_NAMESPACE__.STM_FIR_WORKBENCH_FEEDBACK')::BOOLEAN AS HAS_PENDING_DATA
     UNION ALL SELECT 'STM_FIR_WORKBENCH_EVENTS', SYSTEM$STREAM_HAS_DATA('__STTM_METADATA_NAMESPACE__.STM_FIR_WORKBENCH_EVENTS')::BOOLEAN
@@ -135,13 +141,11 @@ WITH pending AS (
     UNION ALL SELECT 'STM_FIR_RECOMMENDATIONS', SYSTEM$STREAM_HAS_DATA('__STTM_METADATA_NAMESPACE__.STM_FIR_RECOMMENDATIONS')::BOOLEAN
 )
 SELECT
-    streams.STREAM_NAME,
-    streams.TABLE_NAME,
-    streams.MODE,
-    streams.STALE,
-    streams.STALE_AFTER,
+    pending.STREAM_NAME,
+    NULL::VARCHAR AS TABLE_NAME,
+    NULL::VARCHAR AS MODE,
+    NULL::BOOLEAN AS STALE,
+    NULL::TIMESTAMP_LTZ AS STALE_AFTER,
     pending.HAS_PENDING_DATA,
-    DATEDIFF('hour', CURRENT_TIMESTAMP(), streams.STALE_AFTER) AS HOURS_UNTIL_STALE
-FROM __DATABASE__.INFORMATION_SCHEMA.STREAMS streams
-JOIN pending ON pending.STREAM_NAME = streams.STREAM_NAME
-WHERE streams.STREAM_SCHEMA = SPLIT_PART('__STTM_METADATA_NAMESPACE__', '.', 2);
+    NULL::NUMBER AS HOURS_UNTIL_STALE
+FROM pending;

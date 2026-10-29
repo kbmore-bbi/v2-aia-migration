@@ -99,9 +99,7 @@ CREATE OR REPLACE TASK __STTM_METADATA_NAMESPACE__.TSK_FIR_LEARNING_QUEUE
     SUSPEND_TASK_AFTER_NUM_FAILURES = 3
     TASK_AUTO_RETRY_ATTEMPTS = 2
     USER_TASK_TIMEOUT_MS = 3600000
-    COMMENT = 'Bounded twice-daily durable per-asset FIR catch-up. Processes at most one asset and ten target rows.'
-WHEN
-    SYSTEM$STREAM_HAS_DATA('__STTM_METADATA_NAMESPACE__.STM_FIR_LEARNING_WORK_ITEMS')
+    COMMENT = 'Bounded twice-daily durable backlog poll, even after the trigger stream drains. At most one asset and ten target rows.'
 AS
 CALL __STTM_METADATA_NAMESPACE__.SP_FIR_PROCESS_LEARNING_QUEUE(1, 10);
 

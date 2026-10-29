@@ -1,14 +1,17 @@
 'use client';
 
 import { useState, type ReactNode } from 'react';
-import { AiaBox, AiaButton, AiaCircularProgress, AiaPaper } from '@/components/ui';
-
+import { AiaBox, AiaButton, AiaCircularProgress, AiaPaper, AiaSwitch, AiaTooltip } from '@/components/ui';
 import { TOUR_TARGETS } from '@/features/tour/constants/tour-targets';
+
 import { SqlPreviewHeader } from './sql-preview-header';
 import { SqlPreviewSqlBlock } from './sql-preview-sql-block';
 import { SQL_PREVIEW_WORKSPACE_BG } from './sql-preview-styles';
 
 export type MappingSqlPreviewProps = {
+  autoCompile?: boolean;
+  onAutoCompileChange?: (enabled: boolean) => void;
+  provisional?: boolean;
   sqlTitle?: string;
   targetLabel?: string | null;
   mappedCount: number;
@@ -37,6 +40,9 @@ export type MappingSqlPreviewProps = {
 };
 
 export function MappingSqlPreview({
+  autoCompile = false,
+  onAutoCompileChange,
+  provisional = false,
   sqlTitle = 'Generated SQL',
   targetLabel,
   mappedCount,
@@ -91,6 +97,7 @@ export function MappingSqlPreview({
         }}
       >
         <SqlPreviewHeader
+          status={provisional ? 'draft' : 'neutral'}
           title={sqlTitle}
           subtitle={targetLabel ?? undefined}
           stats={[
@@ -99,11 +106,22 @@ export function MappingSqlPreview({
             { id: 'filters', label: `${filterCount} FILTERS` },
             { id: 'joins', label: `${joinCount} JOINS` },
           ]}
+          showCopy={!provisional}
           copyValue={generatedSql}
           onCopy={onCopyGeneratedSql}
           actions={
             !readOnly ? (
               <>
+                {onAutoCompileChange ? (
+                  <AiaTooltip title="Compile once edits settle. Validation still requires Compile & Validate.">
+                    <AiaBox component="label" sx={{ display: 'flex', alignItems: 'center', fontSize: '0.75rem', whiteSpace: 'nowrap', cursor: 'pointer' }}>
+                      Auto-compile
+                      <AiaSwitch size="small" checked={autoCompile}
+                        onChange={(_, checked) => onAutoCompileChange(checked)}
+                        slotProps={{ input: { 'aria-label': 'Auto-compile' } }} />
+                    </AiaBox>
+                  </AiaTooltip>
+                ) : null}
                 <AiaButton
                   data-tour={TOUR_TARGETS.sttmEditSql}
                   variant="outlined"
@@ -119,7 +137,7 @@ export function MappingSqlPreview({
                       setEditing(true);
                     }
                   }}
-                  disabled={editing}
+                  disabled={editing || provisional}
                   customColor="#e2e8f0"
                   customBorderColor="rgba(148,163,184,0.28)"
                 >
@@ -174,10 +192,10 @@ export function MappingSqlPreview({
                   </AiaButton>
                 ) : null}
                 <AiaButton
-                  data-tour={TOUR_TARGETS.sttmRunPreview}
                   variant="outlined"
                   size="small"
                   disabled={runDisabled}
+                  data-tour={TOUR_TARGETS.sttmRunPreview}
                   onClick={onRunPreview}
                   startIcon={runLoading ? <AiaCircularProgress size={14} color="inherit" /> : undefined}
                   customColor="#e2e8f0"
@@ -190,23 +208,13 @@ export function MappingSqlPreview({
           }
         />
 
-        {statusPanel ? (
-          <AiaBox
-            sx={{
-              flexShrink: 0,
-              maxHeight: '40%',
-              overflow: 'auto',
-              px: 2.5,
-              pt: 2.25,
-              pb: 0.5,
-              '&:empty': { display: 'none' },
-            }}
-          >
-            {statusPanel}
-          </AiaBox>
-        ) : null}
-
         <AiaBox sx={{ flex: 1, minHeight: 0, overflow: 'auto', px: 2.5, py: 2.25 }}>
+          {statusPanel ? (
+            <AiaBox sx={{ mb: 2 }}>
+              {statusPanel}
+            </AiaBox>
+          ) : null}
+
           <SqlPreviewSqlBlock
             sql={editing ? editableSql ?? generatedSql : generatedSql}
             readOnly={!editing}

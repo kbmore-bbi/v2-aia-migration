@@ -13,12 +13,7 @@ import {
 // import { useThemeMode } from "@/app/Providers";
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
-import {
-  authService,
-  formatPersonaLabel,
-  getStoredDisplayName,
-  getStoredRole,
-} from "@/services/authService";
+import { authService, getStoredDisplayName } from "@/services/authService";
 import type { UserSession } from "@/types/user";
 import { CLIENT_CONFIG as config } from "@/config/client.config";
 import { SUBTITLE_SX } from "@/config/typography-tokens";
@@ -29,7 +24,6 @@ import BuilderContentHeader, {
   builderHeaderActionStrokeColor,
 } from "@/features/sttm/layout/builder-content-header";
 import PublishMappingModal from "@/features/sttm/summary/publish-mapping-modal";
-import PublishSuccessDialog from "@/features/sttm/summary/publish-success-dialog";
 import { buildSummaryMetrics } from "@/features/sttm/summary/summary-utils";
 import {
   evaluateFirRecommendations,
@@ -44,8 +38,8 @@ import {
   createProject,
   createProjectSttm,
   getSttm,
+  getPostSaveJobStatus,
   listProjects,
-  invalidateProjectMetadataCache,
   publishSttm,
   type ProjectRecord,
 } from "@/services/projectService";
@@ -164,19 +158,32 @@ function resolveBuilderRoute(pathname: string, activeSttmId?: string | null): Bu
 }
 
 export default function AppHeader({
-  role,
+  role = "Publisher",
 }: AppHeaderProps) {
   // const { mode, toggleMode } = useThemeMode();
   const [session, setSession] = useState<UserSession | null>(null);
   const [storedDisplayName, setStoredDisplayName] = useState<string | null>(null);
-  const [storedRole, setStoredRole] = useState<string | null>(null);
   const [menuAnchorEl, setMenuAnchorEl] = useState<HTMLElement | null>(null);
   const [settingsAnchorEl, setSettingsAnchorEl] = useState<HTMLElement | null>(null);
   const [isPublishModalOpen, setIsPublishModalOpen] = useState(false);
   const [publishProjectOptions, setPublishProjectOptions] = useState<PublishProjectItem[]>([]);
   const [isPublishing, setIsPublishing] = useState(false);
-  // Mapping (and project) just published; non-null shows the success popup.
-  const [publishedSuccess, setPublishedSuccess] = useState<{ mappingName: string; projectName: string | null } | null>(null);
+  const [publicationLearning, setPublicationLearning] = useState<{
+    sttmId: string; jobId: string; status: string;
+  } | null>(null);
+  useEffect(() => {
+    if (!publicationLearning || ["completed", "failed"].includes(publicationLearning.status)) return;
+    let cancelled = false;
+    const timer = window.setInterval(() => {
+      void getPostSaveJobStatus(publicationLearning.sttmId, publicationLearning.jobId).then(job => {
+        if (!cancelled) setPublicationLearning(current => current?.jobId === job.job_id
+          ? { ...current, status: job.status } : current);
+      }).catch(() => {
+        if (!cancelled) setPublicationLearning(current => current ? { ...current, status: "unavailable" } : current);
+      });
+    }, 3000);
+    return () => { cancelled = true; window.clearInterval(timer); };
+  }, [publicationLearning]);
   const [publishedMapping, setPublishedMapping] = useState<{
     name: string; description: string; version: number; snapshot: Record<string, unknown> | null; loading: boolean; error?: string;
   } | null>(null);
@@ -208,8 +215,15 @@ export default function AppHeader({
     selectedMappingIds,
     activeMappingId,
     mappingSql,
+    authoredSqlSemanticKey,
+    unresolvedSourceTables,
     mappingPreviewSql,
     mappingSqlVariant,
+    compiledMappingSql,
+    compiledMappingScriptSql,
+    compiledMappingReady,
+    compiledMappingPreviewSql,
+    compiledMappingContextHash,
     mappingIntent,
     activeProjectName,
     activeProjectId,
@@ -232,7 +246,6 @@ export default function AppHeader({
 
   useEffect(() => {
     setStoredDisplayName(getStoredDisplayName());
-    setStoredRole(getStoredRole());
 
     let cancelled = false;
 
@@ -242,7 +255,6 @@ export default function AppHeader({
         if (!cancelled) {
           setSession(response);
           setStoredDisplayName(getStoredDisplayName());
-          setStoredRole(getStoredRole());
         }
       })
       .catch(() => {
@@ -250,7 +262,6 @@ export default function AppHeader({
           setSession(null);
           // Keep any previously stored display name until logout clears it.
           setStoredDisplayName(getStoredDisplayName());
-          setStoredRole(getStoredRole());
         }
       });
 
@@ -320,10 +331,9 @@ export default function AppHeader({
     session?.email ||
     "";
   const canShowUserMenu = Boolean(resolvedUserName);
-  // Live session role first, then the role stored from the last successful session
-  // (same as the display name), never a hardcoded default.
-  const resolvedRole =
-    formatPersonaLabel(session?.app_persona) || storedRole || role || "";
+  const resolvedRole = session?.app_persona
+    ? `${session.app_persona.charAt(0)}${session.app_persona.slice(1).toLowerCase()}`
+    : role;
 
   const initials = resolvedUserName
     .split(" ")
@@ -509,8 +519,15 @@ export default function AppHeader({
         selectedMappingIds,
         activeMappingId,
         mappingSql,
+        authoredSqlSemanticKey,
+        unresolvedSourceTables,
         mappingPreviewSql,
         mappingSqlVariant,
+        compiledMappingSql,
+        compiledMappingScriptSql,
+        compiledMappingReady,
+        compiledMappingPreviewSql,
+        compiledMappingContextHash,
         sqlValidatedSignature,
         mappingIntent,
         semanticBundleId,
@@ -545,7 +562,7 @@ export default function AppHeader({
         sttmId,
       });
 
-      await publishSttm(sttmId, {
+      const publishResult = await publishSttm(sttmId, {
         revision_note: "Published from AIA Migration Workbench UI.",
         workspace_snapshot: publishSnapshot,
         semantic_bundle_id: semanticBundleId,
@@ -555,18 +572,21 @@ export default function AppHeader({
         },
       });
 
+      if (publishResult.learning_job_id) {
+        setPublicationLearning({ sttmId, jobId: String(publishResult.learning_job_id),
+          status: String(publishResult.learning_status ?? "queued") });
+      }
       dispatch(setPublishedMappingIdentity({
         projectId,
         sttmId,
         sttmName: payload.mappingName,
         projectName: payload.projectName || activeProjectName || null,
+        snapshotId: String(publishResult.snapshot_id ?? "") || null,
       }));
       setIsPublishModalOpen(false);
-      // Confirm success; its OK button continues to the Mappings list.
-      setPublishedSuccess({
-        mappingName: payload.mappingName,
-        projectName: payload.projectName || activeProjectName || null,
-      });
+      if (process.env.NEXT_PUBLIC_DURABLE_STTM_ROUTE_V1 !== "false") {
+        router.replace(`/sttm/builder/${encodeURIComponent(sttmId)}/summary`);
+      }
 
       void dispatch(
         evaluateFirRecommendations({
@@ -899,18 +919,16 @@ export default function AppHeader({
         } : null}
         onPublish={handlePublishMapping}
       />}
-      <PublishSuccessDialog
-        open={publishedSuccess !== null}
-        mappingName={publishedSuccess?.mappingName ?? ""}
-        projectName={publishedSuccess?.projectName ?? null}
-        onStay={() => setPublishedSuccess(null)}
-        onConfirm={() => {
-          setPublishedSuccess(null);
-          // Drop cached project/mapping lists so Mappings shows the new publication.
-          invalidateProjectMetadataCache();
-          router.push("/mappings");
-        }}
-      />
+      {publicationLearning ? <AiaBox role="status" sx={{ position: "fixed", bottom: 16, right: 16,
+        maxWidth: 360, p: 1.5, bgcolor: "background.paper", border: "1px solid", borderColor: "divider", borderRadius: 2, zIndex: 1300 }}>
+        <AiaText sx={{ fontSize: 13 }}>
+          {publicationLearning.status === "completed" ? "Mapping published. Learning processing complete."
+            : publicationLearning.status === "failed" ? "Mapping published. Learning processing failed; recovery is required."
+            : publicationLearning.status === "unavailable" ? "Mapping published. Learning status is temporarily unavailable."
+            : "Mapping published. Learning processing is pending."}
+        </AiaText>
+        <AiaButton size="small" onClick={() => setPublicationLearning(null)}>Dismiss</AiaButton>
+      </AiaBox> : null}
       <SttmNoticeDialog
         open={publishBlockedOpen}
         title="Compile & Validate required"

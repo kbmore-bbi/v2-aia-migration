@@ -11,6 +11,8 @@ export type AppErrorPayload = {
   statusCode?: number;
   code?: string;
   source?: 'api' | 'application';
+  /** Structured field/message pairs from the response envelope (meta.details). */
+  details?: Array<{ field?: string | null; message: string }>;
 };
 
 export type AppErrorParseOverrides = Partial<AppErrorPayload> & {
@@ -135,6 +137,18 @@ export function parseAppError(
     (envelopeError?.code ? `Error code: ${envelopeError.code}` : undefined) ??
     (envelopeError?.field ? `Field: ${envelopeError.field}` : undefined);
 
+  const envelopeDetails = (() => {
+    const meta = typeof responseData === 'object' && responseData !== null
+      ? (responseData as { meta?: { details?: unknown } }).meta
+      : undefined;
+    return Array.isArray(meta?.details)
+      ? meta.details.filter(
+          (item): item is { field?: string | null; message: string } =>
+            typeof item === 'object' && item !== null && typeof (item as { message?: unknown }).message === 'string',
+        )
+      : undefined;
+  })();
+
   const payload: AppErrorPayload = {
     title,
     message,
@@ -144,6 +158,7 @@ export function parseAppError(
     statusCode,
     code: overrides.code ?? envelopeError?.code ?? undefined,
     source,
+    details: overrides.details ?? envelopeDetails,
   };
 
   return new AppError(payload);

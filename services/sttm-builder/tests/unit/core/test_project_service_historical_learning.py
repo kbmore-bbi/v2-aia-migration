@@ -56,5 +56,6 @@ def test_published_historical_mapping_uses_canonical_target_column() -> None:
             "target_table": "CURATED.PUBLIC.CUSTOMER_DIM",
             "source_tables": ["RAW.PUBLIC.CUSTOMERS"],
             "provenance": "historical_import",
+            "strict": False,
         }
     ]
