@@ -33,7 +33,7 @@ def _hash(text):
 
 
 class FastModelRuntime:
-    """One governed batch, at most two distinct operations on the shared pool.
+    """One governed batch with a bounded sequence of distinct operations.
 
     Construct through build_fast_model_runtime. deadline is the existing absolute
     monotonic MODEL cutoff (the batch must subtract its validation reserve once).
@@ -54,7 +54,8 @@ class FastModelRuntime:
         self._operation = req.operation.value
         self._target_ids = tuple(sorted(store.targets))
         self._budget = bundle.limits.selection_budget
-        self._max_calls = min(2, bundle.limits.max_calls)
+        from app.core.automap_fast_context import MAX_FAST_MODEL_CALLS
+        self._max_calls = min(MAX_FAST_MODEL_CALLS, bundle.limits.max_calls)
         self._cancel = bundle.cancellation if bundle.cancellation is not None else Event()
         self._stop = Event()
         self._lock = Lock()

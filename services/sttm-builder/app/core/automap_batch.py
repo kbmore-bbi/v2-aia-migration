@@ -126,8 +126,9 @@ def _fast_failure_diagnostics(runtime, call_index):
 
     try:
         metadata = FastModelRuntime.failure_diagnostics.fget(runtime)
+        from app.core.automap_fast_context import MAX_FAST_MODEL_CALLS
         if (type(metadata) is not dict or type(metadata.get("call_index")) is not int
-                or metadata["call_index"] != call_index or not 1 <= call_index <= 2):
+                or metadata["call_index"] != call_index or not 1 <= call_index <= MAX_FAST_MODEL_CALLS):
             return None
         safe = {"call_index": call_index, "job_id": hash_value(metadata["job_id"], 32)}
         for key in ("generation", "shard_id", "request_digest", "snapshot_archive_ref", "request_archive_ref"):
@@ -368,6 +369,8 @@ def invoke_batch(service, req, decision=None):
     raw_context["context"]["learning_context"] = focused_learning(raw_context["context"].get("learning_context") or {})
     store = _FastAutoMapContext(raw_context) if fast_enabled else AutoMapContext(raw_context)
     preparation_issues = source_preparation_issues(raw_context.get("context") or {})
+    model_issues = list(preparation_issues)
+    eligibility_repair_attempted = False
     store.manifest()
     attributes = {target_name(item.target_attribute): item for item in req.data.attributes or []}
     completed, reasons, results, events = {}, {}, [], []
@@ -429,8 +432,10 @@ def invoke_batch(service, req, decision=None):
 
     def bounded_messages():
         if fast_plan is not None:
-            store.check_positive_budget(settings.automap_learning_max_chars)
-            return fast_plan.messages(results, missing=deficits, issues=preparation_issues)
+            # The complete serialized model message is the governing budget.
+            # A separate aggregate FIR ceiling can fail an otherwise small,
+            # relevant target batch as the archive grows.
+            return fast_plan.messages(results, missing=deficits, issues=model_issues)
         packet = (batch_packet(store, results, missing=deficits, registry_projection=projection)
                   if projection is not None else batch_packet(store, results, missing=deficits))
         packet["source_preparation_issues"] = preparation_issues
@@ -443,7 +448,7 @@ def invoke_batch(service, req, decision=None):
             fast_plan.validate_operations(operations)
         if projection is None and fast_plan is None:
             read_operations(operations)
-            return
+            return True
         # Only agent-requested additions are transactional. Required driver,
         # constraint and candidate reads still use the fail-closed path.
         state = {key: deepcopy(getattr(store, key)) for key in (
@@ -454,6 +459,7 @@ def invoke_batch(service, req, decision=None):
         try:
             read_operations(operations)
             bounded_messages()  # Complete bodies must fit before admitting reads.
+            return True
         except (_BatchReadBudgetError, AgentPayloadBudgetError):
             for key, value in state.items():
                 setattr(store, key, value)
@@ -467,12 +473,13 @@ def invoke_batch(service, req, decision=None):
             for target in attributes.keys() - completed.keys():
                 reasons[target] = detail
                 deficits[target] = [detail]
+            return False
 
     reason = "Batch did not return a grounded mapping"
     stage = "discovery"
     try:
         if fast_enabled:
-            from app.core.automap_fast_context import FastContextPlan, request_deadline
+            from app.core.automap_fast_context import FastContextPlan, request_deadline, validate_derived_output_contracts
             handoff = validate_fast_request(req, settings)
             deadline = request_deadline(req.meta, started=started)
             if remaining() <= 0:
@@ -489,8 +496,10 @@ def invoke_batch(service, req, decision=None):
             preparation_started = time.monotonic()
             if remaining() <= 0:
                 raise _BatchReadBudgetError("Fast request deadline exhausted during discovery")
+            validated_derived = validate_derived_output_contracts(req, getattr(service, "_session", None))
             fast_plan = FastContextPlan(store, max_chars=settings.agent_outbound_message_max_chars,
-                                       max_bytes=settings.agent_outbound_message_max_bytes)
+                                       max_bytes=settings.agent_outbound_message_max_bytes,
+                                       validated_derived=validated_derived)
             fast_warnings.extend(ApiWarning.model_validate(item) for item in fast_plan.warnings)
             bounded_messages()
             timings["preparation"] = time.monotonic() - preparation_started
@@ -521,13 +530,12 @@ def invoke_batch(service, req, decision=None):
             mandatory.extend(fast_plan.read_operations)
         read_operations(mandatory)
         previous_deficits = None
-        # A second fast call repairs a terminal malformed envelope only. Valid
-        # unresolved/deficient answers never start a second model conversation.
-        rounds = 1 if fast_enabled else settings.automap_context_max_rounds
+        from app.core.automap_fast_context import MAX_FAST_MODEL_CALLS
+        rounds = MAX_FAST_MODEL_CALLS if fast_enabled else settings.automap_context_max_rounds
         for _round in range(rounds):
             if runtime is not None and runtime.cancellation is not None and runtime.cancellation.is_set():
                 raise ValueError("Parallel batch canceled")
-            if remaining() <= 0 or (fast_enabled and model_calls >= 2):
+            if remaining() <= 0 or (fast_enabled and model_calls >= MAX_FAST_MODEL_CALLS):
                 reason = "Batch reasoning time expired; incomplete evidence was not accepted"
                 break
             messages = bounded_messages()
@@ -536,7 +544,7 @@ def invoke_batch(service, req, decision=None):
             peak_chars = max(peak_chars, len(encoded(messages)))
             for parse_attempt in range(2):
                 if fast_enabled:
-                    if remaining() <= 0 or model_calls >= 2:
+                    if remaining() <= 0 or model_calls >= MAX_FAST_MODEL_CALLS:
                         raise _BatchReadBudgetError("Fast final-mapping call budget exhausted")
                     if fast_runtime is None:
                         from app.core.automap_fast_context import FINAL_RESERVE_SECONDS
@@ -596,7 +604,7 @@ def invoke_batch(service, req, decision=None):
                         "object" if isinstance(raw, str) and raw.lstrip().startswith("{") else "other",
                         parse_attempt + 1, type(parse_error).__name__,
                     )
-                    if parse_attempt or remaining() <= 1 or (fast_enabled and model_calls >= 2):
+                    if parse_attempt or remaining() <= 1 or (fast_enabled and model_calls >= MAX_FAST_MODEL_CALLS):
                         raise
             stage = "mapping_validation"
             if parallel_enabled or fast_enabled:
@@ -671,6 +679,10 @@ def invoke_batch(service, req, decision=None):
                     raise ValueError("Agent returned a foreign or duplicate batch target")
                 candidates[target] = candidate
             deficits, required = {}, []
+            contradictory_eligibility = set()
+            unresolved_response = {}
+            response_text = json.dumps({"warnings": envelope.get("warnings") or []}, default=str).lower()
+            blanket_no_sources = bool(re.search(r"no (?:eligible|available|selectable) source columns?", response_text))
             validation_started = time.monotonic()
             for target, attribute in attributes.items():
                 if target in completed:
@@ -686,6 +698,14 @@ def invoke_batch(service, req, decision=None):
                     reasons[target] = candidate.unmatched_reason
                     continue
                 if candidate.transformation_classification == "unresolved" and not candidate.source_attributes:
+                    if (fast_enabled and fast_plan is not None and fast_plan.allowed
+                            and (blanket_no_sources or re.search(
+                                r"no (?:eligible|available|selectable) source columns?",
+                                str(candidate.unmatched_reason or "").lower()))):
+                        contradictory_eligibility.add(target)
+                        deficits[target] = ["Agent denied the explicit selectable source roster"]
+                        reasons[target] = "Agent contradicted the validated source roster; review required"
+                        continue
                     if fast_enabled or (preparation is not None and not preparation.coverage.exhaustive):
                         candidate = candidate.model_copy(update={"unmatched_reason": (
                             f"Insufficient evidence: {'context' if fast_enabled else 'parallel'} coverage is non-exhaustive; "
@@ -694,7 +714,7 @@ def invoke_batch(service, req, decision=None):
                     if fast_enabled:
                         candidate = AttributeMapping(source_attributes=[], confidence_score=0,
                             transformation_classification="unresolved", unmatched_reason=candidate.unmatched_reason)
-                    completed[target] = candidate
+                    unresolved_response[target] = candidate
                     continue
                 try:
                     if fast_plan is not None:
@@ -731,6 +751,38 @@ def invoke_batch(service, req, decision=None):
             if len(completed) == len(attributes):
                 break
             if fast_enabled:
+                if (contradictory_eligibility and not eligibility_repair_attempted
+                        and model_calls < MAX_FAST_MODEL_CALLS and remaining() > 1):
+                    eligibility_repair_attempted = True
+                    model_issues.append(
+                        "The previous answer claimed there are no eligible source columns. "
+                        f"That is factually incorrect: {len(fast_plan.allowed)} exact bindings are listed "
+                        "in context.selectable_sources. Re-evaluate the unresolved targets against those "
+                        "bindings; propose a mapping only when its target meaning and graph support it.")
+                    continue
+                pending = [target for target in attributes if target not in completed]
+                if pending and model_calls < MAX_FAST_MODEL_CALLS and remaining() > 1:
+                    saved_selected = set(fast_plan.selected)
+                    saved_operations = list(fast_plan.read_operations)
+                    pages, page_reads = fast_plan.advance_pages(pending, results)
+                    if pages:
+                        if read_agent_operations(page_reads):
+                            model_issues.append(
+                                f"Additional source inventory pages were admitted for {len(pending)} unresolved "
+                                "target(s). Re-evaluate only those targets. Earlier no-match claims did not "
+                                "cover the unread inventory; use exact evidence IDs and honest confidence.")
+                            continue
+                        fast_plan.selected = saved_selected
+                        fast_plan.read_operations = saved_operations
+                        fast_plan._refresh_coverage()
+                        fast_plan._refresh_allowed()
+                for target, candidate in unresolved_response.items():
+                    cursor = fast_plan.next_pages.get(target)
+                    if cursor:
+                        candidate = candidate.model_copy(update={"unmatched_reason":
+                            f"{candidate.unmatched_reason or 'No grounded source was selected.'} "
+                            f"Additional source inventory remains unread (next page: {cursor})."})
+                    completed.setdefault(target, candidate)
                 reason = "Terminal mapping left unresolved targets; no evidence or transport replay was attempted"
                 break
             if deficits == previous_deficits and not required:
@@ -784,6 +836,16 @@ def invoke_batch(service, req, decision=None):
                        "evidence_ids": sorted(store.evidence_ids(target)),
                        "retrieval_diagnostics": retrieval_diagnostic_summary(
                            store.discovered.get(target, {}).get("diagnostics")),
+                       **({"coverage": {"source_inventory_indexed": bool(fast_plan.inventory_ids),
+                            "learning_evidence_discovered": target in store.discovered,
+                            "cte_contract_validated": bool(fast_plan.validated_derived) or not any(
+                                node.get("kind") == "DERIVED_SOURCE" for node in store.nodes.values()),
+                            "model_decision_calls": model_calls,
+                            "next_source_page": fast_plan.next_pages.get(target),
+                            "transformation_validated": bool(candidate.preprocessing_rule)
+                                if candidate.transformation_classification in {"complex", "simple_multi_source"}
+                                else candidate.transformation_classification != "unresolved"}}
+                           if fast_plan else {}),
                        "status": "unresolved" if candidate.transformation_classification == "unresolved" else "grounded"})
     envelope = {"agent": "AGT_SOURCE_MAPPING", "data": {"result": {"mappings": mappings}}}
     fast_meta = {}

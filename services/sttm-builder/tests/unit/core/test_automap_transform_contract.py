@@ -72,6 +72,35 @@ def test_focused_pending_complex_selection_requires_final_expression(valid_expre
     assert final.result.mappings["NAME0"].source_attributes == ["a.X47"]
 
 
+def test_fast_binding_uses_bounded_specialist_route_and_compiles_rule():
+    from tests.unit.core.test_automap_fast_context import fast_payload
+    from tests.unit.core.test_automap_fast_batch import service, FinalAgent
+    from app.schema.sttm_builder import AttributeMapping
+    req = STTMBuilderEnvelopeRequest.model_validate(fast_payload())
+    req.meta["_automap_deadline"] = __import__("time").time() + 300
+    candidate = AttributeMapping(source_attributes=["a.X47"], confidence_score=.81,
+        confidence_reason="Legal name needs normalization", preprocessing_rule_type="Custom",
+        transformation_classification="complex")
+    response = STTMBuilderResponse.from_invocation(req, thread_id=None, parent_message_id=None,
+        agent="SOURCE_MAPPING_AGENT", result=SourceMappingResult(mappings={"NAME0": candidate}),
+        message="", status="completed")
+    instance = service(FinalAgent())
+    calls = []
+    def invoke(transform_req, **kwargs):
+        calls.append(transform_req)
+        assert transform_req.meta.get("auto_map_fast_path") is None
+        assert transform_req.meta["_automap_fast_specialist"] is True
+        rules = TransformationResult.model_validate({"rules": [{"target_attribute": "NAME0",
+            "rule": "TRIM(a.X47)", "source_dependencies": ["a.X47"]}]})
+        return STTMBuilderResponse.from_invocation(transform_req, thread_id="transform", parent_message_id=None,
+            agent="TRANSFORMATION_AGENT", result=rules, message="", status="completed")
+    instance.invoke = invoke
+    final = asyncio.run(instance._apply_complex_transformation_stage(req, response, governance_decision=None))
+    assert len(calls) == 1
+    assert final.result.mappings["NAME0"].preprocessing_rule == "TRIM(a.X47)"
+    assert final.result.mappings["NAME0"].transformation_classification == "complex"
+
+
 def test_focused_project_value_rejects_literal_with_valid_binding():
     from tests.unit.core.test_automap_retrieval import payload, service, ScriptedAgent
     from app.core.automap_retrieval import AutoMapContext

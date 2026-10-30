@@ -56,7 +56,7 @@ def proxy(**settings):
 
 def expire_plan(req, deadline):
     req.meta[module._RESOLUTION_PLAN_KEY]["deadline_at"] = deadline
-    req.meta["_automap_acceptance"].update(deadline_at=deadline, accepted_at=deadline - 180)
+    req.meta["_automap_acceptance"].update(deadline_at=deadline, accepted_at=deadline - module._RESOLUTION_DEADLINE_SECONDS)
 
 
 def deny(*args, **kwargs):
@@ -1274,7 +1274,7 @@ def test_deadline_wire_contract_matches_direct_context_helper():
     req = client._freeze_resolution(request)
     pending = client._pending_resolution_request(req)
     remaining = request_deadline(pending.meta) - time.monotonic()
-    assert 0 < remaining <= 180
+    assert 0 < remaining <= module._RESOLUTION_DEADLINE_SECONDS
     assert pending.meta["auto_map_deadline_at"] != request.meta["auto_map_deadline_at"]
 
 
@@ -1432,7 +1432,7 @@ def test_acceptance_clock_charges_queue_and_expired_resolution_never_renews(monk
     try:
         envelope = captured[0]["request_envelope"]
         clock = envelope["meta"]["_automap_acceptance"]
-        assert 179 < clock["deadline_at"] - time.time() <= 180
+        assert 899 < clock["deadline_at"] - time.time() <= module._RESOLUTION_DEADLINE_SECONDS
         monkeypatch.setattr(module.time, "time", lambda: clock["deadline_at"] + 30)
         restored = client._restore_acceptance(STTMBuilderEnvelopeRequest.model_validate(envelope))
         frozen = client._freeze_resolution(restored)
@@ -1492,7 +1492,7 @@ def test_expired_accepted_job_skips_values_semantic_preparation_and_search(monke
     client = proxy()
     req = client._accept_resolution(authored(pending=1))
     deadline = time.time() - 1
-    req.meta["_automap_acceptance"].update(deadline_at=deadline, accepted_at=deadline - 180)
+    req.meta["_automap_acceptance"].update(deadline_at=deadline, accepted_at=deadline - module._RESOLUTION_DEADLINE_SECONDS)
     monkeypatch.setattr(STTMBuilderService, "_load_project_firm_values", deny)
     monkeypatch.setattr(STTMBuilderService, "prepare_auto_map_request", deny)
     monkeypatch.setattr(STTMBuilderService, "_discover_auto_map_batch_evidence", deny)

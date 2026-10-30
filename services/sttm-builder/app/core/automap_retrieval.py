@@ -157,7 +157,7 @@ def focused_population(workspace: dict[str, Any]) -> dict[str, Any]:
             result[key] = {"population_clauses": {
                 clause: child.sql(dialect="snowflake")
                 for clause, child in tree.args.items()
-                if clause not in {"expressions", "with_"} and isinstance(child, exp.Expression)
+                if clause not in {"expressions", "with", "with_"} and isinstance(child, exp.Expression)
             }, "joins": [join.sql(dialect="snowflake") for join in tree.args.get("joins") or []]}
         except Exception:
             continue

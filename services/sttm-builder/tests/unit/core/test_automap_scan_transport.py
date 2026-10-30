@@ -803,6 +803,32 @@ def test_valid_thinking_and_text_unchanged_and_no_failure_log(make_transport, ca
     assert not caplog.records and all(event.response_reason is None for event in events)
 
 
+def test_completed_answer_accepts_inert_suggested_queries(make_transport):
+    data = answer(content=[{"type": "thinking", "thinking": TOKEN},
+                           {"type": "text", "text": "{}"},
+                           {"type": "suggested_queries", "suggested_queries": [{"query": "What next?"}]}])
+    backend, _ = make_transport(lambda _: response(data))
+    assert backend(request()) == "{}"
+
+
+@pytest.mark.parametrize("suggestions", [None, "question", ["question"], [{}],
+    [{"query": ""}], [{"query": 3}], [{"query": "x", "tool": "run"}]])
+def test_malformed_suggested_queries_remain_rejected(make_transport, suggestions):
+    data = answer(content=[{"type": "text", "text": "{}"},
+                           {"type": "suggested_queries", "suggested_queries": suggestions}])
+    backend, _ = make_transport(lambda _: response(data))
+    with pytest.raises(TerminalResponseError):
+        backend(request())
+
+
+def test_suggestions_alone_are_not_an_answer(make_transport):
+    data = answer(content=[{"type": "suggested_queries", "suggested_queries": [{"query": "What next?"}]}])
+    backend, _ = make_transport(lambda _: response(data))
+    with pytest.raises(TerminalResponseError) as caught:
+        backend(request())
+    assert caught.value.response_reason is TerminalResponseReason.NO_TEXT
+
+
 def test_extractor_exception_class_and_text_never_logged(make_transport, monkeypatch, caplog):
     backend, _ = make_transport(lambda _: response())
     error_type = type(TOKEN, (ValueError,), {})

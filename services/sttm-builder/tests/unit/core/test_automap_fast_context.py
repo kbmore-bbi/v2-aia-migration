@@ -7,7 +7,7 @@ import time
 import pytest
 
 from app.core.agent_payload_budget import AgentPayloadBudgetError
-from app.core.automap_fast_context import FastContextPlan, request_deadline
+from app.core.automap_fast_context import FastContextPlan, request_deadline, validate_derived_output_contracts
 from app.core.automap_policy import focused_learning
 from app.core.automap_retrieval import AutoMapContext, encoded
 from app.schema.sttm_builder import AttributeMapping
@@ -46,7 +46,9 @@ def plan_for(value=None, *, max_chars=120_000, max_bytes=500_000):
     store.manifest()
     store.discover_batch(lambda targets: {target: {"diagnostics": {"status": "no_match"}} for target in targets})
     before = deepcopy(vars(store))
-    plan = FastContextPlan(store, max_chars=max_chars, max_bytes=max_bytes)
+    from app.schema.sttm_builder import STTMBuilderEnvelopeRequest
+    proofs = validate_derived_output_contracts(STTMBuilderEnvelopeRequest.model_validate(value), None)
+    plan = FastContextPlan(store, max_chars=max_chars, max_bytes=max_bytes, validated_derived=proofs)
     assert vars(store) == before
     return store, plan
 
@@ -71,9 +73,26 @@ def test_whole_groups_complete_owners_and_no_read_claims_or_canonical_mutation()
     ids = {card["record_id"] for card in cards + packet["context"]["global_records"]}
     assert all(card["body"]["owner_ref"] in ids for card in cards if "owner_ref" in card["body"])
     assert {card["record_id"] for card in cards} == {identity for group in plan.selected for identity in plan.groups[group]}
-    assert plan.omitted == ("table:D.S.UNUSED",)
+    assert len([group for group in plan.omitted if group.startswith("table:D.S.UNUSED:page:")]) > 1
     assert plan.warnings[0]["field"] == "D.S.UNUSED"
     assert "Never use CONTACT_NAME" in encoded(packet)
+
+
+def test_physical_source_pages_continue_without_claiming_exhaustive_absence():
+    value = fast_payload()
+    value["context"]["learning_context"] = {}
+    add_table(value, name="WIDE", columns=600, size=10, connected=True)
+    store, plan = plan_for(value)
+    before = deepcopy(vars(store))
+    unread = [group for group in plan.rankings["NAME0"] if group not in plan.selected]
+    assert unread
+    pages, reads = plan.advance_pages(["NAME0"], [])
+    assert pages and reads
+    assert pages[0] not in plan.omitted
+    assert plan.next_pages["NAME0"] != pages[0]
+    assert plan.messages([])
+    assert unpack(plan.messages([]))["context"]["auto_map_retrieval"]["coverage"]["exhaustive"] is False
+    assert vars(store) == before
 
 
 def test_stable_shortlist_not_affected_by_inventory_order():
@@ -90,22 +109,32 @@ def test_structural_join_dependency_admits_whole_support_table():
     value = fast_payload()
     add_table(value, connected=True)
     _, plan = plan_for(value)
-    assert "table:D.S.UNUSED" in plan.selected
+    assert any(group.startswith("table:D.S.UNUSED") for group in plan.selected)
     packet = unpack(plan.messages([]))
     cards = [card for card in packet["context"]["table_records"] if card["kind"] == "source_column"]
     assert {card["body"]["name"] for card in cards} >= {"OTHER0", "OTHER1", "OTHER2", "OTHER3"}
 
 
-def test_parent_closure_and_full_sql_preserved():
+def test_validated_cte_output_does_not_pull_parent_catalog_and_full_sql_is_archived():
     value = fast_payload()
     add_table(value)
     node = value["context"]["relation_graph"]["nodes"][0]
     node.update(kind="DERIVED_SOURCE", sql_text="SELECT OTHER0 AS X47 FROM D.S.UNUSED",
                 parent_relation_ids=["UNUSED"])
     _, plan = plan_for(value)
-    assert "table:D.S.UNUSED" in plan.selected
-    assert node["sql_text"] in encoded(unpack(plan.messages([])))
+    assert not any(group.startswith("table:D.S.UNUSED") for group in plan.selected)
+    assert node["sql_text"] in encoded(plan.store.original)
     assert {"operation": "dependency", "relation_id": "a"} in plan.read_operations
+
+
+def test_unproved_derived_output_is_never_selectable():
+    value = fast_payload()
+    value["context"]["relation_graph"]["nodes"][0].update(kind="DERIVED_SOURCE", sql_text="SELECT X47 FROM D.S.A")
+    store = AutoMapContext(value)
+    store.manifest()
+    store.discover_batch(lambda targets: {target: {"diagnostics": {"status": "no_match"}} for target in targets})
+    with pytest.raises(ValueError, match="require current server validation"):
+        FastContextPlan(store, max_chars=120_000, max_bytes=120_000, validated_derived={})
 
 
 def test_missing_parent_fails_closed():
@@ -180,10 +209,10 @@ def test_deadline_requires_explicit_absolute_utc(deadline):
         request_deadline({"auto_map_deadline_at": deadline})
 
 
-def test_deadline_never_extends_180_seconds_and_expiry_is_not_reset():
+def test_deadline_uses_accepted_absolute_cutoff_and_expiry_is_not_reset():
     start = time.monotonic()
     later = datetime.now(timezone.utc) + timedelta(days=1)
-    assert request_deadline({"auto_map_deadline_at": later.isoformat()}, started=start) == start + 180
+    assert 86_390 < request_deadline({"auto_map_deadline_at": later.isoformat()}, started=start) - start < 86_410
     past = datetime.now(timezone.utc) - timedelta(seconds=1)
     assert request_deadline({"auto_map_deadline_at": past.isoformat()}) < time.monotonic()
 
@@ -278,13 +307,39 @@ def test_real_ft_pitt_available_fixture_message_measurements(available_ft_pitt_r
     }, sort_keys=True))
     assert len(store.targets) == 35
     assert next(count for relation, count in counts.items() if relation.endswith(".ACCOUNTS")) == 24
-    assert len([group for group in plan.groups if group.startswith("table:")]) == 11
-    assert packet["context"]["global_records"] == [record._payload() for record in plan.prepared.global_records]
+    assert len([group for group in plan.groups if group.startswith("table:")]) >= 11
+    assert {record["record_id"] for record in packet["context"]["global_records"]} == {
+        record.record_id for record in plan.prepared.global_records if record.kind != "workspace_graph"}
     assert len(encoded(messages)) < len(encoded(legacy_messages))
-    assert packet["context"]["table_records"] == [
-        plan.records[identity]._payload() for group in sorted(plan.selected) for identity in plan.groups[group]]
+    assert {record["record_id"] for record in packet["context"]["table_records"]} == {
+        identity for group in plan.selected for identity in plan.groups[group]}
     monkeypatch.setattr(context_module, "factor_fast_packet", lambda packet, **kwargs: deepcopy(packet))
     assert json.loads(plan._render([])[0]["content"][0]["text"]) == packet
+
+
+def test_uploaded_cte_graph_is_bound_to_current_sql_and_stale_output_fails(available_ft_pitt_request):
+    from app.core.automap_fast_context import hydrate_authored_cte_graph
+    from app.schema.sttm_builder import STTMBuilderEnvelopeRequest
+    req = STTMBuilderEnvelopeRequest.model_validate(available_ft_pitt_request)
+    req.context.relation_graph.nodes[6].sql_text = "SELECT * FROM JimsHH"
+    req.context.relation_graph.nodes[6].dependency_hash = None
+    original = req.context.relation_graph.nodes[6]
+    hydrated = hydrate_authored_cte_graph(req)
+    node = hydrated.context.relation_graph.nodes[6]
+    assert original.sql_text == "SELECT * FROM JimsHH"
+    assert "ACCOUNTS" in node.sql_text and "FROM JimsHH" not in node.sql_text
+    assert node.dependency_hash
+    assert req.context.relation_graph.nodes[6].sql_text == original.sql_text
+    assert hydrate_authored_cte_graph(hydrated) is hydrated
+    stale_sql = hydrated.model_copy(deep=True)
+    stale_sql.context.workspace_context.mapping_sql += " "
+    stale_sql.context.workspace_context.raw_mapping_sql += " "
+    with pytest.raises(ValueError, match="dependency hash is stale"):
+        hydrate_authored_cte_graph(stale_sql)
+    changed = req.model_copy(deep=True)
+    changed.context.relation_graph.nodes[6].output_columns.append({"name": "HIDDEN_PARENT_COLUMN"})
+    with pytest.raises(ValueError, match="outputs differ"):
+        hydrate_authored_cte_graph(changed)
 
 
 def completed_plan_reads(store, plan):
@@ -334,6 +389,9 @@ def test_available_ft_pitt_complete_exact_reads_roundtrip(available_ft_pitt_requ
 
 
 def optional_ranked_table(value, *, size=200_000):
+    # This fixture isolates lexical paging; the base fixture's correction
+    # positively ranks a.X47 ahead of the optional table.
+    value["context"]["learning_context"] = {}
     add_table(value, name="NAME0", columns=4, size=size)
     # Connected, but not a required join-column or population dependency.
     value["context"]["relation_graph"]["edges"].append({
@@ -349,8 +407,8 @@ def test_oversized_optional_lexical_winner_is_omitted_whole_without_failing_batc
     store, plan = plan_for(value)
     packet = unpack(plan.messages([]))
     assert plan.target_groups["NAME0"] == ("table:D.S.A",)
-    assert "table:D.S.NAME0" in plan.omitted
-    assert "table:D.S.NAME0" not in plan.selected
+    assert any(group.startswith("table:D.S.NAME0") for group in plan.omitted)
+    assert not any(group.startswith("table:D.S.NAME0") for group in plan.selected)
     assert any(warning["code"] == "auto_map_fast_optional_table_budget_exceeded" for warning in plan.warnings)
     assert all(card["body"].get("relation") != "D.S.NAME0" for card in packet["context"]["table_records"])
     assert len(store.inventory["D.S.NAME0"]) == 4
@@ -422,9 +480,10 @@ def test_optional_parent_closure_rolls_back_as_whole_groups():
         parent_relation_ids=["LARGE_PARENT"])
     _, plan = plan_for(value)
     plan.messages([])
-    assert {"table:D.S.NAME0", "table:D.S.LARGE_PARENT"} <= set(plan.omitted)
-    assert plan.target_groups["NAME0"] == ("table:D.S.A",)
-    assert {operation.get("relation_id") for operation in plan.read_operations}.isdisjoint({"NAME0", "LARGE_PARENT"})
+    assert any(group.startswith("table:D.S.NAME0") for group in plan.selected)
+    assert any(group.startswith("table:D.S.LARGE_PARENT") for group in plan.omitted)
+    assert plan.target_groups["NAME0"] == ("table:D.S.NAME0",)
+    assert "LARGE_PARENT" not in {operation.get("relation_id") for operation in plan.read_operations}
 
 
 def test_oversized_join_dependency_cannot_be_demoted_to_optional():
@@ -432,19 +491,18 @@ def test_oversized_join_dependency_cannot_be_demoted_to_optional():
     value["context"]["relation_graph"]["edges"][-1]["conditions"] = [
         {"left_column": "X47", "right_column": "OTHER0", "operator": "="}]
     _, plan = plan_for(value)
-    assert "table:D.S.NAME0" in plan.required_groups
-    assert "table:D.S.NAME0" not in plan.omitted
-    with pytest.raises(AgentPayloadBudgetError):
-        plan.messages([])
+    assert "table:D.S.NAME0:owner" in plan.required_groups
+    assert any(group.startswith("table:D.S.NAME0:page:") for group in plan.omitted)
+    assert plan.messages([])
 
 
 def test_optional_whole_table_admission_enforces_utf8_bytes():
     value = optional_ranked_table(fast_payload(), size=0)
     value["context"]["semantic_context"][-1]["semantic_model"]["semantic_notes"] = "\u754c" * 30_000
     _, char_plan = plan_for(value)
-    assert "table:D.S.NAME0" in char_plan.selected
+    assert any(group.startswith("table:D.S.NAME0") for group in char_plan.selected)
     _, byte_plan = plan_for(value, max_bytes=60_000)
-    assert "table:D.S.NAME0" in byte_plan.omitted
+    assert any(group.startswith("table:D.S.NAME0") for group in byte_plan.omitted)
     assert len(encoded(byte_plan.messages([])).encode("utf-8")) <= 60_000
 
 
@@ -456,7 +514,8 @@ def test_optional_admission_worker_reads_and_singleton_preflight_isolation():
     builder, _, (raw, _, _) = invoke(value)
     assert len(builder._agent.calls) == 1
     assert json.loads(raw)["data"]["result"]["mappings"]["NAME0"]["source_attributes"] == ["a.X47"]
-    assert "table:D.S.NAME0" in unpack(builder._agent.calls[0][0])["context"]["auto_map_retrieval"]["coverage"]["unscanned_groups"]
+    assert any(group.startswith("table:D.S.NAME0") for group in
+               unpack(builder._agent.calls[0][0])["context"]["auto_map_retrieval"]["coverage"]["unscanned_groups"])
 
     value = fast_payload(2)
     value["data"]["attributes"][1]["target_description"] = "Required rule " * 15_000

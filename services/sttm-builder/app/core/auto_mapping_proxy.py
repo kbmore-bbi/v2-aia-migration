@@ -49,7 +49,7 @@ _AUTO_MAP_LEASE_SECONDS = 210
 _MIN_CONTEXT_PRESERVING_BATCH = 4
 _RESOLUTION_PLAN_KEY = "_automap_resolution_plan"
 _RESOLUTION_VERSION = FAST_INTEGRATION_VERSION
-_RESOLUTION_DEADLINE_SECONDS = 180.0
+_RESOLUTION_DEADLINE_SECONDS = 900.0
 _PREFLIGHT_VERSION = "fast-target-preflight-v1"
 _PREFLIGHT_BUDGET_CODE = "AUTO_MAP_PREFLIGHT_BUDGET_EXCEEDED"
 _PREFLIGHT_DEADLINE_CODE = "AUTO_MAP_PREFLIGHT_DEADLINE_EXCEEDED"
@@ -227,6 +227,9 @@ class AutoMappingProxyClient:
     def _freeze_resolution(self, req, *, project_attributes=None):
         if self._trusted_resolution_plan(req):
             return req
+        if req.meta.get("auto_map_resolution_mode") is not None:
+            from app.core.automap_fast_context import hydrate_authored_cte_graph
+            req = hydrate_authored_cte_graph(req)
         req = self._accept_resolution(req)
         meta = req.meta
         mode = self._resolution_mode(req)

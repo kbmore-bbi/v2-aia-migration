@@ -179,9 +179,8 @@ def test_malformed_mapping_json_is_terminal_new_operation_not_http_retry(harness
     assert model.request_for(1).deadline == model.request_for(2).deadline == harness.deadline
     assert len([value for value in values(harness) if value["protocol"] == "automap_exact_snapshot_v1"]) == 1
     assert len(harness.state.models) == 2
-    with pytest.raises(ValueError):
-        model.run(MESSAGES, 3)
-    assert len(harness.state.models) == 2
+    assert model.run(MESSAGES, 3)[0] == harness.state.answer
+    assert len(harness.state.models) == 3
 
 
 def test_actual_fast_context_packet_and_source_envelope_not_scan_protocol(harness, monkeypatch):

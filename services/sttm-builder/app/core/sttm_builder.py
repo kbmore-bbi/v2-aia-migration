@@ -1018,12 +1018,46 @@ class STTMBuilderService:
             governance_decision=governance_decision,
         )
         if req.meta.get("auto_map_fast_path") == "v1":
-            # Fast final proposals already require complete expressions and local
-            # compilation. Neither repair nor specialist may reset the deadline.
+            # The source decision may select a grounded binding that still needs
+            # an expression. Run the existing specialist within the same request
+            # deadline and retain other valid targets if its rule fails.
+            admitted = response._auto_map_admitted_evidence
             response._auto_map_admitted_evidence = {}
+            if admitted:
+                from app.schema.sttm_builder import LearningContext
+                from app.core.automap_policy import POLICY_VERSION
+                categories = {}
+                for evidence in admitted.values():
+                    for category, records in evidence.items():
+                        categories.setdefault(category, []).extend(records)
+                learning = req.context.learning_context or LearningContext()
+                req = req.model_copy(update={"context": req.context.model_copy(update={
+                    "learning_context": learning.model_copy(update={
+                        "automap_policy_version": POLICY_VERSION,
+                        "target_mapping_patterns": categories.get("canonical_target_mapping_patterns", []),
+                        "search_evidence": categories.get("search_hydrated_evidence", []),
+                        "mandatory_negative_evidence": categories.get("mandatory_negative_evidence", []),
+                    }),
+                })})
+            started = time.perf_counter()
+            response = await self._apply_complex_transformation_stage(
+                req, response, governance_decision=governance_decision)
+            final_result = response.data.result if response.data else response.result
+            retrieval = (response.meta or {}).get("auto_map_retrieval") or {}
+            if isinstance(final_result, SourceMappingResult):
+                for audit in retrieval.get("targets") or []:
+                    mapping = final_result.mappings.get(audit.get("target"))
+                    if mapping and isinstance(audit.get("coverage"), dict):
+                        audit["coverage"]["transformation_validated"] = (
+                            mapping.transformation_classification != "unresolved"
+                            and (mapping.transformation_classification not in {"complex", "simple_multi_source"}
+                                 or bool(mapping.preprocessing_rule)))
+                        audit["status"] = ("unresolved" if mapping.transformation_classification == "unresolved"
+                                           else "grounded")
             response.meta = {**(response.meta or {}), "auto_mapping_worker": {
                 "batch_strategy": "deterministic_context_final_mapping_v1",
-                "complex_transformation_deferred": False, "specialist_calls": 0,
+                "complex_transformation_deferred": False,
+                "selective_transformation_stage_ms": round((time.perf_counter() - started) * 1000, 1),
             }}
             return response
         response = await self._repair_direct_source_bindings(
@@ -1203,8 +1237,8 @@ class STTMBuilderService:
         if req.meta.get("auto_map_fast_path") == "v1":
             if not req.context.relation_graph or not req.context.relation_graph.nodes:
                 missing.append("Fast mapping requires a complete prepared relation graph for compilation")
-            if awaiting_expression:
-                missing.append("Fast mapping requires the complete expression before acceptance")
+            # The separate rule stage will produce and compile an expression.
+            # The source bindings themselves must already validate here.
             from app.core.mapping_sql import MappingSqlService
             placeholders = MappingSqlService._placeholders_in_sql(expression or "")
             if candidate.mapping_mode == "attribute":
@@ -1489,7 +1523,8 @@ class STTMBuilderService:
                 if self._outer_source_binding_error(req.context.relation_graph, driving_id,
                     [rule.rule, *rule.source_dependencies, *(selected.source_attributes if selected else [])]):
                     return False
-                if getattr(getattr(self, "_settings", None), "automap_context_retrieval_v1", False) and selected:
+                if (getattr(getattr(self, "_settings", None), "automap_context_retrieval_v1", False)
+                        or req.meta.get("auto_map_fast_path") == "v1") and selected:
                     from app.core.automap_transform import expression_within_selection
                     payload = STTMAgentRequestEnvelope.from_builder_request(req).model_dump(mode="json", exclude_none=True)
                     if not expression_within_selection(payload, selected, rule):
@@ -1578,10 +1613,16 @@ class STTMBuilderService:
                         ),
                     }
                 ),
-                "meta": {**req.meta, "auto_map_stage": "complex_transformation"},
+                "meta": {**{key: value for key, value in req.meta.items() if key not in {
+                    "auto_map_fast_path", "_automap_fast_handoff", "auto_map_parent_resolution_version",
+                    "auto_map_prepared_readonly"}},
+                    "auto_map_stage": "complex_transformation",
+                    "_automap_fast_specialist": req.meta.get("auto_map_fast_path") == "v1"},
             }
         )
         try:
+            if req.meta.get("_automap_deadline") and time.time() >= req.meta["_automap_deadline"] - 5:
+                raise TimeoutError("Auto-map transformation deadline reached")
             transform_response = await asyncio.to_thread(
                 self.invoke,
                 transform_req,
@@ -1594,6 +1635,8 @@ class STTMBuilderService:
             missing_attributes = [item for item in transform_attributes
                                   if item.target_attribute.rsplit(".", 1)[-1].upper() not in valid_targets]
             if missing_attributes:
+                if req.meta.get("_automap_deadline") and time.time() >= req.meta["_automap_deadline"] - 5:
+                    raise TimeoutError("Auto-map transformation deadline reached")
                 repair_req = transform_req.model_copy(update={"data": transform_req.data.model_copy(update={
                     "attributes": missing_attributes,
                     "message": (transform_req.data.message or "") + " Repair these missing or invalid expressions only.",
@@ -1704,6 +1747,8 @@ class STTMBuilderService:
         if req.data.intent != Interface.AUTO_MAP:
             return req
         sanitized = self._sanitize_request_semantic_context(req)
+        from app.core.automap_fast_context import hydrate_authored_cte_graph
+        sanitized = hydrate_authored_cte_graph(sanitized)
         semantic_started = time.perf_counter()
         selected_relationships = list(sanitized.context.relationships or [])
         try:
@@ -5274,7 +5319,9 @@ class STTMBuilderService:
         from app.core.automap_batch import fast_project_enabled
         fast = req.meta.get("auto_map_fast_path") == "v1" and fast_project_enabled(settings, req.context.project_id)
         req = cls._with_intent_route(req)
-        if req.data.intent == Interface.TRANSFORM and req.meta.get("auto_map_stage") == "complex_transformation" and getattr(settings, "automap_context_retrieval_v1", False):
+        if (req.data.intent == Interface.TRANSFORM and req.meta.get("auto_map_stage") == "complex_transformation"
+                and (getattr(settings, "automap_context_retrieval_v1", False)
+                     or req.meta.get("_automap_fast_specialist") is True)):
             from app.core.automap_transform import transformation_packet
             raw = STTMAgentRequestEnvelope.from_builder_request(req).model_dump(mode="json", exclude_none=True)
             projected = transformation_packet(raw)
@@ -5293,10 +5340,12 @@ class STTMBuilderService:
             raw["context"]["learning_context"] = focused_learning(raw["context"].get("learning_context") or {})
             store = AutoMapContext(raw)
             if fast:
-                from app.core.automap_fast_context import FastContextPlan
+                from app.core.automap_fast_context import FastContextPlan, validate_derived_output_contracts
                 store.manifest()
+                proofs = validate_derived_output_contracts(req, None)
                 plan = FastContextPlan(store, max_chars=settings.agent_outbound_message_max_chars,
-                                       max_bytes=settings.agent_outbound_message_max_bytes)
+                                       max_bytes=settings.agent_outbound_message_max_bytes,
+                                       validated_derived=proofs)
                 messages = plan.messages([])
                 result = budget_agent_payload(json.loads(messages[0]["content"][0]["text"]),
                     max_chars=plan.max_chars, max_bytes=plan.max_bytes, enabled=False)

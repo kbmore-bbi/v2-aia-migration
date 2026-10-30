@@ -253,6 +253,12 @@ class _Bindings:
     def physical(self, parts: tuple[str, ...], alias: str | None = None) -> RelationNode:
         matches = [node for node in self.graph.nodes if node.table is not None
                    and _parts(node.table.qualified_name)[-len(parts):] == parts]
+        if not matches and len(parts) == 1:
+            # A CTE body hydrated from the current authored SQL refers to its
+            # compiler alias, which is an outer graph node rather than a
+            # physical catalog table. The hash is checked again below.
+            matches = [node for node in self.graph.nodes if node.kind != "PHYSICAL_TABLE"
+                       and node.dependency_hash and _key(_identifier(node.alias)) == parts[0]]
         if len(matches) > 1 and alias is not None:
             matches = [node for node in matches if _key(_identifier(node.alias)) == alias]
         if len(matches) != 1:
@@ -356,6 +362,31 @@ def _authored_query(sql: str, bindings: _Bindings, target_table: str | None, *, 
                     candidates = [candidate for candidate in bindings.graph.nodes
                                   if candidate.kind != "PHYSICAL_TABLE" and candidate.sql_text
                                   and any(_equivalent(_one(candidate.sql_text), _one(body)) for body in bodies)]
+                    query_with = query.args.get("with") or query.args.get("with_")
+                    if not candidates and query_with is not None:
+                        for candidate in bindings.graph.nodes:
+                            if candidate.kind != "CTE" or not candidate.sql_text:
+                                continue
+                            wrapper = _one(candidate.sql_text)
+                            wrapper_with = wrapper.args.get("with") or wrapper.args.get("with_")
+                            if (isinstance(wrapper, exp.Select) and wrapper_with is not None
+                                    and _equivalent(wrapper_with, query_with)
+                                    and _key(_identifier(candidate.alias)) == _key(_identifier(source.get("name_sql") or source.get("name")))):
+                                candidates.append(candidate)
+                    if not candidates:
+                        from app.core.automap_retrieval import digest
+                        source_key = _key(_identifier(source.get("name_sql") or source.get("name") or relation["alias"]))
+                        if any(candidate.original_cte_name
+                               and _key(_identifier(candidate.original_cte_name)) == source_key
+                               and not set(candidate.parent_relation_ids) <= set(bindings.nodes)
+                               for candidate in bindings.graph.nodes):
+                            raise _Unproven("invalid_graph", "A derived relation has a missing declared parent.")
+                        candidates = [candidate for candidate in bindings.graph.nodes
+                            if candidate.kind != "PHYSICAL_TABLE" and candidate.original_cte_name
+                            and _key(_identifier(candidate.original_cte_name)) == source_key
+                            and candidate.dependency_hash == digest({
+                                "sql": candidate.sql_text, "parents": candidate.parent_relation_ids,
+                                "authored_sql": digest(sql)})]
                     if len(candidates) > 1:
                         candidates = [candidate for candidate in candidates if _key(_identifier(candidate.alias)) == alias_key]
                     if len(candidates) != 1:

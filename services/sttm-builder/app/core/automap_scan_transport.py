@@ -167,6 +167,7 @@ class DiagnosticBlockType(str, Enum):
     # Diagnostic vocabulary only; this does NOT expand accepted response types.
     TEXT = "text"
     THINKING = "thinking"
+    SUGGESTED_QUERIES = "suggested_queries"
     TOOL_USE = "tool_use"
     TOOL_RESULT = "tool_result"
     CITATION = "citation"
@@ -822,6 +823,18 @@ class SnowflakeScanTransport:
                 if type(value) is not str:
                     invalid(TerminalResponseReason.INVALID_TEXT_VALUE)
                 text_count += 1
+            elif block.get("type") == "suggested_queries":
+                # Cortex Agents may append follow-up suggestions to a completed
+                # answer. They are inert metadata, never part of the mapping JSON.
+                suggestions = block.get("suggested_queries")
+                if (set(block) != {"type", "suggested_queries"}
+                        or type(suggestions) is not list
+                        or len(suggestions) > 32
+                        or any(type(item) is not dict or set(item) != {"query"}
+                               or type(item["query"]) is not str
+                               or not item["query"].strip() or len(item["query"]) > 2048
+                               for item in suggestions)):
+                    invalid(TerminalResponseReason.INVALID_BLOCK_SHAPE)
             elif block.get("type") != "thinking":
                 # In particular, never silently skip tool_use/tool_result/error.
                 invalid(TerminalResponseReason.INVALID_CONTENT_KIND)

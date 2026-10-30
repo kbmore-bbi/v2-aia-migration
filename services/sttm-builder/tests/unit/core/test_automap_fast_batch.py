@@ -113,6 +113,122 @@ def test_single_final_call_no_scan_reducer_complete_exact_reads_and_none_thread(
     assert response.thread_id is None
 
 
+def test_wide_parent_catalog_does_not_block_validated_cte_output():
+    value = fast_payload()
+    add_table(value, name="ACCOUNTS", columns=600, size=400)
+    node = value["context"]["relation_graph"]["nodes"][0]
+    node.update(kind="DERIVED_SOURCE", sql_text="SELECT OTHER0 AS X47 FROM D.S.ACCOUNTS",
+                parent_relation_ids=["ACCOUNTS"])
+    builder, _, (raw, _, metadata) = invoke(value)
+    mapping = json.loads(raw)["data"]["result"]["mappings"]["NAME0"]
+    assert mapping["source_attributes"] == ["a.X47"]
+    assert metadata["auto_map_retrieval"]["model_call_count"] == 1
+    packet = unpack(builder._agent.calls[0][0])
+    assert len(json.dumps(builder._agent.calls[0][0]).encode()) < 120_000
+    assert {item["source_ref"] for item in packet["context"]["selectable_sources"]} == {'a."X47"'}
+    assert not any(item.get("body", {}).get("relation") == "D.S.ACCOUNTS"
+                   for item in packet["context"]["table_records"])
+    from app.schema.sttm_builder import AttributeMapping
+    from app.core.automap_fast_context import FastContextPlan, validate_derived_output_contracts
+    from app.core.automap_retrieval import AutoMapContext
+    store = AutoMapContext(value)
+    store.manifest()
+    store.discover_batch(lambda targets: {target: {"diagnostics": {"status": "no_match"}} for target in targets})
+    plan = FastContextPlan(store, max_chars=120_000, max_bytes=120_000,
+        validated_derived=validate_derived_output_contracts(prepared_request(value), None))
+    with pytest.raises(ValueError):
+        plan.validate_candidate(AttributeMapping(source_attributes=["ACCOUNTS.OTHER1"], confidence_score=.9))
+
+
+def test_ten_pending_targets_reach_decision_with_wide_parent_and_preserve_input():
+    value = fast_payload(10)
+    add_table(value, name="ACCOUNTS", columns=600, size=400)
+    value["context"]["relation_graph"]["nodes"][0].update(
+        kind="DERIVED_SOURCE", sql_text="SELECT OTHER0 AS X47 FROM D.S.ACCOUNTS",
+        parent_relation_ids=["ACCOUNTS"])
+    saved = deepcopy(value)
+    agent = FinalAgent()
+    _, _, (raw, _, metadata) = invoke(value, agent)
+    mappings = json.loads(raw)["data"]["result"]["mappings"]
+    assert len(mappings) == 10
+    assert all(item["source_attributes"] == ["a.X47"] for item in mappings.values())
+    assert metadata["auto_map_retrieval"]["model_call_count"] == len(agent.calls) == 1
+    assert metadata["auto_map_retrieval"]["peak_message_bytes"] < 120_000
+    assert value == saved
+
+
+def test_country_code_positive_control_repairs_false_no_sources():
+    value = fast_payload()
+    source = {"database": "D", "schema": "S", "table": "COUNTRY_CODES"}
+    target = {"database": "D", "schema": "S", "table": "HOUSEHOLD"}
+    value["data"]["attributes"][0].update(target_table=target, target_attribute="BILLINGCOUNTRY",
+                                            target_description="Household billing country code")
+    value["context"].update(source_tables=[source], target_table=target,
+                            workspace_context={"driving_relation_id": "cc"})
+    value["context"]["relation_graph"]["nodes"] = [{"relation_id": "cc", "alias": "cc",
+        "kind": "PHYSICAL_TABLE", "table": source, "output_columns": [
+            {"name": "COUNTRY_CODE", "data_type": "TEXT"},
+            {"name": "COUNTRY_ALIAS", "data_type": "TEXT"}]}]
+    value["context"]["semantic_context"] = [{"table": source, "semantic_model": {"attributes": [
+        {"name": "COUNTRY_CODE", "business_meaning": "ISO country code"},
+        {"name": "COUNTRY_ALIAS", "business_meaning": "Alternative country spelling"}]}},
+        {"table": target, "semantic_model": {"attributes": [
+            {"name": "BILLINGCOUNTRY", "business_meaning": "Household billing country code"}]}}]
+    first = answer_for(["BILLINGCOUNTRY"], BILLINGCOUNTRY={
+        "source_attributes": [], "confidence_score": 0,
+        "transformation_classification": "unresolved",
+        "unmatched_reason": "No eligible source columns are available"})
+    second = json.dumps({"agent": "AGT_SOURCE_MAPPING", "data": {"result": {"mappings": {
+        "BILLINGCOUNTRY": {"source_attributes": ['cc."COUNTRY_CODE"'],
+        "candidate_source_attributes": ['cc."COUNTRY_ALIAS"'],
+        "confidence_score": .82, "confidence_reason": "Country code matches the target meaning; alias is a lookup alternative.",
+        "transformation_classification": "direct"}}}}})
+    agent = FinalAgent([first, second])
+    builder, _, (raw, _, metadata) = invoke(value, agent)
+    mapping = json.loads(raw)["data"]["result"]["mappings"]["BILLINGCOUNTRY"]
+    assert mapping["source_attributes"] == ['cc."COUNTRY_CODE"']
+    assert mapping["candidate_source_attributes"] == ['cc."COUNTRY_ALIAS"']
+    assert len(agent.calls) == metadata["auto_map_retrieval"]["model_call_count"] == 2
+    assert all(len(json.dumps(messages).encode()) < 120_000 for messages, _ in agent.calls)
+
+
+def test_thirty_seven_target_country_control_keeps_unrelated_targets_unresolved():
+    value = fast_payload(37)
+    source = {"database": "D", "schema": "S", "table": "COUNTRY_CODES"}
+    target = {"database": "D", "schema": "S", "table": "HOUSEHOLD"}
+    value["context"]["source_tables"] = [source]
+    value["context"]["target_table"] = target
+    value["context"]["workspace_context"] = {"driving_relation_id": "cc"}
+    value["context"]["relation_graph"]["nodes"] = [{"relation_id": "cc", "alias": "cc",
+        "kind": "PHYSICAL_TABLE", "table": source, "output_columns": [
+            {"name": "COUNTRY_CODE", "data_type": "TEXT"},
+            {"name": "COUNTRY_ALIAS", "data_type": "TEXT"}]}]
+    value["context"]["semantic_context"] = [{"table": source, "semantic_model": {"attributes": [
+        {"name": "COUNTRY_CODE", "business_meaning": "ISO country code"},
+        {"name": "COUNTRY_ALIAS", "business_meaning": "Alternative country spelling"}]}},
+        {"table": target, "semantic_model": {"attributes": [
+            {"name": "BILLINGCOUNTRY", "business_meaning": "Household billing country code"}]}}]
+    value["data"]["attributes"][0].update(target_table=target, target_attribute="BILLINGCOUNTRY",
+                                            target_description="Household billing country code")
+    for item in value["data"]["attributes"][1:]:
+        item["target_table"] = target
+    names = [item["target_attribute"] for item in value["data"]["attributes"]]
+    mappings = {name: {"source_attributes": [], "confidence_score": 0,
+        "transformation_classification": "unresolved", "unmatched_reason": "No supported source was established"}
+        for name in names}
+    mappings["BILLINGCOUNTRY"] = {"source_attributes": ['cc."COUNTRY_CODE"'],
+        "candidate_source_attributes": ['cc."COUNTRY_ALIAS"'], "confidence_score": .82,
+        "confidence_reason": "Country code matches target meaning; alias remains lookup evidence.",
+        "transformation_classification": "direct"}
+    agent = FinalAgent([json.dumps({"agent": "AGT_SOURCE_MAPPING", "data": {"result": {"mappings": mappings}}})])
+    _, _, (raw, _, metadata) = invoke(value, agent)
+    result = json.loads(raw)["data"]["result"]["mappings"]
+    assert len(result) == 37 and len(set(result)) == 37
+    assert result["BILLINGCOUNTRY"]["source_attributes"] == ['cc."COUNTRY_CODE"']
+    assert sum(item["transformation_classification"] == "unresolved" for item in result.values()) == 36
+    assert metadata["auto_map_retrieval"]["peak_message_bytes"] < 120_000
+
+
 @pytest.mark.parametrize("kind", ["table", "global"])
 def test_oversized_packet_returns_unresolved_without_any_model_call(kind):
     value = fast_payload()
@@ -188,15 +304,17 @@ def test_missing_deadline_fails_without_fallback():
     assert metadata["auto_map_retrieval"]["model_call_count"] == 0
 
 
-def test_worker_skips_legacy_repair_and_specialist():
+def test_worker_runs_rule_stage_without_legacy_source_repair():
     builder = service(FinalAgent())
     req = prepared_request()
-    response = SimpleNamespace(meta={}, _auto_map_admitted_evidence={})
+    response = SimpleNamespace(meta={}, data=None, result=None, _auto_map_admitted_evidence={})
     builder.invoke = lambda *args, **kwargs: response
     builder._repair_direct_source_bindings = lambda *args, **kwargs: pytest.fail("Legacy repair invoked")
-    builder._apply_complex_transformation_stage = lambda *args, **kwargs: pytest.fail("Specialist invoked")
+    async def rule_stage(*args, **kwargs):
+        return response
+    builder._apply_complex_transformation_stage = rule_stage
     result = asyncio.run(builder.invoke_auto_map_parallel(req))
-    assert result.meta["auto_mapping_worker"]["specialist_calls"] == 0
+    assert result.meta["auto_mapping_worker"]["selective_transformation_stage_ms"] >= 0
 
 
 def test_explicit_fast_flag_routes_without_parallel_feature():

@@ -677,7 +677,9 @@ def real_ft_pitt_upload():
     node = shutil.which("node")
     assert node, "Existing Node runtime is required (no installs in this test)"
     root = helpers.ROOT
-    main_modules = root.parent / "ffp_ai_mig_workbench/frontend/node_modules"
+    main_modules = root / "frontend/node_modules"
+    if not main_modules.exists():
+        main_modules = root.parent / "ffp_ai_mig_workbench/frontend/node_modules"
     env = dict(os.environ)
     env["NODE_PATH"] = os.pathsep.join(filter(None, [str(main_modules), env.get("NODE_PATH")]))
     # Execute only the harness's module loader and real Apply reducer extraction;
@@ -750,13 +752,17 @@ def real_ft_pitt_request(uploaded, *, catalog=True, hydrated=True):
     graph = uploaded["hydratedGraph" if hydrated else "graph"]
     tables = [node["table"] for node in graph["nodes"] if node["kind"] == "PHYSICAL_TABLE"]
     rows = uploaded["snapshot"]["mapping_rows"]
-    return STTMBuilderEnvelopeRequest.model_validate({
+    req = STTMBuilderEnvelopeRequest.model_validate({
         "operation": "sttm.auto_map", "data": {"intent": "AUTO_MAP", "attributes": [
             {"target_table": TARGET, "target_attribute": item["target_column"].upper() if catalog else item["target_column"],
              "target_data_type": item["target_type"]} for item in rows]},
         "context": {"source_tables": tables, "relation_graph": graph, "workspace_context": {
             **uploaded["snapshot"], "target_table": TARGET, "source_tables": tables}},
     })
+    if hydrated:
+        from app.core.automap_fast_context import hydrate_authored_cte_graph
+        req = hydrate_authored_cte_graph(req)
+    return req
 
 
 @pytest.mark.parametrize("catalog_names", [True, False])
