@@ -20,9 +20,7 @@ import {
 } from "@/utils/icons";
 import {
   buildQuizAttempt,
-  QUESTIONS_PER_CATEGORY,
   QUIZ_CATEGORIES,
-  QUIZ_QUESTION_POOL,
   QUIZ_RESULT_LEVELS,
   QUIZ_TITLE,
   type QuizQuestion,
@@ -128,7 +126,6 @@ export default function QuizPage() {
 }
 
 function QuizIntro({ onStart }: { onStart: () => void }) {
-  const questionCount = QUIZ_CATEGORIES.length * QUESTIONS_PER_CATEGORY;
   return (
     <AiaBox sx={cardSx}>
       <AiaBox sx={{ display: "flex", alignItems: "center", gap: 1.5 }}>
@@ -151,11 +148,9 @@ function QuizIntro({ onStart }: { onStart: () => void }) {
       </AiaBox>
 
       <AiaText sx={{ ...BODY_SX, mt: 2 }}>
-        Answer {questionCount} multiple-choice questions covering every area of the
-        workbench, {QUESTIONS_PER_CATEGORY} from each area. Every attempt picks a new random
-        set from {QUIZ_QUESTION_POOL.length} questions. Pick one answer per question; you can
-        go back and change answers before you finish. Your score and the correct answers are
-        shown at the end.
+        Check your understanding of the Migration Workbench and see how well you know each
+        area of the app. At the end you get your score and the right answers, so you know
+        where you stand.
       </AiaText>
 
       <AiaText sx={{ ...CAPTION_SX, mt: 2.5, mb: 1 }}>Areas covered</AiaText>
