@@ -4,7 +4,6 @@ import { useState, type ReactNode } from 'react';
 import { AiaBox, AiaButton, AiaCircularProgress, AiaPaper, AiaSwitch, AiaTooltip } from '@/components/ui';
 import { TOUR_TARGETS } from '@/features/tour/constants/tour-targets';
 
-import { TOUR_TARGETS } from '@/features/tour/constants/tour-targets';
 import { SqlPreviewHeader } from './sql-preview-header';
 import { SqlPreviewSqlBlock } from './sql-preview-sql-block';
 import { SQL_PREVIEW_WORKSPACE_BG } from './sql-preview-styles';
@@ -200,7 +199,6 @@ export function MappingSqlPreview({
                   variant="outlined"
                   size="small"
                   disabled={runDisabled}
-                  data-tour={TOUR_TARGETS.sttmRunPreview}
                   onClick={onRunPreview}
                   startIcon={runLoading ? <AiaCircularProgress size={14} color="inherit" /> : undefined}
                   customColor="#e2e8f0"

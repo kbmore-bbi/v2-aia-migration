@@ -1077,7 +1077,6 @@ const SourceTargetAttributeMapping = () => {
                 />
               </MappingResizableHeaderCell>
               <MappingResizableHeaderCell
-                data-tour={TOUR_TARGETS.sttmTransformRuleColumn}
                 width={columnWidths.preProcessRule}
                 minWidth={MAPPING_COLUMN_MIN_WIDTH.preProcessRule}
                 resizeKey="preProcessRule"
@@ -1098,7 +1097,6 @@ const SourceTargetAttributeMapping = () => {
                 />
               </MappingResizableHeaderCell>
               <MappingResizableHeaderCell
-                data-tour={TOUR_TARGETS.sttmSourceColumn}
                 width={columnWidths.sourceColumn}
                 minWidth={MAPPING_COLUMN_MIN_WIDTH.sourceColumn}
                 resizeKey="sourceColumn"

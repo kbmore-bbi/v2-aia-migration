@@ -1,7 +1,6 @@
 "use client";
 import { APP_FONT_FAMILY } from "@/theme/fonts";
 
-import { APP_FONT_FAMILY } from '@/theme/fonts';
 import {
   AiaBox,
   AiaCheckbox,

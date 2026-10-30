@@ -14,7 +14,6 @@ import { AiaButton } from '@/components/ui/aia-button';
 import { AiaChip } from '@/components/ui/aia-chip';
 import { AiaText } from '@/components/ui/aia-text';
 import { textStyleCssVars } from '@/config/typography-tokens';
-import { sttmSelectTablesTitleSx } from '@/features/sttm/layout/sttm-sidebar-text-styles';
 import {
   MarkerType,
   type Connection,

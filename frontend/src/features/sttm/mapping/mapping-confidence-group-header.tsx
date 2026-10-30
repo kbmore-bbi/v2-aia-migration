@@ -8,7 +8,6 @@ import {
   KeyboardArrowRightRoundedIcon,
 } from '@/utils/icons';
 
-import { TOUR_TARGETS } from '@/features/tour/constants/tour-targets';
 
 import {
   CONFIDENCE_GROUP_CONFIG,

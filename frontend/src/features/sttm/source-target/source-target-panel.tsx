@@ -9,7 +9,6 @@ import DerivedWorkspaceList from "./derived-workspace-list";
 import { AddIcon } from '@/utils/icons';
 import { SttmSidebarSectionIcon } from '@/features/sttm/layout/sttm-sidebar-icons';
 import { CAPTION_SX, textStyleCssVars, TYPOGRAPHY_TOKENS } from '@/config/typography-tokens';
-import { sttmSelectTablesTitleSx } from '@/features/sttm/layout/sttm-sidebar-text-styles';
 
 import { useSttmBuilderContext } from "@/features/sttm/context/sttm-builder-context";
 import { AiaSearchbox } from "@/components/ui/aia-searchbox";
