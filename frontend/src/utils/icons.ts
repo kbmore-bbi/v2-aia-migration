@@ -91,6 +91,7 @@ import PublishOutlinedIcon from '@mui/icons-material/PublishOutlined';
 import PublishRoundedIcon from '@mui/icons-material/PublishRounded';
 import PushPinIcon from '@mui/icons-material/PushPin';
 import PushPinOutlinedIcon from '@mui/icons-material/PushPinOutlined';
+import QuizRoundedIcon from '@mui/icons-material/QuizRounded';
 import RadioButtonUncheckedRoundedIcon from '@mui/icons-material/RadioButtonUncheckedRounded';
 import RemoveCircleOutlineRoundedIcon from '@mui/icons-material/RemoveCircleOutlineRounded';
 import SchemaRoundedIcon from '@mui/icons-material/SchemaRounded';
@@ -212,6 +213,7 @@ export {
   PublishRoundedIcon,
   PushPinIcon,
   PushPinOutlinedIcon,
+  QuizRoundedIcon,
   RadioButtonUncheckedRoundedIcon,
   RemoveCircleOutlineRoundedIcon,
   SchemaRoundedIcon,

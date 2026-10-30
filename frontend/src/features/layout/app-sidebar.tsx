@@ -13,6 +13,7 @@ import {
   FolderRoundedIcon,
   KeyboardDoubleArrowLeftRoundedIcon,
   KeyboardDoubleArrowRightRoundedIcon,
+  QuizRoundedIcon,
 } from "@/utils/icons";
 import NewMappingDialog from "@/features/dashboard/NewMappingDialog";
 import type { AppNavItem } from "./app-sidebar-types";
@@ -53,6 +54,11 @@ const navItems: Array<{
     label: "Mappings",
     href: APP_NAV_ROUTES.Mappings,
     icon: AccountTreeRoundedIcon,
+  },
+  {
+    label: "Quiz",
+    href: APP_NAV_ROUTES.Quiz,
+    icon: QuizRoundedIcon,
   },
 ];
 
