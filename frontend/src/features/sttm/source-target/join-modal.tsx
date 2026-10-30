@@ -60,8 +60,9 @@ export function JoinModal({
   confirmAddsJoin = false,
   onConfirm,
 }: JoinModalProps) {
+  // New joins default to LEFT JOIN; editing keeps the join's own type.
   const [joinType, setJoinType] = useState<"INNER" | "LEFT" | "RIGHT" | "FULL">(
-    "INNER"
+    "LEFT"
   );
 
   type PairRow = {
@@ -92,22 +93,36 @@ export function JoinModal({
             : [{ id: "row-1", leftColumn: "", operator: "=", rightColumn: "" }]
         );
       } else {
-        setJoinType("INNER");
-        setLeftTableId(initialLeftTableId ?? "");
+        setJoinType("LEFT");
+        // New joins start from the driving table on the left (unless it is already the right table).
+        const drivingDefault =
+          drivingTableIdOverride && drivingTableIdOverride !== initialRightTableId
+            ? drivingTableIdOverride
+            : "";
+        setLeftTableId(initialLeftTableId ?? drivingDefault);
         setRightTableId(initialRightTableId ?? "");
         setRows([
           { id: "row-1", leftColumn: "", operator: "=", rightColumn: "" },
         ]);
       }
     }
-  }, [editingJoin, initialLeftTableId, initialRightTableId, isOpen]);
+  }, [drivingTableIdOverride, editingJoin, initialLeftTableId, initialRightTableId, isOpen]);
 
   if (!isOpen) return null;
 
   const drivingTableId = drivingTableIdOverride ?? null;
 
+  // Driving table first in both Left and Right Table lists, then the rest A–Z by name.
   const tableOptions = tables
     .filter((t) => !!t.id)
+    .sort(
+      (a, b) =>
+        Number(b.id === drivingTableId) - Number(a.id === drivingTableId)
+        || (a.name || a.schema || "").localeCompare(b.name || b.schema || "", undefined, {
+          sensitivity: "base",
+          numeric: true,
+        }),
+    )
     .map((t) => {
       const schema = t.schema ?? "";
       const name = t.name ?? "";

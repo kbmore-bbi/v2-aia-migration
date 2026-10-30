@@ -954,7 +954,7 @@ export default function SttmTableRelationshipFlow({
         id: `${leftTableId}__${rightTableId}`,
         leftTableId,
         rightTableId,
-        joinType: "INNER",
+        joinType: "LEFT",
           source: "USER_DEFINED",
           locked: false,
           conditions:

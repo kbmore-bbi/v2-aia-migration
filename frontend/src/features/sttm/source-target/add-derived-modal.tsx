@@ -1000,7 +1000,7 @@ export function AddDerivedModal({
         id: `${leftTableId}__${rightTableId}`,
         leftTableId,
         rightTableId,
-        joinType: "INNER",
+        joinType: "LEFT",
         conditions:
           leftColumn && rightColumn
             ? [{ leftColumn, operator: "=", rightColumn }]
