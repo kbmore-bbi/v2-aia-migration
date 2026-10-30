@@ -486,6 +486,7 @@ class STTMBuilderService:
             finalized = self._postflight_guard.finalize_sttm_response(response, decision)
             self._persist_response_artifact(req, finalized)
             finalized._auto_map_admitted_evidence = raw_payload.get("auto_map_admitted_evidence", {})
+            finalized._auto_map_execution = getattr(raw_payload, "execution", None)
             return finalized
 
         user_text = self._build_agent_payload(req)
@@ -1059,6 +1060,7 @@ class STTMBuilderService:
                 "complex_transformation_deferred": False,
                 "selective_transformation_stage_ms": round((time.perf_counter() - started) * 1000, 1),
             }}
+            response._auto_map_execution = None
             return response
         response = await self._repair_direct_source_bindings(
             req, response, governance_decision=governance_decision,
@@ -1110,6 +1112,7 @@ class STTMBuilderService:
                 "selective_transformation_stage_ms": round(transformation_ms, 1),
             },
         }
+        response._auto_map_execution = None
         return response
 
     def _auto_map_retrieval_enabled(self, req) -> bool:
@@ -1506,12 +1509,44 @@ class STTMBuilderService:
         driving_id = (workspace.driving_relation_id if workspace else None) or (
             req.context.driving_table.qualified_name if req.context.driving_table else None
         )
+        from app.core.automap_batch import fast_target_identity as identity
+        from app.core.automap_retrieval import target_name
         mappings_by_leaf = {
-            target.rsplit(".", 1)[-1].upper(): mapping
+            identity(target): mapping
             for target, mapping in result.mappings.items()
         }
 
-        def usable_rule(rule) -> bool:
+        execution = response._auto_map_execution
+        runtime, evidence_store = execution if execution is not None else (None, None)
+        fast = req.meta.get("auto_map_fast_path") == "v1"
+        admitted_ids = {identity(str(item.get("target", ""))): set(item.get("evidence_ids") or [])
+                        for item in (response.meta.get("auto_map_retrieval") or {}).get("targets", []) if item.get("target")}
+
+        def apply_rule(selected, rule):
+            return selected.model_copy(update={
+                "preprocessing_rule": rule.rule, "preprocessing_rule_type": "Custom",
+                "preprocessing_nl_rule": rule.description, "transformation_classification": "complex",
+                "source_dependencies": sorted(set(rule.source_dependencies)),
+                "value_binding_ids": sorted(set(rule.value_binding_ids)),
+                "used_learning_ids": sorted({*selected.used_learning_ids, *rule.learning_evidence}),
+                "used_inference_ids": sorted({*selected.used_inference_ids, *rule.used_inference_ids}),
+                "used_recommendation_ids": sorted({*selected.used_recommendation_ids, *rule.used_recommendation_ids}),
+                "override_evidence": sorted({*selected.override_evidence, *rule.override_evidence}),
+            })
+
+        def usable_rule(rule, *, specialist=False) -> bool:
+            key = identity(rule.target_attribute)
+            selected = mappings_by_leaf.get(key)
+            if selected is None:
+                return False
+            if specialist:
+                allowed = (evidence_store.evidence_ids(target_name(rule.target_attribute)) if evidence_store else
+                           admitted_ids.get(key, set()) | set(selected.used_learning_ids)
+                           | set(selected.used_inference_ids) | set(selected.used_recommendation_ids)
+                           | set(selected.override_evidence))
+                cited = set(rule.learning_evidence + rule.used_inference_ids + rule.used_recommendation_ids + rule.override_evidence)
+                if not cited <= allowed:
+                    return False
             if not valid_attribute_expression(rule.rule):
                 return False
             if not req.context.relation_graph:
@@ -1519,7 +1554,7 @@ class STTMBuilderService:
             from app.core.mapping_sql import MappingSqlService
             from app.schema.mapping_sql import MappingSqlCompileRequest, MappingSqlMappingItem
             try:
-                selected = mappings_by_leaf.get(rule.target_attribute.rsplit(".", 1)[-1].upper())
+                selected = mappings_by_leaf.get(identity(rule.target_attribute))
                 if self._outer_source_binding_error(req.context.relation_graph, driving_id,
                     [rule.rule, *rule.source_dependencies, *(selected.source_attributes if selected else [])]):
                     return False
@@ -1529,24 +1564,27 @@ class STTMBuilderService:
                     payload = STTMAgentRequestEnvelope.from_builder_request(req).model_dump(mode="json", exclude_none=True)
                     if not expression_within_selection(payload, selected, rule):
                         return False
-                MappingSqlService(session=None, analyst_client=None).compile(MappingSqlCompileRequest(
+                compiled = MappingSqlService(session=None, analyst_client=None).compile(MappingSqlCompileRequest(
                     relation_graph=req.context.relation_graph,
                     driving_relation_id=driving_id,
-                    mappings=[MappingSqlMappingItem(target_column=rule.target_attribute.rsplit(".", 1)[-1],
+                    mappings=[MappingSqlMappingItem(target_column=target_name(rule.target_attribute),
                         source_columns=selected.source_attributes if selected else [],
                         expression=rule.rule, source_dependencies=rule.source_dependencies,
                         value_binding_ids=rule.value_binding_ids)],
                     validate_with_explain=False, allow_unresolved_placeholders=True,
                 ))
+                if compiled is not None and not compiled.ready:
+                    return False
+                if specialist and evidence_store is not None:
+                    attribute = next((item for item in req.data.attributes or []
+                                      if identity(item.target_attribute) == key), None)
+                    if attribute is None or self._validate_auto_map_candidate(
+                            req, evidence_store, attribute, apply_rule(selected, rule)):
+                        return False
                 return True
-            except ValueError:
+            except (ValueError, TypeError, AttributeError):
                 return False
-        attributes_by_target: dict[str, TargetAttributeItem] = {}
-        for attribute in req.data.attributes or []:
-            attributes_by_target[attribute.target_attribute.upper()] = attribute
-            attributes_by_target[
-                f"{attribute.target_table.qualified_name}.{attribute.target_attribute}".upper()
-            ] = attribute
+        attributes_by_target = {identity(attribute.target_attribute): attribute for attribute in req.data.attributes or []}
         complex_targets: list[str] = []
         for target, mapping in result.mappings.items():
             classification = mapping.transformation_classification
@@ -1566,9 +1604,7 @@ class STTMBuilderService:
 
         transform_attributes = []
         for target in complex_targets:
-            original = attributes_by_target.get(target.upper()) or attributes_by_target.get(
-                target.rsplit(".", 1)[-1].upper()
-            )
+            original = attributes_by_target.get(identity(target))
             mapping = result.mappings[target]
             if original is None:
                 continue
@@ -1613,82 +1649,76 @@ class STTMBuilderService:
                         ),
                     }
                 ),
-                "meta": {**{key: value for key, value in req.meta.items() if key not in {
-                    "auto_map_fast_path", "_automap_fast_handoff", "auto_map_parent_resolution_version",
-                    "auto_map_prepared_readonly"}},
-                    "auto_map_stage": "complex_transformation",
-                    "_automap_fast_specialist": req.meta.get("auto_map_fast_path") == "v1"},
+                "meta": {**req.meta, "auto_map_stage": "complex_transformation",
+                         "_automap_fast_specialist": fast},
             }
         )
-        try:
+        valid_rules = {}
+        stage_warnings = []
+        failure = None
+
+        def check_deadline():
+            if fast:
+                if runtime is None:
+                    raise ValueError("Owning Auto-map runtime is unavailable; legacy fallback is forbidden")
+                runtime.check_active()
             if req.meta.get("_automap_deadline") and time.time() >= req.meta["_automap_deadline"] - 5:
                 raise TimeoutError("Auto-map transformation deadline reached")
-            transform_response = await asyncio.to_thread(
-                self.invoke,
-                transform_req,
-                governance_decision=governance_decision,
-            )
-            initial_result = transform_response.data.result if transform_response.data else transform_response.result
-            initial_rules = initial_result.rules if isinstance(initial_result, TransformationResult) else []
-            valid_targets = {rule.target_attribute.rsplit(".", 1)[-1].upper()
-                             for rule in initial_rules if usable_rule(rule)}
-            missing_attributes = [item for item in transform_attributes
-                                  if item.target_attribute.rsplit(".", 1)[-1].upper() not in valid_targets]
-            if missing_attributes:
-                if req.meta.get("_automap_deadline") and time.time() >= req.meta["_automap_deadline"] - 5:
-                    raise TimeoutError("Auto-map transformation deadline reached")
+
+        async def invoke_rules(request):
+            check_deadline()
+            if fast:
+                from app.core.automap_specialist import invoke_specialist
+                answer = await asyncio.to_thread(invoke_specialist, self, request, runtime)
+            else:
+                answer = await asyncio.to_thread(self.invoke, request, governance_decision=governance_decision)
+            check_deadline()
+            return answer
+
+        def keep_valid(answer, requested):
+            rules = answer.data.result if answer.data else answer.result
+            if not isinstance(rules, TransformationResult):
+                return
+            # Reject ambiguous duplicate rules rather than selecting by order.
+            counts = {}
+            for rule in rules.rules:
+                key = identity(rule.target_attribute)
+                counts[key] = counts.get(key, 0) + 1
+            for rule in rules.rules:
+                key = identity(rule.target_attribute)
+                check_deadline()
+                valid = (key in requested and counts[key] == 1 and key not in valid_rules
+                         and usable_rule(rule, specialist=True))
+                check_deadline()
+                if valid:
+                    valid_rules[key] = rule
+
+        try:
+            initial = await invoke_rules(transform_req)
+            stage_warnings.extend(initial.warnings)
+            keep_valid(initial, {identity(item.target_attribute) for item in transform_attributes})
+            missing = [item for item in transform_attributes
+                       if identity(item.target_attribute) not in valid_rules]
+            if missing:
                 repair_req = transform_req.model_copy(update={"data": transform_req.data.model_copy(update={
-                    "attributes": missing_attributes,
+                    "attributes": missing,
                     "message": (transform_req.data.message or "") + " Repair these missing or invalid expressions only.",
                 })})
-                repaired = await asyncio.to_thread(self.invoke, repair_req, governance_decision=governance_decision)
-                repaired_result = repaired.data.result if repaired.data else repaired.result
-                if isinstance(repaired_result, TransformationResult):
-                    combined = TransformationResult(rules=[*initial_rules, *repaired_result.rules])
-                    transform_response = transform_response.model_copy(update={"result": combined,
-                        "data": transform_response.data.model_copy(update={"result": combined}) if transform_response.data else None})
+                repaired = await invoke_rules(repair_req)
+                stage_warnings.extend(repaired.warnings)
+                keep_valid(repaired, {identity(item.target_attribute) for item in missing})
         except Exception as exc:
-            # The rule stage only refines complex expressions; a rejected rule must not
-            # discard the validated source mappings for the whole batch.
-            logger.warning(
-                "Complex transformation stage failed for request_id=%s targets=%s: %s",
-                req.request_id,
-                len(transform_attributes),
-                exc,
-            )
-            incomplete = SourceMappingResult(mappings={
-                target: mapping.model_copy(update={"transformation_classification": "unresolved",
-                    "unmatched_reason": "The transformation could not be completed automatically; review this rule."})
-                if target in complex_targets else mapping for target, mapping in result.mappings.items()
-            })
-            return response.model_copy(
-                update={
-                    "result": incomplete,
-                    "data": response.data.model_copy(update={"result": incomplete, "status": STTMStatus.NEEDS_INPUT}) if response.data else None,
-                    "warnings": [
-                        *response.warnings,
-                        ApiWarning(
-                            code="AUTO_MAP_TRANSFORMATION_STAGE_SKIPPED",
-                            message="The complex transformation stage failed; source mappings were kept for review.",
-                        ),
-                    ]
-                }
-            )
-        transform_result = (
-            transform_response.data.result
-            if transform_response.data
-            else transform_response.result
-        )
-        if not isinstance(transform_result, TransformationResult):
-            transform_result = TransformationResult(rules=[])
-        rule_by_target = {
-            rule.target_attribute.rsplit(".", 1)[-1].upper(): rule
-            for rule in transform_result.rules
-            if usable_rule(rule)
-        }
+            failure = type(exc).__name__
+            logger.warning("Complex transformation stage failed request_id=%s targets=%s error_type=%s",
+                           req.request_id, len(transform_attributes), failure)
+            stage_warnings.append(ApiWarning(code="AUTO_MAP_TRANSFORMATION_STAGE_SKIPPED",
+                message="Some transformation expressions could not be completed; validated results were retained."))
+        # Each initial rule was validated before any repair. A failed or late
+        # repair cannot erase it or promote a late response into this collection.
+        rule_by_target = valid_rules
         merged = dict(result.mappings)
         for target in complex_targets:
-            rule = rule_by_target.get(target.rsplit(".", 1)[-1].upper())
+            rule = rule_by_target.get(identity(target))
             if rule is None:
                 merged[target] = merged[target].model_copy(update={
                     "transformation_classification": "unresolved",
@@ -1696,40 +1726,33 @@ class STTMBuilderService:
                 })
                 continue
             current = merged[target]
-            merged[target] = current.model_copy(
-                update={
-                    "preprocessing_rule": rule.rule,
-                    "preprocessing_rule_type": "Custom",
-                    "preprocessing_nl_rule": rule.description,
-                    "transformation_classification": "complex",
-                    # The compiler validated this replacement expression and its
-                    # dependencies together. Unioning the superseded contract
-                    # reintroduces raw relations that the repair deliberately removed.
-                    "source_dependencies": sorted(set(rule.source_dependencies)),
-                    "value_binding_ids": sorted(set(rule.value_binding_ids)),
-                    "used_learning_ids": sorted({*current.used_learning_ids, *rule.learning_evidence}),
-                    "used_inference_ids": sorted(
-                        {*current.used_inference_ids, *rule.used_inference_ids}
-                    ),
-                    "used_recommendation_ids": sorted(
-                        {*current.used_recommendation_ids, *rule.used_recommendation_ids}
-                    ),
-                }
-            )
+            merged[target] = apply_rule(current, rule)
         merged_result = SourceMappingResult(mappings=merged)
         unresolved = any(mapping.transformation_classification == "unresolved" for mapping in merged.values())
         merged_data = response.data.model_copy(update={"result": merged_result,
             "status": STTMStatus.NEEDS_INPUT if unresolved else response.data.status}) if response.data else None
+        retrieval_meta = dict(response.meta.get("auto_map_retrieval") or {})
+        diagnostics = None
+        if fast and runtime is not None:
+            from app.core.automap_batch import _fast_failure_diagnostics
+            diagnostics = _fast_failure_diagnostics(runtime, runtime.next_call_index - 1) if failure else None
+            retrieval_meta.update(source_model_call_count=retrieval_meta.get("model_call_count", 0),
+                                  model_call_count=runtime.next_call_index - 1)
         return response.model_copy(
             update={
                 "data": merged_data,
                 "result": merged_result,
-                "warnings": [*response.warnings, *transform_response.warnings],
+                "warnings": [*response.warnings, *stage_warnings],
                 "meta": {
                     **response.meta,
+                    **({"auto_map_retrieval": retrieval_meta} if retrieval_meta else {}),
                     "transformation_stage": {
                         "target_count": len(transform_attributes),
                         "agent": "AGT_TRANSFORMATION_RULE",
+                        "validated_rules": len(valid_rules),
+                        "failure_type": failure,
+                        "total_model_calls": runtime.next_call_index - 1 if fast and runtime is not None else None,
+                        **({"fast_diagnostics": diagnostics} if diagnostics else {}),
                     },
                 },
             }

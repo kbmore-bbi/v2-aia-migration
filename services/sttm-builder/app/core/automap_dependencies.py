@@ -44,7 +44,8 @@ def _reachable_cte_projection(tree: exp.Select) -> tuple[exp.Select, list[str]]:
     removed = []
     # Operate only at the outer wrapper. Nested correlated/recursive scopes are
     # unchanged; no SELECT output, join, filter, window or ordering is pruned.
-    with_clause = tree.args.get("with_")
+    with_key = "with" if "with" in tree.args else "with_"
+    with_clause = tree.args.get(with_key)
     if with_clause is None or with_clause.args.get("recursive"):
         return tree, removed
     retained = []
@@ -56,7 +57,7 @@ def _reachable_cte_projection(tree: exp.Select) -> tuple[exp.Select, list[str]]:
     if removed:
         with_clause.set("expressions", retained)
         if not retained:
-            tree.set("with_", None)
+            tree.set(with_key, None)
     return tree, removed
 
 

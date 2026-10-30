@@ -812,7 +812,7 @@ def test_completed_answer_accepts_inert_suggested_queries(make_transport):
 
 
 @pytest.mark.parametrize("suggestions", [None, "question", ["question"], [{}],
-    [{"query": ""}], [{"query": 3}], [{"query": "x", "tool": "run"}]])
+    [{"query": 3}], [{"query": "x", "tool": "run"}]])
 def test_malformed_suggested_queries_remain_rejected(make_transport, suggestions):
     data = answer(content=[{"type": "text", "text": "{}"},
                            {"type": "suggested_queries", "suggested_queries": suggestions}])
@@ -827,6 +827,23 @@ def test_suggestions_alone_are_not_an_answer(make_transport):
     with pytest.raises(TerminalResponseError) as caught:
         backend(request())
     assert caught.value.response_reason is TerminalResponseReason.NO_TEXT
+
+
+@pytest.mark.parametrize("query", ["", "x" * 3000])
+def test_suggestion_strings_use_whole_response_budget(make_transport, query):
+    data = answer(content=[{"type": "text", "text": "{}"},
+        {"type": "suggested_queries", "suggested_queries": [{"query": query}]}])
+    backend, _ = make_transport(lambda _: response(data))
+    assert backend(request()) == "{}"
+
+
+def test_suggestion_count_is_aggregate_across_blocks(make_transport):
+    data = answer(content=[{"type": "text", "text": "{}"}, *[
+        {"type": "suggested_queries", "suggested_queries": [{"query": "x"}] * count}
+        for count in (17, 16)]])
+    backend, _ = make_transport(lambda _: response(data))
+    with pytest.raises(TerminalResponseError):
+        backend(request())
 
 
 def test_extractor_exception_class_and_text_never_logged(make_transport, monkeypatch, caplog):

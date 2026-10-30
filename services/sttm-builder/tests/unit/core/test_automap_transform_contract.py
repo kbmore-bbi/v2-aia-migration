@@ -72,33 +72,46 @@ def test_focused_pending_complex_selection_requires_final_expression(valid_expre
     assert final.result.mappings["NAME0"].source_attributes == ["a.X47"]
 
 
-def test_fast_binding_uses_bounded_specialist_route_and_compiles_rule():
+def test_fast_specialist_never_falls_back_to_legacy_without_owning_runtime():
     from tests.unit.core.test_automap_fast_context import fast_payload
     from tests.unit.core.test_automap_fast_batch import service, FinalAgent
     from app.schema.sttm_builder import AttributeMapping
+    from unittest.mock import Mock
     req = STTMBuilderEnvelopeRequest.model_validate(fast_payload())
-    req.meta["_automap_deadline"] = __import__("time").time() + 300
     candidate = AttributeMapping(source_attributes=["a.X47"], confidence_score=.81,
-        confidence_reason="Legal name needs normalization", preprocessing_rule_type="Custom",
-        transformation_classification="complex")
+        preprocessing_rule_type="Custom", transformation_classification="complex")
     response = STTMBuilderResponse.from_invocation(req, thread_id=None, parent_message_id=None,
         agent="SOURCE_MAPPING_AGENT", result=SourceMappingResult(mappings={"NAME0": candidate}),
         message="", status="completed")
     instance = service(FinalAgent())
-    calls = []
-    def invoke(transform_req, **kwargs):
-        calls.append(transform_req)
-        assert transform_req.meta.get("auto_map_fast_path") is None
-        assert transform_req.meta["_automap_fast_specialist"] is True
-        rules = TransformationResult.model_validate({"rules": [{"target_attribute": "NAME0",
-            "rule": "TRIM(a.X47)", "source_dependencies": ["a.X47"]}]})
-        return STTMBuilderResponse.from_invocation(transform_req, thread_id="transform", parent_message_id=None,
+    instance.invoke = Mock(side_effect=AssertionError("Legacy fallback is forbidden"))
+    final = asyncio.run(instance._apply_complex_transformation_stage(req, response, governance_decision=None))
+    instance.invoke.assert_not_called()
+    assert final.result.mappings["NAME0"].transformation_classification == "unresolved"
+    assert final.result.mappings["NAME0"].source_attributes == ["a.X47"]
+
+
+def test_specialist_distinguishes_quoted_target_case():
+    table = {"database": "D", "schema": "S", "table": "T"}
+    names = ['"Name"', '"NAME"']
+    req = STTMBuilderEnvelopeRequest.model_validate({"operation": "sttm.auto_map", "data": {"intent": "AUTO_MAP",
+        "attributes": [{"target_table": table, "target_attribute": name} for name in names]}})
+    mappings = SourceMappingResult.model_validate({"mappings": {name: {"source_attributes": ["a.X47"],
+        "transformation_classification": "complex", "preprocessing_rule_type": "Custom", "confidence_score": .9}
+        for name in names}})
+    response = STTMBuilderResponse.from_invocation(req, thread_id=None, parent_message_id=None,
+        agent="SOURCE_MAPPING_AGENT", result=mappings, message="", status="completed")
+    instance = STTMBuilderService.__new__(STTMBuilderService)
+    def invoke(request, **kwargs):
+        rules = TransformationResult.model_validate({"rules": [
+            {"target_attribute": name, "rule": f"{function}(a.X47)"}
+            for name, function in zip(names, ["TRIM", "UPPER"])]})
+        return STTMBuilderResponse.from_invocation(request, thread_id=None, parent_message_id=None,
             agent="TRANSFORMATION_AGENT", result=rules, message="", status="completed")
     instance.invoke = invoke
     final = asyncio.run(instance._apply_complex_transformation_stage(req, response, governance_decision=None))
-    assert len(calls) == 1
-    assert final.result.mappings["NAME0"].preprocessing_rule == "TRIM(a.X47)"
-    assert final.result.mappings["NAME0"].transformation_classification == "complex"
+    assert final.result.mappings['"Name"'].preprocessing_rule == "TRIM(a.X47)"
+    assert final.result.mappings['"NAME"'].preprocessing_rule == "UPPER(a.X47)"
 
 
 def test_focused_project_value_rejects_literal_with_valid_binding():
@@ -126,6 +139,7 @@ def test_simple_cast_missing_sql_routes_once_and_preserves_selected_mapping():
         "transformation_classification": "simple_multi_source", "precedent_decision": "accept_precedent"}}})
     response = STTMBuilderResponse.from_invocation(req, thread_id="test-thread", parent_message_id=None,
         agent="SOURCE_MAPPING_AGENT", result=result, message="", status="completed")
+    response.meta["auto_map_retrieval"] = {"targets": [{"target": "NAME", "evidence_ids": ["published-pattern"]}]}
     service = STTMBuilderService.__new__(STTMBuilderService)
     calls = []
 
@@ -298,6 +312,7 @@ def test_transformation_repair_replaces_dependencies_and_keeps_prepared_driver(r
         "transformation_classification": "complex", "confidence_score": .9}}})
     response = STTMBuilderResponse.from_invocation(req, thread_id="test", parent_message_id=None,
         agent="SOURCE_MAPPING_AGENT", result=original, message="", status="completed")
+    response.meta["auto_map_retrieval"] = {"targets": [{"target": "CITY", "evidence_ids": ["rule-evidence"]}]}
     calls = []
     service = STTMBuilderService.__new__(STTMBuilderService)
 

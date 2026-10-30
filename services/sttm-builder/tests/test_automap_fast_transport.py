@@ -64,7 +64,9 @@ def harness(monkeypatch):
             if state.mode == "thread_lost_ack":
                 database.commit_failure = "after"
             return reply({"thread_id": thread_id})
-        assert outgoing.url.path == "/api/v2/databases/DB/schemas/META/agents/AGT_SOURCE_MAPPING:run"
+        assert outgoing.url.path in {"/api/v2/databases/DB/schemas/META/agents/AGT_SOURCE_MAPPING:run",
+                                     "/api/v2/databases/DB/schemas/META/agents/AGT_TRANSFORMATION_RULE:run"}
+        expected_agent = "DB.META." + outgoing.url.path.rsplit("/", 1)[-1].split(":")[0]
         payload = json.loads(outgoing.content)
         assert set(payload) == {"messages", "stream", "thread_id", "parent_message_id"}
         assert payload["stream"] is False and payload["parent_message_id"] == 0
@@ -73,7 +75,7 @@ def harness(monkeypatch):
                 and json.loads(slot.get("RECONCILIATION_REF") or "{}").get("thread_id") == payload["thread_id"])
             archived = [json.loads(text) for texts in database.blobs.values() for text in texts]
         reference = json.loads(slot["RECONCILIATION_REF"])
-        assert reference["agent_fqn"] == SOURCE
+        assert reference["agent_fqn"] == expected_agent
         record = next(item["value"] for item in archived
             if item["value"].get("protocol") == "automap_fast_model_request_v1"
             and item["value"]["request_digest"] == reference["request_digest"])
@@ -92,6 +94,8 @@ def harness(monkeypatch):
             state.hook(outgoing)
         if state.mode == "lost_ack":
             raise httpx.ReadError("PRIVATE response acknowledgement lost")
+        if state.mode == "timeout":
+            raise httpx.ReadTimeout("PRIVATE ambiguous POST timeout")
         if state.mode == "http500":
             return reply({"status": "completed", "error": "PRIVATE"}, 500)
         if state.mode == "http429":
@@ -114,7 +118,8 @@ def harness(monkeypatch):
     service = SimpleNamespace(_settings=settings(automap_parallel_pool_capacity=4),
         _session=Session(database), _query_session=Session(database),
         _agent=SnowflakeAgentClient("caller-only-token", host=HOST, role=CALLER.role),
-        _source_mapping_agent_name=SOURCE, _parallel_caller=CALLER, _parallel_session_factory=sessions,
+        _source_mapping_agent_name=SOURCE, _transformation_agent_name="DB.META.AGT_TRANSFORMATION_RULE",
+        _parallel_caller=CALLER, _parallel_session_factory=sessions,
         _model_guard=SimpleNamespace(assert_model_target_allowed=Mock()))
     req = SimpleNamespace(operation=SimpleNamespace(value="sttm.auto_map"), request_id="FORGED_JOB",
         actor=SimpleNamespace(user_id="FORGED_OWNER"), meta={"source_mapping_agent": "BAD.BAD.AGENT"})
@@ -166,6 +171,20 @@ def test_exact_single_post_source_agent_and_archive_before_consumer(harness):
     assert json.loads(model.bundle.archive.get(diagnostic["response_archive_ref"]))["value"]["raw"] == raw
     assert harness.service._model_guard.assert_model_target_allowed.call_args.kwargs["decision"] is harness.decision
     assert all(session.closed for session in harness.clients)
+
+
+def test_source_and_specialist_consume_one_shared_call_budget(harness):
+    model = build(harness)
+    model.run(MESSAGES, 1)
+    for index in range(2, 9):
+        model.run(MESSAGES, index, stage="transformation_rule")
+    with pytest.raises(ValueError, match="call budget"):
+        model.run(MESSAGES, 9, stage="transformation_rule")
+    assert len(harness.state.models) == 8
+    assert all(slot["STATE"] == "FREE" for slot in harness.database.slots)
+    archived = [value for value in values(harness) if value.get("protocol") == "automap_fast_model_request_v1"]
+    assert len({value["job_id"] for value in archived}) == 1
+    assert sum(value["agent_fqn"] == "DB.META.AGT_TRANSFORMATION_RULE" for value in archived) == 7
 
 
 def test_malformed_mapping_json_is_terminal_new_operation_not_http_retry(harness):

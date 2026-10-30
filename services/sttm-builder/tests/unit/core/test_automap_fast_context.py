@@ -330,11 +330,13 @@ def test_uploaded_cte_graph_is_bound_to_current_sql_and_stale_output_fails(avail
     assert "ACCOUNTS" in node.sql_text and "FROM JimsHH" not in node.sql_text
     assert node.dependency_hash
     assert req.context.relation_graph.nodes[6].sql_text == original.sql_text
-    assert hydrate_authored_cte_graph(hydrated) is hydrated
+    assert hydrate_authored_cte_graph(hydrated).model_dump() == hydrated.model_dump()
     stale_sql = hydrated.model_copy(deep=True)
-    stale_sql.context.workspace_context.mapping_sql += " "
-    stale_sql.context.workspace_context.raw_mapping_sql += " "
-    with pytest.raises(ValueError, match="dependency hash is stale"):
+    from sqlglot import exp, parse_one
+    changed_tree = parse_one(stale_sql.context.relation_graph.nodes[6].sql_text, read="snowflake")
+    next(changed_tree.find_all(exp.Select)).where("1=0", append=True, copy=False)
+    stale_sql.context.relation_graph.nodes[6].sql_text = changed_tree.sql(dialect="snowflake")
+    with pytest.raises(ValueError, match="body differs"):
         hydrate_authored_cte_graph(stale_sql)
     changed = req.model_copy(deep=True)
     changed.context.relation_graph.nodes[6].output_columns.append({"name": "HIDDEN_PARENT_COLUMN"})
@@ -356,7 +358,7 @@ def completed_plan_reads(store, plan):
     return results
 
 
-@pytest.mark.parametrize("target_count", [1, 35])
+@pytest.mark.parametrize("target_count", [1, 10, 35])
 def test_available_ft_pitt_complete_exact_reads_roundtrip(available_ft_pitt_request, monkeypatch, target_count):
     import app.core.automap_fast_context as context_module
     value = deepcopy(available_ft_pitt_request)
@@ -377,6 +379,8 @@ def test_available_ft_pitt_complete_exact_reads_roundtrip(available_ft_pitt_requ
         "legacy_complete_message_chars": len(encoded(context_module.batch_messages(legacy_fast_factoring(packet)))),
         "complete_table_groups": len(plan.selected), "actual_600_column_catalog": False}))
     assert plan._state_hash() == frozen
+    if target_count <= 10:
+        assert plan._fits(messages)
     assert packet["retrieved_auto_map_context"] == [
         {key: value for key, value in result.items() if key != "read_key"} for result in results]
     if plan._fits(messages):
@@ -386,6 +390,41 @@ def test_available_ft_pitt_complete_exact_reads_roundtrip(available_ft_pitt_requ
             plan.messages(results)
     monkeypatch.setattr(context_module, "factor_fast_packet", lambda packet, **kwargs: deepcopy(packet))
     assert json.loads(plan._render(results)[0]["content"][0]["text"]) == packet
+
+
+def test_real_sql_frontend_graph_pending_packet_with_large_parent_and_growing_learning(available_ft_pitt_request):
+    value = deepcopy(available_ft_pitt_request)
+    value["data"]["attributes"] = value["data"]["attributes"][:10]
+    target = value["data"]["attributes"][0]["target_table"]
+    value["context"]["target_table"] = target
+    account = next(node for node in value["context"]["relation_graph"]["nodes"]
+                   if (node.get("table") or {}).get("table") == "ACCOUNTS")
+    original_columns = account["output_columns"]
+    columns = [*original_columns, *[{"name": f"HIDDEN_EXTRA_{index}", "data_type": "TEXT",
+               "business_meaning": "Archived exact source semantics " + "x" * 750}
+              for index in range(600 - len(original_columns))]]
+    account["output_columns"] = columns
+    value["context"]["semantic_context"] = [
+        {"table": account["table"], "semantic_model": {"attributes": columns}},
+        {"table": target, "semantic_model": {"attributes": [
+            {"name": item["target_attribute"], "data_type": item["target_data_type"]}
+            for item in value["data"]["attributes"]]}}]
+    value["context"]["learning_context"] = {"target_mapping_patterns": [
+        {"pattern_id": f"archived-{index}", "target_column": "UNRELATED",
+         "expression": "Do not admit an unrelated learning " + "z" * 500} for index in range(1000)]}
+    saved = deepcopy(value)
+    store, plan = plan_for(value, max_bytes=120_000)
+    exact = completed_plan_reads(store, plan)
+    messages = plan.messages(exact)
+    measured = {"chars": len(encoded(messages)), "bytes": len(encoded(messages).encode("utf-8")),
+                "input_bytes": len(encoded(value).encode("utf-8")), "targets": 10, "parent_columns": len(columns)}
+    print("FTPITT_PRODUCTION_SHAPED_PENDING_PACKET:", json.dumps(measured))
+    assert measured["input_bytes"] > 439_000
+    assert measured["chars"] <= 120_000 and measured["bytes"] <= 120_000
+    assert "HIDDEN_EXTRA_0" not in encoded(messages)
+    assert any("HIDDEN_EXTRA_0" in names for names in store.inventory.values())
+    assert len(unpack(messages)["data"]["attributes"]) == 10
+    assert value == saved
 
 
 def optional_ranked_table(value, *, size=200_000):

@@ -31,86 +31,8 @@ _PROJECTION_DEADLINE = ContextVar("automap_fast_projection_deadline", default=No
 
 
 def hydrate_authored_cte_graph(req):
-    """Replace SQL-upload CTE name wrappers with their current authored bodies.
-
-    The exact uploaded SQL stays in workspace_context. Trivial wrappers are
-    replaced only when the named CTE exists in that same SQL revision. Already
-    hydrated nodes must still match the current authored SQL and dependency hash.
-    Parent CTE references are rewritten as AST table names to the compiler's
-    runtime aliases; literals and comments are never rewritten as strings.
-    """
-    graph = req.context.relation_graph
-    workspace = req.context.workspace_context
-    if graph is None or workspace is None:
-        return req
-    named = {node.original_cte_name: node for node in graph.nodes
-             if node.kind.value == "DERIVED_SOURCE" and node.original_cte_name}
-    if not named:
-        return req
-    sql = workspace.mapping_sql or workspace.raw_mapping_sql
-    if not sql:
-        return req
-    if workspace.mapping_sql and workspace.raw_mapping_sql and workspace.mapping_sql != workspace.raw_mapping_sql:
-        raise ValueError("Current authored SQL is absent or conflicts with the CTE graph")
-    statements = parse(sql, read="snowflake")
-    if len(statements) != 1 or statements[0] is None:
-        raise ValueError("Current authored SQL has no single validated CTE statement")
-    with_clause = statements[0].find(exp.With)
-    if with_clause is None:
-        raise ValueError("Current authored SQL has no CTE definitions for its graph wrappers")
-    names = {_identifier(cte.alias): cte for cte in with_clause.expressions}
-    aliases = {_identifier(node.original_cte_name): node.alias for node in graph.nodes
-               if node.kind.value == "DERIVED_SOURCE" and node.original_cte_name}
-    updated = []
-    changed = False
-    for node in graph.nodes:
-        if node.original_cte_name not in named:
-            updated.append(node)
-            continue
-        cte = names.get(_identifier(node.original_cte_name))
-        if cte is None:
-            raise ValueError("A selected CTE is missing from the current authored SQL")
-        body = cte.this.copy()
-        if not isinstance(body, (exp.Select, exp.Union)):
-            raise ValueError("Selected CTE body is not a supported query")
-        from app.core.automap_deterministic import _key, _query_output_identifiers
-        identifiers = _query_output_identifiers(body)
-        declared = node.output_columns
-        def matches(item):
-            sql_name = item.get("sql_name")
-            if sql_name:
-                parsed = parse_one(str(sql_name), read="snowflake")
-                return (isinstance(parsed, exp.Column) and len(parsed.parts) == 1
-                        and any(_key(parsed.this) == _key(identifier) for identifier in identifiers))
-            name = str(item.get("name") or "")
-            return any(name == identifier.name or
-                       (not identifier.args.get("quoted") and name.upper() == identifier.name.upper())
-                       for identifier in identifiers)
-        if not declared or any(not matches(item) for item in declared):
-            raise ValueError("Selected CTE outputs differ from current authored SQL")
-        for table in body.find_all(exp.Table):
-            if table.db or table.catalog:
-                continue
-            alias = aliases.get(_identifier(table.name))
-            if alias:
-                table.set("this", exp.to_identifier(alias))
-        body_sql = body.sql(dialect="snowflake")
-        current_hash = digest({"sql": body_sql, "parents": node.parent_relation_ids,
-                               "authored_sql": digest(sql)})
-        is_wrapper = bool(re.fullmatch(r"\s*SELECT\s+\*\s+FROM\s+[\w\"]+\s*", node.sql_text or "", re.I))
-        if not is_wrapper:
-            if node.dependency_hash and node.dependency_hash != current_hash:
-                raise ValueError("Selected CTE dependency hash is stale for the current authored SQL")
-            if not node.dependency_hash and parse_one(node.sql_text or "", read="snowflake") != body:
-                raise ValueError("Selected CTE body differs from the current authored SQL")
-            updated.append(node)
-            continue
-        changed = True
-        updated.append(node.model_copy(update={"sql_text": body_sql, "dependency_hash": current_hash}))
-    if not changed:
-        return req
-    return req.model_copy(update={"context": req.context.model_copy(update={
-        "relation_graph": graph.model_copy(update={"nodes": updated})})})
+    from app.core.automap_cte_contract import hydrate_authored_cte_graph as hydrate
+    return hydrate(req)
 
 
 def validate_derived_output_contracts(req, session) -> dict[str, str]:
@@ -124,6 +46,9 @@ def validate_derived_output_contracts(req, session) -> dict[str, str]:
     graph = req.context.relation_graph
     if graph is None:
         return {}
+    verified = hydrate_authored_cte_graph(req)
+    if verified.context.relation_graph.model_dump() != graph.model_dump():
+        raise ValueError("Uploaded CTE graph requires preparation for the current authored SQL")
     from app.core.mapping_sql import MappingSqlService
     from app.schema.mapping_sql import MappingSqlCompileRequest, MappingSqlMappingItem
 
@@ -137,7 +62,7 @@ def validate_derived_output_contracts(req, session) -> dict[str, str]:
         if node.kind.value != "DERIVED_SOURCE":
             continue
         names = [str(item.get("name") or "").strip() for item in node.output_columns]
-        if not names or any(not name for name in names) or len({name.upper() for name in names}) != len(names):
+        if not names or any(not name for name in names) or len(set(names)) != len(names):
             raise ValueError("Derived output contract is absent or ambiguous")
         if not node.sql_text and not node.physical_view_name:
             raise ValueError("Derived output contract has no executable SQL or view")

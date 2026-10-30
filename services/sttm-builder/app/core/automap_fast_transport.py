@@ -47,7 +47,7 @@ class FastModelRuntime:
     release, or reconstruction of an owner capability is performed here.
     """
 
-    def __init__(self, *, bundle, service, req, decision, store, deadline):
+    def __init__(self, *, bundle, service, req, decision, store, deadline, specialist_backend=None):
         self.bundle = bundle
         self._service, self._decision = service, decision
         self._deadline = deadline
@@ -67,6 +67,19 @@ class FastModelRuntime:
         self.snapshot_archive_ref = _hash(self._snapshot_text)
         self._snapshot_committed = False
         self._guarded = bundle.admission.wrap_backend(bundle.backend)
+        self._specialist_backend = specialist_backend
+
+    @property
+    def next_call_index(self):
+        return max(self._requests, default=0) + 1
+
+    def check_active(self):
+        import time
+        from app.core.automap_scan import ScanStopped, ScanStatus
+        if self._stop.is_set():
+            raise ValueError("Fast runtime stopped; transport failures must not be retried")
+        if self._cancel.is_set() or time.monotonic() >= self._deadline:
+            raise ScanStopped(ScanStatus.CANCELED if self._cancel.is_set() else ScanStatus.TIMED_OUT)
 
     def _archive_text(self, value, generation):
         return _json({"scope": asdict(self.bundle.scope), "generation": generation, "value": value})
@@ -117,7 +130,7 @@ class FastModelRuntime:
         except Exception:
             pass  # Adapter property remains available for exceptions without attributes.
 
-    def run(self, messages, call_index):
+    def run(self, messages, call_index, *, stage="source_mapping"):
         """Return (raw_model_text, None, {fast_diagnostics: ...}) after archive ACK.
 
         ThreadReference is in the occupied durable permit, not a public gate
@@ -127,13 +140,20 @@ class FastModelRuntime:
         if not self._lock.acquire(blocking=False):
             raise ValueError("Fast runtime permits only one operation at a time per batch")
         try:
+            self.check_active()
+            if stage not in {"source_mapping", "transformation_rule"}:
+                raise ValueError("Unsupported governed Auto-map model stage")
+            backend = self.bundle.backend if stage == "source_mapping" else self._specialist_backend
+            if backend is None:
+                raise ValueError("Governed transformation specialist is unavailable")
+            operation = self._operation if stage == "source_mapping" else "sttm.transform"
             if self._stop.is_set():
                 raise ValueError("Fast runtime stopped; transport failures must not be retried")
             if (type(call_index) is not int or not 1 <= call_index <= self._max_calls
                     or call_index in self._requests):
                 raise ValueError("Fast call_index must identify an unused operation within the call budget")
             self._service._model_guard.assert_model_target_allowed(
-                operation=self._operation, target="agent", decision=self._decision)
+                operation=operation, target="agent", decision=self._decision)
             if type(messages) is not list or any(type(message) is not dict for message in messages):
                 raise ValueError("Fast model requires normalized user messages")
             message = _json(SnowflakeAgentClient._normalize_messages(deepcopy(messages)))
@@ -141,7 +161,7 @@ class FastModelRuntime:
                 raise AgentPayloadBudgetError("Complete normalized fast model messages exceed the budget")
             # The namespace includes the trusted factory job, not a request's job
             # or agent override. A second parse attempt gets a different identity.
-            shard_id = _hash(_json([self.bundle.admission.job_id, self._operation, call_index]))
+            shard_id = _hash(_json([self.bundle.admission.job_id, operation, call_index]))
             request = ScanRequest(scope=self.bundle.scope, generation=self.bundle.scope.snapshot_id,
                 shard_id=shard_id, target_ids=self._target_ids, record_ids=(),
                 message=message, output_budget=self._budget, deadline=self._deadline,
@@ -157,7 +177,7 @@ class FastModelRuntime:
                 "protocol": "automap_fast_model_request_v1",
                 "snapshot_archive_ref": self.snapshot_archive_ref,
                 "job_id": self.bundle.admission.job_id, "call_index": call_index,
-                "operation": self._operation, "agent_fqn": self.bundle.backend._config.agent,
+                "operation": operation, "agent_fqn": backend._config.agent,
                 "request_digest": request_digest(request),
                 "request": {"scope": asdict(request.scope), "generation": request.generation,
                     "shard_id": request.shard_id, "target_ids": list(request.target_ids),
@@ -171,7 +191,8 @@ class FastModelRuntime:
                     if admitted is not True:
                         raise ValueError("Fast model dispatch requires global admission")
                     try:
-                        raw = self._guarded(request)
+                        raw = (self._guarded if stage == "source_mapping" else
+                               self.bundle.admission.wrap_backend(backend))(request)
                     finally:
                         # This API is intentionally unavailable after the gate exits.
                         diagnostics = self.bundle.admission.diagnostics_for(request)
@@ -187,6 +208,7 @@ class FastModelRuntime:
                 "protocol": "automap_fast_model_response_v1", "request_archive_ref": request_ref,
                 "raw": raw, "fast_diagnostics": metadata,
             }, request.generation))
+            request.check_active()
             return raw, None, {"fast_diagnostics": {**metadata, "response_archive_ref": response_ref}}
         except BaseException:
             # A new operation is allowed only after a returned, durably archived

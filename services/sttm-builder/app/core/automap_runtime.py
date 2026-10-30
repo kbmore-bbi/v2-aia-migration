@@ -819,5 +819,15 @@ def build_fast_model_runtime(service, req, decision, store, deadline):
         http_client=bundle.backend._http_client,
         config=ScanTransportConfig(agent=source_agent, max_response_bytes=120_000),
         admission=bundle.admission)
+    specialist = None
+    configured = getattr(service, "_transformation_agent_name", None)
+    if configured:
+        agent = _fqn(configured, "transformation rule agent")
+        if agent != metadata + ".AGT_TRANSFORMATION_RULE":
+            raise RuntimeConfigurationError("Fast rules require the existing metadata AGT_TRANSFORMATION_RULE")
+        specialist = SnowflakeScanTransport(agent_client=service._agent,
+            http_client=bundle.backend._http_client,
+            config=ScanTransportConfig(agent=agent, max_response_bytes=120_000),
+            admission=bundle.admission)
     return FastModelRuntime(bundle=replace(bundle, backend=backend), service=service,
-        req=req, decision=decision, store=store, deadline=deadline)
+        req=req, decision=decision, store=store, deadline=deadline, specialist_backend=specialist)

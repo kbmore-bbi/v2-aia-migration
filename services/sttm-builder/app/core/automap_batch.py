@@ -26,6 +26,12 @@ from app.schema.contracts import ApiWarning
 logger = logging.getLogger(__name__)
 
 
+class BatchPayload(dict):
+    """JSON payload with an in-process execution handoff that never serializes."""
+
+    execution = None
+
+
 @dataclass(frozen=True)
 class ParallelRuntimeBundle:
     """Trusted service-only factory result; never construct from request/model data.
@@ -714,7 +720,10 @@ def invoke_batch(service, req, decision=None):
                     if fast_enabled:
                         candidate = AttributeMapping(source_attributes=[], confidence_score=0,
                             transformation_classification="unresolved", unmatched_reason=candidate.unmatched_reason)
-                    unresolved_response[target] = candidate
+                    if fast_enabled:
+                        unresolved_response[target] = candidate
+                    else:
+                        completed[target] = candidate
                     continue
                 try:
                     if fast_plan is not None:
@@ -886,7 +895,7 @@ def invoke_batch(service, req, decision=None):
         envelope["warnings"] = warnings
         envelope["meta"] = {"parallel_preparation": parallel_meta}
         final_payload = {**(final_payload or {}), "warnings": warnings, "parallel_preparation": parallel_meta}
-    return json.dumps(envelope), final_thread, {
+    payload = BatchPayload({
         **(final_payload or {}),
         "auto_map_admitted_evidence": {target: {category: store.evidence[target][category]
                                              for category in store.mandatory_categories(target)}
@@ -904,4 +913,6 @@ def invoke_batch(service, req, decision=None):
             "elapsed_seconds": round(time.monotonic() - started, 3),
             "wall_time_enforcement": "between_operations_and_network_timeout_not_hard_job_cancellation",
         },
-    }
+    })
+    payload.execution = (fast_runtime, store)
+    return json.dumps(envelope), final_thread, payload

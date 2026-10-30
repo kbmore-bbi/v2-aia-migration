@@ -271,7 +271,7 @@ class AutoMapContext:
                 continue
             try:
                 tree = parse_one(node["sql_text"], read="snowflake")
-                with_clause = tree.args.get("with_")
+                with_clause = tree.args.get("with") or tree.args.get("with_")
                 embedded = {cte.alias: cte for cte in (with_clause.expressions if with_clause else [])}
                 for parent in missing_parents:
                     name = parent.rsplit(":", 1)[-1]

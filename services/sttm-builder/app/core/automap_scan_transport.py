@@ -811,6 +811,7 @@ class SnowflakeScanTransport:
         if not content:
             invalid(TerminalResponseReason.NO_TEXT)
         text_count = 0
+        suggestion_count = 0
         for block in content:
             if type(block) is not dict:
                 invalid(TerminalResponseReason.INVALID_BLOCK_SHAPE)
@@ -829,11 +830,12 @@ class SnowflakeScanTransport:
                 suggestions = block.get("suggested_queries")
                 if (set(block) != {"type", "suggested_queries"}
                         or type(suggestions) is not list
-                        or len(suggestions) > 32
                         or any(type(item) is not dict or set(item) != {"query"}
                                or type(item["query"]) is not str
-                               or not item["query"].strip() or len(item["query"]) > 2048
                                for item in suggestions)):
+                    invalid(TerminalResponseReason.INVALID_BLOCK_SHAPE)
+                suggestion_count += len(suggestions)
+                if suggestion_count > 32:
                     invalid(TerminalResponseReason.INVALID_BLOCK_SHAPE)
             elif block.get("type") != "thinking":
                 # In particular, never silently skip tool_use/tool_result/error.

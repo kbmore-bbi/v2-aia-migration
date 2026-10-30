@@ -159,6 +159,7 @@ def test_ten_pending_targets_reach_decision_with_wide_parent_and_preserve_input(
 
 def test_country_code_positive_control_repairs_false_no_sources():
     value = fast_payload()
+    value["context"]["mapping_intent"] = {"intent": "Diagnostic identity projection of COUNTRY_CODES.COUNTRY_CODE into BILLINGCOUNTRY; no household population claim."}
     source = {"database": "D", "schema": "S", "table": "COUNTRY_CODES"}
     target = {"database": "D", "schema": "S", "table": "HOUSEHOLD"}
     value["data"]["attributes"][0].update(target_table=target, target_attribute="BILLINGCOUNTRY",
@@ -194,6 +195,7 @@ def test_country_code_positive_control_repairs_false_no_sources():
 
 def test_thirty_seven_target_country_control_keeps_unrelated_targets_unresolved():
     value = fast_payload(37)
+    value["context"]["mapping_intent"] = {"intent": "Diagnostic identity projection of COUNTRY_CODES.COUNTRY_CODE into BILLINGCOUNTRY; no household population claim."}
     source = {"database": "D", "schema": "S", "table": "COUNTRY_CODES"}
     target = {"database": "D", "schema": "S", "table": "HOUSEHOLD"}
     value["context"]["source_tables"] = [source]

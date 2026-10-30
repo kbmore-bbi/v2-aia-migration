@@ -1165,6 +1165,7 @@ class STTMAgentResponseEnvelope(BaseModel):
 
 class STTMBuilderResponse(BaseModel):
     _auto_map_admitted_evidence: dict[str, Any] = PrivateAttr(default_factory=dict)
+    _auto_map_execution: Any = PrivateAttr(default=None)
     contract_version: Literal["1.0"] = CONTRACT_VERSION
     request_id: str | None = None
     operation: STTMOperation | None = Field(

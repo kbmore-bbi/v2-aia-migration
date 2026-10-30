@@ -810,6 +810,24 @@ def test_real_ft_pitt_parser_frontend_graph_baseline(real_ft_pitt_upload, catalo
     assert next(target for target in result.targets if target.attribute.target_attribute == "FINSERV__STATUS__C").mapping.constant_value == "Current Client"
 
 
+def test_all_four_real_frontend_cte_definitions_hydrate_without_editing_upload(real_ft_pitt_upload):
+    from app.core.automap_fast_context import hydrate_authored_cte_graph
+    from app.schema.sttm_builder import RelationGraphContext
+    req = real_ft_pitt_request(real_ft_pitt_upload, hydrated=False)
+    req.context.relation_graph = RelationGraphContext.model_validate(real_ft_pitt_upload["hydratedGraph"])
+    original = req.model_dump(mode="json")
+    incoming = [node for node in req.context.relation_graph.nodes if node.original_cte_name]
+    assert len(incoming) == 4
+    assert all(node.sql_text for node in incoming)
+    assert any(parse_one(node.sql_text, read="snowflake").find(exp.With) is not None for node in incoming)
+    hydrated = hydrate_authored_cte_graph(req)
+    assert req.model_dump(mode="json") == original
+    assert all(node.dependency_hash for node in hydrated.context.relation_graph.nodes if node.original_cte_name)
+    resolved = resolve_authored_targets(hydrated, project_attributes=[])
+    assert len(resolved.targets) == 35 and not resolved.pending_attributes
+    assert resolved.mapping_sql == req.context.workspace_context.mapping_sql
+
+
 def test_real_ft_pitt_unhydrated_graph_stays_pending(real_ft_pitt_upload):
     req = real_ft_pitt_request(real_ft_pitt_upload, hydrated=False)
     start = perf_counter()
