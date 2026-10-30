@@ -55,7 +55,6 @@ import {
   type TestSuiteKey,
 } from "./test-cases-data";
 
-const MONO_FONT = APP_FONT_FAMILY;
 
 const PANEL_WIDTH = 224;
 const PANEL_COLLAPSED_WIDTH = 44;
