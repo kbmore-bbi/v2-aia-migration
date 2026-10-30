@@ -26,7 +26,7 @@ from dataclasses import asdict, dataclass, field, replace
 import hashlib
 import json
 import math
-from threading import Event
+from threading import Event, local
 import time
 from typing import Iterator
 
@@ -130,25 +130,142 @@ class ParallelPreparation:
 class ParallelArchiveError(RuntimeError):
     """Durable recovery could not be established; do not dispatch/claim success."""
 
+    def __init__(self, message: str, *, cause_type: str = "unknown") -> None:
+        self.cause_type = cause_type
+        super().__init__(message)
+
 
 class _Archive:
-    def __init__(self, archive: ReductionArchive):
-        self.archive = archive
+    """Scoped phase-local write buffer; ordinary put still means durable put."""
+
+    def __init__(self, archive: ReductionArchive, scope: SnapshotScope):
+        if not isinstance(scope, SnapshotScope):
+            raise TypeError("An authenticated archive scope is required")
+        self.archive, self.scope = archive, scope
+        self._local = local()
+
+    def _validate(self, reference, text):
+        if (type(reference) is not str or type(text) is not str
+                or hashlib.sha256(text.encode("utf-8")).hexdigest() != reference
+                or json.loads(text).get("scope") != asdict(self.scope)):
+            raise ValueError("Changed or foreign archive")
+        return text
+
+    def _cache(self, phase, reference, text):
+        size = len(text.encode("utf-8"))
+        if size > 4_000_000 or reference in phase["cache"]:
+            return
+        while phase["cache"] and (len(phase["cache"]) >= 256 or phase["bytes"] + size > 4_000_000):
+            oldest = next(iter(phase["cache"]))
+            phase["bytes"] -= len(phase["cache"].pop(oldest).encode("utf-8"))
+        phase["cache"][reference] = text
+        phase["bytes"] += size
+
+    def _flush(self, phase):
+        if phase["pending"]:
+            phase["transaction"].put_many(dict(phase["pending"]))
+            phase["pending"].clear()
+
+    @contextmanager
+    def batch(self):
+        # Feature detection is explicit on the archive, never on session/provider
+        # attributes. Legacy test archives keep durable, unbuffered put semantics.
+        supported = all(callable(getattr(self.archive, name, None))
+                        for name in ("checkpoint", "can_put_many", "put_many", "get_many"))
+        if not supported:
+            yield
+            return
+        if getattr(self._local, "phase", None) is not None:
+            raise ParallelArchiveError("Nested archive checkpoints are not supported")
+        body_error = None
+        completed = False
+        try:
+            with self.archive.checkpoint() as transaction:
+                phase = {"transaction": transaction, "pending": {}, "cache": {}, "bytes": 0, "failed": False}
+                self._local.phase = phase
+                try:
+                    try:
+                        yield
+                    except BaseException as exc:
+                        body_error = exc
+                        raise
+                    if phase["failed"]:
+                        raise ParallelArchiveError("Archive checkpoint contains a failed operation")
+                    self._flush(phase)
+                    completed = True
+                finally:
+                    self._local.phase = None
+                    phase["pending"].clear()
+                    phase["cache"].clear()
+            if not completed:
+                raise ParallelArchiveError("Archive checkpoint suppressed a failure")
+        except Exception as exc:
+            if exc is body_error:
+                raise
+            raise ParallelArchiveError("Parallel archive checkpoint failed",
+                                       cause_type=getattr(exc, "cause_type", type(exc).__name__)) from None
 
     def put(self, reference: str, text: str) -> None:
+        phase = getattr(self._local, "phase", None)
         try:
-            self.archive.put(reference, text)
-        except Exception:
-            raise ParallelArchiveError("Parallel archive write failed") from None
+            self._validate(reference, text)
+            if phase is None:
+                self.archive.put(reference, text)
+                return
+            previous = phase["pending"].get(reference, phase["cache"].get(reference))
+            if previous is not None:
+                if previous != text:
+                    raise ValueError("Conflicting immutable archive")
+                return
+            proposal = {**phase["pending"], reference: text}
+            if not self.archive.can_put_many(proposal):
+                self._flush(phase)
+            if self.archive.can_put_many({reference: text}):
+                phase["pending"][reference] = text
+            else:
+                # Full-sized exact snapshots use the existing single bind path,
+                # on this same transaction (not an independently committed put).
+                phase["transaction"].put(reference, text)
+            self._cache(phase, reference, text)
+        except Exception as exc:
+            if phase is not None:
+                phase["failed"] = True
+            raise ParallelArchiveError("Parallel archive write failed",
+                                       cause_type=getattr(exc, "cause_type", type(exc).__name__)) from None
 
     def get(self, reference: str) -> str:
+        return self.get_many((reference,))[reference]
+
+    def get_many(self, references) -> dict[str, str]:
+        phase = getattr(self._local, "phase", None)
         try:
-            text = self.archive.get(reference)
-            if type(text) is not str or hashlib.sha256(text.encode("utf-8")).hexdigest() != reference:
-                raise ValueError("Changed archive")
-            return text
-        except Exception:
-            raise ParallelArchiveError("Parallel archive read failed integrity check") from None
+            if type(references) not in (tuple, list) or not 1 <= len(references) <= 32:
+                raise ValueError("Bounded archive references required")
+            found = {}
+            for reference in references:
+                if phase is not None:
+                    text = phase["pending"].get(reference, phase["cache"].get(reference))
+                    if text is not None:
+                        found[reference] = text
+            missing = tuple(dict.fromkeys(reference for reference in references if reference not in found))
+            if missing:
+                reader = phase["transaction"] if phase is not None else self.archive
+                bulk = getattr(reader, "get_many", None)
+                fetched = bulk(missing) if callable(bulk) else {reference: reader.get(reference) for reference in missing}
+                if type(fetched) is not dict or set(fetched) != set(missing):
+                    raise ValueError("Missing or foreign archive batch result")
+                for reference, text in fetched.items():
+                    self._validate(reference, text)
+                found.update(fetched)
+                if phase is not None:
+                    for reference, text in fetched.items():
+                        self._cache(phase, reference, text)
+            return found
+        except Exception as exc:
+            if phase is not None:
+                phase["failed"] = True
+            raise ParallelArchiveError("Parallel archive read failed integrity check",
+                                       cause_type=getattr(exc, "cause_type", type(exc).__name__)) from None
 
     def save(self, scope: SnapshotScope, generation: str, value: object) -> str:
         text = _json({"scope": asdict(scope), "generation": generation, "value": value})
@@ -298,7 +415,7 @@ def prepare_parallel(store: AutoMapContext, *, scope: SnapshotScope, backend: Sc
     if cancellation is not None and not isinstance(cancellation, Event):
         raise TypeError("cancellation must be a threading.Event")
     cancel = cancellation if cancellation is not None else Event()
-    archive = _Archive(archive)
+    archive = _Archive(archive, scope)
     # Archive full prepared state, not just original request: discovery, rejected
     # and available evidence, exact dependencies and read/cursor state all matter.
     snapshot_ref = archive.save(scope, scope.snapshot_id,
@@ -466,8 +583,10 @@ def prepare_parallel(store: AutoMapContext, *, scope: SnapshotScope, backend: Sc
     pending_keys = set(finalists)
     while pending_keys:
         def priority(key):
+            target_retained = sum(item.target_id == key.target_id for item in selected_keys)
             retained = sum(item.target_id == key.target_id and item.role == key.role for item in selected_keys)
             return (key not in limits.pinned, retained >= minima.get(key.role, 0),
+                    target_retained > 0, key.role != CandidateRole.SOURCE,
                     key.target_id, key.role.value, key.record_id)
         key = min(pending_keys, key=priority)
         pending_keys.remove(key)

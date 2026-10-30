@@ -123,10 +123,11 @@ jobs:
               $settings[$matches[1]] = $matches[2].Trim().Trim('"').Trim("'")
             }
           }
-          # Missing replica settings use the protected deployer's existing default 2.
-          foreach ($key in @('AUTO_MAPPING_SERVICE_MIN_INSTANCES', 'AUTO_MAPPING_SERVICE_MAX_INSTANCES')) {
-            if ($settings.ContainsKey($key) -and $settings[$key] -cne '2') {
-              throw 'Parallel UAT rollout requires the existing two worker replicas; no resizing is authorized.'
+          # Up to five target batches need five worker replicas and enough pool nodes.
+          foreach ($key in @('AUTO_MAPPING_SERVICE_MIN_INSTANCES', 'AUTO_MAPPING_SERVICE_MAX_INSTANCES',
+                             'AUTO_MAPPING_COMPUTE_POOL_MIN_NODES', 'AUTO_MAPPING_COMPUTE_POOL_MAX_NODES')) {
+            if (-not $settings.ContainsKey($key) -or $settings[$key] -cne '5') {
+              throw "Parallel UAT rollout requires $key=5 in the client env file."
             }
           }
           ./scripts/deploy_parallel_automap.ps1 `

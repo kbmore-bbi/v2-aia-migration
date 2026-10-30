@@ -103,7 +103,7 @@ def test_current_templates_default_parallel_off(name):
 
 
 @pytest.mark.parametrize("environment", ["DEV", "UAT"])
-@pytest.mark.parametrize("capacity", [1, 2, 4, 8])
+@pytest.mark.parametrize("capacity", [1, 2, 4, 8, 32])
 def test_all_overlay_fields_reach_both_containers(tmp_path, environment, capacity):
     document = profile(environment)
     document["settings"].update(AUTOMAP_PARALLEL_POOL_CAPACITY=capacity, AUTOMAP_PARALLEL_MAX_WORKERS=capacity)
@@ -132,7 +132,7 @@ def test_all_overlay_fields_reach_both_containers(tmp_path, environment, capacit
     ("AUTOMAP_PARALLEL_POOL_EPOCH", "invalid"),
     ("AUTOMAP_PARALLEL_POOL_EPOCH", "00000000-0000-0000-0000-000000000000"),
     ("AUTOMAP_PARALLEL_POOL_CAPACITY", 0),
-    ("AUTOMAP_PARALLEL_POOL_CAPACITY", 9),
+    ("AUTOMAP_PARALLEL_POOL_CAPACITY", 33),
     ("AUTOMAP_PARALLEL_POOL_CAPACITY", True),
     ("AUTOMAP_PARALLEL_POOL_CAPACITY", 2.0),
     ("AUTOMAP_PARALLEL_POOL_CAPACITY", "2"),
@@ -188,6 +188,83 @@ def test_off_overlay_discards_ambient_parallel_and_write_lease(tmp_path):
     document = profile(enabled=False)
     document["settings"] = {}
     assert load_parallel_profile(write_profile(tmp_path, document), "DEV", values)["AUTOMAP_PARALLEL_POOL_CAPACITY"] == "0"
+
+
+@pytest.mark.parametrize("key,value", [
+    ("AUTOMAP_FAST_PATH_V1", value) for value in ("true", 1, 0, None, [], {})
+] + [
+    ("AUTOMAP_FAST_PROJECT_IDS", value) for value in
+    (None, 501, ["501"], "*", "501,*", "0", "0501", "+501", "-501", "501.0", "5e2",
+     "\u0665\u0660\u0661", "\uff15\uff10\uff11", " 501", "501 ", "501\n", "501,,502", "501,", ",501", "501,501",
+     "test-project", "501;502", "501\"\nINJECT: true", "${SECRET}", "[501]", "9" * 39,
+     ",".join(str(number) for number in range(1, 34)))
+] + [
+    ("AUTOMAP_FAST_CANARY_REVISION", value) for value in
+    (None, 1, [], "a" * 65, "bad revision", "revision\n", "${SECRET}", "\"\nINJECT: true", "/tmp/revision")
+] + [("AUTOMAP_FAST_PROJECT_ID", "501"), ("AUTOMAP_FAST_UNKNOWN_FLAG", True)])
+def test_fast_profile_rejects_bad_types_injection_and_unknown_fields(tmp_path, key, value):
+    document = profile()
+    document["settings"][key] = value
+    with pytest.raises(ValueError):
+        load_parallel_profile(write_profile(tmp_path, document), "DEV", env_values())
+
+
+@pytest.mark.parametrize("key,value", [
+    ("AUTOMAP_FAST_PATH_V1", "TRUE"), ("AUTOMAP_FAST_PATH_V1", "1"),
+    ("AUTOMAP_FAST_PATH_V1", True), ("AUTOMAP_FAST_PATH_V1", []),
+    ("AUTOMAP_FAST_PROJECT_IDS", "*"), ("AUTOMAP_FAST_PROJECT_IDS", "501\"\nINJECT: true"),
+    ("AUTOMAP_FAST_PROJECT_IDS", "501\n"), ("AUTOMAP_FAST_PROJECT_IDS", "${SECRET}"),
+    ("AUTOMAP_FAST_CANARY_REVISION", "\"\nINJECT: true"),
+])
+def test_fast_direct_template_values_validate_without_parallel_placeholder(key, value):
+    # A minimal future template must not bypass validation of the new fields.
+    with pytest.raises(ValueError):
+        render_template(f'env:\n  {key}: "${{{key}}}"\n', {key: value})
+
+
+@pytest.mark.parametrize("projects", ["1", "501,502", "9" * 38,
+    ",".join(str(number) for number in range(1, 33)),
+    ",".join("9" * 36 + f"{number:02d}" for number in range(1, 33))])
+def test_fast_profile_csv_matches_runtime_parser(tmp_path, projects):
+    from app.core.config import Settings
+    document = profile()
+    document["settings"].update(AUTOMAP_FAST_PATH_V1=True, AUTOMAP_FAST_PROJECT_IDS=projects,
+                                AUTOMAP_FAST_CANARY_REVISION="canary_1.0-a")
+    overrides = load_parallel_profile(write_profile(tmp_path, document), "DEV", env_values())
+    actual = Settings(_env_file=None, **overrides)
+    assert actual.automap_fast_path_v1 is True
+    assert actual.automap_fast_project_ids == projects
+    assert actual.automap_fast_canary_revision == "canary_1.0-a"
+
+
+def test_fast_enabled_profile_cannot_inherit_ambient_project_allowlist(tmp_path):
+    document = profile()
+    document["settings"]["AUTOMAP_FAST_PATH_V1"] = True
+    values = env_values()
+    values["AUTOMAP_FAST_PROJECT_IDS"] = "501"
+    with pytest.raises(ValueError, match="requires explicit AUTOMAP_FAST_PROJECT_IDS"):
+        load_parallel_profile(write_profile(tmp_path, document), "DEV", values)
+
+
+@pytest.mark.parametrize("explicit_off", [False, True])
+def test_fast_profile_rollback_overrides_ambient_without_changing_other_settings(tmp_path, explicit_off):
+    values = render_values()
+    values.update(AUTOMAP_FAST_PATH_V1="true", AUTOMAP_FAST_PROJECT_IDS="501,502",
+                  AUTOMAP_FAST_CANARY_REVISION="stale-ambient")
+    document = profile()
+    if explicit_off:
+        document["settings"].update(AUTOMAP_FAST_PATH_V1=False, AUTOMAP_FAST_PROJECT_IDS="501",
+                                    AUTOMAP_FAST_CANARY_REVISION="rollback-501")
+    path = write_profile(tmp_path, document)
+    values.update(AUTOMAP_DEPLOY_PROFILE_FILE=str(path), AUTOMAP_DEPLOY_ENVIRONMENT="DEV")
+    for name in ("webapp", "automap-worker"):
+        rendered = render_template((SPECS / f"{name}.yaml.tmpl").read_text(), values)
+        actual = yaml.safe_load(rendered)["spec"]["containers"][0]["env"]
+        assert actual["AUTOMAP_FAST_PATH_V1"] == "false"
+        assert actual["AUTOMAP_FAST_PROJECT_IDS"] == ("501" if explicit_off else "")
+        assert actual["AUTOMAP_FAST_CANARY_REVISION"] == ("rollback-501" if explicit_off else "")
+        assert actual["AUTOMAP_PARALLEL_POOL_CAPACITY"] == "2"
+        assert actual["AUTOMAP_PARALLEL_MAX_WORKERS"] == "2"
 
 
 def test_flag_on_requires_explicit_write_lease_in_json(tmp_path):

@@ -2,7 +2,7 @@
 import { AiaBox } from '@/components/ui';
 import { AiaText } from '@/components/ui/aia-text';
 
-import React, { useCallback, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import type { SxProps, Theme } from "@mui/material/styles";
 import type {
@@ -32,6 +32,7 @@ import { getApiErrorMessage } from "@/api/axiosInstance";
 import { dbService } from "@/services/dbService";
 import { appendPreviewClauses, type PreviewClauses } from "./query-preview-clauses";
 import { readablePreviewSql } from "@/features/sttm/mapping/relation-alias";
+import { useSttmBuilderContext } from "@/features/sttm/context/sttm-builder-context";
 
 export type { RuleLogic, RuleCondition, RuleGroup, RuleNode };
 
@@ -87,6 +88,8 @@ interface FilterConditionsProps {
   showPreview?: boolean;
   /** Validate and hydrate edited preview SQL back into the visual builder. */
   onApplySql?: (sql: string) => void | { message?: string } | Promise<void | { message?: string }>;
+  requireSyncForNext?: boolean;
+  previewRevision?: string;
 }
 
 const DEFAULT_CONTROL_SIZES: Required<FilterControlSizes> = {
@@ -163,7 +166,10 @@ export function FilterConditions({
   previewLabel = "QUERY PREVIEW",
   showPreview = true,
   onApplySql,
+  requireSyncForNext = false,
+  previewRevision = "",
 }: FilterConditionsProps) {
+  const { setSourcePreviewGate } = useSttmBuilderContext();
   const cw = { ...DEFAULT_CONTROL_SIZES, ...controlSizes };
 
   const selectDensitySx: SxProps<Theme> = {
@@ -265,6 +271,9 @@ export function FilterConditions({
   const [previewOverrides, setPreviewOverrides] = useState<Partial<Record<"runtime" | "expanded", string>>>({});
   const [isValidatingPreview, setIsValidatingPreview] = useState(false);
   const [isSyncingPreview, setIsSyncingPreview] = useState(false);
+  const [syncApplied, setSyncApplied] = useState(false);
+  const previewEditRevision = useRef(0);
+  const [validatedGateKey, setValidatedGateKey] = useState<string | null>(null);
   const [previewValidation, setPreviewValidation] = useState<{
     type: "success" | "error";
     message: string;
@@ -1005,6 +1014,26 @@ export function FilterConditions({
   const editablePreviewSql = previewOverrides[previewMode] ?? resolvedPreviewSql;
   const hasPreviewOverride = previewOverrides[previewMode] !== undefined;
   const hasPreviewChanges = hasPreviewOverride && editablePreviewSql !== resolvedPreviewSql;
+  const previewGateKey = JSON.stringify([editablePreviewSql, previewRevision]);
+  useEffect(() => {
+    if (!requireSyncForNext) return;
+    if (syncApplied) {
+      // Applying SQL changes the canvas and often changes its rendered preview.
+      // Bind the successful validation and sync to the resulting canvas revision.
+      setValidatedGateKey(previewGateKey);
+      setSourcePreviewGate({ validated: true, synced: true });
+      setSyncApplied(false);
+      return;
+    }
+    if (isSyncingPreview) return;
+    if (requireSyncForNext && validatedGateKey !== previewGateKey) {
+      setSourcePreviewGate({ validated: false, synced: false });
+      if (validatedGateKey !== null) {
+        setValidatedGateKey(null);
+        setPreviewValidation({ type: "error", message: "The query changed. Validate and Sync Up the current SQL before continuing." });
+      }
+    }
+  }, [previewGateKey, requireSyncForNext, setSourcePreviewGate, validatedGateKey, isSyncingPreview, syncApplied]);
 
   const autoPreviewHeight = useMemo(() => {
     const lineCount = editablePreviewSql ? editablePreviewSql.split("\n").length : 1;
@@ -1077,12 +1106,16 @@ export function FilterConditions({
   );
 
   const handlePreviewSqlChange = (nextSql: string) => {
+    previewEditRevision.current += 1;
     setPreviewOverrides((current) => ({ ...current, [previewMode]: nextSql }));
+    setSyncApplied(false);
+    setValidatedGateKey(null);
     setPreviewValidation(null);
     setValidatedPreview(null);
   };
 
   const handleResetPreviewSql = () => {
+    previewEditRevision.current += 1;
     setPreviewOverrides((current) => {
       const next = { ...current };
       delete next[previewMode];
@@ -1090,9 +1123,13 @@ export function FilterConditions({
     });
     setPreviewValidation(null);
     setValidatedPreview(null);
+    setValidatedGateKey(null);
+    setSyncApplied(false);
   };
 
   const handleValidatePreviewSql = async (): Promise<boolean> => {
+    setValidatedGateKey(null);
+    if (requireSyncForNext) setSourcePreviewGate({ validated: false, synced: false });
     if (!editablePreviewSql.trim()) {
       setPreviewValidation({ type: "error", message: "Enter SQL before validating the query." });
       return false;
@@ -1185,34 +1222,10 @@ export function FilterConditions({
         type: "success",
         message: result.message || `SQL is valid. The preview query returned ${rowCount} sample row${rowCount === 1 ? "" : "s"}.`,
       });
-      if (hasPreviewChanges && onApplySql) {
-        try {
-          setIsSyncingPreview(true);
-          const syncResult = await onApplySql(editablePreviewSql);
-          setPreviewOverrides((current) => {
-            const next = { ...current };
-            delete next[previewMode];
-            return next;
-          });
-          setPreviewValidation({
-            type: "success",
-            message:
-              syncResult?.message ??
-              "SQL is valid and the edited query is now synchronized to the visual builder.",
-          });
-        } catch (error) {
-          setPreviewValidation({
-            type: "error",
-            message: getApiErrorMessage(
-              error,
-              "The SQL is valid, but it could not be mapped to the visual builder.",
-            ),
-          });
-          return false;
-        } finally {
-          setIsSyncingPreview(false);
-        }
-      }
+      setValidatedGateKey(previewGateKey);
+      // Generated and imported SQL already represent the visual workspace.
+      // Only a distinct SQL-editor override needs an explicit Sync Up.
+      if (requireSyncForNext) setSourcePreviewGate({ validated: true, synced: !hasPreviewChanges });
       return true;
     } catch (error) {
       setPreviewValidation({
@@ -1222,6 +1235,36 @@ export function FilterConditions({
       return false;
     } finally {
       setIsValidatingPreview(false);
+    }
+  };
+
+  const handleSyncPreviewSql = async () => {
+    if (validatedGateKey !== previewGateKey || !onApplySql) {
+      setPreviewValidation({ type: "error", message: "Validate this SQL before syncing it to the visual builder." });
+      return;
+    }
+    const submittedEditRevision = previewEditRevision.current;
+    try {
+      setIsSyncingPreview(true);
+      const syncResult = await onApplySql(editablePreviewSql);
+      if (previewEditRevision.current !== submittedEditRevision) {
+        setValidatedGateKey(null);
+        setSyncApplied(false);
+        if (requireSyncForNext) setSourcePreviewGate({ validated: false, synced: false });
+        setPreviewValidation({ type: "error", message: "SQL changed during Sync Up. The newer text is still in the editor; validate and sync it before continuing." });
+        return;
+      }
+      setPreviewOverrides((current) => {
+        const next = { ...current };
+        delete next[previewMode];
+        return next;
+      });
+      setPreviewValidation({ type: "success", message: syncResult?.message ?? "Validated SQL is synchronized to the visual builder." });
+      if (requireSyncForNext) setSyncApplied(true);
+    } catch (error) {
+      setPreviewValidation({ type: "error", message: getApiErrorMessage(error, "The SQL could not be mapped to the visual builder.") });
+    } finally {
+      setIsSyncingPreview(false);
     }
   };
 
@@ -1574,7 +1617,7 @@ export function FilterConditions({
                     <AiaButton
                       size="small"
                       variant={previewMode === "runtime" ? "contained" : "outlined"}
-                      onClick={() => setPreviewMode("runtime")}
+                      onClick={() => { previewEditRevision.current += 1; setPreviewMode("runtime"); }}
                       sx={{ minHeight: 28, py: 0.25, whiteSpace: "nowrap" }}
                     >
                       Runtime view
@@ -1582,7 +1625,7 @@ export function FilterConditions({
                     <AiaButton
                       size="small"
                       variant={previewMode === "expanded" ? "contained" : "outlined"}
-                      onClick={() => setPreviewMode("expanded")}
+                      onClick={() => { previewEditRevision.current += 1; setPreviewMode("expanded"); }}
                       sx={{ minHeight: 28, py: 0.25, whiteSpace: "nowrap" }}
                     >
                       Expanded SQL
@@ -1606,14 +1649,14 @@ export function FilterConditions({
                   onClick={() => void handleValidatePreviewSql()}
                   sx={{ minHeight: 28, py: 0.25, whiteSpace: "nowrap" }}
                 >
-                  {isValidatingPreview || isSyncingPreview
-                    ? isSyncingPreview
-                      ? "Syncing…"
-                      : "Validating…"
-                    : hasPreviewChanges && onApplySql
-                      ? "Validate & Sync"
-                      : "Validate & Run"}
+                  {isValidatingPreview ? "Validating…" : "Validate & Run"}
                 </AiaButton>
+                {onApplySql ? <AiaButton size="small" variant="outlined"
+                  disabled={isValidatingPreview || isSyncingPreview || validatedGateKey !== previewGateKey || !hasPreviewChanges}
+                  onClick={() => void handleSyncPreviewSql()}
+                  sx={{ minHeight: 28, py: 0.25, whiteSpace: "nowrap" }}>
+                  {isSyncingPreview ? "Syncing…" : hasPreviewChanges ? "Sync Up" : "Already in sync"}
+                </AiaButton> : null}
               </>
             )}
             emptyText="-- No query clauses defined"

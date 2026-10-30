@@ -594,6 +594,11 @@ class ProjectService:
         if self._has_column(self._sttm_table, "LAST_MODIFIED_DATETIME"):
             assignments.append("LAST_MODIFIED_DATETIME = CURRENT_TIMESTAMP()")
         bind("DRAFT_PAYLOAD", "PARSE_JSON(?)", snapshot_json)
+        # The dashboard reads TARGET_TABLE from the STTM row. Keep it in step
+        # with the selected target in the saved workspace snapshot.
+        target_fqn = self._table_ref_to_fqn(snapshot.get("target_table"))
+        if "target_table" in snapshot:
+            bind("TARGET_TABLE", "?", target_fqn)
         bind(
             "RAW_MAPPING_SQL",
             "?",
@@ -3168,12 +3173,17 @@ class ProjectService:
     def _sttm_from_row(self, row: dict[str, Any], *, mapping_counts: dict[str, Any]) -> STTMRecord:
         total = int(mapping_counts.get("MAPPING_COUNT") or 0)
         mapped = int(mapping_counts.get("MAPPED_COUNT") or 0)
+        metadata = self._coerce_json(row.get("STTM_METADATA"), {})
+        draft = self._coerce_json(row.get("DRAFT_PAYLOAD"), {})
+        target_table = (self._table_ref_to_fqn(draft.get("target_table"))
+                        or str(row.get("TARGET_TABLE") or "").strip()
+                        or str(metadata.get("physical_target_fqn") or "").strip())
         return STTMRecord(
             sttm_id=str(row.get("STTM_ID") or ""),
             project_id=str(row.get("PROJECT_ID") or ""),
             sttm_name=str(row.get("STTM_NAME") or "") or None,
             description=str(row.get("DESCRIPTION") or "") or None,
-            target_table=str(row.get("TARGET_TABLE") or "") or None,
+            target_table=target_table or None,
             current_version=int(row.get("CURRENT_VERSION") or 0),
             has_unpublished_draft=bool(row.get("HAS_UNPUBLISHED_DRAFT")),
             status=str(row.get("STATUS") or "DRAFT"),
@@ -3185,7 +3195,7 @@ class ProjectService:
             mapping_count=total,
             mapped_count=mapped,
             coverage_percent=round((mapped / total) * 100, 2) if total else 0,
-            metadata=self._coerce_json(row.get("STTM_METADATA"), {}),
+            metadata=metadata,
         )
 
     def _semantic_bundle_id(self, snapshot: dict[str, Any]) -> str | None:

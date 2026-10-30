@@ -174,7 +174,7 @@ def test_all_context_fields_accounted_and_required_content_global():
     value = payload()
     prepared = prepare(value)
     coverage = next(record.body for record in prepared.global_records if record.kind == "field_coverage")
-    assert set(coverage) == set(prepared.exact_store.original["context"])
+    assert set(prepared.exact_store.original["context"]) <= set(coverage)
     text = json.dumps([record.body for record in prepared.global_records])
     for required in ("Exact requested target", "Required business identifier", "preserve leading zeros",
                      "active businesses only", "ACTIVE = 1", "GROUP BY BUSINESS", "ORDER BY BUSINESS",
@@ -508,9 +508,73 @@ def test_member_subset_rebuilds_schema_and_keeps_exact_generation():
     message = prepared.registry.read_shard(scope=prepared.scope, shard_id=shard_id, member_ids=[source.record_id])
     packet = parsed_packet(message.text)
     assert packet["generation"] == prepared.registry.generation
-    assert [record["record_id"] for record in packet["batch"]["records"]] == [source.record_id]
+    ids = {record["record_id"] for record in packet["batch"]["records"]}
+    assert ids == {source.record_id, source.body["owner_ref"]}
     schema = packet["response_schema"]["properties"]["targets"]["items"]["properties"]["candidates"]["items"]
-    assert schema["properties"]["evidence_refs"]["items"]["enum"] == [source.record_id]
+    assert set(schema["properties"]["evidence_refs"]["items"]["enum"]) == ids
+
+
+def test_previous_compiler_and_automap_outputs_do_not_expand_scan_messages():
+    value = payload()
+    value["data"]["attributes"] = [
+        {"target_attribute": f"TARGET_{index}", "target_data_type": "TEXT"}
+        for index in range(37)
+    ]
+    fresh = prepare(value, budget=MessageBudget(120_000, 120_000))
+    workspace = value["context"]["workspace_context"]
+    workspace["mapping_sql"] = "SELECT approved_source FROM D.S.A"
+    workspace.update({
+        "compiled_mapping_context_hash": json.dumps({"compilerContractVersion": "v2",
+                                                      "input": "x" * 74_000}),
+        "compiled_mapping_sql": "SELECT " + "c" * 6_900,
+        "compiled_mapping_script_sql": "SET approved = 1;" + "s" * 4_000,
+        "compiled_mapping_semantic_context": [{"name": "q" * 5_000}],
+        "compiled_mapping_preview_sql": "SELECT " + "p" * 6_000,
+        "auto_map_outcome": {"prior_proposals": ["a" * 8_500]},
+        "pending_mapping_proposals": ["q" * 3_000],
+        "conversation_history": [{"content": "h" * 3_000}],
+        "validation_history": [{"message": "v" * 3_000}],
+    })
+    saved = deepcopy(value)
+    repeated = prepare(value, budget=MessageBudget(120_000, 120_000))
+    assert value == saved
+    assert repeated.target_ids == fresh.target_ids
+    assert repeated.exact_store.original["context"]["workspace_context"] == workspace
+    current = next(record.body for record in repeated.global_records
+                   if record.kind == "current_context")["workspace_context"]
+    assert current["mapping_sql"] == workspace["mapping_sql"]
+    for key in ("compiled_mapping_context_hash", "compiled_mapping_sql",
+                "compiled_mapping_script_sql", "compiled_mapping_preview_sql",
+                "compiled_mapping_semantic_context",
+                "auto_map_outcome", "pending_mapping_proposals",
+                "conversation_history", "validation_history"):
+        assert key not in current
+    coverage = next(record.body for record in repeated.global_records
+                    if record.kind == "field_coverage")
+    assert all(coverage[f"workspace_context.{key}"] == "saved_request_only_generated_output"
+               for key in workspace if key not in current and key in {
+                   "compiled_mapping_context_hash", "compiled_mapping_sql",
+                   "compiled_mapping_script_sql", "compiled_mapping_preview_sql",
+                   "compiled_mapping_semantic_context",
+                "compiled_mapping_semantic_context",
+                   "auto_map_outcome", "pending_mapping_proposals",
+                   "conversation_history", "validation_history"})
+    messages = list(shards(repeated))
+    assert messages
+    assert all(message.char_count <= 120_000 and message.byte_count <= 120_000
+               for message in messages)
+    assert all("compilerContractVersion" not in message.text for message in messages)
+
+
+def test_authored_sql_overflow_reports_safe_largest_parts():
+    value = payload()
+    value["context"]["workspace_context"]["mapping_sql"] = "SELECT " + "x" * 130_000
+    with pytest.raises(OversizedCapsuleError) as caught:
+        prepare(value, budget=MessageBudget(120_000, 120_000))
+    assert caught.value.char_count > 120_000
+    assert any(part["part"] == "workspace_context.mapping_sql"
+               for part in caught.value.components)
+    assert "x" * 100 not in str(caught.value)
 
 
 def test_every_current_context_field_is_retained_in_global_records_or_exact_store():
@@ -579,7 +643,7 @@ def test_normalized_envelope_escaping_changes_sharding_at_raw_packet_boundary(li
         assert shard.byte_count <= budget.max_bytes
 
 
-def test_full_owner_semantics_travel_with_every_column_even_in_member_subsets():
+def test_full_owner_semantics_travel_once_per_message_and_with_member_subsets():
     value = payload(12)
     owner_model = {"population_rule": "ACTIVE = 1 AND DELETED = 0",
                    "future_constraint": {"enabled": False, "minimum": 0, "rule": "exact " * 100},
@@ -600,9 +664,11 @@ def test_full_owner_semantics_travel_with_every_column_even_in_member_subsets():
                      shard_id=message.payload["shard_id"], member_ids=[record.record_id])):
             packet = parsed_packet(read.text)
             visible = next(item["body"] for item in packet["batch"]["records"] if item["record_id"] == record.record_id)
-            assert visible["table"] == expected
-            assert visible["table"][0]["future_constraint"]["enabled"] is False
-            assert "private table profile" not in json.dumps(visible)
+            capsule = next(item["body"] for item in packet["batch"]["records"] if item["record_id"] == visible["owner_ref"])
+            assert capsule["semantics"] == expected
+            assert capsule["semantics"][0]["future_constraint"]["enabled"] is False
+            assert sum(item["record_id"] == visible["owner_ref"] for item in packet["batch"]["records"]) == 1
+            assert "private table profile" not in json.dumps(capsule)
         assert resolve(prepared, record).exact.body["table"] == original.tables[ROOT]
     assert prepared.exact_store.original == original.original
 
@@ -615,7 +681,8 @@ def test_oversized_owner_population_capsule_is_not_split_from_source_or_clipped(
     before = deepcopy(store.__dict__)
     baseline = prepare_scan_context(store, owner_id="owner", budget=MessageBudget(200_000, 200_000))
     source = card(baseline)
-    assert source.body["table"][0]["population_rule"] == rule
+    capsule = next(record for record in baseline.records if record.record_id == source.body["owner_ref"])
+    assert capsule.body["semantics"][0]["population_rule"] == rule
     assert resolve(baseline, source).exact.body["table"] == store.tables[ROOT]
     prepared = prepare_scan_context(store, owner_id="owner", budget=MessageBudget(20_000, 20_000))
     assert not prepared.complete_coverage and prepared.blocked_table_ids == (ROOT,)
@@ -634,7 +701,7 @@ def test_table_only_semantics_without_inventory_are_not_lost():
     value["context"]["semantic_context"].append({"table": "D.S.OWNER_ONLY", "semantic_model": model})
     prepared = prepare(value)
     record = next(record for record in prepared.records if record.kind == "relation_semantics")
-    assert record.body == {"relation": "D.S.OWNER_ONLY", "eligible": False, "semantics": [model]}
+    assert record.body == {"relation": "D.S.OWNER_ONLY", "eligible": False, "semantics": [model], "contract": []}
 
 
 def self_join_payload():
@@ -684,7 +751,8 @@ def test_self_join_eligibility_is_checked_per_binding(change):
     else:
         manager["alias"] = graph["nodes"][0]["alias"]
     prepared = prepare(value)
-    records = [record for record in prepared.records if record.body.get("relation") == "D.S.EMPLOYEE"]
+    records = [record for record in prepared.records if record.body.get("relation") == "D.S.EMPLOYEE"
+               and record.kind in {"source_column", "lineage_column"}]
     assert len(records) == 2
     for record in records:
         eligible = record.body["binding"]["relation_id"] == ROOT and change != "duplicate_alias"
@@ -878,8 +946,58 @@ def test_blocked_multirecord_table_every_record_retrievable_in_bounded_subsets()
     for identity in blocked.record_ids:
         message = prepared.registry.read_records(scope=prepared.scope, record_ids=[identity])
         assert message.char_count <= 16_000 and message.byte_count <= 18_000
-        record = message.payload["records"][0]
-        recovered[record["record_id"]] = record
+        record = next(item for item in message.payload["records"] if item["record_id"] == identity)
+        recovered[identity] = record
+        if record["body"].get("owner_ref"):
+            assert record["body"]["owner_ref"] in {item["record_id"] for item in message.payload["records"]}
     assert recovered == {identity: expected[identity] for identity in blocked.record_ids}
     with pytest.raises(MessageBudgetError):
         prepared.registry.read_records(scope=prepared.scope, record_ids=blocked.record_ids)
+
+
+def test_realistic_workspace_factors_table_capsules_and_identical_sql():
+    value = payload(31)
+    value["data"]["attributes"] = [
+        {"target_attribute": f"TARGET_{index}", "target_data_type": "TEXT",
+         "target_description": "Household target attribute"}
+        for index in range(37)
+    ]
+    value["context"]["semantic_context"][0]["semantic_model"]["population_rule"] = "T" * 6500
+    value["context"]["semantic_context"].append({
+        "table": ROOT, "semantic_model": {"population_rule": "S" * 45000,
+                                           "grain": "one household per source row"}})
+    workspace = value["context"]["workspace_context"]
+    workspace["mapping_rows"] = [
+        {"target_column": f"target_{index}", "expression": "existing expression",
+         "description": "R" * 300}
+        for index in range(45)
+    ]
+    sql = "SELECT HOUSEHOLD_ID FROM SOURCE WHERE ACTIVE = 1\n" * 220
+    workspace.update(mapping_sql=sql, raw_mapping_sql=sql, mapping_preview_sql=sql)
+    original = deepcopy(value)
+    for offset in range(0, 37, 5):
+        batch = deepcopy(value)
+        batch["data"]["attributes"] = batch["data"]["attributes"][offset:offset + 5]
+        prepared = prepare(batch, budget=MessageBudget(120_000, 120_000))
+        assert prepared.complete_coverage
+        messages = list(shards(prepared))
+        assert messages and max(message.byte_count for message in messages) <= 120_000
+        assert len([record for record in prepared.global_records if record.kind == "target_table_semantics"]) == 1
+        source_capsules = [record for record in prepared.records if record.kind == "relation_semantics"
+                           and record.body["relation"] == ROOT]
+        assert len(source_capsules) == 1
+        sources = [record for record in prepared.records if record.kind == "source_column"]
+        assert len(sources) == 31
+        for message in messages:
+            packet = parsed_packet(message.text)
+            records = packet["batch"]["records"]
+            if any(record["kind"] == "source_column" for record in records):
+                assert sum(record["record_id"] == source_capsules[0].record_id for record in records) == 1
+            current = next(record["body"] for record in packet["global_records"]
+                           if record["kind"] == "current_context")
+            scan_workspace = current["workspace_context"]
+            assert len(scan_workspace["mapping_rows"]) == len(batch["data"]["attributes"])
+            assert scan_workspace["raw_mapping_sql"] == {"same_as": "mapping_sql"}
+            assert scan_workspace["mapping_preview_sql"] == {"same_as": "mapping_sql"}
+        assert prepared.exact_store.original == batch
+    assert value == original

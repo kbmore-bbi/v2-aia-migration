@@ -664,6 +664,7 @@ def _compact_context(payload: dict[str, Any], *, emergency: bool, tight: bool = 
         for key in (
             "raw_mapping_sql", "mapping_sql", "mapping_preview_sql",
             "compiled_mapping_sql", "compiled_mapping_preview_sql",
+            "compiled_mapping_semantic_context",
             "parsed_mapping_model", "validation_history",
         ):
             workspace.pop(key, None)

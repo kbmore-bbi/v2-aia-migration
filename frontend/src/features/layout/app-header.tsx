@@ -19,6 +19,7 @@ import { CLIENT_CONFIG as config } from "@/config/client.config";
 import { SUBTITLE_SX } from "@/config/typography-tokens";
 import { useAppDispatch, useAppSelector } from "@/store/hooks";
 import { resolveBuilderSelectionState } from "@/features/sttm/shared/sttm-selection-utils";
+import { useSttmBuilderContext } from "@/features/sttm/context/sttm-builder-context";
 import BuilderContentHeader, {
   builderHeaderActionButtonSx,
   builderHeaderActionStrokeColor,
@@ -160,6 +161,7 @@ function resolveBuilderRoute(pathname: string, activeSttmId?: string | null): Bu
 export default function AppHeader({
   role = "Publisher",
 }: AppHeaderProps) {
+  const { sourcePreviewGate } = useSttmBuilderContext();
   // const { mode, toggleMode } = useThemeMode();
   const [session, setSession] = useState<UserSession | null>(null);
   const [storedDisplayName, setStoredDisplayName] = useState<string | null>(null);
@@ -401,7 +403,7 @@ export default function AppHeader({
       === publicationSignature(publishedMapping.snapshot),
   );
   const requestProceedToMapping = () => {
-    if (!canProceedToMapping || isMappingPage || isSummaryPage) {
+    if (!canProceedToMapping || !sourcePreviewGate.validated || !sourcePreviewGate.synced || isMappingPage || isSummaryPage) {
       return;
     }
     window.dispatchEvent(new CustomEvent("sttm:proceed-to-mapping"));
@@ -704,7 +706,7 @@ export default function AppHeader({
               }
               requestProceedToSummary();
             }}
-            nextDisabled={currentStep === 1 ? !canProceedToMapping : false}
+            nextDisabled={currentStep === 1 ? !canProceedToMapping || !sourcePreviewGate.validated || !sourcePreviewGate.synced : false}
           />
         </AiaBox>
       ) : null}

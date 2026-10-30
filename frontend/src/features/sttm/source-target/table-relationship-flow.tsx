@@ -1179,6 +1179,8 @@ export default function SttmTableRelationshipFlow({
           relationships={currentJoins}
           drivingTableId={effectiveDrivingTableId}
           onApplySql={!tables && !onJoinsChange ? handleApplyPreviewSql : undefined}
+          requireSyncForNext={!tables && !onJoinsChange}
+          previewRevision={JSON.stringify([activeSttmId, activeTables.map((table) => table.id), currentJoins, effectiveDrivingTableId])}
           onChange={(groups, sql) =>
             setSourceFilterConditions({
               groups,
@@ -1269,6 +1271,8 @@ export default function SttmTableRelationshipFlow({
         tables={activeTables}
         drivingTableIdOverride={effectiveDrivingTableId}
         editingJoin={editingJoin}
+        previewRelations={previewRelations}
+        allowSqlPredicate
         confirmAddsJoin={
           !!editingJoin
           && !currentJoins.some((item) => item.id === editingJoin.id)

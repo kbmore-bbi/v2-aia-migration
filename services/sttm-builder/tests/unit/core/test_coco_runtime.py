@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import os
 from pathlib import Path
+
+import pytest
 
 from app.coco.runtime import CocoRuntimeSession, _PROHIBITED
 from app.core.config import Settings
@@ -47,6 +50,7 @@ def test_prohibited_operations_cannot_be_session_approved() -> None:
     assert _PROHIBITED.search("deploy to PROD")
 
 
+@pytest.mark.skipif(os.name != "posix", reason="POSIX mode bits are verified on the Linux runtime")
 def test_oauth_token_file_is_mode_0600_and_cleanup_removes_it(tmp_path: Path) -> None:
     runtime = _runtime(tmp_path)
     runtime._prepare_private_home()

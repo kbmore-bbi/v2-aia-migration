@@ -465,6 +465,10 @@ export function SttmBuilderProvider({
   const lastSemanticRefreshSignatureRef = useRef<string | null>(null);
   const backendHydrationAttemptRef = useRef<string | null>(null);
   const [sessionHydrated, setSessionHydrated] = useState(false);
+  const [sourcePreviewGate, setSourcePreviewGate] = useState({ validated: false, synced: false });
+  useEffect(() => {
+    setSourcePreviewGate({ validated: false, synced: false });
+  }, [state.activeProjectId, state.activeSttmId]);
   // Held here rather than in the slice so it is never persisted with the
   // workspace, and outlives the mapping page if the user navigates away.
   const [autoMapCompletionNotice, setAutoMapCompletionNotice] =
@@ -775,7 +779,7 @@ export function SttmBuilderProvider({
       dispatch(fetchDatabases()),
       dispatch(fetchDerivedSources()),
     ]);
-  }, [dispatch, sessionHydrated, isInSttmBuilder]);
+  }, [dispatch, sessionHydrated, isInSttmBuilder, state.activeProjectId]);
 
   // Backend snapshots persist selected table/column contracts, but not the
   // transient Redux attribute groups used by Selection and Derived Source UI.
@@ -2023,6 +2027,8 @@ export function SttmBuilderProvider({
       sourceFilterSql: state.sourceFilterSql,
       sourceFilterGroups: state.sourceFilterGroups,
       sourceQuerySql: state.sourceQuerySql,
+      sourcePreviewGate,
+      setSourcePreviewGate,
       sourceGroupBySql: state.sourceGroupBySql,
       sourceOrderBySql: state.sourceOrderBySql,
       sourceQueryModifiers: state.sourceQueryModifiers,
@@ -2074,6 +2080,7 @@ export function SttmBuilderProvider({
     };
   }, [
     state,
+    sourcePreviewGate,
     dispatch,
     currentAssistantPage,
     currentAssistantSurface,

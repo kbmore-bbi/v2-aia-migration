@@ -49,6 +49,7 @@ import hashlib
 import json
 from enum import Enum
 import math
+import random
 import re
 from threading import Event, Lock, Thread
 import time
@@ -65,6 +66,19 @@ class AdmissionError(RuntimeError):
 
 class AdmissionUnavailable(AdmissionError):
     """Store outcome may be uncertain; never fall back to local admission."""
+
+
+class AdmissionClaimUncertain(AdmissionUnavailable):
+    """A write or commit may have succeeded; claiming again could leak capacity."""
+
+
+class AdmissionContended(AdmissionUnavailable):
+    """A rolled-back Snowflake lock/statement timeout; bounded retry is safe."""
+
+
+def _is_contention(exc: Exception) -> bool:
+    code = getattr(exc, "errno", None)
+    return str(code).lstrip("0") in {"627", "630"}
 
 
 class AdmissionInvariantError(AdmissionError):
@@ -256,23 +270,29 @@ class SnowflakeCallAdmission:
                 try:
                     self._sql(session, "BEGIN TRANSACTION")
                     yield session
-                    self._sql(session, "COMMIT")
+                    try:
+                        self._sql(session, "COMMIT")
+                    except Exception as exc:
+                        # The COMMIT result is uncertain. Never claim another slot.
+                        raise AdmissionClaimUncertain("Claim COMMIT outcome uncertain") from exc
                     committed = True
-                except BaseException:
-                    # A failed COMMIT may have committed. Rollback is best effort;
-                    # the caller gets no permit and occupied slots remain occupied.
+                except BaseException as exc:
+                    # A failed rollback after a write leaves claim ownership uncertain.
                     try:
                         self._sql(session, "ROLLBACK")
-                    except Exception:
-                        pass
+                    except Exception as rollback_exc:
+                        raise AdmissionClaimUncertain("Claim rollback outcome uncertain") from rollback_exc
                     raise
             if not committed:
                 raise AdmissionUnavailable("Session factory suppressed a transaction failure")
         except AdmissionError:
             raise
-        except Exception:
-            # Do not expose connector messages (which can contain credentials).
-            raise AdmissionUnavailable("Admission store unavailable; reconciliation may be required") from None
+        except Exception as exc:
+            # Acknowledged rollback means a lock timeout cannot own a permit.
+            # Keep the cause for type-only diagnostics, never its message.
+            if _is_contention(exc):
+                raise AdmissionContended("Admission claim contended") from exc
+            raise AdmissionUnavailable("Admission store unavailable; reconciliation may be required") from exc
 
     def try_claim(self, identity: CallIdentity) -> Permit | None:
         if not isinstance(identity, CallIdentity):
@@ -503,13 +523,22 @@ class ScanCallAdmission:
         if request.scope.owner_id != self.caller_id:
             raise AdmissionError("Request caller scope mismatch")
         identity = CallIdentity(self.job_id, self.caller_id, request.generation, request.shard_id)
+        attempt = 0
         while True:
             request.check_active()
-            permit = self.store.try_claim(identity)
+            try:
+                permit = self.store.try_claim(identity)
+            except AdmissionContended:
+                # Transient lock/statement failures are contention, not a shard
+                # refusal. The same deadline bounds all retries.
+                permit = None
             if permit is not None:
                 break
             request.check_active()
-            time.sleep(min(self._poll, request.remaining_seconds()))
+            delay = min(2.0, max(0.25, self._poll) * 2 ** min(attempt, 3))
+            delay *= 0.75 + random.random() * 0.5
+            attempt += 1
+            time.sleep(min(delay, request.remaining_seconds()))
         state = _CallState(request, permit, Event())
         stop = Event()
 

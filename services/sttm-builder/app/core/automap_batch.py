@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 from copy import deepcopy
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, fields
 import json
+import logging
+import re
 import time
 from threading import Event
 from typing import TYPE_CHECKING
@@ -20,6 +22,8 @@ from app.core.assistant_retrieval import budget_messages
 from app.core.automap_retrieval import AutoMapContext, STRATEGY_VERSION, batch_messages, batch_packet, encoded, target_name
 from app.schema.sttm_builder import AttributeMapping, SourceMappingResult, STTMAgentRequestEnvelope, STTMStatus
 from app.schema.contracts import ApiWarning
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -43,11 +47,311 @@ class _BatchReadBudgetError(ValueError):
     """Exact retrieval stopped at a budget boundary, not a validation failure."""
 
 
+def _batch_response_warnings(service, *groups):
+    """Project ancillary warnings as bounded literal text, never mapping evidence."""
+    normalized = []
+    invalid = False
+    for group in groups:
+        if group is None:
+            continue
+        for warning in group if isinstance(group, (list, tuple)) else [group]:
+            if isinstance(warning, ApiWarning):
+                warning = warning.model_dump(mode="json")
+            if isinstance(warning, str):
+                code, message, field = "agent_warning", warning, None
+            elif isinstance(warning, dict):
+                code = warning.get("code") or "agent_warning"
+                message = warning.get("message") or warning.get("detail")
+                field = warning.get("field")
+                if field is not None and not isinstance(field, str):
+                    invalid, field = True, None
+            else:
+                invalid = True
+                continue
+            if not isinstance(code, str) or not isinstance(message, str):
+                invalid = True
+                continue
+            if message:
+                # Typed input keeps the shared normalizer from stripping literals
+                # or stringifying unsupported objects. The backend archive is unchanged.
+                normalized.append(ApiWarning(code=code[:128], message=message[:2000],
+                                             field=field[:256] if field is not None else None))
+    if invalid:
+        normalized.append(ApiWarning(code="agent_warning_invalid",
+            message="Unsupported agent warning metadata was ignored; mapping validation was unchanged."))
+    return service._auto_map_response_warnings(normalized)
+
+
+FAST_INTEGRATION_VERSION = "authored-proxy-fast-v2"
+
+
+class _FastInvariantError(ValueError):
+    """Fixed diagnostic code; exception details never enter model context."""
+
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
+
+
+def _fast_failure_diagnostics(runtime, call_index):
+    """Copy only native failed-call diagnostics, never exception/test attributes."""
+    from app.core.automap_fast_transport import FastModelRuntime
+    from app.core.automap_scan import ScanTransportReason
+    from app.core.automap_scan_transport import (
+        DiagnosticBlockType, DiagnosticContentKind, DiagnosticEncoding, DiagnosticMedia,
+        DiagnosticOperation, DiagnosticPhase, DiagnosticReason, DiagnosticStatus,
+        ScanTransportDiagnostic, TerminalResponseReason,
+    )
+    from app.core.automap_shards import SnapshotScope
+
+    # Mock(spec=FastModelRuntime) can pass isinstance; an overridden property is
+    # not the native defensive-copy getter either.
+    if not issubclass(type(runtime), FastModelRuntime):
+        return None
+
+    def enum_value(value, *kinds):
+        for kind in kinds:
+            if type(value) is kind:
+                return value
+            if type(value) is str:
+                for member in kind:
+                    if value == member.value:
+                        return member
+        raise ValueError("Invalid diagnostic enum")
+
+    def hash_value(value, length=64):
+        if type(value) is not str or re.fullmatch(r"[0-9a-f]{%d}" % length, value) is None:
+            raise ValueError("Invalid diagnostic hash")
+        return value
+
+    try:
+        metadata = FastModelRuntime.failure_diagnostics.fget(runtime)
+        if (type(metadata) is not dict or type(metadata.get("call_index")) is not int
+                or metadata["call_index"] != call_index or not 1 <= call_index <= 2):
+            return None
+        safe = {"call_index": call_index, "job_id": hash_value(metadata["job_id"], 32)}
+        for key in ("generation", "shard_id", "request_digest", "snapshot_archive_ref", "request_archive_ref"):
+            safe[key] = hash_value(metadata[key])
+        safe["failure_code"] = enum_value(metadata["failure_code"], ScanTransportReason, DiagnosticReason).value
+        status = metadata["failure_archive_status"]
+        if type(status) is not str or status not in ("acknowledged", "unavailable"):
+            return None
+        safe["failure_archive_status"] = status
+        if status == "acknowledged":
+            safe["failure_archive_ref"] = hash_value(metadata["failure_archive_ref"])
+        transport = metadata["transport"]
+        if type(transport) is not list or len(transport) > 6:
+            return None
+        safe["transport"] = []
+        enum_fields = {"phase": (DiagnosticPhase,), "operation": (DiagnosticOperation,),
+            "encoding": (DiagnosticEncoding,), "media": (DiagnosticMedia,), "status": (DiagnosticStatus,),
+            "reason": (ScanTransportReason, DiagnosticReason), "response_reason": (TerminalResponseReason,),
+            "content_kind": (DiagnosticContentKind,)}
+        for event in transport:
+            if type(event) is not dict or type(event.get("scope")) is not dict:
+                return None
+            projected = {field.name: event[field.name] for field in fields(ScanTransportDiagnostic) if field.name in event}
+            projected["scope"] = SnapshotScope(event["scope"]["owner_id"], hash_value(event["scope"]["snapshot_id"]))
+            if (projected["scope"].snapshot_id != safe["generation"]
+                    or event["generation"] != safe["generation"] or event["shard_id"] != safe["shard_id"]):
+                return None
+            for key, kinds in enum_fields.items():
+                value = projected.get(key)
+                if value is not None or key not in ("reason", "response_reason"):
+                    projected[key] = enum_value(value, *kinds)
+            block_types = projected.get("block_types")
+            if type(block_types) not in (list, tuple) or len(block_types) > len(DiagnosticBlockType):
+                return None
+            projected["block_types"] = tuple(enum_value(value, DiagnosticBlockType) for value in block_types)
+            # Reuse the transport's exact integer, ID and shape validation.
+            safe_event = asdict(ScanTransportDiagnostic(**projected))
+            for key in enum_fields:
+                if safe_event[key] is not None:
+                    safe_event[key] = safe_event[key].value
+            safe_event["block_types"] = [value.value for value in safe_event["block_types"]]
+            safe["transport"].append(safe_event)
+        return safe
+    except Exception:
+        # Metadata must not mask or reclassify a transport/COMMIT failure.
+        return None
+
+
+class _FastAutoMapContext(AutoMapContext):
+    """Replay frozen parent evidence without charging its I/O to each worker."""
+
+    def replay_parent_discovery(self, handoff):
+        discovery = handoff.get("discovery")
+        parent_targets = {target_name(name) for name in handoff["target_requirements"]}
+        if (not isinstance(discovery, dict) or set(discovery) != parent_targets
+                or not set(self.targets) <= parent_targets):
+            raise _FastInvariantError("discovery_target_scope", "Frozen discovery does not cover its parent targets")
+        if any(not isinstance(result, dict) or not isinstance(result.get("diagnostics", {}), dict)
+               for result in discovery.values()):
+            raise _FastInvariantError("discovery_shape", "Frozen discovery has an invalid result shape")
+
+        def replay(targets):
+            from app.core.automap_policy import retrieval_diagnostic_summary
+            results = {target: deepcopy(discovery[target]) for target in targets}
+            for result in results.values():
+                # Physical counters and hydrated-but-inapplicable IDs are audit
+                # metadata, not evidence. Repeating them makes an unpaged exact
+                # discovery receipt overflow even when no pattern is applicable.
+                result["diagnostics"] = retrieval_diagnostic_summary(result.get("diagnostics"))
+            return results
+
+        self._parent_discovery_scope = (discovery, len(parent_targets))
+        try:
+            self.discover_batch(replay)
+        finally:
+            self._parent_discovery_scope = None
+
+    def _record_search_work(self, discovered, target_count):
+        parent_scope = getattr(self, "_parent_discovery_scope", None)
+        if parent_scope is None:
+            return super()._record_search_work(discovered, target_count)
+        # Keep the original bounded contract, but use the authenticated frozen
+        # parent scope that actually incurred the Search/hydration work.
+        worker_work = self.search_work.copy()
+        try:
+            super()._record_search_work(*parent_scope)
+            self.parent_discovery = {"target_count": parent_scope[1],
+                "search_work": {key: value - worker_work[key] for key, value in self.search_work.items()}}
+        except (ValueError, TypeError, OverflowError) as exc:
+            raise _FastInvariantError("parent_discovery_work_budget", "Frozen parent discovery exceeds its work contract") from exc
+        finally:
+            self.search_work = worker_work
+
+
+def fast_project_enabled(settings, project_id):
+    """Fail closed for missing flags, malformed lists and non-exact project IDs."""
+    if getattr(settings, "automap_fast_path_v1", False) is not True:
+        return False
+    projects = getattr(settings, "automap_fast_project_ids", "")
+    if isinstance(projects, str):
+        projects = projects.split(",")
+    if not isinstance(projects, (list, tuple)) or any(not isinstance(item, str) for item in projects):
+        return False
+    return bool(project_id) and str(project_id) in {item.strip() for item in projects if item.strip()}
+
+
+def canonical_model_wire_request(req, *, allow_sample_rows=None, wire=True):
+    """Pure privacy projection and typed worker round trip, never a new proof.
+
+    Only known sample fields in enrichment and echoed output bodies are removed.
+    SQL, graph, constraints, reviews and other metadata remain exact. The caller
+    retains the original request; a worker must still compare the frozen proof.
+    """
+    from app.schema.sttm_builder import STTMBuilderEnvelopeRequest
+    from app.guardrails.adapters.snowflake import strip_sample_data
+    if allow_sample_rows is None:
+        allow_sample_rows = ((req.meta.get("guardrails") or {}).get("policy") or {}).get("allow_sample_rows") is True
+    payload = req.model_dump(mode="json", exclude_none=wire)
+    if not allow_sample_rows:
+        for key in ("semantic_context", "datahub_context", "derived_source_lineage"):
+            if key in payload["context"]:
+                payload["context"][key] = strip_sample_data(payload["context"][key])
+    from app.core.agent_payload_budget import _remove_echoed_artifacts
+    _remove_echoed_artifacts(payload)
+    projected = STTMBuilderEnvelopeRequest.model_validate(payload)
+    return STTMBuilderEnvelopeRequest.model_validate(projected.to_worker_payload()) if wire else projected
+
+
+def fast_handoff_context_hash(req):
+    from app.core.automap_retrieval import digest
+    context = canonical_model_wire_request(req).context.model_dump(mode="json")
+    context.pop("prepared_context_hash", None)  # Derived proof, not input data.
+    return digest(context)
+
+
+def fast_handoff_request_hash(req, discovery, target_requirements):
+    from app.core.automap_retrieval import digest
+    payload = canonical_model_wire_request(req).model_dump(mode="json")
+    payload["context"].pop("prepared_context_hash", None)
+    payload["data"].pop("attributes", None)  # Compared separately per owning batch.
+    payload["meta"].pop("_automap_fast_handoff", None)
+    payload["meta"].pop("auto_mapping_batch_index", None)
+    return digest({"request": payload, "discovery": discovery, "target_requirements": target_requirements})
+
+
+def freeze_fast_handoff(req, *, discovery=None):
+    """Capture expected proof only after all permitted model-wire transforms."""
+    from app.core.automap_policy import preparation_hash
+    from app.guardrails.adapters.snowflake import strip_sample_data
+    projected = canonical_model_wire_request(req)
+    allow_samples = ((projected.meta.get("guardrails") or {}).get("policy") or {}).get("allow_sample_rows") is True
+    discovery = deepcopy(discovery) if allow_samples else strip_sample_data(discovery)
+    requirements = {item.target_attribute: item.model_dump(mode="json") for item in projected.data.attributes or []}
+    return {"version": FAST_INTEGRATION_VERSION, "model_wire_version": "v1",
+        "context_hash": fast_handoff_context_hash(projected),
+        "request_hash": fast_handoff_request_hash(projected, discovery, requirements),
+        "prepared_context_hash": preparation_hash(projected.context),
+        "deadline_at": projected.meta.get("auto_map_deadline_at"),
+        "target_requirements": requirements,
+        "discovery": discovery}
+
+
+def fast_target_identity(name):
+    from app.core.automap_retrieval import target_name
+    name = target_name(name)
+    return name[1:-1].replace('""', '"') if name.startswith('"') and name.endswith('"') else name.upper()
+
+
+def validate_fast_request(req, settings):
+    """Validate a prepared same-caller proxy packet, not caller-selected resources.
+
+    The JSON hash is an integrity check, not authentication. HTTP caller validation
+    and the runtime's independently authenticated caller remain mandatory.
+    """
+    from app.core.automap_policy import preparation_hash
+    req = canonical_model_wire_request(req)
+
+    def require(condition, code, message="Fast Auto-map requires the frozen prepared proxy handoff"):
+        if not condition:
+            logger.error("Auto-map fast validation rejected request_id=%s batch_index=%s invariant=%s",
+                         req.request_id, req.meta.get("auto_mapping_batch_index"), code)
+            raise _FastInvariantError(code, message)
+
+    require(fast_project_enabled(settings, req.context.project_id), "project_disabled",
+            "Fast Auto-map is not enabled for this project")
+    handoff = req.meta.get("_automap_fast_handoff")
+    require(req.meta.get("auto_map_parent_resolution_version") == FAST_INTEGRATION_VERSION, "parent_version")
+    require(req.meta.get("auto_map_prepared_readonly") is True, "prepared_readonly")
+    require(isinstance(handoff, dict), "handoff_missing")
+    require(handoff.get("version") == FAST_INTEGRATION_VERSION, "handoff_version")
+    require(handoff.get("model_wire_version") == "v1", "model_wire_version")
+    require(bool(req.context.prepared_context_hash), "prepared_hash_missing")
+    require(req.context.execution_context is not None, "execution_context_missing")
+    require(req.context.prepared_context_hash == preparation_hash(req.context), "prepared_hash_mismatch")
+    require(handoff.get("prepared_context_hash") == req.context.prepared_context_hash, "handoff_prepared_hash_mismatch")
+    require(handoff.get("context_hash") == fast_handoff_context_hash(req), "context_hash_mismatch")
+    require(handoff.get("request_hash") == fast_handoff_request_hash(req, handoff.get("discovery"), handoff.get("target_requirements")),
+            "request_hash_mismatch")
+    requirements = handoff.get("target_requirements")
+    require(isinstance(requirements, dict) and not any(
+            encoded(requirements.get(item.target_attribute)) != encoded(item.model_dump(mode="json"))
+            for item in req.data.attributes or []), "target_requirements_mismatch",
+            "Fast target requirements differ from the frozen handoff")
+    from datetime import datetime
+    try:
+        deadline_matches = (handoff.get("deadline_at") == req.meta.get("auto_map_deadline_at")
+            and type(req.meta.get("_automap_deadline")) in (int, float)
+            and abs(datetime.fromisoformat(str(handoff.get("deadline_at")).replace("Z", "+00:00")).timestamp()
+                    - req.meta["_automap_deadline"]) <= 0.000001)
+    except (ValueError, TypeError, OverflowError):
+        deadline_matches = False
+    require(deadline_matches, "deadline_mismatch", "Fast deadline differs from the frozen handoff")
+    names = [fast_target_identity(item.target_attribute) for item in req.data.attributes or []]
+    require(names and len(names) == len(set(names)) and len({item.target_table.qualified_name for item in req.data.attributes}) == 1,
+            "target_scope", "Fast mapping requires unambiguous targets in one table")
+    return handoff
+
+
 def invoke_batch(service, req, decision=None):
     from app.core.sttm_builder import _extract_json_object
 
     settings = service._settings
-    parallel_enabled = getattr(settings, "automap_parallel_context_v1", False) is True
+    fast_enabled = getattr(req, "meta", {}).get("auto_map_fast_path") == "v1"
+    parallel_enabled = not fast_enabled and getattr(settings, "automap_parallel_context_v1", False) is True
     runtime_factory = None
     if parallel_enabled:
         settings.validate_parallel_automap()
@@ -56,24 +360,33 @@ def invoke_batch(service, req, decision=None):
             raise ValueError("AUTOMAP_PARALLEL_CONTEXT_V1 requires service._build_auto_map_parallel_runtime; legacy fallback is forbidden")
     decision = decision or service._build_governance_decision(req)
     service._model_guard.assert_model_target_allowed(operation=req.operation.value, target="agent", decision=decision)
+    if fast_enabled:
+        req = canonical_model_wire_request(req)
     started = time.monotonic()
     from app.core.automap_policy import focused_learning, retrieval_diagnostic_summary, source_preparation_issues
     raw_context = STTMAgentRequestEnvelope.from_builder_request(req).model_dump(mode="json", exclude_none=True)
     raw_context["context"]["learning_context"] = focused_learning(raw_context["context"].get("learning_context") or {})
-    store = AutoMapContext(raw_context)
+    store = _FastAutoMapContext(raw_context) if fast_enabled else AutoMapContext(raw_context)
     preparation_issues = source_preparation_issues(raw_context.get("context") or {})
     store.manifest()
     attributes = {target_name(item.target_attribute): item for item in req.data.attributes or []}
     completed, reasons, results, events = {}, {}, [], []
-    operation_count, model_calls, peak_bytes = 0, 0, 0
+    operation_count, model_calls, peak_bytes, peak_chars = 0, 0, 0, 0
     final_thread, final_payload, deficits = None, {}, {}
     preparation, projection, runtime = None, None, None
+    fast_plan, fast_runtime = None, None
+    fast_failure = None
+    deadline = started + settings.automap_context_target_seconds
+    fast_warnings = []
     parallel_warnings = []
     agent_warnings = []
     page_bytes = min(32768, settings.agent_outbound_message_max_bytes // 4)
-    timings = {"discovery": 0.0, "retrieval": 0.0, "model": 0.0, "validation": 0.0}
+    timings = {"discovery": 0.0, "preparation": 0.0, "retrieval": 0.0, "model": 0.0, "validation": 0.0}
 
     def remaining():
+        if fast_enabled:
+            from app.core.automap_fast_context import FINAL_RESERVE_SECONDS
+            return deadline - FINAL_RESERVE_SECONDS - time.monotonic()
         return settings.automap_context_target_seconds - (time.monotonic() - started)
 
     def read_operations(operations):
@@ -106,7 +419,7 @@ def invoke_batch(service, req, decision=None):
                         results.append({"read_key": key, "request": exact_operation,
                                         "result": store.exact_completed_result(exact_operation)})
                 elif result.get("error"):
-                    if parallel_enabled:
+                    if parallel_enabled or fast_enabled:
                         raise ValueError("Parallel exact evidence hydration failed")
                     results.append(item)
                 events.append({**operation, "error": result.get("error"), "page": result.get("page"),
@@ -115,6 +428,9 @@ def invoke_batch(service, req, decision=None):
                     pending.append({**operation, "cursor": result["next_cursor"]})
 
     def bounded_messages():
+        if fast_plan is not None:
+            store.check_positive_budget(settings.automap_learning_max_chars)
+            return fast_plan.messages(results, missing=deficits, issues=preparation_issues)
         packet = (batch_packet(store, results, missing=deficits, registry_projection=projection)
                   if projection is not None else batch_packet(store, results, missing=deficits))
         packet["source_preparation_issues"] = preparation_issues
@@ -123,7 +439,9 @@ def invoke_batch(service, req, decision=None):
                                max_bytes=settings.agent_outbound_message_max_bytes)
 
     def read_agent_operations(operations):
-        if projection is None:
+        if fast_plan is not None:
+            fast_plan.validate_operations(operations)
+        if projection is None and fast_plan is None:
             read_operations(operations)
             return
         # Only agent-requested additions are transactional. Required driver,
@@ -144,17 +462,41 @@ def invoke_batch(service, req, decision=None):
             detail = ("Insufficient evidence: optional exact reads exceeded the batch budget; "
                       "coverage remains non-exhaustive. Use admitted evidence or return unresolved; "
                       "do not infer absence from unread sources.")
-            parallel_warnings.append(ApiWarning(code="parallel_optional_read_budget_exceeded", message=detail))
+            (fast_warnings if fast_enabled else parallel_warnings).append(ApiWarning(
+                code="auto_map_fast_optional_read_budget_exceeded" if fast_enabled else "parallel_optional_read_budget_exceeded", message=detail))
             for target in attributes.keys() - completed.keys():
                 reasons[target] = detail
                 deficits[target] = [detail]
 
     reason = "Batch did not return a grounded mapping"
+    stage = "discovery"
     try:
+        if fast_enabled:
+            from app.core.automap_fast_context import FastContextPlan, request_deadline
+            handoff = validate_fast_request(req, settings)
+            deadline = request_deadline(req.meta, started=started)
+            if remaining() <= 0:
+                raise _BatchReadBudgetError("Fast request deadline exhausted before discovery")
         discovery_started = time.monotonic()
-        store.discover_batch(lambda targets: service._discover_auto_map_batch_evidence(req, targets))
+        discovery = handoff.get("discovery") if fast_enabled else None
+        if discovery is not None:
+            store.replay_parent_discovery(handoff)
+        else:
+            store.discover_batch(lambda targets: service._discover_auto_map_batch_evidence(req, targets))
         timings["discovery"] = time.monotonic() - discovery_started
-        if parallel_enabled:
+        if fast_enabled:
+            stage = "fast_preparation"
+            preparation_started = time.monotonic()
+            if remaining() <= 0:
+                raise _BatchReadBudgetError("Fast request deadline exhausted during discovery")
+            fast_plan = FastContextPlan(store, max_chars=settings.agent_outbound_message_max_chars,
+                                       max_bytes=settings.agent_outbound_message_max_bytes)
+            fast_warnings.extend(ApiWarning.model_validate(item) for item in fast_plan.warnings)
+            bounded_messages()
+            timings["preparation"] = time.monotonic() - preparation_started
+        elif parallel_enabled:
+            stage = "parallel_preparation"
+            preparation_started = time.monotonic()
             from app.core.automap_parallel import prepare_parallel
             from app.core.automap_retrieval import ParallelRegistryProjection
             deadline = started + settings.automap_context_target_seconds
@@ -168,45 +510,115 @@ def invoke_batch(service, req, decision=None):
             if preparation.coverage.mapping_blocked:
                 raise ValueError("Mandatory parallel global context is unavailable; final mapping is blocked")
             projection = ParallelRegistryProjection(store, preparation)
+            timings["preparation"] = time.monotonic() - preparation_started
         mandatory = []
+        stage = "exact_evidence"
         for target in attributes:
             mandatory.extend(store.required_operations(target, {"source_attributes": []}))
         if projection is not None:
             mandatory.extend(projection.read_operations)
+        if fast_plan is not None:
+            mandatory.extend(fast_plan.read_operations)
         read_operations(mandatory)
         previous_deficits = None
-        for _round in range(settings.automap_context_max_rounds):
+        # A second fast call repairs a terminal malformed envelope only. Valid
+        # unresolved/deficient answers never start a second model conversation.
+        rounds = 1 if fast_enabled else settings.automap_context_max_rounds
+        for _round in range(rounds):
             if runtime is not None and runtime.cancellation is not None and runtime.cancellation.is_set():
                 raise ValueError("Parallel batch canceled")
-            if remaining() <= 0:
+            if remaining() <= 0 or (fast_enabled and model_calls >= 2):
                 reason = "Batch reasoning time expired; incomplete evidence was not accepted"
                 break
             messages = bounded_messages()
+            stage = "source_mapping_agent"
             peak_bytes = max(peak_bytes, len(encoded(messages).encode("utf-8")))
-            model_started = time.monotonic()
-            raw, final_thread, final_payload = service._agent.run_detailed(
-                messages, agent=service._source_mapping_agent_name, thread_id=None, parent_message_id=None,
-                request_timeout=max(1, min(getattr(service._agent, "_timeout", 240), remaining())),
-            )
-            model_calls += 1
-            timings["model"] += time.monotonic() - model_started
-            envelope = json.loads(_extract_json_object(raw))
-            if parallel_enabled:
-                agent_warnings.extend(ApiWarning.model_validate(warning) for warning in envelope.get("warnings", []) or [])
-                agent_warnings.extend(ApiWarning.model_validate(warning) for warning in (final_payload or {}).get("warnings", []) or [])
+            peak_chars = max(peak_chars, len(encoded(messages)))
+            for parse_attempt in range(2):
+                if fast_enabled:
+                    if remaining() <= 0 or model_calls >= 2:
+                        raise _BatchReadBudgetError("Fast final-mapping call budget exhausted")
+                    if fast_runtime is None:
+                        from app.core.automap_fast_context import FINAL_RESERVE_SECONDS
+                        from app.core.automap_runtime import build_fast_model_runtime
+                        factory = getattr(service, "_fast_model_runtime_factory", build_fast_model_runtime)
+                        if not callable(factory):
+                            raise ValueError("Fast model runtime factory is unavailable; fallback is forbidden")
+                        fast_runtime = factory(service, req, decision, store, deadline - FINAL_RESERVE_SECONDS)
+                        from app.core.automap_fast_transport import FastModelRuntime
+                        if not isinstance(fast_runtime, FastModelRuntime) and getattr(fast_runtime, "is_test_runtime", False) is not True:
+                            raise TypeError("Fast factory must return the durable adapter or an explicitly declared test runtime")
+                    model_started = time.monotonic()
+                    model_calls += 1
+                    try:
+                        try:
+                            raw, final_thread, final_payload = fast_runtime.run(messages, call_index=model_calls)
+                        finally:
+                            timings["model"] += time.monotonic() - model_started
+                    except Exception:
+                        fast_failure = _fast_failure_diagnostics(fast_runtime, model_calls)
+                        # Do not retain a previous parse-repair response as this
+                        # failed operation's payload, or trust exception fields.
+                        final_payload = {"fast_diagnostics": fast_failure} if fast_failure is not None else {}
+                        raise
+                else:
+                    model_started = time.monotonic()
+                    raw, final_thread, final_payload = service._agent.run_detailed(
+                        messages, agent=service._source_mapping_agent_name, thread_id=None, parent_message_id=None,
+                        request_timeout=max(1, min(getattr(service._agent, "_timeout", 240), remaining())),
+                    )
+                    model_calls += 1
+                    timings["model"] += time.monotonic() - model_started
+                parsed = None
+                try:
+                    if fast_enabled and (not isinstance(raw, str) or len(raw) > 120_000
+                            or len(raw.encode("utf-8")) > settings.agent_outbound_message_max_bytes):
+                        raise ValueError("Fast response exceeds the bounded output allowance")
+                    envelope = json.loads(_extract_json_object(raw))
+                    if not isinstance(envelope, dict):
+                        raise ValueError("Agent output must be a JSON object")
+                    if fast_enabled and not isinstance(envelope.get("meta") or {}, dict):
+                        raise ValueError("Fast response metadata must be an object")
+                    if fast_enabled and not isinstance((envelope.get("meta") or {}).get("delegation"), dict):
+                        try:
+                            parsed = service._parse_envelope(raw)
+                        except Exception as parse_error:
+                            raise ValueError("Fast response schema validation failed") from parse_error
+                        if parsed[4] is not None or parsed[6] == STTMStatus.FAILED or not isinstance(parsed[1], SourceMappingResult):
+                            raise ValueError("Fast response requires a structured mapping result")
+                    break
+                except (json.JSONDecodeError, ValueError) as parse_error:
+                    logger.warning(
+                        "Auto-map model response invalid request_id=%s batch_index=%s bytes=%s "
+                        "first_char=%s attempt=%s error_type=%s",
+                        req.request_id, req.meta.get("auto_mapping_batch_index"),
+                        len(raw.encode("utf-8")) if isinstance(raw, str) else 0,
+                        "object" if isinstance(raw, str) and raw.lstrip().startswith("{") else "other",
+                        parse_attempt + 1, type(parse_error).__name__,
+                    )
+                    if parse_attempt or remaining() <= 1 or (fast_enabled and model_calls >= 2):
+                        raise
+            stage = "mapping_validation"
+            if parallel_enabled or fast_enabled:
+                agent_warnings.extend(_batch_response_warnings(service,
+                    parsed[3] if parsed is not None and parsed[3] else envelope.get("warnings"),
+                    (final_payload or {}).get("warnings")))
             delegation = (envelope.get("meta") or {}).get("delegation")
             if isinstance(delegation, dict):
+                if fast_enabled:
+                    raise ValueError("Fast final mapping cannot delegate or start another model round")
                 if delegation.get("tool") in {"AUTO_MAP_CONTEXT", "ReadAutoMapContext", "SearchMappingEvidence", "ReadMappingEvidence"}:
                     from app.core.automap_tools import normalize_delegation
                     normalized = normalize_delegation(delegation, store.snapshot_hash)
                     if normalized["operation"] == "search_more":
-                        if projection is not None:
+                        if projection is not None or fast_enabled:
                             affected = set(normalized["targets"])
                             if not affected <= set(attributes):
                                 raise ValueError("Search-more target is outside the owning batch")
                             detail = "Parallel evidence generation is frozen; new discovery requires a new batch with explicit unresolved scope"
-                            parallel_warnings.append(ApiWarning(code="parallel_search_more_blocked", message=detail,
-                                                                field="context.parallel_preparation"))
+                            (fast_warnings if fast_enabled else parallel_warnings).append(ApiWarning(
+                                code="auto_map_fast_search_more_blocked" if fast_enabled else "parallel_search_more_blocked",
+                                message=detail, field="context.parallel_preparation"))
                             for target in affected - completed.keys():
                                 reasons[target] = detail
                             reason = detail
@@ -237,6 +649,8 @@ def invoke_batch(service, req, decision=None):
                     else:
                         read_agent_operations(normalized["reads"])
                 elif delegation.get("tool") == "CORTEX_ANALYST":
+                    if fast_enabled:
+                        raise ValueError("Fast final mapping cannot delegate to an unbounded Analyst call")
                     results.append(service._auto_map_analyst_evidence(req, delegation, decision, store.snapshot_hash))
                 else:
                     raise ValueError("Unsupported batch delegation")
@@ -245,7 +659,8 @@ def invoke_batch(service, req, decision=None):
                 projection.validate(store)
                 if remaining() <= 0 or (runtime.cancellation is not None and runtime.cancellation.is_set()):
                     raise ValueError("Parallel batch expired or canceled before validation")
-            parsed = service._parse_envelope(raw)
+            if parsed is None:
+                parsed = service._parse_envelope(raw)
             result = parsed[1]
             if parsed[4] is not None or parsed[6] == STTMStatus.FAILED or not isinstance(result, SourceMappingResult):
                 raise ValueError("Agent did not return a successful structured batch result")
@@ -260,6 +675,8 @@ def invoke_batch(service, req, decision=None):
             for target, attribute in attributes.items():
                 if target in completed:
                     continue
+                if fast_enabled and time.monotonic() >= deadline:
+                    raise _BatchReadBudgetError("Fast validation deadline exhausted")
                 candidate = candidates.get(target)
                 if candidate is None:
                     deficits[target] = ["Requested target was omitted; return it or explicitly unresolved"]
@@ -269,14 +686,31 @@ def invoke_batch(service, req, decision=None):
                     reasons[target] = candidate.unmatched_reason
                     continue
                 if candidate.transformation_classification == "unresolved" and not candidate.source_attributes:
-                    if preparation is not None and not preparation.coverage.exhaustive:
+                    if fast_enabled or (preparation is not None and not preparation.coverage.exhaustive):
                         candidate = candidate.model_copy(update={"unmatched_reason": (
-                            "Insufficient evidence: parallel coverage is non-exhaustive; "
+                            f"Insufficient evidence: {'context' if fast_enabled else 'parallel'} coverage is non-exhaustive; "
                             "no grounded mapping was established for this target. "
                             "Unread or omitted sources may contain a match.")})
+                    if fast_enabled:
+                        candidate = AttributeMapping(source_attributes=[], confidence_score=0,
+                            transformation_classification="unresolved", unmatched_reason=candidate.unmatched_reason)
                     completed[target] = candidate
                     continue
-                missing = service._validate_auto_map_candidate(req, store, attribute, candidate)
+                try:
+                    if fast_plan is not None:
+                        fast_plan.validate_candidate(candidate)
+                    missing = service._validate_auto_map_candidate(req, store, attribute, candidate)
+                except Exception as validation_error:
+                    # One malformed proposed expression must not discard grounded
+                    # mappings for the other targets in this batch. Keep the
+                    # provider's text out of logs because it may contain SQL.
+                    logger.warning("Auto-map target validation rejected request_id=%s batch_index=%s "
+                                   "target=%s error_type=%s", req.request_id,
+                                   req.meta.get("auto_mapping_batch_index"), target,
+                                   type(validation_error).__name__)
+                    deficits[target] = ["Candidate failed exact mapping validation"]
+                    reasons[target] = "Candidate failed exact mapping validation; review required"
+                    continue
                 if not missing:
                     completed[target] = candidate
                 else:
@@ -285,11 +719,19 @@ def invoke_batch(service, req, decision=None):
                     required.extend(store.required_operations(target, candidate.model_dump(mode="json")))
                     if candidate.preprocessing_rule and str(candidate.preprocessing_rule_type or "DIRECT").upper() not in {"DIRECT", "IDENTITY", "VALUE"}:
                         from sqlglot import exp, parse_one
-                        references = [column.sql(dialect="snowflake") for column in
-                                      parse_one(candidate.preprocessing_rule, read="snowflake").find_all(exp.Column)]
+                        try:
+                            references = [column.sql(dialect="snowflake") for column in
+                                          parse_one(candidate.preprocessing_rule, read="snowflake").find_all(exp.Column)]
+                        except Exception:
+                            deficits[target] = ["Candidate transformation could not be parsed"]
+                            reasons[target] = "Candidate transformation could not be parsed; review required"
+                            continue
                         required.extend(store.required_operations(target, {"source_attributes": references}))
             timings["validation"] += time.monotonic() - validation_started
             if len(completed) == len(attributes):
+                break
+            if fast_enabled:
+                reason = "Terminal mapping left unresolved targets; no evidence or transport replay was attempted"
                 break
             if deficits == previous_deficits and not required:
                 reason = "Agent repeated batch decisions without resolving evidence deficits"
@@ -302,21 +744,34 @@ def invoke_batch(service, req, decision=None):
         reason = f"Exact batch evidence exceeds the complete-message budget; no rule was truncated: {exc}"
         if parallel_enabled:
             parallel_warnings.append(ApiWarning(code="parallel_message_budget_exceeded", message=reason))
+        if fast_enabled:
+            fast_warnings.append(ApiWarning(code="auto_map_fast_message_budget_exceeded", message=reason))
     except _BatchReadBudgetError as exc:
-        if parallel_enabled:
+        if parallel_enabled or fast_enabled:
             reason = ("Insufficient exact evidence: batch retrieval budget exhausted; "
                       "remaining targets are unresolved and coverage is non-exhaustive")
             for target in attributes.keys() - completed.keys():
                 reasons[target] = reason
-            parallel_warnings.append(ApiWarning(code="parallel_read_budget_exceeded", message=reason))
+            (fast_warnings if fast_enabled else parallel_warnings).append(ApiWarning(
+                code="auto_map_fast_read_budget_exceeded" if fast_enabled else "parallel_read_budget_exceeded", message=reason))
         else:
             reason = f"Batch evidence/reasoning failed (ValueError): {exc}"
     except Exception as exc:
-        if parallel_enabled:
-            completed.clear()
-            reasons.clear()
-            reason = "Parallel preparation or exact evidence validation failed; no legacy fallback was attempted"
-            parallel_warnings.append(ApiWarning(code="parallel_preparation_failed", message=reason))
+        if parallel_enabled or fast_enabled:
+            if stage in {"parallel_preparation", "fast_preparation"}:
+                timings["preparation"] = time.monotonic() - preparation_started
+            invariant = exc.code if isinstance(exc, _FastInvariantError) else "unspecified"
+            if fast_failure is not None:
+                invariant = next((event["response_reason"] for event in reversed(fast_failure["transport"])
+                                  if event["response_reason"] is not None), fast_failure["failure_code"])
+            logger.error("Auto-map batch failed request_id=%s batch_index=%s stage=%s "
+                         "error_type=%s cause_type=%s invariant=%s elapsed_ms=%s completed_targets=%s",
+                         req.request_id, req.meta.get("auto_mapping_batch_index"), stage,
+                         type(exc).__name__, "none" if fast_enabled else getattr(exc, "cause_type", "none"), invariant,
+                         round((time.monotonic() - started) * 1000, 1), len(completed))
+            reason = f"Auto-map {stage} failed; remaining targets require review."
+            (fast_warnings if fast_enabled else parallel_warnings).append(ApiWarning(
+                code="auto_map_fast_stage_failed" if fast_enabled else "parallel_stage_failed", message=reason, field=stage))
         else:
             reason = f"Batch evidence/reasoning failed ({type(exc).__name__}): {exc}"
     mappings = {}
@@ -331,6 +786,31 @@ def invoke_batch(service, req, decision=None):
                            store.discovered.get(target, {}).get("diagnostics")),
                        "status": "unresolved" if candidate.transformation_classification == "unresolved" else "grounded"})
     envelope = {"agent": "AGT_SOURCE_MAPPING", "data": {"result": {"mappings": mappings}}}
+    fast_meta = {}
+    if fast_enabled:
+        from app.core.automap_fast_transport import FastModelRuntime
+        global_admission = isinstance(fast_runtime, FastModelRuntime)
+        unscanned = (sorted(fast_plan.groups) if model_calls == 0 else list(fast_plan.omitted)) if fast_plan else None
+        if fast_plan is not None and model_calls == 0:
+            fast_warnings.extend(ApiWarning(code="auto_map_fast_table_unscanned", field=group.removeprefix("table:"),
+                message="Whole table was not dispatched because fast preparation did not complete; no absence was established.")
+                for group in sorted(fast_plan.selected) if group.startswith("table:"))
+        warnings = list({encoded(warning.model_dump(mode="json")): warning.model_dump(mode="json")
+                         for warning in [*agent_warnings, *fast_warnings]}.values())
+        fast_meta = {"version": "v1", "warnings": warnings, "exhaustive": False,
+            "scan_model_calls": 0, "reducer_model_calls": 0, "global_admission": global_admission,
+            "admission": "durable_global_four_permit_adapter" if global_admission else "test_runtime" if fast_runtime else "not_started",
+            "deadline_at": req.meta.get("auto_map_deadline_at"), "validation_reserve_seconds": 20,
+            "unscanned_groups": unscanned,
+            "planned_groups": sorted(fast_plan.selected) if fast_plan else [],
+            "admitted_groups": sorted(fast_plan.selected) if fast_plan and model_calls else [],
+            "peak_message_chars": peak_chars, "soft_budget_exceeded": peak_chars > 50_000,
+            "soft_message_chars": 50_000, "hard_message_chars": min(120_000, settings.agent_outbound_message_max_chars)}
+        if fast_failure is not None:
+            fast_meta["fast_diagnostics"] = fast_failure
+        envelope["warnings"] = warnings
+        envelope["meta"] = {"auto_map_fast_path": fast_meta}
+        final_payload = {**(final_payload or {}), "warnings": warnings, "auto_map_fast_path": fast_meta}
     parallel_meta = {}
     if parallel_enabled:
         warnings = list({encoded(warning.model_dump(mode="json")): warning.model_dump(mode="json")
@@ -350,11 +830,13 @@ def invoke_batch(service, req, decision=None):
                                              for category in store.mandatory_categories(target)}
                                       for target in store.targets},
         "auto_map_retrieval": {
+            **({"auto_map_fast_path": fast_meta, "warnings": fast_meta["warnings"]} if fast_enabled else {}),
             **({"parallel_preparation": parallel_meta, "warnings": parallel_meta["warnings"]} if parallel_enabled else {}),
             "strategy": STRATEGY_VERSION, "target_count": len(mappings), "model_call_count": model_calls,
             "operation_count": operation_count, "peak_message_bytes": peak_bytes, "targets": audits,
             "source_preparation_issues": preparation_issues,
             "search_work": store.search_work, "additional_search_rounds": store.search_rounds,
+            **({"parent_discovery": store.parent_discovery} if hasattr(store, "parent_discovery") else {}),
             "completed_reads": [list(identity) for identity in sorted(store.reads)], "read_events": events,
             "timings_ms": {key: round(value * 1000, 1) for key, value in timings.items()},
             "elapsed_seconds": round(time.monotonic() - started, 3),

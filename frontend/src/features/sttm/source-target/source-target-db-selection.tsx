@@ -2,6 +2,7 @@
 import { AiaBox, AiaButton, AiaCircularProgress, AiaCollapse, AiaIconButton } from '@/components/ui';
 import { AiaText } from '@/components/ui/aia-text';
 import { useState } from "react";
+import ContentCopyOutlinedIcon from "@mui/icons-material/ContentCopyOutlined";
 import {
   EditOutlinedIcon,
   KeyboardArrowDownRoundedIcon,
@@ -74,6 +75,7 @@ export default function DataSelectionPanel() {
   const {
     fullData,
     derivedSources,
+    activeProjectId,
     toggleDerivedSource,
     updateDerivedSource,
     loadState,
@@ -81,6 +83,7 @@ export default function DataSelectionPanel() {
     reloadInitialData,
     loadSchemas,
     selectSchema,
+    addDerivedSource,
   } = useSttmBuilderContext();
 
   const { setCollapsed, collapsed } = useSidebarSlot();
@@ -90,6 +93,7 @@ export default function DataSelectionPanel() {
   const [expandedDbs, setExpandedDbs] = useState<Record<string, boolean>>({});
   const [expandedSchemas, setExpandedSchemas] = useState<Record<string, boolean>>({});
   const [editingDerivedSource, setEditingDerivedSource] = useState<DerivedSource | null>(null);
+  const [duplicatingDerivedSource, setDuplicatingDerivedSource] = useState<DerivedSource | null>(null);
 
   if (loadState.initial === "loading") {
     return (
@@ -241,6 +245,7 @@ export default function DataSelectionPanel() {
           draggable={!isTablesLoading}
           onDragStart={(event) => {
             writeWorkspaceDragPayload(event.dataTransfer, {
+              side: type,
               items: [{ kind: "schema", dbId, schemaId: schema.schemaId }],
             });
           }}
@@ -351,6 +356,7 @@ export default function DataSelectionPanel() {
                   draggable
                   onDragStart={(event) => {
                     writeWorkspaceDragPayload(event.dataTransfer, {
+                      side: type,
                       items: [{ kind: "table", tableId: table.tableId }],
                     });
                   }}
@@ -426,6 +432,7 @@ export default function DataSelectionPanel() {
               draggable={!isSchemasLoading}
               onDragStart={(event) => {
                 writeWorkspaceDragPayload(event.dataTransfer, {
+                  side: type,
                   items: [{ kind: "database", dbId: db.dbId }],
                 });
               }}
@@ -550,6 +557,7 @@ export default function DataSelectionPanel() {
   };
 
   const visibleDerivedSources = derivedSources.filter((source) => {
+    if (source.projectId && activeProjectId && source.projectId !== activeProjectId) return false;
     if (!derivedSearchText.trim()) {
       return true;
     }
@@ -664,6 +672,22 @@ export default function DataSelectionPanel() {
                   ) : null}
                 </AiaBox>
 
+                <AiaIconButton
+                  size="small"
+                  aria-label={`Duplicate ${source.sourceName}`}
+                  title="Duplicate CTE"
+                  draggable={false}
+                  onMouseDown={(event) => { event.stopPropagation(); event.preventDefault(); }}
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    event.preventDefault();
+                    setDuplicatingDerivedSource(source);
+                  }}
+                  onDragStart={(event) => { event.stopPropagation(); event.preventDefault(); }}
+                  sx={{ flexShrink: 0, width: 28, height: 28, color: "#64748b" }}
+                >
+                  <ContentCopyOutlinedIcon sx={{ fontSize: 16 }} />
+                </AiaIconButton>
                 <AiaIconButton
                   size="small"
                   aria-label={`Edit ${source.sourceName}`}
@@ -793,12 +817,15 @@ export default function DataSelectionPanel() {
       />
 
       <AddDerivedModal
-        isOpen={editingDerivedSource !== null}
-        editingSource={editingDerivedSource}
-        onClose={() => setEditingDerivedSource(null)}
+        isOpen={editingDerivedSource !== null || duplicatingDerivedSource !== null}
+        editingSource={editingDerivedSource ?? duplicatingDerivedSource}
+        duplicateMode={duplicatingDerivedSource !== null}
+        onClose={() => { setEditingDerivedSource(null); setDuplicatingDerivedSource(null); }}
         onConfirm={(source) => {
-          updateDerivedSource(source);
+          if (source.id === editingDerivedSource?.id && !duplicatingDerivedSource) updateDerivedSource(source);
+          else addDerivedSource(source);
           setEditingDerivedSource(null);
+          setDuplicatingDerivedSource(null);
         }}
       />
     </AiaBox>

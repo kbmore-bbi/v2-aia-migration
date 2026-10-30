@@ -12,6 +12,7 @@ import { AiaButton } from "@/components/ui/aia-button";
 import { AiaChip } from "@/components/ui/aia-chip";
 import { AiaSelect } from "@/components/ui/aia-select";
 import { AiaAutocomplete } from "@/components/ui/aia-auto-complete";
+import { buildRelationDisplayAliases, formatRelationDisplayText, rewriteLegacyAliasReference } from "@/features/sttm/mapping/relation-alias";
 
 function DrivingChip() {
   return (
@@ -47,6 +48,7 @@ interface JoinModalProps {
   editingJoin?: JoinConfig | null;
   confirmAddsJoin?: boolean;
   allowSqlPredicate?: boolean;
+  previewRelations?: Array<{ identity: string; alias: string; displaySeed?: string | null }>;
   onConfirm: (join: JoinConfig) => void;
 }
 
@@ -67,6 +69,7 @@ function JoinModalContent({
   editingJoin,
   confirmAddsJoin = false,
   allowSqlPredicate = false,
+  previewRelations = [],
   onConfirm,
 }: JoinModalProps) {
   const [joinType, setJoinType] = useState<"INNER" | "LEFT" | "RIGHT" | "FULL">(
@@ -87,6 +90,12 @@ function JoinModalContent({
     : [{ id: "row-1", leftColumn: "", operator: "=", rightColumn: "" }]);
   const [sqlPredicate, setSqlPredicate] = useState(editingJoin?.sqlPredicate ?? "");
   const [predicateMode, setPredicateMode] = useState(Boolean(editingJoin?.sqlPredicate));
+  const displayAliases = buildRelationDisplayAliases(previewRelations);
+  const runtimeAliases = new Map<string, string>();
+  for (const relation of previewRelations) {
+    const display = displayAliases.get(relation.alias.toUpperCase());
+    if (display) runtimeAliases.set(display.toUpperCase(), relation.alias);
+  }
 
   if (!isOpen) return null;
 
@@ -109,6 +118,19 @@ function JoinModalContent({
         badge: t.id === drivingTableId ? <DrivingChip /> : undefined,
       };
     });
+
+  const openPredicateEditor = () => {
+    if (!predicateMode && !sqlPredicate.trim()) {
+      const aliasFor = (tableId: string) => {
+        const index = tables.findIndex((table) => table.id === tableId);
+        return previewRelations[index]?.alias ?? tables[index]?.name ?? "";
+      };
+      setSqlPredicate(rows.filter((row) => row.leftColumn && row.rightColumn)
+        .map((row) => `${aliasFor(leftTableId)}.${row.leftColumn} ${row.operator || "="} ${aliasFor(rightTableId)}.${row.rightColumn}`)
+        .join(" AND "));
+    }
+    setPredicateMode(!predicateMode);
+  };
 
   const handleConfirm = () => {
     const validRows = rows.filter((r) => r.leftColumn && r.operator && r.rightColumn);
@@ -394,21 +416,22 @@ function JoinModalContent({
             }}
           />
 
-          {editingJoin?.sqlPredicate && (
+          {(allowSqlPredicate || editingJoin?.sqlPredicate) && (
             <AiaBox sx={{ mb: 2 }}>
-              <AiaButton size="small" variant="outlined" onClick={() => setPredicateMode(!predicateMode)}>
-                {predicateMode ? 'Replace predicate with column conditions' : 'Restore original SQL predicate'}
+              <AiaButton size="small" variant="outlined" onClick={openPredicateEditor}>
+                {predicateMode ? 'Use column conditions' : 'Edit complete ON predicate'}
               </AiaButton>
-              {!predicateMode && <AiaText sx={{ fontSize: 12, mt: 1 }}>Saving will replace the original ON expression with the column conditions below.</AiaText>}
+              {!predicateMode && editingJoin?.sqlPredicate && <AiaText sx={{ fontSize: 12, mt: 1 }}>Saving will replace the original ON expression with the column conditions below.</AiaText>}
             </AiaBox>
           )}
           {(allowSqlPredicate || editingJoin?.sqlPredicate) && predicateMode ? (
             <AiaBox>
               <AiaText sx={{ ...sectionLabelSx, mb: 1 }}>Complete ON predicate</AiaText>
-              <SqlEditor value={sqlPredicate} onChange={setSqlPredicate}
+              <SqlEditor value={formatRelationDisplayText(sqlPredicate, displayAliases)}
+                onChange={(value) => setSqlPredicate(rewriteLegacyAliasReference(value, runtimeAliases))}
                 title="ON predicate" minHeight={160} maxHeight={240} showCopy />
               <AiaText sx={{ fontSize: 12, color: "#64748b", mt: 1 }}>
-                Keep the SQL relation aliases shown here. This expression needs SQL editing to preserve all its terms.
+                Use the relation names shown in Query Preview. Saving updates the join and its SQL preview.
               </AiaText>
             </AiaBox>
           ) : <AiaBox

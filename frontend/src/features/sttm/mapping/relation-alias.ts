@@ -68,12 +68,21 @@ export function buildRelationDisplayAliases(
   const labels = nodes.map((node) => ({ node, label: aliasStem(node.displaySeed || node.identity) }));
   const counts = new Map<string, number>();
   for (const { label } of labels) counts.set(label, (counts.get(label) ?? 0) + 1);
+  const ordinals = new Map<string, number>();
+  const reserved = new Set(labels.map(({ label }) => label));
+  const used = new Set<string>();
   const aliases = new Map<string, string>();
   for (const { node, label } of labels) {
-    if (counts.get(label) !== 1) continue;
     if (node.alias !== relationAliasFor(node.identity, node.displaySeed)) continue;
-    aliases.set(node.alias.toUpperCase(), label);
-    aliases.set(node.identity.toUpperCase(), label);
+    let ordinal = (ordinals.get(label) ?? 0) + 1;
+    while (counts.get(label) !== 1 && (reserved.has(`${label}_${ordinal}`) || used.has(`${label}_${ordinal}`))) ordinal += 1;
+    ordinals.set(label, ordinal);
+    // Display duplicate names with a small ordinal instead of the identity
+    // hash. Runtime aliases stay stable and distinct in saved SQL.
+    const visible = counts.get(label) === 1 ? label : `${label}_${ordinal}`;
+    used.add(visible);
+    aliases.set(node.alias.toUpperCase(), visible);
+    aliases.set(node.identity.toUpperCase(), visible);
   }
   return aliases;
 }
@@ -177,7 +186,8 @@ export function rewriteLegacyAliasReference(
   const text = String(value ?? "");
   if (!text.trim()) return text;
   return text.replace(
-    /(?<![A-Za-z0-9_$.])([A-Za-z_][A-Za-z0-9_$]*)(?=\s*\.\s*[A-Za-z_])/g,
-    (match, qualifier: string) => rewrites.get(qualifier.toUpperCase()) ?? match,
+    /'(?:''|[^'])*'|\$\$[\s\S]*?\$\$|--[^\r\n]*|\/\*[\s\S]*?\*\/|"(?:""|[^"])*"|(?<![A-Za-z0-9_$.])([A-Za-z_][A-Za-z0-9_$]*)(?=\s*\.\s*(?:[A-Za-z_]|"))/g,
+    (match, qualifier: string | undefined) => qualifier
+      ? rewrites.get(qualifier.toUpperCase()) ?? match : match,
   );
 }

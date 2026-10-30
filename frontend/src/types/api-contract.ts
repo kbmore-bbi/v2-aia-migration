@@ -308,6 +308,7 @@ export type WorkbenchContextSnapshotV2 = {
   compiled_mapping_script_sql?: string | null;
   compiled_mapping_ready?: boolean;
   compiled_mapping_context_hash?: string | null;
+  compiled_mapping_semantic_context?: SemanticContextItem[] | null;
   semantic: {
     bundle_id?: string | null;
     bundle_hash?: string | null;
@@ -453,7 +454,7 @@ export type STTMBuilderEnvelopeResponse = ApiEnvelope<
   STTMBuilderResponseData
 > & {
   operation: STTMOperation;
-  thread_id: string;
+  thread_id: string | null;
   parent_message_id?: number | null;
   agent: STTMAgent | null;
   result: SourceMappingResult | TransformationResult | null;

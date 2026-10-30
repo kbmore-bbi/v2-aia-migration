@@ -234,7 +234,7 @@ export default function SourceTargetPanel({ type }: { type: "source" | "target" 
     }
 
     const payload = parseWorkspaceDragPayload(event.dataTransfer);
-    if (!payload) return;
+    if (!payload || payload.side !== type) return;
     const tableIds = resolveDraggedTableIds(payload.items);
     if (type === "target") {
       const firstTarget = tableIds[0];

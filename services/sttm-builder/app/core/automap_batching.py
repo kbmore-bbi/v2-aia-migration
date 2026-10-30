@@ -3,7 +3,23 @@ from __future__ import annotations
 
 import math
 
-from app.core.automap_retrieval import reference_parts, target_name
+from sqlglot import exp, parse_one
+from sqlglot.errors import SqlglotError
+
+from app.core.automap_retrieval import reference_parts
+
+
+def target_identifier_key(value: str) -> str:
+    """Snowflake resolution key: unquoted folds, quoted spelling remains exact."""
+    try:
+        tree = parse_one(value, read="snowflake")
+    except SqlglotError as exc:
+        raise ValueError("Expected a target column identifier") from exc
+    if not isinstance(tree, exp.Column) or not tree.parts:
+        raise ValueError("Expected a target column identifier")
+    leaf = tree.parts[-1]
+    name = str(leaf.this)
+    return name if leaf.args.get("quoted") else name.upper()
 
 
 def dependency_batches(req, count):
@@ -11,7 +27,7 @@ def dependency_batches(req, count):
     if not attributes:
         return [[]]
     count = min(count, len(attributes))
-    known = {target_name(item.target_attribute): set() for item in attributes}
+    known = {target_identifier_key(item.target_attribute): set() for item in attributes}
     learning = req.context.learning_context
     rows = [row for precedent in learning.mapping_precedents for row in precedent.mappings] if learning else []
     workspace = req.context.workspace_context
@@ -19,7 +35,7 @@ def dependency_batches(req, count):
         rows.extend(row.model_dump(mode="json") for row in workspace.mapping_rows)
     for row in rows:
         try:
-            target = target_name(str(row.get("target_column") or row.get("target_attribute") or ""))
+            target = target_identifier_key(str(row.get("target_column") or row.get("target_attribute") or ""))
         except ValueError:
             continue
         if target not in known:
@@ -36,9 +52,9 @@ def dependency_batches(req, count):
     weights = [0] * count
     capacity = math.ceil(len(attributes) / count)
     ranked = sorted(enumerate(attributes), key=lambda pair: (
-        -len(known[target_name(pair[1].target_attribute)]), -len(pair[1].model_dump_json()), pair[0]))
+        -len(known[target_identifier_key(pair[1].target_attribute)]), -len(pair[1].model_dump_json()), pair[0]))
     for position, attribute in ranked:
-        refs = known[target_name(attribute.target_attribute)]
+        refs = known[target_identifier_key(attribute.target_attribute)]
         available = [index for index in range(count) if len(groups[index]) < capacity]
         index = min(available, key=lambda index: (
             -len(refs & dependencies[index]), len(groups[index]), weights[index], index))

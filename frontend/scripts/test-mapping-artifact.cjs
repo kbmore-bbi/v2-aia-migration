@@ -10,18 +10,24 @@ const compiled = ts.transpileModule(fs.readFileSync(filename, 'utf8'), {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
 });
 const loaded = new Module(filename, module);
+loaded.require = require;
 loaded._compile(compiled.outputText, filename);
-const { selectMappingSqlArtifact, buildMappingCompilerContextHash, savedCompilerSemanticContext } = loaded.exports;
+const { selectMappingSqlArtifact, buildMappingCompilerContextHash, normalizeCompilerContextHash, savedCompilerSemanticContext } = loaded.exports;
 const base = { relationGraph: {}, mappings: [], targetTable: 'CRM.HOUSEHOLD', projectId: 'firm-a', firmValues: [{ name: 'FirmID', value: 'A' }] };
 const currentCompilerHash = buildMappingCompilerContextHash(base);
-const legacyCompilerInput = JSON.parse(currentCompilerHash);
-delete legacyCompilerInput.compilerContractVersion;
+assert.match(currentCompilerHash, /^sha256:[0-9a-f]{64}$/);
+assert.equal(buildMappingCompilerContextHash({ ...base, semanticContext: "x".repeat(74_000) }).length, 71);
+const legacySerialized = JSON.stringify({ compilerContractVersion: "physical-column-case-v2",
+  projectId: "firm-a", semanticContext: [] });
+assert.equal(normalizeCompilerContextHash(legacySerialized),
+  `sha256:${require('node:crypto').createHash('sha256').update(legacySerialized).digest('hex')}`);
+const legacyCompilerInput = { ...base, compilerContractVersion: "physical-column-case-v1" };
 assert.equal(selectMappingSqlArtifact({compiledSql:'SELECT a.BillFrequency', compiledPreviewSql:'SELECT a.BillFrequency',
   compiledReady:true, compiledContextHash:JSON.stringify(legacyCompilerInput), currentContextHash:currentCompilerHash,
   fallbackSql:'draft', fallbackPreviewSql:'draft', allowFallback:false}).source, 'generated');
 assert.notEqual(buildMappingCompilerContextHash(base), buildMappingCompilerContextHash({ ...base, projectId: 'firm-b' }));
 assert.notEqual(buildMappingCompilerContextHash(base), buildMappingCompilerContextHash({ ...base, firmValues: [{ name: 'FirmID', value: 'B' }] }));
-const input = { compiledSql: "INSERT INTO CRM.HOUSEHOLD SELECT 'A'", compiledPreviewSql: "SELECT 'A'", compiledScriptSql: "SET FirmID = 'A';\nSELECT $FirmID;", compiledContextHash: 'current', currentContextHash: 'current', compiledReady: true, fallbackSql: 'draft', fallbackPreviewSql: 'draft' };
+const input = { compiledSql: "INSERT INTO CRM.HOUSEHOLD SELECT 'A'", compiledPreviewSql: "SELECT 'A'", compiledScriptSql: "SET FirmID = 'A';\nSELECT $FirmID;", compiledContextHash: currentCompilerHash, currentContextHash: currentCompilerHash, compiledReady: true, fallbackSql: 'draft', fallbackPreviewSql: 'draft' };
 const artifact = selectMappingSqlArtifact(input);
 assert.equal(artifact.scriptSql, input.compiledScriptSql);
 assert.equal(artifact.previewSql, "SELECT 'A'");
@@ -38,11 +44,12 @@ assert.notEqual(buildMappingCompilerContextHash(base), buildMappingCompilerConte
 console.log('Mapping SQL artifact regressions passed.');
 const semantics = [{ table: { database: 'DB', schema: 'SRC', table: 'CONTACTS' }, semantic_model: { grain: 'contact' } }];
 const savedHash = buildMappingCompilerContextHash({ ...base, semanticContext: semantics });
-assert.deepEqual(savedCompilerSemanticContext(savedHash, 'firm-a'), semantics);
-assert.equal(savedCompilerSemanticContext(savedHash, 'firm-b'), null);
+assert.deepEqual(savedCompilerSemanticContext(savedHash, 'firm-a', semantics, 'firm-a'), semantics);
+assert.equal(savedCompilerSemanticContext(savedHash, 'firm-b', semantics, 'firm-a'), null);
 assert.equal(savedCompilerSemanticContext('invalid', 'firm-a'), null);
 assert.equal(savedCompilerSemanticContext(JSON.stringify({ projectId: 'firm-a', semanticContext: [{}] }), 'firm-a'), null);
-assert.equal(buildMappingCompilerContextHash({ ...base, semanticContext: savedCompilerSemanticContext(savedHash, 'firm-a') }), savedHash);
+assert.deepEqual(savedCompilerSemanticContext(JSON.stringify({ projectId: 'firm-a', semanticContext: semantics }), 'firm-a'), semantics);
+assert.equal(buildMappingCompilerContextHash({ ...base, semanticContext: savedCompilerSemanticContext(savedHash, 'firm-a', semantics, 'firm-a') }), savedHash);
 console.log('Saved semantic inputs survive reopen without weakening currency checks.');
 const multiSource = { status: 'MAPPED', targetColumn: 'STREET', sourceColumns: ['a.STREET', 'a.UNIT'],
   expression: "CONCAT(a.STREET, a.UNIT)", sourceColumn: 'a.STREET' };
@@ -168,13 +175,18 @@ function visit(node) {
 }
 visit(source);
 assert.ok(rejectionReducer);
+const lifecycleNames = new Set(['isCurrentAutoMapRun', 'restoreAutoMapStatus', 'autoMapRowIsEdited', 'autoMapInputSignature']);
+const lifecycleSource = source.statements.filter(node => ts.isFunctionDeclaration(node)
+  && lifecycleNames.has(node.name?.text)).map(node => node.getText(source)).join('\n');
+const runState = () => ({activeSttmId:'sttm', activeProjectId:'project', pendingManualEditSnapshots:{},
+  autoMapRun:{requestId:'run', sttmId:'sttm', projectId:'project', expectedInputs:{}, baseline:{}}});
 const reducerModule = new Module(sliceFile, module);
-reducerModule._compile(ts.transpileModule(`module.exports = ${rejectionReducer}`, {
+reducerModule._compile(ts.transpileModule(`${lifecycleSource}\nmodule.exports = ${rejectionReducer}`, {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
 }).outputText, sliceFile);
-const failedState = { mappingLoading: true, autoMapProcessingIds: ['pending'], autoMapStatusMessage: 'Working',
+const failedState = { ...runState(), mappingLoading: true, autoMapProcessingIds: ['pending'], autoMapStatusMessage: 'Working',
   mappings: [{ id: 'pending', status: 'PROCESSING' }, { id: 'done', status: 'MAPPED', confidenceScore: 0.9 }], errorState: {} };
-reducerModule.exports(failedState, { payload: 'Context preparation failed' });
+reducerModule.exports(failedState, { meta:{requestId:'run'}, payload: 'Context preparation failed' });
 assert.equal(failedState.mappingLoading, false);
 assert.deepEqual(failedState.autoMapProcessingIds, []);
 assert.equal(failedState.mappings[0].status, 'UNMAPPED');
@@ -183,12 +195,12 @@ assert.equal(failedState.errorState.autoMap, 'Context preparation failed');
 console.log('Auto-map rejection state regression passed.');
 
 const fulfilledModule = new Module(sliceFile, module);
-fulfilledModule._compile(ts.transpileModule(`module.exports = ${fulfilledReducer}`, {
+fulfilledModule._compile(ts.transpileModule(`${lifecycleSource}\nmodule.exports = ${fulfilledReducer}`, {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
 }).outputText, sliceFile);
-const completedState = { mappingLoading: true, autoMapProcessingIds: ['review'],
+const completedState = { ...runState(), mappingLoading: true, autoMapProcessingIds: ['review'],
   mappings: [{ id: 'review', status: 'PROCESSING' }, { id: 'done', status: 'MAPPED' }] };
-fulfilledModule.exports(completedState, { payload: null });
+fulfilledModule.exports(completedState, { meta:{requestId:'run'}, payload: null });
 assert.equal(completedState.mappings[0].status, 'UNMAPPED');
 assert.equal(completedState.mappings[1].status, 'MAPPED');
 console.log('Completed Auto-map does not leave review rows processing.');
@@ -307,8 +319,11 @@ assert.deepEqual(splitSourceDisplayLabel(formatRelationDisplayText(`${alias}.CIT
   { column: 'CITY', relation: 'addresses_one_per_contacts' });
 assert.deepEqual(splitSourceDisplayLabel('DB.SRC.ADDRESSES.CITY'), { column: 'CITY', relation: 'DB.SRC.ADDRESSES' });
 assert.deepEqual(splitSourceDisplayLabel('Value'), { column: 'Value', relation: '' });
-assert.equal(buildRelationDisplayAliases([...nodes, { identity: 'another',
-  alias: relationAliasFor('another', 'addresses_one_per_contacts'), displaySeed: 'addresses_one_per_contacts' }]).size, 0);
+const duplicateLabels = buildRelationDisplayAliases([...nodes, { identity: 'another',
+  alias: relationAliasFor('another', 'addresses_one_per_contacts'), displaySeed: 'addresses_one_per_contacts' }]);
+assert.equal(duplicateLabels.get(alias.toUpperCase()), 'addresses_one_per_contacts_1');
+assert.equal(duplicateLabels.get(relationAliasFor('another', 'addresses_one_per_contacts').toUpperCase()),
+  'addresses_one_per_contacts_2');
 assert.equal(buildRelationDisplayAliases([{ ...nodes[0], alias: 'custom_alias_123456' }]).size, 0);
 const previewValue = pageSource.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'stringifyPreviewValue');
 const valueModule = new Module(pageFile, module);

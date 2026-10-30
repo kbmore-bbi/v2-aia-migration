@@ -95,6 +95,7 @@ export type RuleNode = RuleGroup | RuleCondition;
 
 export interface DerivedSource {
   id: string;
+  projectId?: string | null;
   sourceName: string;
   isSelected?: boolean;
   derivedSourceIds?: string[];
@@ -490,6 +491,8 @@ export type SttmBuilderContextValue = {
   /** Parsed filter tree (keeps UI + preview when navigating away and back). */
   sourceFilterGroups: RuleGroup[];
   sourceQuerySql: string;
+  sourcePreviewGate: { validated: boolean; synced: boolean };
+  setSourcePreviewGate: (gate: { validated: boolean; synced: boolean }) => void;
   sourceGroupBySql: string;
   sourceOrderBySql: string;
   sourceQueryModifiers?: Record<string, string>;

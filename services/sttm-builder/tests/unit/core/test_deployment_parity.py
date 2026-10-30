@@ -1,5 +1,6 @@
 from pathlib import Path
 import re
+import pytest
 import yaml
 
 ROOT = Path(__file__).resolve().parents[5]
@@ -95,10 +96,13 @@ def test_native_analyst_release_defaults_remain_disabled():
     assert yaml.safe_load(rendered) == {"enabled": "false", "schema": ""}
 
 
-def test_protected_deployer_is_unchanged():
+@pytest.mark.parametrize('relative', [
+    'scripts/deploy_spcs_client_snow_safe.ps1',
+    'scripts/deploy_spcs_client_snow_single_service.ps1',
+])
+def test_protected_deployer_is_unchanged(relative):
     import hashlib
     import subprocess
-    relative='scripts/deploy_spcs_client_snow_safe.ps1'
     original=subprocess.check_output(['git','-C',str(ROOT),'show',f'HEAD:{relative}'])
     # Checkout CRLF is allowed; content edits are not.
     assert hashlib.sha256(original.replace(b'\r\n',b'\n')).digest() == hashlib.sha256((ROOT/relative).read_bytes().replace(b'\r\n',b'\n')).digest()

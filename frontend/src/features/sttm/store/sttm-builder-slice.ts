@@ -75,7 +75,7 @@ import {
   authoredSqlIsCurrent,
   computeAuthoredSqlSemanticKey,
 } from "@/features/sttm/mapping/authored-sql-key";
-import { savedCompilerSemanticContext } from "@/features/sttm/mapping/mapping-sql-artifact";
+import { normalizeCompilerContextHash, savedCompilerSemanticContext } from "@/features/sttm/mapping/mapping-sql-artifact";
 import { missingTargetMappings, savedMappingEvidence } from "@/features/sttm/shared/mapping-row-recovery";
 
 export {
@@ -1491,19 +1491,71 @@ function estimateAutoMapComplexity(
   return 3;
 }
 
+type AutoMapPreservationReview = AutoMappingReview & {
+  preserved_count?: number;
+  newly_mapped_count?: number;
+  baseline_retained_count?: number;
+  proposed_count?: number;
+  execution_blocked_count?: number;
+  unresolved_values_count?: number;
+};
+
+function autoMapRecord(value: unknown): Record<string, unknown> | null {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : null;
+}
+
+function autoMapCount(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+}
+
+function extractAutoMapPreservation(response: STTMBuilderEnvelopeResponse) {
+  // Only the proxy response's explicit instruction is authoritative. Never use
+  // request/context metadata or a row's existing MAPPED flag as validation.
+  const meta = autoMapRecord(response.meta);
+  const instruction = autoMapRecord(meta?.automap_baseline_preservation);
+  const targets = meta?.automap_preserved_targets;
+  if (response.operation !== "sttm.auto_map"
+    || instruction?.instruction !== "preserve_frontend_rows"
+    || instruction.apply_preserved_mappings !== false
+    || !Array.isArray(targets) || !targets.every((target) => typeof target === "string")) return null;
+  const resolution = autoMapRecord(meta?.automap_resolution);
+  return {
+    targets: targets as string[],
+    diagnostics: Array.isArray(resolution?.targets)
+      ? resolution.targets.map(autoMapRecord).filter((item): item is Record<string, unknown> => item !== null)
+      : [],
+  };
+}
+
 function extractAutoMappingReview(
   response: STTMBuilderEnvelopeResponse,
-): AutoMappingReview | null {
-  const value = (response.meta as Record<string, unknown> | undefined)?.auto_mapping_review;
-  if (!value || typeof value !== "object") return null;
+): AutoMapPreservationReview | null {
+  const value = autoMapRecord(autoMapRecord(response.meta)?.auto_mapping_review);
+  if (!value) return null;
   const review = value as Partial<AutoMappingReview>;
   if (typeof review.headline !== "string" || !Array.isArray(review.recommendations)) {
     return null;
   }
-  return review as AutoMappingReview;
+  const preservation = extractAutoMapPreservation(response);
+  const valueLists = preservation?.diagnostics.map((item) => item.unresolved_values);
+  const unresolvedValueCount = valueLists?.length && valueLists.every((items) =>
+    Array.isArray(items) && items.every((item) => typeof item === "string"))
+    ? new Set((valueLists as string[][]).flat()).size
+    : undefined;
+  return {
+    ...review as AutoMappingReview,
+    preserved_count: autoMapCount(value.preserved_count),
+    newly_mapped_count: autoMapCount(value.newly_mapped_count),
+    baseline_retained_count: autoMapCount(value.baseline_retained_count),
+    proposed_count: autoMapCount(value.proposed_count),
+    execution_blocked_count: autoMapCount(value.execution_blocked_count),
+    unresolved_values_count: autoMapCount(value.unresolved_values_count) ?? unresolvedValueCount,
+  };
 }
 
-function formatAutoMappingReview(review: AutoMappingReview): string {
+function formatAutoMappingReview(review: AutoMapPreservationReview): string {
   const actionRequired = review.recommendations.filter((item) => item.severity === "action_required");
   const needsReview = review.recommendations.filter((item) => item.severity === "review");
   const mappedReviewTargets = new Set(needsReview.map((item) => item.target_attribute));
@@ -1512,7 +1564,18 @@ function formatAutoMappingReview(review: AutoMappingReview): string {
   const lines = [
     "## Auto-map result",
     "",
-    `- **Mapped:** ${review.mapped_count} of ${review.total_count}`,
+    ...(review.preserved_count !== undefined || review.newly_mapped_count !== undefined
+      ? [
+          ...(review.preserved_count !== undefined ? [`- **Definitions preserved:** ${review.preserved_count}`] : []),
+          ...(review.newly_mapped_count !== undefined ? [`- **Newly mapped:** ${review.newly_mapped_count} of ${review.total_count}`] : []),
+          ...(review.baseline_retained_count !== undefined ? [`- **Existing rows retained:** ${review.baseline_retained_count}`] : []),
+          ...(review.proposed_count !== undefined && review.newly_mapped_count !== undefined
+            ? [`- **Replacement proposals (not applied):** ${Math.max(0, review.proposed_count - review.newly_mapped_count)}`] : []),
+          ...(review.unresolved_values_count !== undefined ? [`- **Unresolved Values:** ${review.unresolved_values_count}`] : []),
+          ...(review.execution_blocked_count !== undefined ? [`- **Targets blocked by unbound Values:** ${review.execution_blocked_count}`] : []),
+          "- Preservation is not execution approval.",
+        ]
+      : [`- **Mapped:** ${review.mapped_count} of ${review.total_count}`]),
     `- **Completed with no issue detected:** ${completedWithoutReview}`,
     `- **Mapped but needs review:** ${review.mapped_with_review_count ?? mappedReviewTargets.size}`,
     `- **Still needs input:** ${review.action_required_count ?? review.unresolved_count}`,
@@ -1595,6 +1658,13 @@ function isCacheFresh(fetchedAt: string | null): boolean {
 // ─── state shape ───────────────────────────────────────────────────
 export type SttmBuilderState = {
   autoMapOutcome?: Record<string, unknown> | null;
+  autoMapRun?: {
+    requestId: string;
+    sttmId: string | null;
+    projectId: string | null;
+    baseline: Record<string, MappingState>;
+    expectedInputs: Record<string, string>;
+  } | null;
   sourceQueryModifiers?: Record<string, string>;
   sourceDatabases: DatabaseNode[];
   targetDatabases: DatabaseNode[];
@@ -1780,6 +1850,7 @@ export function snapshotFromState(
     compiledMappingReady: state.compiledMappingReady,
     compiledMappingPreviewSql: state.compiledMappingPreviewSql,
     compiledMappingContextHash: state.compiledMappingContextHash,
+    semanticContextItems: state.semanticContextItems,
     sqlValidatedSignature: state.sqlValidatedSignature,
     mappingIntent: state.mappingIntent,
     semanticBundleId: options.semanticBundleId ?? state.semanticBundleId,
@@ -1973,12 +2044,14 @@ const autoMapBatchesInitialized = createAction<{
 }>("sttmBuilder/autoMapBatchesInitialized");
 
 const autoMapBatchStarted = createAction<{
+  requestId?: string;
   processingIds: string[];
   processedCount: number;
   totalCount: number;
 }>("sttmBuilder/autoMapBatchStarted");
 
 const autoMapBatchApplied = createAction<{
+  requestId?: string;
   response: STTMBuilderEnvelopeResponse;
   completedMappingIds: string[];
   processedCount: number;
@@ -2199,6 +2272,7 @@ function upgradeAssistantWelcome(messages: ChatMessage[]): ChatMessage[] {
 }
 
 const initialState: SttmBuilderState = {
+  autoMapRun: null,
   sourceDatabases: [],
   targetDatabases: [],
   cacheMetadata: {
@@ -2314,6 +2388,43 @@ const initialState: SttmBuilderState = {
   relationshipRequestId: null,
 };
 
+function autoMapInputSignature(mapping: MappingState): string {
+  return JSON.stringify([
+    mapping.id, mapping.targetColumn, mapping.targetType, mapping.targetOrdinal,
+    mapping.sourceColumn, mapping.sourceType, mapping.sourceColumns,
+    mapping.mappingMode, mapping.constantValue, mapping.attributeName,
+    mapping.expression, mapping.rule, mapping.nlRule, mapping.loadOrder,
+    mapping.description, mapping.descriptionEdited, mapping.sourceDependencies, mapping.valueBindingIds,
+  ]);
+}
+
+function autoMapRowIsEdited(state: SttmBuilderState, mapping: MappingState): boolean {
+  const expected = state.autoMapRun?.expectedInputs[mapping.id];
+  return Boolean(mapping.manuallySaved || mapping.manuallyEditedAfterAutoMap
+    || state.pendingManualEditSnapshots[mapping.id]
+    || (expected !== undefined && expected !== autoMapInputSignature(mapping)));
+}
+
+function restoreAutoMapStatus(state: SttmBuilderState, mapping: MappingState, definitionPreserved?: boolean) {
+  if (autoMapRowIsEdited(state, mapping)) return;
+  const run = state.autoMapRun;
+  const baseline = run?.baseline[mapping.id];
+  // Older partials can restore MAPPED before terminal diagnostics arrive.
+  // Correct only this run's untouched baseline, never an applied or edited row.
+  const correctUnprovenBaseline = definitionPreserved === false && run && baseline
+    && isCurrentAutoMapRun(state, run.requestId)
+    && autoMapInputSignature(mapping) === autoMapInputSignature(baseline);
+  if (mapping.status !== "PROCESSING" && !correctUnprovenBaseline) return;
+  const baselineStatus = baseline?.status;
+  mapping.status = baselineStatus === "MAPPED" && definitionPreserved !== false ? "MAPPED" : "UNMAPPED";
+}
+
+function isCurrentAutoMapRun(state: SttmBuilderState, requestId: string): boolean {
+  return state.autoMapRun?.requestId === requestId
+    && state.autoMapRun.sttmId === state.activeSttmId
+    && state.autoMapRun.projectId === state.activeProjectId;
+}
+
 function applyAutoMapResponseToState(
   state: SttmBuilderState,
   response: STTMBuilderEnvelopeResponse,
@@ -2379,14 +2490,41 @@ function applyAutoMapResponseToState(
       override_evidence?: string[];
     }
   >);
-  const overrideReviews = buildPendingAiMappingReviews(
+  const preservation = extractAutoMapPreservation(response);
+  const isPreserved = (target: string) => preservation?.targets.some((name) =>
+    targetKeyVariants(name).has(normalizeTargetKey(target)),
+  ) ?? false;
+  const preservedDiagnostic = (target: string) => preservation?.diagnostics.find((item) =>
+    typeof item.target_attribute === "string"
+    && targetKeyVariants(item.target_attribute).has(normalizeTargetKey(target)));
+  const responseReview = extractAutoMappingReview(response);
+  const isBaselineProposal = (target: string) => {
+    if (!isPreserved(target)) return false;
+    const diagnostic = preservedDiagnostic(target);
+    if (diagnostic?.status === "definition_preserved") return false;
+    return diagnostic?.status === "pending" || responseReview?.recommendations.some((item) =>
+      autoMapRecord(item)?.category === "baseline_proposal"
+      && typeof item.target_attribute === "string" && targetKeyVariants(item.target_attribute).has(normalizeTargetKey(target)),
+    ) === true;
+  };
+  const proposalReviews = buildPendingAiMappingReviews(
     state.mappings,
     [],
     null,
     response,
-  ).filter((review) => review.precedentDecision === "override_precedent");
+  ).filter((review) => {
+    if (!isPreserved(review.targetColumn)) return review.precedentDecision === "override_precedent";
+    if (!isBaselineProposal(review.targetColumn)) return false;
+    const row = state.mappings.find((mapping) => mapping.id === review.mappingId);
+    if (!row) return false;
+    const proposal = { ...row };
+    applyMappingSuggestion(proposal, review);
+    return proposal.status === "MAPPED";
+  });
 
   for (const [target, val] of entries) {
+    const row = state.mappings.find((mapping) => targetKeyVariants(target).has(normalizeTargetKey(mapping.targetColumn)));
+    if (isPreserved(row?.targetColumn ?? target) && !isBaselineProposal(row?.targetColumn ?? target)) continue;
     const existing = state.mappingSuggestions.find(
       (item) => normalizeTargetKey(item.targetAttribute) === normalizeTargetKey(target),
     );
@@ -2426,21 +2564,36 @@ function applyAutoMapResponseToState(
     .filter((warning) => warning.code === "AUTO_MAPPING_BATCH_FAILED" && warning.field)
     .flatMap((warning) => [...targetKeyVariants(warning.field!)]));
   for (const mapping of state.mappings) {
-    // Infrastructure failure is not a model decision to remove an existing mapping.
-    if (failedTargets.has(normalizeTargetKey(mapping.targetColumn))) {
-      if (mapping.status === "PROCESSING") mapping.status = "UNMAPPED";
-      continue;
-    }
     // Model progress cannot erase a saved manual decision or an edit made
     // while this request was running. Suggestions remain available for review.
-    if (mapping.manuallySaved || mapping.manuallyEditedAfterAutoMap || state.pendingManualEditSnapshots[mapping.id]) continue;
+    if (isPreserved(mapping.targetColumn)) {
+      // Reference AttributeMapping values cannot represent the authored query.
+      // Even an unproven baseline remains unchanged; a proposal is review-only.
+      const review = proposalReviews.find((item) => item.mappingId === mapping.id);
+      if (review) {
+        const index = state.pendingAiMappingReviews.findIndex((item) => item.mappingId === mapping.id);
+        if (index >= 0) state.pendingAiMappingReviews[index] = review;
+        else state.pendingAiMappingReviews.push(review);
+      }
+      const diagnostic = preservedDiagnostic(mapping.targetColumn);
+      restoreAutoMapStatus(state, mapping, diagnostic
+        ? diagnostic.status === "definition_preserved"
+        : isBaselineProposal(mapping.targetColumn) ? false : undefined);
+      continue;
+    }
+    if (autoMapRowIsEdited(state, mapping)) continue;
+    // Infrastructure failure is not a model decision to remove an existing mapping.
+    if (failedTargets.has(normalizeTargetKey(mapping.targetColumn))) {
+      restoreAutoMapStatus(state, mapping);
+      continue;
+    }
     const match = entries.find(([target]) =>
       targetKeyVariants(target).has(normalizeTargetKey(mapping.targetColumn)),
     );
     if (!match) continue;
     const [, val] = match;
     if (val?.precedent_decision === "override_precedent") {
-      const review = overrideReviews.find((item) => item.mappingId === mapping.id);
+      const review = proposalReviews.find((item) => item.mappingId === mapping.id);
       if (review) {
         const existingIndex = state.pendingAiMappingReviews.findIndex(
           (item) => item.mappingId === review.mappingId,
@@ -2451,10 +2604,11 @@ function applyAutoMapResponseToState(
           state.pendingAiMappingReviews.push(review);
         }
       }
-      if (mapping.status === "PROCESSING") mapping.status = "UNMAPPED";
+      restoreAutoMapStatus(state, mapping);
       continue;
     }
-    applyMappingSuggestion(mapping, {
+    const proposedMapping = { ...mapping };
+    applyMappingSuggestion(proposedMapping, {
       sourceAttributes: val?.source_attributes ?? [],
       confidenceScore: val?.confidence_score ?? 0,
       confidenceReason: val?.confidence_reason ?? null,
@@ -2478,6 +2632,19 @@ function applyAutoMapResponseToState(
       precedentMappingId: val?.precedent_mapping_id ?? null,
       overrideEvidence: val?.override_evidence ?? [],
     });
+    if (proposedMapping.status === "UNMAPPED") {
+      // An unresolved proposal is not an instruction to delete imported inputs.
+      // Retain them for repair, but do not claim their validity from MAPPED alone.
+      mapping.status = "UNMAPPED";
+      mapping.unmatchedReason = proposedMapping.unmatchedReason;
+      mapping.candidateSourceColumns = proposedMapping.candidateSourceColumns;
+      mapping.confidenceScore = proposedMapping.confidenceScore;
+      mapping.confidenceReason = proposedMapping.confidenceReason;
+      mapping.transformationClassification = "unresolved";
+    } else {
+      Object.assign(mapping, proposedMapping);
+    }
+    if (state.autoMapRun) state.autoMapRun.expectedInputs[mapping.id] = autoMapInputSignature(mapping);
   }
 
   // Batch-level agent prose is not an authoritative completion summary and can
@@ -2744,6 +2911,7 @@ export const fetchDerivedSources = createAsyncThunk(
 
           return {
             id: row.derived_source_id,
+            projectId: row.project_id ?? null,
             sourceName: row.derived_source_name,
             sqlText: row.sql_text,
             definitionSql: row.definition_sql ?? undefined,
@@ -2835,8 +3003,13 @@ export const fetchDerivedSources = createAsyncThunk(
 /** Run auto-mapping. */
 export const runAutoMap = createAsyncThunk(
   "sttmBuilder/runAutoMap",
-  async (_, { dispatch, getState, rejectWithValue }) => {
-    const state = (getState() as { sttmBuilder: SttmBuilderState }).sttmBuilder;
+  async (_, { dispatch, getState, rejectWithValue, requestId }) => {
+    const currentState = (getState() as { sttmBuilder: SttmBuilderState }).sttmBuilder;
+    // pending runs before the thunk. Send the original rows, not UI PROCESSING.
+    const state = currentState.autoMapRun ? {
+      ...currentState,
+      mappings: currentState.mappings.map((mapping) => currentState.autoMapRun?.baseline[mapping.id] ?? mapping),
+    } : currentState;
     const selectedSourceTables = resolveSelectedSourceTables(state);
     const selectedTargetTable = resolveSelectedTargetTable(state);
     if ((!selectedSourceTables.length && !state.derivedSources.some((source) => source.isSelected)) || !state.targetAttributeGroup) {
@@ -2895,7 +3068,7 @@ export const runAutoMap = createAsyncThunk(
       let semanticDatahubContext = state.semanticDatahubContext;
       let processedCount = 0;
       const failures: string[] = [];
-      const autoMappingReviewHolder: { current: AutoMappingReview | null } = {
+      const autoMappingReviewHolder: { current: AutoMapPreservationReview | null } = {
         current: null,
       };
       const selectedDerivedSourceIds = getSelectedDerivedSourceIds(state.derivedSources);
@@ -2975,6 +3148,7 @@ export const runAutoMap = createAsyncThunk(
         .filter((value): value is string => Boolean(value));
       const autoMapRequest = {
         interface: "AUTO_MAP" as const,
+        meta: { auto_map_resolution_mode: "preserve_and_complete" as const },
         thread_id: null,
         source_tables: selectedSourceTables.map((table) => makeTableRef(table.qualifiedName)),
         target_table: selectedTargetTable ? makeTableRef(selectedTargetTable.qualifiedName) : null,
@@ -3005,6 +3179,7 @@ export const runAutoMap = createAsyncThunk(
       };
       dispatch(
         autoMapBatchStarted({
+          requestId,
           processingIds: allMappingIds,
           processedCount: 0,
           totalCount: enrichedTargetAttributes.length,
@@ -3017,7 +3192,8 @@ export const runAutoMap = createAsyncThunk(
         completedCount: number,
       ) => {
         const current = (getState() as { sttmBuilder: SttmBuilderState }).sttmBuilder;
-        if (current.activeSttmId !== state.activeSttmId || current.activeProjectId !== state.activeProjectId) {
+        if (current.activeSttmId !== state.activeSttmId || current.activeProjectId !== state.activeProjectId
+          || (requestId && !isCurrentAutoMapRun(current, requestId))) {
           throw new Error("Auto-map finished for a different workspace; its durable result was retained without changing this mapping.");
         }
         autoMappingReviewHolder.current =
@@ -3040,6 +3216,7 @@ export const runAutoMap = createAsyncThunk(
         processedCount = Math.max(processedCount, completedCount);
         dispatch(
           autoMapBatchApplied({
+            requestId,
             response,
             completedMappingIds: targetNames
               .map((target) => mappingIdsByTarget.get(normalizeTargetKey(target)))
@@ -3126,6 +3303,8 @@ export const runAutoMap = createAsyncThunk(
             status: job.status,
             mappings: job.response.result && "mappings" in job.response.result ? job.response.result.mappings : {},
             review: extractAutoMappingReview(job.response),
+            preservation: extractAutoMapPreservation(job.response),
+            resolution: autoMapRecord(autoMapRecord(job.response.meta)?.automap_resolution),
           };
           applyResponse(
             job.response,
@@ -3165,6 +3344,16 @@ export const runAutoMap = createAsyncThunk(
           }
         }
         if (!response) throw new Error("Auto-map returned no final response.");
+        autoMapOutcome = {
+          request_id: response.request_id,
+          project_id: state.activeProjectId,
+          sttm_id: state.activeSttmId,
+          status: response.data?.status,
+          mappings: response.result && "mappings" in response.result ? response.result.mappings : {},
+          review: extractAutoMappingReview(response),
+          preservation: extractAutoMapPreservation(response),
+          resolution: autoMapRecord(autoMapRecord(response.meta)?.automap_resolution),
+        };
         applyResponse(
           response,
           enrichedTargetAttributes.map((attribute) => attribute.target_attribute),
@@ -4486,6 +4675,7 @@ export const sttmBuilderSlice = createSlice({
       state.agentParentMessageId = null;
     },
     hydrateBuilderSession: (state, action: PayloadAction<PersistedSttmBuilderSession>) => {
+      state.autoMapRun = null;
       state.sourceDatabases = action.payload.sourceDatabases;
       state.targetDatabases = action.payload.targetDatabases;
       // Restore cache metadata if available, otherwise keep defaults
@@ -4634,6 +4824,7 @@ export const sttmBuilderSlice = createSlice({
       state,
       action: PayloadAction<MappingWorkspaceSnapshot>,
     ) => {
+      state.autoMapRun = null;
       const snapshot = action.payload;
       state.sources = snapshot.sources;
       state.targets = snapshot.targets;
@@ -5382,9 +5573,11 @@ export const sttmBuilderSlice = createSlice({
         state.autoMapStatusMessage = `Auto-mapping 0/${action.payload.totalCount} target columns...`;
       })
       .addCase(autoMapBatchStarted, (state, action) => {
+        if (action.payload.requestId && !isCurrentAutoMapRun(state, action.payload.requestId)) return;
         state.autoMapProcessingIds = action.payload.processingIds;
         for (const mapping of state.mappings) {
-          if (action.payload.processingIds.includes(mapping.id) && mapping.status !== "MAPPED") {
+          if (action.payload.processingIds.includes(mapping.id) && mapping.status !== "MAPPED"
+            && !autoMapRowIsEdited(state, mapping)) {
             mapping.status = "PROCESSING";
           }
         }
@@ -5395,6 +5588,7 @@ export const sttmBuilderSlice = createSlice({
         state.autoMapStatusMessage = `Auto-mapping ${action.payload.processedCount + 1}-${nextCount} of ${action.payload.totalCount} target columns...`;
       })
       .addCase(autoMapBatchApplied, (state, action) => {
+        if (action.payload.requestId && !isCurrentAutoMapRun(state, action.payload.requestId)) return;
         state.autoMapProcessingIds = state.autoMapProcessingIds.filter(
           (id) => !action.payload.completedMappingIds.includes(id),
         );
@@ -5413,7 +5607,7 @@ export const sttmBuilderSlice = createSlice({
         );
         for (const mapping of state.mappings) {
           if (action.payload.completedMappingIds.includes(mapping.id) && mapping.status === "PROCESSING") {
-            mapping.status = "UNMAPPED";
+            restoreAutoMapStatus(state, mapping);
           }
         }
         state.errorState.autoMap = action.payload.errorMessage;
@@ -5422,7 +5616,17 @@ export const sttmBuilderSlice = createSlice({
             ? `Processed ${action.payload.processedCount}/${action.payload.totalCount} target columns...`
             : action.payload.errorMessage;
       })
-      .addCase(runAutoMap.pending, (state) => {
+      .addCase(runAutoMap.pending, (state, action) => {
+        state.autoMapRun = {
+          requestId: action.meta.requestId,
+          sttmId: state.activeSttmId,
+          projectId: state.activeProjectId,
+          baseline: Object.fromEntries(state.mappings.map((mapping) => [mapping.id, cloneMappingSnapshot(mapping)])),
+          expectedInputs: Object.fromEntries(state.mappings.map((mapping) => [mapping.id, autoMapInputSignature(mapping)])),
+        };
+        for (const mapping of state.mappings) {
+          if (!autoMapRowIsEdited(state, mapping)) mapping.status = "PROCESSING";
+        }
         state.mappingLoading = true;
         state.autoMapStatusMessage = "Preparing mapping-ready semantic context.";
         state.autoMapProcessingIds = [];
@@ -5430,11 +5634,13 @@ export const sttmBuilderSlice = createSlice({
         state.errorState.autoMap = undefined;
       })
       .addCase(runAutoMap.fulfilled, (state, action) => {
+        if (!isCurrentAutoMapRun(state, action.meta.requestId)) return;
         state.mappingLoading = false;
         state.autoMapProcessingIds = [];
         for (const mapping of state.mappings) {
-          if (mapping.status === "PROCESSING") mapping.status = "UNMAPPED";
+          restoreAutoMapStatus(state, mapping);
         }
+        state.autoMapRun = null;
         // Keep grouping on whenever auto-map produced confidence scores, even if
         // the thunk returned an empty payload after streaming batch updates.
         state.autoMapGroupingEnabled =
@@ -5452,7 +5658,9 @@ export const sttmBuilderSlice = createSlice({
             id: createChatMessageId(),
             role: "assistant",
             content: action.payload.reviewSummary,
-            status: "completed",
+            status: (action.payload.autoMappingReview?.action_required_count
+              ?? action.payload.autoMappingReview?.unresolved_count ?? 0) > 0
+              || action.payload.failedTargets.length > 0 ? "needs_input" : "completed",
           });
           state.assistantUnreadCount += 1;
         }
@@ -5467,11 +5675,13 @@ export const sttmBuilderSlice = createSlice({
         }
       })
       .addCase(runAutoMap.rejected, (state, action) => {
+        if (!isCurrentAutoMapRun(state, action.meta.requestId)) return;
         state.mappingLoading = false;
         state.autoMapProcessingIds = [];
         for (const mapping of state.mappings) {
-          if (mapping.status === "PROCESSING") mapping.status = "UNMAPPED";
+          restoreAutoMapStatus(state, mapping);
         }
+        state.autoMapRun = null;
         state.autoMapStatusMessage = null;
         // Partial batch success may already have confidence scores applied.
         state.autoMapGroupingEnabled = state.mappings.some(
@@ -5815,6 +6025,7 @@ export const sttmBuilderSlice = createSlice({
 
       // ─── openSttmFromBackend ──────────────────────────────────────
       .addCase(openSttmFromBackend.pending, (state, action) => {
+        state.autoMapRun = null;
         // Mapping state is an atomic STTM-scoped document. Clear it before the
         // request starts so a slow response can never render on top of the
         // previously opened STTM. Catalog branches remain warm and reusable.
@@ -6230,7 +6441,7 @@ export const sttmBuilderSlice = createSlice({
           ? String(snapshot?.compiled_mapping_preview_sql ?? "")
           : "";
         state.compiledMappingContextHash = mappingSqlMatchesWorkspace
-          ? String(snapshot?.compiled_mapping_context_hash ?? "") || null
+          ? normalizeCompilerContextHash(String(snapshot?.compiled_mapping_context_hash ?? ""))
           : null;
         state.sqlValidatedSignature = readValidatedSignature(snapshot?.validation_history);
 
@@ -6345,7 +6556,10 @@ export const sttmBuilderSlice = createSlice({
         state.semanticViewName = String(semantic.view_name ?? "") || null;
         state.semanticContextSummary = null;
         state.semanticContextItems = savedCompilerSemanticContext(
-          state.compiledMappingContextHash, String(snapshot?.project_id ?? detail.sttm.project_id ?? ""),
+          String(snapshot?.compiled_mapping_context_hash ?? ""),
+          String(snapshot?.project_id ?? detail.sttm.project_id ?? ""),
+          snapshot?.compiled_mapping_semantic_context,
+          String(snapshot?.project_id ?? ""),
         );
         state.semanticLineage = [];
         state.semanticDatahubContext = null;

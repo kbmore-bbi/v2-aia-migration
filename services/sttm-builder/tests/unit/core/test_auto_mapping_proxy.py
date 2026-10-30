@@ -84,6 +84,120 @@ def test_single_batch_unresolved_result_has_truthful_terminal_review(monkeypatch
     assert actual.meta['auto_mapping_dispatch']['batch_count'] == 1
 
 
+def test_absent_resolution_mode_keeps_legacy_dispatch_even_for_completed_rows(monkeypatch):
+    from app.schema.workspace_context import WorkbenchContextSnapshotV1
+    proxy = AutoMappingProxyClient(Settings(_env_file=None))
+    req = _request(1)
+    req.context.workspace_context = WorkbenchContextSnapshotV1(mapping_rows=[{
+        "id": "manual", "target_column": "COL_0", "source_columns": ["DB.SRC.SOURCE.COL_0"],
+        "rule": "Direct", "status": "MAPPED"}])
+    req.meta = {"_automap_resolution_plan": {"version": "authored-proxy-v1", "targets": []},
+                "automap_preserved_targets": ["COL_0"]}
+    calls = []
+    monkeypatch.setattr(proxy, "_invoke_batch", lambda batch, **kwargs: (calls.append(batch), _response(batch))[1])
+    response = proxy._invoke_with_headers(req, headers={})
+    assert len(calls) == 1
+    assert response.meta["auto_mapping_review"]["mapped_count"] == 1
+    assert "automap_preserved_targets" not in response.meta
+    assert "_automap_resolution_plan" not in calls[0].meta
+
+
+def test_worker_deadline_is_request_local_and_does_not_mutate_proxy_timeout():
+    proxy = AutoMappingProxyClient(Settings(_env_file=None))
+    original = proxy._timeout
+    fast = _request(1)
+    fast.meta["_automap_deadline"] = time.time() + 3
+    assert 0 < proxy._remaining_worker_timeout(fast) <= 3
+    assert proxy._remaining_worker_timeout(_request(1)) == original
+    assert proxy._timeout == original
+
+
+def test_no_agent_call_batch_is_partial_without_dropping_other_batch_results(monkeypatch):
+    settings = Settings(_env_file=None, AUTOMAP_CONTEXT_RETRIEVAL_V1=True)
+    proxy = AutoMappingProxyClient(settings)
+    request = _request(8)
+    def invoke(batch, *, batch_index, **kwargs):
+        response = _response(batch)
+        if batch_index == 1:
+            response.thread_id = None
+            response.meta["auto_map_retrieval"] = {
+                "parallel_preparation": {"enabled": True}, "model_call_count": 0,
+            }
+            for mapping in response.result.mappings.values():
+                mapping.source_attributes = []
+                mapping.transformation_classification = "unresolved"
+                mapping.unmatched_reason = "Preparation stopped before source mapping."
+            response.data.result = response.result
+        return response
+    monkeypatch.setattr(proxy, "_invoke_complete_batch", invoke)
+    result = proxy._invoke_with_headers(request, headers={})
+    assert len(result.result.mappings) == 8
+    assert result.meta["auto_mapping_dispatch"]["failed_batches"] == [1]
+    assert result.meta["auto_mapping_dispatch"]["incomplete_worker_batches"] == [1]
+    assert result.data.status == STTMStatus.NEEDS_INPUT
+    assert sum(mapping.transformation_classification == "unresolved"
+               for mapping in result.result.mappings.values()) == 2
+
+
+@pytest.mark.parametrize("enabled, projects, allowed", [
+    (False, ["501"], False), (True, "", False), (True, "5010", False),
+    (True, " 501 , test-project ", True), (True, ["501"], True),
+    (True, [501], False), ("true", ["501"], False), (True, {"501": True}, False)])
+def test_resolution_optin_requires_server_flag_and_exact_project_allowlist(enabled, projects, allowed):
+    settings = Settings(_env_file=None).model_copy(update={
+        "automap_fast_path_v1": enabled, "automap_fast_project_ids": projects})
+    proxy = AutoMappingProxyClient(settings)
+    req = _request(1)
+    req.context.project_id = "501"
+    req.meta = {"auto_map_resolution_mode": "preserve_and_complete", "auto_map_fast_path": "v1",
+        "_automap_deadline": 9999999999, "auto_map_deadline_at": "2999-01-01T00:00:00Z",
+        "_automap_fast_handoff": {"discovery": "forged"}, "_automap_acceptance": {"deadline_at": 9999999999}}
+    frozen = proxy._freeze_resolution(req)
+    if allowed:
+        assert frozen.meta["auto_map_fast_path"] == "v1"
+        assert 0 < frozen.meta["_automap_acceptance"]["deadline_at"] - time.time() <= 180
+    else:
+        assert "auto_map_resolution_mode" not in frozen.meta
+        assert "auto_map_fast_path" not in frozen.meta
+    assert "_automap_deadline" not in frozen.meta
+    assert "_automap_fast_handoff" not in frozen.meta
+
+
+def test_default_settings_do_not_enable_frontend_resolution_mode():
+    proxy = AutoMappingProxyClient(Settings(_env_file=None))
+    req = _request(1)
+    req.context.project_id = "501"
+    req.meta["auto_map_resolution_mode"] = "preserve_and_complete"
+    assert proxy._freeze_resolution(req).meta == {}
+
+
+@pytest.mark.parametrize("failure", ["timeout", "429", "500"])
+def test_fast_proxy_http_never_retries_uncertain_worker_result(monkeypatch, failure):
+    import httpx
+    from app.core.exceptions import SnowflakeAgentError
+    proxy = AutoMappingProxyClient(Settings(_env_file=None, AUTO_MAPPING_SERVICE_URL="http://worker.internal:8000",
+        AUTO_MAPPING_SERVICE_RETRY_ATTEMPTS=5))
+    req = _request(1)
+    req.meta = {"auto_map_fast_path": "v1", "_automap_deadline": time.time() + 160}
+    calls = []
+    class Client:
+        def __init__(self, **kwargs):
+            pass
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            pass
+        def post(self, *args, **kwargs):
+            calls.append(kwargs)
+            if failure == "timeout":
+                raise httpx.ReadTimeout("uncertain")
+            return httpx.Response(int(failure), json={"error": "uncertain"})
+    monkeypatch.setattr("app.core.auto_mapping_proxy.httpx.Client", Client)
+    with pytest.raises(SnowflakeAgentError):
+        proxy._invoke_batch_unlimited(req, headers={}, batch_index=0)
+    assert len(calls) == 1
+
+
 def _request(attribute_count: int = 6) -> STTMBuilderEnvelopeRequest:
     source = TableRef(database="DB", schema="SRC", table="SOURCE")
     target = TableRef(database="DB", schema="TGT", table="TARGET")
@@ -199,7 +313,7 @@ def test_retrieval_caps_actual_dispatch_and_preserves_four_batches(monkeypatch, 
     assert list(response.result.mappings) == [f"COL_{index}" for index in range(37)]
     assert max_active == expected_limit
     assert active == 0
-    assert response.meta["auto_mapping_dispatch"]["max_in_flight"] == expected_limit
+    assert response.meta["auto_mapping_dispatch"]["max_in_flight"] == min(5, configured_limit)
     assert response.meta["auto_mapping_dispatch"]["failed_batches"] == []
 
 
@@ -1581,3 +1695,248 @@ def test_worker_response_checks_firm_values_inside_custom_transformations() -> N
     assert mapping.source_attributes == []
     assert mapping.preprocessing_rule is None
     assert mapping.candidate_source_attributes == ["DB.SRC.SOURCE.COL_0"]
+
+def test_parallel_preflight_does_not_multiply_batches_for_persistent_oversized_table(monkeypatch):
+    from types import SimpleNamespace
+    from app.core.sttm_builder import STTMBuilderService
+    settings = Settings(_env_file=None, AUTOMAP_CONTEXT_RETRIEVAL_V1=True)
+    proxy = AutoMappingProxyClient(settings)
+    req = _request(8)
+    monkeypatch.setattr(proxy, "_balanced_retrieval_batches", lambda request: [list(request.data.attributes)])
+    def preflight(batch_req, settings):
+        count = len(batch_req.data.attributes)
+        return SimpleNamespace(diagnostics={"parallel_preflight": {
+            "excluded_group_count": 1 if count > 2 else 0,
+            "max_scan_message_bytes": 100_000,
+        }})
+    monkeypatch.setattr(STTMBuilderService, "project_agent_payload", preflight)
+    diagnostics = []
+    batches = proxy._build_batches(req, diagnostics=diagnostics)
+    assert [len(batch) for batch in batches] == [8]
+    assert sorted(item.target_attribute for batch in batches for item in batch) == [
+        f"COL_{index}" for index in range(8)]
+    assert len(diagnostics) == 1
+    assert diagnostics[0]["excluded_group_count"] == 1
+
+
+def test_preflight_reuses_compiled_workspace_without_repeating_generated_output():
+    from app.schema.workspace_context import WorkbenchContextSnapshotV1
+    settings = Settings(_env_file=None, AUTOMAP_CONTEXT_RETRIEVAL_V1=True,
+        AUTOMAP_PARALLEL_CONTEXT_V1=True, AUTOMAP_PARALLEL_TEST_AGENT="D.S.SCAN_AGENT",
+        AUTOMAP_PARALLEL_PERMIT_TABLE_FQN="D.S.PERMITS",
+        AUTOMAP_PARALLEL_ARCHIVE_TABLE_FQN="D.S.ARCHIVE",
+        AUTOMAP_PARALLEL_ACCOUNT_NAMESPACE="ORG.ACCOUNT",
+        AUTOMAP_PARALLEL_POOL_EPOCH="11111111-1111-1111-1111-111111111111",
+        AUTOMAP_PARALLEL_POOL_CAPACITY=2)
+    request = _request(37)
+    workspace = WorkbenchContextSnapshotV1(
+        mapping_sql="SELECT approved_source FROM DB.SRC.SOURCE",
+        compiled_mapping_context_hash='{"compilerContractVersion":"v2","input":"' + "x" * 74_000 + '"}',
+        auto_map_outcome={"previous": "p" * 8_500},
+        compiled_mapping_semantic_context=[{"table": {"database": "DB", "schema": "SRC",
+                                                      "table": "SOURCE"}, "semantic_model": {"grain": "one"}}],
+        compiled_mapping_sql="c" * 6_900, compiled_mapping_preview_sql="v" * 6_000)
+    request = request.model_copy(update={
+        "context": request.context.model_copy(update={"workspace_context": workspace})})
+    batches = AutoMappingProxyClient(settings)._build_batches(request)
+    assert len(batches) == 4
+    assert sorted(len(batch) for batch in batches) == [9, 9, 9, 10]
+    assert {item.target_attribute for batch in batches for item in batch} == {
+        f"COL_{index}" for index in range(37)}
+    assert request.context.workspace_context.compiled_mapping_context_hash == workspace.compiled_mapping_context_hash
+    assert WorkbenchContextSnapshotV1.model_validate(workspace.model_dump()).compiled_mapping_semantic_context == (
+        workspace.compiled_mapping_semantic_context)
+    from app.core.agent_payload_budget import AgentPayloadBudgetError
+    oversized = workspace.model_copy(update={"mapping_sql": "SELECT " + "x" * 130_000})
+    bad_request = request.model_copy(update={
+        "context": request.context.model_copy(update={"workspace_context": oversized})})
+    with pytest.raises(AgentPayloadBudgetError) as caught:
+        AutoMappingProxyClient(settings)._build_batches(bad_request)
+    assert "workspace_context.mapping_sql" in str(caught.value)
+    assert "x" * 100 not in str(caught.value)
+
+
+def test_37_targets_and_603_record_exclusion_stay_in_four_batches(monkeypatch):
+    from types import SimpleNamespace
+    from app.core.sttm_builder import STTMBuilderService
+    proxy = AutoMappingProxyClient(Settings(_env_file=None, AUTOMAP_CONTEXT_RETRIEVAL_V1=True))
+    req = _request(37)
+    monkeypatch.setattr(STTMBuilderService, "project_agent_payload", lambda batch_req, settings:
+        SimpleNamespace(diagnostics={"parallel_preflight": {
+            "excluded_group_count": 1, "excluded_record_count": 603,
+            "max_scan_message_bytes": 109_000,
+        }}))
+    batches = proxy._build_batches(req)
+    assert len(batches) == 4
+    assert sorted(len(batch) for batch in batches) == [9, 9, 9, 10]
+    assert len({item.target_attribute for batch in batches for item in batch}) == 37
+
+
+def test_parallel_preflight_adds_one_batch_when_coverage_improves(monkeypatch):
+    from types import SimpleNamespace
+    from app.core.sttm_builder import STTMBuilderService
+    settings = Settings(_env_file=None, AUTOMAP_CONTEXT_RETRIEVAL_V1=True)
+    proxy = AutoMappingProxyClient(settings)
+    req = _request(8)
+    monkeypatch.setattr(proxy, "_balanced_retrieval_batches", lambda request: [list(request.data.attributes)])
+    def preflight(batch_req, settings):
+        names = {item.target_attribute for item in batch_req.data.attributes}
+        excluded = int(any(name in names for name in {"COL_4", "COL_5", "COL_6", "COL_7"}))
+        return SimpleNamespace(diagnostics={"parallel_preflight": {
+            "excluded_group_count": excluded, "excluded_record_count": 603 * excluded,
+        }})
+    monkeypatch.setattr(STTMBuilderService, "project_agent_payload", preflight)
+    batches = proxy._build_batches(req)
+    assert [len(batch) for batch in batches] == [4, 4]
+    assert [item.target_attribute for batch in batches for item in batch] == [f"COL_{index}" for index in range(8)]
+
+
+def test_fifth_coverage_batch_dispatches_with_other_four(monkeypatch):
+    from types import SimpleNamespace
+    from app.core.sttm_builder import STTMBuilderService
+    settings = Settings(_env_file=None, AUTOMAP_CONTEXT_RETRIEVAL_V1=True,
+                        AUTO_MAPPING_PROXY_MAX_IN_FLIGHT=5)
+    proxy = AutoMappingProxyClient(settings)
+    req = _request(16)
+    monkeypatch.setattr(proxy, "_balanced_retrieval_batches",
+        lambda request: [list(request.data.attributes[index:index + 4])
+                         for index in range(0, 16, 4)])
+    def preflight(batch_req, settings):
+        names = {item.target_attribute for item in batch_req.data.attributes}
+        excluded = int("COL_0" in names)
+        return SimpleNamespace(diagnostics={"parallel_preflight": {
+            "excluded_group_count": excluded, "excluded_record_count": 603 * excluded,
+        }})
+    monkeypatch.setattr(STTMBuilderService, "project_agent_payload", preflight)
+    barrier = threading.Barrier(5)
+    lock = threading.Lock()
+    active = 0
+    peak = 0
+    def invoke(batch, **kwargs):
+        nonlocal active, peak
+        with lock:
+            active += 1
+            peak = max(peak, active)
+        try:
+            barrier.wait(timeout=5)
+            return _response(batch)
+        finally:
+            with lock:
+                active -= 1
+    monkeypatch.setattr(proxy, "_invoke_complete_batch", invoke)
+    result = proxy._invoke_with_headers(req, headers={})
+    assert result.meta["auto_mapping_dispatch"]["batch_count"] == 5
+    assert result.meta["auto_mapping_dispatch"]["max_in_flight"] == 5
+    assert peak == 5
+    assert len(result.result.mappings) == 16
+
+
+def test_preparation_budget_failure_persists_enriched_request_and_safe_sizes(monkeypatch):
+    from copy import deepcopy
+    from types import SimpleNamespace
+    from app.core import auto_mapping_proxy as module
+    from app.core.agent_payload_budget import AgentPayloadBudgetError
+    from app.core.automap_shards import BoundedMessage, MessageBudget, MessageBudgetError
+    settings = Settings(_env_file=None, AUTO_MAP_PIPELINE_V2=True,
+                        AUTOMAP_CONTEXT_RETRIEVAL_V1=True, AUTO_MAPPING_SERVICE_URL="inprocess")
+    proxy = AutoMappingProxyClient(settings)
+    request = Request({"type": "http", "method": "POST", "path": "/", "headers": []})
+    request.state.current_principal = SimpleNamespace(snowflake_user="ALICE", user_id=1)
+    finished = threading.Event()
+    persisted = []
+    monkeypatch.setattr(proxy, "_load_persisted_job", lambda *args, **kwargs: deepcopy(persisted[-1]) if persisted else None)
+    monkeypatch.setattr(proxy, "_forward_headers", lambda request: {})
+    monkeypatch.setattr(proxy, "_persist_job", lambda record, **kwargs: persisted.append(deepcopy(record)))
+    monkeypatch.setattr(proxy, "_open_job_client", lambda headers: SimpleNamespace(session=object(), close=finished.set))
+    monkeypatch.setattr(proxy, "_claim_job_lease", lambda *args, **kwargs: True)
+    monkeypatch.setattr(proxy, "_prepare_job_request", lambda req, **kwargs: req)
+    def reject(req, **kwargs):
+        try:
+            raise MessageBudgetError(BoundedMessage("x" * 120_001, "{}"), MessageBudget(120_000, 120_000))
+        except MessageBudgetError as exc:
+            raise AgentPayloadBudgetError("preflight failed") from exc
+    monkeypatch.setattr(proxy, "_build_batches", reject)
+    accepted = proxy.start_job(request, _request(2), session=object(), prepare=True)
+    assert finished.wait(3)
+    terminal = persisted[-1]
+    assert terminal["status"] == "failed"
+    assert terminal["request_envelope"] is not None
+    assert terminal["preparation_pending"] is False
+    assert terminal["error"]["code"] == "AUTO_MAP_PREPARATION_BUDGET_EXCEEDED"
+    assert terminal["error"]["measured_bytes"] == 120_001
+    assert terminal["error"]["limit_bytes"] == 120_000
+    assert terminal["preparation_diagnostics"]["stage"] == "target_batch_preflight"
+    with module._AUTO_MAP_JOBS_LOCK:
+        module._AUTO_MAP_JOBS.pop(accepted["job_id"], None)
+
+
+def test_preflight_budget_diagnostic_uses_typed_sizes_never_exception_evidence():
+    from app.core.agent_payload_budget import AgentPayloadBudgetError
+    from app.core.automap_shards import BoundedMessage, MessageBudget, MessageBudgetError
+    proxy = AutoMappingProxyClient(Settings(_env_file=None))
+    evidence = "secret original SQL or credential value"
+    try:
+        try:
+            cause = MessageBudgetError(BoundedMessage("x" * 120_001, "{}"), MessageBudget(120_000, 120_000))
+            cause.components = [{"part": evidence, "bytes": 120_001}]
+            raise cause
+        except MessageBudgetError as inner:
+            raise AgentPayloadBudgetError(evidence) from inner
+    except AgentPayloadBudgetError as error:
+        actual = proxy._preflight_budget_diagnostic(error)
+    assert actual["measured_chars"] == actual["measured_bytes"] == 120_001
+    assert actual["limit_chars"] == actual["limit_bytes"] == 120_000
+    assert actual["model_call_count"] == 0 and actual["complete_coverage"] is False
+    assert evidence not in str(actual)
+    unknown = proxy._preflight_budget_diagnostic(AgentPayloadBudgetError(evidence))
+    assert unknown["measured_chars"] is unknown["measured_bytes"] is None
+
+
+@pytest.mark.parametrize("retrieval", [False, True])
+def test_legacy_singleton_preflight_budget_error_still_raises(monkeypatch, retrieval):
+    from app.core.agent_payload_budget import AgentPayloadBudgetError
+    from app.core.sttm_builder import STTMBuilderService
+    proxy = AutoMappingProxyClient(Settings(_env_file=None, AUTOMAP_CONTEXT_RETRIEVAL_V1=retrieval))
+    def reject(*args, **kwargs):
+        raise AgentPayloadBudgetError("mandatory context does not fit")
+    monkeypatch.setattr(STTMBuilderService, "project_agent_payload", reject)
+    with pytest.raises(AgentPayloadBudgetError):
+        proxy._build_batches(_request(1))
+
+
+@pytest.mark.parametrize("expired", [False, True])
+def test_real_fast_projection_uses_request_absolute_deadline_without_mutating_metadata(monkeypatch, expired):
+    from copy import deepcopy
+    from datetime import datetime, timedelta, timezone
+    from app.core import automap_fast_context as context_module
+    from app.core.sttm_builder import STTMBuilderService
+    from tests.test_automap_fast_job import authored, proxy
+    client = proxy()
+    root = client._freeze_resolution(authored(pending=1))
+    req = client._pending_resolution_request(root)
+    utc_now = datetime(2026, 10, 30, tzinfo=timezone.utc)
+    req.meta["auto_map_deadline_at"] = (utc_now + timedelta(seconds=-1 if expired else 2)).isoformat()
+    before = deepcopy(req.model_dump(mode="json"))
+    conversions, renders = [], []
+    clock = [100.0]
+    class ClockDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            conversions.append(tz)
+            return utc_now
+    monkeypatch.setattr(context_module, "datetime", ClockDateTime)
+    monkeypatch.setattr(context_module.time, "monotonic", lambda: clock[0])
+    original = context_module.factor_fast_packet
+    def factor(packet, **kwargs):
+        renders.append(packet)
+        result = original(packet, **kwargs)
+        clock[0] = 103.0
+        return result
+    monkeypatch.setattr(context_module, "factor_fast_packet", factor)
+    with pytest.raises(context_module.FastContextDeadlineError):
+        with context_module.fast_projection_deadline(context_module.request_deadline(req.meta)):
+            STTMBuilderService.project_agent_payload(req, client._settings)
+    assert len(conversions) == 1
+    assert len(renders) == (0 if expired else 1)
+    assert req.model_dump(mode="json") == before
+    assert context_module._PROJECTION_DEADLINE.get() is None

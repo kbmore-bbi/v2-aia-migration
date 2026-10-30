@@ -171,9 +171,9 @@ def test_explicit_required_config_fails_closed(field, monkeypatch):
     ("AUTOMAP_PARALLEL_PERMIT_TABLE_FQN", "DB.SCHEMA.PERMITS"),
     ("AUTOMAP_PARALLEL_ACCOUNT_NAMESPACE", "https://org-account"),
     ("AUTOMAP_PARALLEL_POOL_EPOCH", "invalid"),
-    ("AUTOMAP_PARALLEL_POOL_CAPACITY", 0), ("AUTOMAP_PARALLEL_POOL_CAPACITY", 9),
+    ("AUTOMAP_PARALLEL_POOL_CAPACITY", 0), ("AUTOMAP_PARALLEL_POOL_CAPACITY", 33),
     ("AUTOMAP_PARALLEL_POOL_CAPACITY", True), ("AUTOMAP_PARALLEL_POOL_CAPACITY", 1.0),
-    ("AUTOMAP_PARALLEL_MAX_WORKERS", 9), ("AUTOMAP_PARALLEL_MAX_CALLS", 65),
+    ("AUTOMAP_PARALLEL_MAX_WORKERS", 33), ("AUTOMAP_PARALLEL_MAX_CALLS", 65),
     ("AUTOMAP_PARALLEL_MAX_REDUCTION_ROUNDS", 33),
 ])
 def test_invalid_runtime_config_fails_closed(field, value):
@@ -181,12 +181,36 @@ def test_invalid_runtime_config_fails_closed(field, value):
         settings(**{field: value})
 
 
-@pytest.mark.parametrize("capacity", [1, 2, 4, 8])
+@pytest.mark.parametrize("capacity", [1, 2, 4, 8, 9, 32])
 def test_settings_accept_bounded_parallel_capacity_and_workers(capacity):
     actual = settings(AUTOMAP_PARALLEL_POOL_CAPACITY=capacity,
                       AUTOMAP_PARALLEL_MAX_WORKERS=capacity)
     assert actual.automap_parallel_pool_capacity == capacity
     assert actual.automap_parallel_max_workers == capacity
+
+
+@pytest.mark.parametrize("workers", [9, 32])
+@pytest.mark.parametrize("enabled", [False, True])
+def test_larger_worker_limit_does_not_change_existing_pool_capacity(workers, enabled):
+    actual = settings(AUTOMAP_PARALLEL_MAX_WORKERS=workers,
+                      AUTOMAP_PARALLEL_CONTEXT_V1=enabled)
+    assert actual.automap_parallel_max_workers == workers
+    assert actual.automap_parallel_pool_capacity == 2
+    assert actual.automap_parallel_context_v1 is enabled
+
+
+@pytest.mark.parametrize("workers", [9, 32])
+def test_worker_limit_does_not_provision_unset_pool_capacity(monkeypatch, workers):
+    monkeypatch.delenv("AUTOMAP_PARALLEL_POOL_CAPACITY", raising=False)
+    values = settings_values()
+    del values["AUTOMAP_PARALLEL_POOL_CAPACITY"]
+    actual = Settings(_env_file=None, **{**values, "AUTOMAP_PARALLEL_CONTEXT_V1": False,
+                                       "AUTOMAP_PARALLEL_MAX_WORKERS": workers})
+    assert actual.automap_parallel_pool_capacity is None
+    assert actual.automap_parallel_max_workers == workers
+    actual.automap_parallel_context_v1 = True
+    with pytest.raises(ValueError, match="AUTOMAP_PARALLEL_POOL_CAPACITY"):
+        actual.validate_parallel_automap()
 
 
 def test_renderer_disabled_zero_loads_without_provisioning_environment(monkeypatch):
@@ -214,7 +238,7 @@ def test_disabled_settings_allow_unprovisioned_capacity_but_enabling_rejects(val
 
 
 @pytest.mark.parametrize("field", ["AUTOMAP_PARALLEL_POOL_CAPACITY", "AUTOMAP_PARALLEL_MAX_WORKERS"])
-@pytest.mark.parametrize("value", [True, False, 1.0, -1, 9])
+@pytest.mark.parametrize("value", [True, False, 1.0, -1, 33])
 @pytest.mark.parametrize("enabled", [False, True])
 def test_parallel_capacity_and_workers_reject_invalid_values_even_when_disabled(field, value, enabled):
     with pytest.raises(ValueError, match=field):
@@ -233,6 +257,119 @@ def test_settings_load_runtime_fields_from_environment_without_enabling_pools(mo
     assert actual.automap_parallel_max_calls == 32
     assert actual.automap_parallel_max_reduction_rounds == 16
     assert not actual.snowflake_write_lease_pool_v1 and not actual.snowflake_session_lease_pool_v1
+
+
+@pytest.fixture
+def clean_fast_environment(monkeypatch):
+    for name in ("AUTOMAP_FAST_PATH_V1", "AUTOMAP_FAST_PROJECT_IDS", "AUTOMAP_FAST_CANARY_REVISION"):
+        monkeypatch.delenv(name, raising=False)
+
+
+def test_fast_settings_default_off_and_empty_without_provisioning(clean_fast_environment):
+    actual = settings()
+    assert actual.automap_fast_path_v1 is False
+    assert actual.automap_fast_project_ids == actual.automap_fast_canary_revision == ""
+    assert actual.automap_parallel_pool_capacity == 2
+    assert not actual.snowflake_write_lease_pool_v1
+
+
+@pytest.mark.parametrize("value,expected", [(True, True), (False, False), ("true", True), ("false", False)])
+def test_fast_boolean_accepts_only_canonical_inputs(clean_fast_environment, value, expected):
+    actual = settings(AUTOMAP_FAST_PATH_V1=value, AUTOMAP_FAST_PROJECT_IDS="501")
+    assert actual.automap_fast_path_v1 is expected
+    assert actual.automap_fast_project_ids == "501"
+
+
+@pytest.mark.parametrize("field,value", [
+    ("AUTOMAP_FAST_PATH_V1", value) for value in
+    (None, 0, 1, 1.0, "TRUE", "False", "yes", "1", " true", "true\n", [], {})
+] + [
+    ("AUTOMAP_FAST_PROJECT_IDS", value) for value in
+    (None, 501, ["501"], [501], "*", "501,*", "0", "0501", "+501", "-501", "501.0",
+     "5e2", "\u0665\u0660\u0661", "\uff15\uff10\uff11", " 501", "501 ", "501\n", "501,,502", "501,", ",501", "501,501",
+     "test-project", "501;502", "501\"\nINJECT: true", "${SECRET}", "[501]", "9" * 39,
+     ",".join(str(number) for number in range(1, 34)))
+] + [
+    ("AUTOMAP_FAST_CANARY_REVISION", value) for value in
+    (None, 1, [], "a" * 65, "bad revision", "revision\n", "${SECRET}", "\"\nINJECT: true", "/tmp/revision")
+])
+def test_fast_settings_reject_noncanonical_values_even_when_disabled(clean_fast_environment, field, value):
+    with pytest.raises(ValueError, match=field):
+        settings(**{field: value})
+
+
+@pytest.mark.parametrize("projects", ["1", "501,502", "9" * 38,
+    ",".join(str(number) for number in range(1, 33)),
+    ",".join("9" * 36 + f"{number:02d}" for number in range(1, 33))])
+def test_fast_allowlist_is_a_bounded_exact_csv(clean_fast_environment, projects):
+    from app.core.automap_batch import fast_project_enabled
+    actual = settings(AUTOMAP_FAST_PATH_V1=True, AUTOMAP_FAST_PROJECT_IDS=projects)
+    assert actual.automap_fast_project_ids == projects
+    assert all(fast_project_enabled(actual, project) for project in projects.split(","))
+    assert not fast_project_enabled(actual, "999999")
+
+
+def test_fast_enabled_requires_explicit_nonempty_allowlist(clean_fast_environment):
+    with pytest.raises(ValueError, match="requires explicit AUTOMAP_FAST_PROJECT_IDS"):
+        settings(AUTOMAP_FAST_PATH_V1=True)
+
+
+def test_fast_environment_settings_and_revision_read_receipt(clean_fast_environment, monkeypatch):
+    monkeypatch.setenv("AUTOMAP_FAST_PATH_V1", "true")
+    monkeypatch.setenv("AUTOMAP_FAST_PROJECT_IDS", "501")
+    monkeypatch.setenv("AUTOMAP_FAST_CANARY_REVISION", "uat-fast-501-v1")
+    actual = settings()
+    assert actual.automap_fast_path_v1 is True
+    assert actual.automap_fast_project_ids == "501"
+    assert actual.automap_fast_canary_revision == "uat-fast-501-v1"
+    assert actual.automap_parallel_pool_capacity == 2
+    assert not actual.snowflake_write_lease_pool_v1
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize("project", ["501", "1501", "5010", "0501", "502", "", None])
+@pytest.mark.parametrize("opt_in", [False, True])
+def test_real_proxy_requires_flag_exact_project_and_frontend_opt_in(
+        clean_fast_environment, enabled, project, opt_in):
+    from tests.unit.core.test_auto_mapping_proxy import _request
+    actual = settings(AUTOMAP_FAST_PATH_V1=enabled, AUTOMAP_FAST_PROJECT_IDS="501")
+    request = _request(1)
+    request.context.project_id = project
+    request.meta = {"auto_map_fast_path": "v1", "_automap_acceptance": {"forged": True}}
+    if opt_in:
+        request.meta["auto_map_resolution_mode"] = "preserve_and_complete"
+    before = request.model_dump(mode="json")
+    accepted = AutoMappingProxyClient(actual)._accept_resolution(request)
+    if enabled and project == "501" and opt_in:
+        assert accepted.meta["auto_map_fast_path"] == "v1"
+        assert accepted.meta["auto_map_resolution_mode"] == "preserve_and_complete"
+        assert "forged" not in accepted.meta["_automap_acceptance"]
+    else:
+        assert "auto_map_fast_path" not in accepted.meta
+        assert "_automap_acceptance" not in accepted.meta
+    assert request.model_dump(mode="json") == before
+
+
+@pytest.mark.parametrize("enabled,projects", [(False, "501"), (False, ""), (True, "502")])
+def test_fast_flag_rollback_blocks_already_frozen_plan(clean_fast_environment, enabled, projects):
+    from app.core.automap_batch import validate_fast_request
+    from app.core.exceptions import SnowflakeAgentError
+    from tests.unit.core.test_auto_mapping_proxy import _request
+    proxy = AutoMappingProxyClient(settings(AUTOMAP_FAST_PATH_V1=True, AUTOMAP_FAST_PROJECT_IDS="501"))
+    request = _request(1)
+    request.context.project_id = "501"
+    request.meta = {"auto_map_resolution_mode": "preserve_and_complete"}
+    frozen = proxy._freeze_resolution(request)
+    assert proxy._trusted_resolution_plan(frozen)
+    stored = STTMBuilderEnvelopeRequest.model_validate_json(frozen.model_dump_json())
+    assert proxy._trusted_resolution_plan(proxy._restore_resolution(stored))
+    proxy._settings = settings(AUTOMAP_FAST_PATH_V1=enabled, AUTOMAP_FAST_PROJECT_IDS=projects)
+    with pytest.raises(SnowflakeAgentError, match="no longer enabled"):
+        proxy._trusted_resolution_plan(frozen)
+    with pytest.raises(SnowflakeAgentError, match="no longer enabled"):
+        proxy._restore_resolution(stored)
+    with pytest.raises(ValueError, match="not enabled for this project"):
+        validate_fast_request(frozen, proxy._settings)
 
 
 def test_proxy_merges_metadata_only_warnings_as_independent_typed_copies(monkeypatch):

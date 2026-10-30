@@ -42,6 +42,119 @@ class Archive:
         return self.blobs[reference]
 
 
+class CheckpointArchive(Archive):
+    """Fail-closed test archive with an explicit phase, not a weaker plain put."""
+
+    def __init__(self):
+        super().__init__()
+        self.pending = None
+        self.fail_commit = False
+        self.commits = 0
+
+    @contextmanager
+    def batch(self):
+        assert self.pending is None
+        self.pending = {}
+        try:
+            yield
+            if self.fail_commit:
+                raise OSError("checkpoint commit failed")
+            self.blobs.update(self.pending)
+            self.commits += 1
+        finally:
+            self.pending = None
+
+    def put(self, reference, text):
+        if self.pending is None:
+            return super().put(reference, text)
+        assert hashlib.sha256(text.encode()).hexdigest() == reference
+        self.pending[reference] = text
+
+    def get(self, reference):
+        if self.pending is not None and reference in self.pending:
+            return self.pending[reference]
+        return super().get(reference)
+
+
+def test_reducer_phases_commit_roots_and_pending_request_before_return():
+    archive = CheckpointArchive()
+    reduction = job(context(7), archive=archive)
+    assert archive.commits == 1
+    assert reduction.result.scan_archive_ref in archive.blobs
+    assert reduction.result.candidate_archive_ref in archive.blobs
+    current = reduction.prepare_reduction_round()
+    assert archive.commits == 2
+    assert reduction.result.history_archive_ref in archive.blobs
+    history = list(reduction._blobs.rows(reduction.result.history_archive_ref))
+    assert reduction._blobs.get(history[-1]["message_ref"]) == current.request.message
+    reduction.apply_reduction_result(current, response(current))
+    assert archive.commits == 4  # raw output, then accepted selection
+    assert reduction.result.history_archive_ref in archive.blobs
+
+
+def test_initializer_abort_discards_all_receipts_and_publishes_no_unknown_root():
+    archive = CheckpointArchive()
+    prepared = context(7)
+    with pytest.raises(ValueError, match="Pinned candidate absent"):
+        job(prepared, rules=policy(pinned=(CandidateKey(prepared.target_ids[0], CandidateRole.SOURCE, "absent"),)),
+            archive=archive)
+    assert not archive.blobs and archive.commits == 0
+
+
+def test_failed_pending_request_commit_keeps_durable_roots_and_blocks_retry():
+    archive = CheckpointArchive()
+    reduction = job(context(7), archive=archive)
+    before = reduction.result
+    persisted = dict(archive.blobs)
+    archive.fail_commit = True
+    with pytest.raises(OSError):
+        reduction.prepare_reduction_round()
+    assert archive.blobs == persisted
+    after = reduction.result
+    assert after.history_archive_ref == before.history_archive_ref is None
+    assert after.candidate_archive_ref in archive.blobs and after.scan_archive_ref in archive.blobs
+    assert not after.coverage.reduction_complete and after.coverage.reduction_calls == 1
+    with pytest.raises(ReductionBlocked):
+        reduction.prepare_reduction_round()
+
+
+def test_response_phase_survives_invalid_selection_and_result_performs_no_writes(monkeypatch):
+    archive = CheckpointArchive()
+    reduction = job(context(7), archive=archive)
+    current = reduction.prepare_reduction_round()
+    raw = response(current, ["unknown"])
+    with pytest.raises(ValueError):
+        reduction.apply_reduction_result(current, raw)
+    history = list(reduction._blobs.rows(reduction.result.history_archive_ref))
+    assert history[-1]["event"] == "response"
+    assert reduction._blobs.get(history[-1]["output_ref"]) == raw
+    monkeypatch.setattr(archive, "put", lambda *args: pytest.fail("result must be read-only"))
+    assert not reduction.result.coverage.reduction_complete
+
+
+def test_accepted_checkpoint_failure_never_publishes_rolled_back_history(monkeypatch):
+    archive = CheckpointArchive()
+    reduction = job(context(7), archive=archive)
+    current = reduction.prepare_reduction_round()
+    original_put = archive.put
+
+    def put(reference, text):
+        original_put(reference, text)
+        if '"event":"accepted"' in text:
+            archive.fail_commit = True
+
+    monkeypatch.setattr(archive, "put", put)
+    with pytest.raises(OSError):
+        reduction.apply_reduction_result(current, response(current))
+    assert reduction.result.history_archive_ref in archive.blobs
+    history = list(reduction._blobs.rows(reduction.result.history_archive_ref))
+    assert history[-1]["event"] == "response" and not any(row["event"] == "accepted" for row in history)
+    assert not reduction.result.coverage.reduction_complete
+    assert not reduction._pruned
+    with pytest.raises(ReductionBlocked):
+        reduction.prepare_reduction_round()
+
+
 def context(count=12, *, scan_budget=BUDGET, unicode=False, targets=1, tables=1, oversized=False):
     names = [f"SOURCE_{index}" for index in range(count)]
     columns = [{"name": name, "data_type": "TEXT", "business_meaning":
@@ -152,6 +265,15 @@ def test_tree_is_bounded_and_archive_contains_all_candidates_and_outputs():
     reduction = job(prepared, archive=archive)
     before = tuple(reduction.iter_candidates(scope=prepared.scope))
     rounds = finish(reduction)
+    for current in rounds:
+        prompt = packet(current)
+        owners = {record["record_id"]: record for record in
+                  [*prompt["global_records"], *prompt["owner_records"]]}
+        assert len(prompt["owner_records"]) == len({record["record_id"] for record in prompt["owner_records"]})
+        for candidate in prompt["candidates"]:
+            owner_id = candidate["record"]["body"].get("owner_ref")
+            if owner_id:
+                assert owners[owner_id]["kind"] in {"relation_semantics", "target_table_semantics"}
     assert len(before) == 73
     assert len(rounds) > 1 and max(item.level for item in rounds) > 0
     assert all(2 < len(item.candidates) <= 5 for item in rounds)
@@ -860,12 +982,15 @@ def test_warning_envelope_counts_toward_complete_message_budget_without_eviction
     probe = job(prepared, scan)
     candidates = tuple(probe.iter_candidates(scope=prepared.scope))
     message, _ = probe._message(candidates[:3])
-    reduction = job(prepared, scan, policy(input_budget=MessageBudget(message.char_count, message.byte_count)))
+    baseline_rounds = finish(probe)
+    cap = MessageBudget(max(len(current.request.message) for current in baseline_rounds),
+                        max(len(current.request.message.encode("utf-8")) for current in baseline_rounds))
+    reduction = job(prepared, scan, policy(input_budget=cap))
     rounds = finish(reduction)
     assert rounds
     for current in rounds:
-        assert len(current.request.message) <= message.char_count
-        assert len(current.request.message.encode("utf-8")) <= message.byte_count
+        assert len(current.request.message) <= cap.max_chars
+        assert len(current.request.message.encode("utf-8")) <= cap.max_bytes
         assert current.warnings.entries == scan.warnings
     too_small = job(prepared, scan, policy(input_budget=MessageBudget(message.char_count - 1, message.byte_count - 1)))
     with pytest.raises(MessageBudgetError):

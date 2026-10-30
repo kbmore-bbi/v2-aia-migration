@@ -25,7 +25,7 @@ else:
 
 ROOT = Path(__file__).resolve().parents[1]
 SPEC_PATH = ROOT / "infra/snowflake/agents/agent_spec_automap_scan.yaml"
-STAGES = ("create", "validate-agent", "initialize-pool", "validate-pool")
+STAGES = ("create", "validate-agent", "initialize-pool", "expand-pool", "validate-pool")
 PERMIT_COLUMNS = """ACCOUNT_NAMESPACE VARCHAR(256) NOT NULL,
     POOL_EPOCH VARCHAR(36) NOT NULL,
     SLOT_ID NUMBER(38, 0) NOT NULL,
@@ -132,7 +132,7 @@ def inventory_query(settings: dict) -> str:
     table = settings["AUTOMAP_PARALLEL_PERMIT_TABLE_FQN"]
     namespace = literal(settings["AUTOMAP_PARALLEL_ACCOUNT_NAMESPACE"])
     epoch = literal(settings["AUTOMAP_PARALLEL_POOL_EPOCH"])
-    capacity = settings["AUTOMAP_PARALLEL_POOL_CAPACITY"]
+    capacity = int(settings["AUTOMAP_PARALLEL_POOL_CAPACITY"])
     return f"""SELECT COUNT(*), COUNT(DISTINCT SLOT_ID),
       COALESCE(COUNT_IF(
         ACCOUNT_NAMESPACE IS NULL OR ACCOUNT_NAMESPACE <> {namespace}
@@ -166,23 +166,30 @@ INVENTORY_DECLARATIONS = """  inventory_mismatch EXCEPTION (-20003, 'AUTOMAP_POO
 
 def prepare_sql(path: Path, environment: str, stage: str = "create", *,
                 initialize_empty_pool: bool = False,
-                exclusive_deployment: bool = False) -> str:
+                exclusive_deployment: bool = False,
+                previous_capacity: int | None = None) -> str:
     if stage not in STAGES:
         raise ValueError("Unknown preparation stage")
     if initialize_empty_pool != (stage == "initialize-pool"):
         raise ValueError("initialize-pool requires --initialize-empty-pool, only for that stage")
-    if stage in {"create", "initialize-pool"} and not exclusive_deployment:
-        raise ValueError("Creation/initialization requires --exclusive-deployment acknowledgement")
+    if stage in {"create", "initialize-pool", "expand-pool"} and not exclusive_deployment:
+        raise ValueError("Creation/initialization/expansion requires --exclusive-deployment acknowledgement")
     scope, settings = load_profile(path, environment)
     spec = load_spec()
     agent = settings["AUTOMAP_PARALLEL_TEST_AGENT"]
     table = settings["AUTOMAP_PARALLEL_PERMIT_TABLE_FQN"]
     archive = settings["AUTOMAP_PARALLEL_ARCHIVE_TABLE_FQN"]
+    capacity = int(settings["AUTOMAP_PARALLEL_POOL_CAPACITY"])
+    if stage == "expand-pool":
+        if type(previous_capacity) is not int or not 1 <= previous_capacity < capacity:
+            raise ValueError("expand-pool requires --previous-capacity smaller than the new profile capacity")
+    elif previous_capacity is not None:
+        raise ValueError("--previous-capacity is only valid for expand-pool")
     header = f"""-- OFFLINE ONLY: not executed or Snowflake-compiled.
 -- Environment: {environment}; stage: {stage}; profile connection label: {scope['connection']}.
 -- Native session must already match {scope['account_namespace']} / {scope['role']}
 -- database {scope['database']} / schema {scope['schema']}; no USE or grants are emitted.
--- Run create -> validate-agent -> [optional initialize-pool] -> validate-pool.
+-- Run create -> validate-agent -> [initialize-pool OR expand-pool] -> validate-pool.
 -- Stop on every error; successful creation is NOT readiness or rollout approval.
 -- Existing object definitions are never updated. Review existing table schemas separately.
 -- External exclusive CI environment run REQUIRED for create/initialize, dispatchers stopped.
@@ -225,8 +232,39 @@ def prepare_sql(path: Path, environment: str, stage: str = "create", *,
                               declarations=INVENTORY_DECLARATIONS)
     namespace = literal(settings["AUTOMAP_PARALLEL_ACCOUNT_NAMESPACE"])
     epoch = literal(settings["AUTOMAP_PARALLEL_POOL_EPOCH"])
-    capacity = settings["AUTOMAP_PARALLEL_POOL_CAPACITY"]
     columns = ", ".join(line.strip().split()[0] for line in PERMIT_COLUMNS.splitlines())
+    if stage == "expand-pool":
+        # An external exclusive deployment gate is essential: Snowflake standard
+        # table uniqueness is informational, and a transaction is not a lock.
+        # Refuse an occupied or foreign inventory rather than resetting permits.
+        body = f"""  BEGIN TRANSACTION;
+  BEGIN
+    SELECT COUNT(*), COUNT(DISTINCT SLOT_ID),
+           COALESCE(COUNT_IF(ACCOUNT_NAMESPACE IS NULL OR ACCOUNT_NAMESPACE <> {namespace}
+             OR POOL_EPOCH IS NULL OR POOL_EPOCH <> {epoch}
+             OR SLOT_ID IS NULL OR SLOT_ID NOT BETWEEN 1 AND {previous_capacity}
+             OR SLOT_ID <> TRUNC(SLOT_ID) OR STATE IS NULL OR STATE <> 'FREE'
+             OR OWNER_TOKEN IS NOT NULL OR FENCE IS NULL OR FENCE < 0
+             OR FENCE <> TRUNC(FENCE)), 0)
+      INTO :row_count, :distinct_slots, :invalid_rows FROM {table};
+    IF (row_count <> {previous_capacity} OR distinct_slots <> {previous_capacity}
+        OR invalid_rows <> 0) THEN
+      RAISE inventory_mismatch;
+    END IF;
+    INSERT INTO {table} ({columns})
+    SELECT {namespace}, {epoch}, {previous_capacity} + ROW_NUMBER() OVER (ORDER BY SEQ4()),
+      'FREE', NULL, 0, NULL, NULL, NULL, NULL, NULL, CURRENT_TIMESTAMP(), NULL, NULL
+    FROM TABLE(GENERATOR(ROWCOUNT => {capacity - previous_capacity}));
+    {inventory_assert(settings)}
+    COMMIT;
+  EXCEPTION
+    WHEN OTHER THEN
+      ROLLBACK;
+      RAISE;
+  END;
+  {inventory_assert(settings)}
+  RETURN 'AUTOMAP_POOL_EXPANDED_AND_VERIFIED';"""
+        return header + block(scope, body, declarations=INVENTORY_DECLARATIONS)
     body = f"""  BEGIN TRANSACTION;
   BEGIN
     SELECT COUNT(*) INTO :row_count FROM {table};
@@ -255,12 +293,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--environment", choices=tuple(DEPLOYMENT_SCOPES), required=True)
     parser.add_argument("--stage", choices=STAGES, default="create", help="Print exactly one SQL stage; default: create (no seed)")
     parser.add_argument("--initialize-empty-pool", action="store_true", help="Only initialize-pool: seed empty table; valid existing inventory is a no-op; mismatch fails")
+    parser.add_argument("--previous-capacity", type=int, help="Only expand-pool: exact existing pool size; all slots must be FREE")
     parser.add_argument("--exclusive-deployment", action="store_true", help="Acknowledge external exclusive CI environment run and stopped dispatchers; NOT a database lock")
     args = parser.parse_args(argv)
     try:
         sql = prepare_sql(args.profile, args.environment, args.stage,
                           initialize_empty_pool=args.initialize_empty_pool,
-                          exclusive_deployment=args.exclusive_deployment)
+                          exclusive_deployment=args.exclusive_deployment,
+                          previous_capacity=args.previous_capacity)
     except (ValueError, OSError, yaml.YAMLError) as error:
         parser.error(str(error))
     print(sql, end="")

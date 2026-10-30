@@ -15,7 +15,8 @@ EVERNEST_SQL = REPO_ROOT / "docs" / "01-EverNest-HHs-reference.sql"
 
 def test_evernest_sql_preserves_raw_bytes_and_full_projection() -> None:
     raw = EVERNEST_SQL.read_bytes()
-    assert len(raw) == 13_688
+    # Git may check out CRLF on Windows; still parse the unmodified input bytes.
+    assert len(raw.replace(b"\r\n", b"\n")) == 13_688
 
     parsed = parse_sql_document(raw.decode("utf-8"))
 

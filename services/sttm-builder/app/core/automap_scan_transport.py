@@ -37,6 +37,7 @@ from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import Callable
 import json
+import logging
 import math
 import re
 
@@ -54,6 +55,7 @@ from app.core.automap_shards import SnapshotScope
 
 
 AUTOMAP_USER_AGENT = "ffp-ai-migration-workbench/1.0"
+logger = logging.getLogger(__name__)
 
 
 class ScanTransportError(ScanBackendError):
@@ -91,10 +93,6 @@ class RawResponseBudgetError(ScanTransportError):
 
 class TerminalCallFailure(RemoteCallCompleted):
     """The provider reported terminal failure or definitively rejected the call."""
-
-
-class TerminalResponseError(RemoteCallCompleted, InvalidScanResponse):
-    """The run completed, but its result is unusable for an isolated scan."""
 
 
 class TerminalOutputBudgetError(RemoteCallCompleted, ScanOutputBudgetError):
@@ -147,6 +145,69 @@ class DiagnosticReason(str, Enum):
     STOPPED = "stopped"
 
 
+class TerminalResponseReason(str, Enum):
+    INVALID_MESSAGE = "invalid_message"
+    INVALID_ROLE = "invalid_role"
+    INVALID_CONTENT_SHAPE = "invalid_content_shape"
+    INVALID_BLOCK_SHAPE = "invalid_block_shape"
+    BLOCK_ERROR = "block_error"
+    INVALID_CONTENT_KIND = "invalid_content_kind"
+    INVALID_TEXT_VALUE = "invalid_text_value"
+    NO_TEXT = "no_text"
+    INVALID_EXTRACTION = "invalid_extraction"
+
+
+class DiagnosticContentKind(str, Enum):
+    MISSING_OR_NULL = "missing_or_null"
+    LIST = "list"
+    OTHER = "other"
+
+
+class DiagnosticBlockType(str, Enum):
+    # Diagnostic vocabulary only; this does NOT expand accepted response types.
+    TEXT = "text"
+    THINKING = "thinking"
+    TOOL_USE = "tool_use"
+    TOOL_RESULT = "tool_result"
+    CITATION = "citation"
+    FILE = "file"
+    IMAGE = "image"
+    TABLE = "table"
+    CHART = "chart"
+    ERROR = "error"
+    UNKNOWN = "unknown"
+    MISSING = "missing"
+    INVALID = "invalid"
+    NON_OBJECT = "non_object"
+
+
+class TerminalResponseError(RemoteCallCompleted, InvalidScanResponse):
+    """Completed but unusable output, carrying only a bounded shape projection."""
+
+    def __init__(self, message, *, response_reason=TerminalResponseReason.INVALID_EXTRACTION, content=None):
+        if type(response_reason) is not TerminalResponseReason:
+            raise ValueError("Invalid terminal response reason")
+        super().__init__(message)
+        self.response_reason = response_reason
+        self.content_kind = (DiagnosticContentKind.LIST if type(content) is list else
+            DiagnosticContentKind.MISSING_OR_NULL if content is None else DiagnosticContentKind.OTHER)
+        self.block_count = min(len(content), 1_000_000) if type(content) is list else 0
+        kinds = set()
+        for block in content if type(content) is list else ():
+            if type(block) is not dict:
+                kind = DiagnosticBlockType.NON_OBJECT
+            elif "type" not in block:
+                kind = DiagnosticBlockType.MISSING
+            elif type(block["type"]) is not str:
+                kind = DiagnosticBlockType.INVALID
+            else:
+                # Select enum constants, never retain arbitrary provider strings.
+                kind = next((item for item in DiagnosticBlockType if item.value == block["type"]),
+                            DiagnosticBlockType.UNKNOWN)
+            kinds.add(kind)
+        self.block_types = tuple(sorted(kinds, key=lambda item: item.value))
+
+
 def _provider_request_id(value: object) -> str | None:
     # Only canonical UUID spelling; no generic safe-string/token escape hatch.
     if type(value) is str and re.fullmatch(
@@ -170,6 +231,8 @@ class ScanTransportDiagnostic:
     At most six events per managed call (thread creation + model exchange); three
     for an unmanaged call. Missing events/IDs mean a trace gap, NOT completion. Scope/generation/shard come from the
     trusted ScanRequest; provider status is descriptive, not admission evidence.
+    Content shape is populated only with response_reason; block_count saturates
+    at 1,000,000 and block_types is a sorted, unique fixed-vocabulary set.
     """
 
     scope: SnapshotScope
@@ -184,6 +247,10 @@ class ScanTransportDiagnostic:
     run_id: str | None = None
     status: DiagnosticStatus = DiagnosticStatus.ABSENT
     reason: ScanTransportReason | DiagnosticReason | None = None
+    response_reason: TerminalResponseReason | None = None
+    content_kind: DiagnosticContentKind = DiagnosticContentKind.MISSING_OR_NULL
+    block_count: int = 0
+    block_types: tuple[DiagnosticBlockType, ...] = ()
 
     def __post_init__(self):
         if not isinstance(self.scope, SnapshotScope):
@@ -193,20 +260,29 @@ class ScanTransportDiagnostic:
                     ord(char) < 32 or ord(char) == 127 for char in value):
                 raise ValueError("Invalid diagnostic scope identifier")
         for value, kind in ((self.operation, DiagnosticOperation), (self.phase, DiagnosticPhase), (self.encoding, DiagnosticEncoding),
-                            (self.media, DiagnosticMedia), (self.status, DiagnosticStatus)):
+                            (self.media, DiagnosticMedia), (self.status, DiagnosticStatus),
+                            (self.content_kind, DiagnosticContentKind)):
             if type(value) is not kind:
                 raise ValueError("Invalid diagnostic enum")
         if self.http_status is not None and (type(self.http_status) is not int or not 100 <= self.http_status <= 599):
             raise ValueError("Invalid diagnostic HTTP status")
         if self.reason is not None and type(self.reason) not in (ScanTransportReason, DiagnosticReason):
             raise ValueError("Invalid diagnostic reason")
+        if self.response_reason is not None and type(self.response_reason) is not TerminalResponseReason:
+            raise ValueError("Invalid terminal response reason")
+        if type(self.block_count) is not int or not 0 <= self.block_count <= 1_000_000:
+            raise ValueError("Invalid diagnostic block count")
+        if (type(self.block_types) is not tuple or len(self.block_types) > len(DiagnosticBlockType)
+                or any(type(kind) is not DiagnosticBlockType for kind in self.block_types)
+                or len(set(self.block_types)) != len(self.block_types)):
+            raise ValueError("Invalid diagnostic block types")
         if self.request_id is not None and _provider_request_id(self.request_id) != self.request_id:
             raise ValueError("Invalid diagnostic request ID")
         if self.run_id is not None and _provider_run_id(self.run_id) != self.run_id:
             raise ValueError("Invalid diagnostic run ID")
 
 
-def _diagnostic_reason(error: Exception) -> ScanTransportReason | DiagnosticReason:
+def _diagnostic_reason(error: BaseException) -> ScanTransportReason | DiagnosticReason:
     if isinstance(error, ScanTransportError) and type(error.reason) is ScanTransportReason:
         return error.reason
     for error_type, reason in (
@@ -488,6 +564,10 @@ class SnowflakeScanTransport:
                         run_id=_provider_run_id(data.get("run_id")))
                 if error is not None:
                     diagnostic = replace(diagnostic, reason=_diagnostic_reason(error))
+                    if isinstance(error, TerminalResponseError):
+                        diagnostic = replace(diagnostic, response_reason=error.response_reason,
+                            content_kind=error.content_kind, block_count=error.block_count,
+                            block_types=error.block_types)
                 sink(diagnostic)
             except Exception:
                 pass  # No fallback logs/files, retry, or completion inference.
@@ -496,6 +576,13 @@ class SnowflakeScanTransport:
             return self._exchange(request, emit, lifecycle)
         except Exception as error:
             emit(DiagnosticPhase.FAILURE, error=error)
+            if isinstance(error, TerminalResponseError):
+                try:
+                    logger.warning("Auto-map terminal response rejected code=%s content_kind=%s block_count=%s block_types=%s",
+                        error.response_reason.value, error.content_kind.value, error.block_count,
+                        ",".join(kind.value for kind in error.block_types) or "none")
+                except Exception:
+                    pass  # Logging cannot change completion or permit disposition.
             raise
 
     def _headers(self) -> dict[str, str]:
@@ -706,45 +793,55 @@ class SnowflakeScanTransport:
                                      reason=ScanTransportReason.UNKNOWN_STATUS)
         terminal = bool(statuses)
 
-        def invalid() -> None:
+        content = message.get("content") if type(message) is dict else None
+
+        def invalid(reason: TerminalResponseReason) -> None:
             if terminal:
-                raise TerminalResponseError("Completed scan response is not isolated text output")
+                raise TerminalResponseError("Completed scan response is not isolated text output",
+                                            response_reason=reason, content=content)
             raise ScanTransportError("Unrecognized scan response; completion unknown")
 
-        if type(message) is not dict or message.get("role", "assistant") != "assistant":
-            invalid()
-        content = message.get("content")
-        if type(content) is not list or not content:
-            invalid()
+        if type(message) is not dict:
+            invalid(TerminalResponseReason.INVALID_MESSAGE)
+        if message.get("role", "assistant") != "assistant":
+            invalid(TerminalResponseReason.INVALID_ROLE)
+        if type(content) is not list:
+            invalid(TerminalResponseReason.INVALID_CONTENT_SHAPE)
+        if not content:
+            invalid(TerminalResponseReason.NO_TEXT)
         text_count = 0
         for block in content:
-            if type(block) is not dict or "error" in block:
-                invalid()
+            if type(block) is not dict:
+                invalid(TerminalResponseReason.INVALID_BLOCK_SHAPE)
+            if "error" in block:
+                invalid(TerminalResponseReason.BLOCK_ERROR)
             if block.get("type") == "text":
                 value = block.get("text")
                 if type(value) is dict and set(value) == {"value"}:
                     value = value["value"]
                 if type(value) is not str:
-                    invalid()
+                    invalid(TerminalResponseReason.INVALID_TEXT_VALUE)
                 text_count += 1
             elif block.get("type") != "thinking":
                 # In particular, never silently skip tool_use/tool_result/error.
-                invalid()
+                invalid(TerminalResponseReason.INVALID_CONTENT_KIND)
         if not text_count:
-            invalid()
+            invalid(TerminalResponseReason.NO_TEXT)
         # The documented synchronous final assistant shape can omit status.
         # A generic HTTP 200/string/error envelope is not equivalent evidence.
         if not terminal and message.get("role") != "assistant":
-            invalid()
+            invalid(TerminalResponseReason.INVALID_ROLE)
         try:
             text, _ = self._agent_client._extract_text_and_thread(data, None)
             output_bytes = len(text.encode("utf-8"))
         except (ValueError, TypeError, AttributeError, UnicodeError):
-            raise TerminalResponseError("Completed scan response contains invalid text") from None
+            raise TerminalResponseError("Completed scan response contains invalid text",
+                response_reason=TerminalResponseReason.INVALID_EXTRACTION, content=content) from None
         request.check_active()
         if len(text) > request.output_budget.max_chars or output_bytes > request.output_budget.max_bytes:
             raise TerminalOutputBudgetError("Scan output character or UTF-8 byte budget exceeded")
         if not text.strip():
-            raise TerminalResponseError("Completed scan response contains no text")
+            raise TerminalResponseError("Completed scan response contains no text",
+                response_reason=TerminalResponseReason.NO_TEXT, content=content)
         # Charge the full extracted output, including wrapper and whitespace.
         return _strip_outer_json_fence(text)

@@ -1,5 +1,6 @@
 import type {
   MappingIntent,
+  SemanticContextItem,
   RelationGraphContext,
   RelationshipContextItem,
   TableRef,
@@ -74,6 +75,7 @@ export type WorkbenchSnapshotInput = {
   compiledMappingReady?: boolean;
   compiledMappingPreviewSql?: string | null;
   compiledMappingContextHash?: string | null;
+  semanticContextItems?: SemanticContextItem[] | null;
   sqlValidatedSignature?: string | null;
   mappingIntent?: MappingIntent | null;
   semanticBundleId?: string | null;
@@ -418,6 +420,7 @@ export function buildWorkbenchContextSnapshot(
     compiled_mapping_ready: input.compiledMappingReady ?? false,
     compiled_mapping_preview_sql: input.compiledMappingPreviewSql ?? null,
     compiled_mapping_context_hash: input.compiledMappingContextHash ?? null,
+    compiled_mapping_semantic_context: input.compiledMappingContextHash ? input.semanticContextItems ?? null : null,
     semantic: {
       bundle_id: input.semanticBundleId ?? null,
       bundle_hash: input.semanticBundleHash ?? null,

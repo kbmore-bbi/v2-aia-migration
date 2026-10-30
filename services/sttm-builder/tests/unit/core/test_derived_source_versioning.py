@@ -94,6 +94,13 @@ def test_exactly_identical_sql_returns_existing(monkeypatch) -> None:
     assert not any("MERGE INTO" in item for item in session.statements)
 
 
+def test_new_cte_name_creates_distinct_source_even_with_same_sql(monkeypatch) -> None:
+    service, _, _ = _service([_row("existing")], monkeypatch)
+    record = service.save_source(_body(derived_source_name="Clients_Copy", sql_text=SQL))
+    assert record.derived_source_id != "existing"
+    assert record.derived_source_name == "Clients_Copy"
+
+
 def test_save_rebuilds_scope_metadata_from_persisted_sql(monkeypatch):
     service, _, _ = _service([], monkeypatch)
     record = service.save_source(_body(query_scope={"definition_sql": "STALE"}, definition_sql="STALE"))
@@ -106,6 +113,21 @@ def test_save_rebuilds_scope_metadata_from_persisted_sql(monkeypatch):
         "SEMANTIC_PROJECTION": record.semantic_projection})
     assert restored.query_scope == record.query_scope
     assert restored.definition_sql == record.definition_sql
+
+
+def test_cte_sql_comment_survives_save_and_reopen(monkeypatch):
+    service, _, _ = _service([], monkeypatch)
+    authored = "-- Household review note\nSELECT ID, NAME FROM DB.SRC.CLIENT"
+    record = service.save_source(_body(sql_text=authored))
+    assert "Household review note" in record.sql_text
+    restored = service._row_to_record({
+        "DERIVED_SOURCE_ID": record.derived_source_id,
+        "DERIVED_SOURCE_NAME": record.derived_source_name,
+        "SQL_TEXT": record.sql_text,
+        "SOURCE_TABLES": [table.model_dump() for table in record.source_tables],
+        "SEMANTIC_PROJECTION": record.semantic_projection,
+    })
+    assert "Household review note" in restored.sql_text
 
 
 def test_same_name_different_sql_asks_with_existing_details(monkeypatch) -> None:
@@ -154,13 +176,17 @@ def test_editing_changes_version_only_when_sql_changes(monkeypatch) -> None:
     assert same.version == 2
 
     service, _, _ = _service([_row("existing", version=2)], monkeypatch)
-    changed = service.save_source(_body(derived_source_id="existing", sql_text=SQL + " WHERE 1 = 1"))
+    with pytest.raises(DerivedSourceNameConflictError):
+        service.save_source(_body(derived_source_id="existing", sql_text=SQL + " WHERE 1 = 1"))
+    changed = service.save_source(_body(derived_source_id="existing", sql_text=SQL + " WHERE 1 = 1", on_conflict="overwrite"))
     assert changed.version == 3
 
 
 def test_metadata_only_edit_bumps_version_and_dependency_hash(monkeypatch):
     service, _, _ = _service([_row("existing", version=2)], monkeypatch)
-    changed = service.save_source(_body(derived_source_id="existing", sql_text=SQL, grain="One row per client"))
+    with pytest.raises(DerivedSourceNameConflictError):
+        service.save_source(_body(derived_source_id="existing", sql_text=SQL, grain="One row per client"))
+    changed = service.save_source(_body(derived_source_id="existing", sql_text=SQL, grain="One row per client", on_conflict="overwrite"))
     assert changed.version == 3
     assert changed.semantic_projection["materialization"]["status"] == "ready"
     assert service._upstream_hash(_body(grain="client"), []) != service._upstream_hash(_body(grain="household"), [])

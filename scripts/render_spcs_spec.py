@@ -16,6 +16,9 @@ from uuid import UUID
 # Non-secret runtime overrides only. Deployment destinations and credentials must
 # continue to come from the operator's existing EnvFile, never this overlay.
 PARALLEL_DEFAULTS = {
+    "AUTOMAP_FAST_PATH_V1": "false",
+    "AUTOMAP_FAST_PROJECT_IDS": "",
+    "AUTOMAP_FAST_CANARY_REVISION": "",
     "AUTOMAP_PARALLEL_CONTEXT_V1": "false",
     "AUTOMAP_PARALLEL_TEST_AGENT": "",
     "AUTOMAP_PARALLEL_PERMIT_TABLE_FQN": "",
@@ -29,12 +32,13 @@ PARALLEL_DEFAULTS = {
     "SNOWFLAKE_WRITE_LEASE_POOL_V1": "false",
 }
 PARALLEL_BOOLEAN_FIELDS = {
+    "AUTOMAP_FAST_PATH_V1",
     "AUTOMAP_PARALLEL_CONTEXT_V1", "SNOWFLAKE_WRITE_LEASE_POOL_V1",
     "AUTOMAP_CONTEXT_RETRIEVAL_V1", "AUTO_MAP_PIPELINE_V2",
 }
 PARALLEL_INTEGER_BOUNDS = {
-    "AUTOMAP_PARALLEL_POOL_CAPACITY": (0, 8),
-    "AUTOMAP_PARALLEL_MAX_WORKERS": (1, 8),
+    "AUTOMAP_PARALLEL_POOL_CAPACITY": (0, 32),
+    "AUTOMAP_PARALLEL_MAX_WORKERS": (1, 32),
     "AUTOMAP_PARALLEL_MAX_CALLS": (1, 64),
     "AUTOMAP_PARALLEL_MAX_REDUCTION_ROUNDS": (0, 32),
     "AUTOMAP_CONTEXT_BATCH_COUNT": (3, 4),
@@ -108,8 +112,21 @@ def _canonical_hosts(namespace: str) -> set[str]:
 def validate_parallel_settings(values: dict[str, str]) -> None:
     """Fail closed without including configuration values in errors."""
     for name in PARALLEL_BOOLEAN_FIELDS:
-        if name in values and values[name] not in {"true", "false"}:
+        if name in values and (not isinstance(values[name], str) or values[name] not in {"true", "false"}):
             raise ValueError(f"{name} must be true or false")
+    projects = values.get("AUTOMAP_FAST_PROJECT_IDS", "")
+    if not isinstance(projects, str):
+        raise ValueError("AUTOMAP_FAST_PROJECT_IDS must be a CSV string")
+    if projects:
+        if len(projects) > 1247 or not re.fullmatch(r"[1-9][0-9]{0,37}(?:,[1-9][0-9]{0,37}){0,31}", projects):
+            raise ValueError("AUTOMAP_FAST_PROJECT_IDS requires at most 32 canonical positive decimal IDs of at most 38 digits")
+        if len(projects.split(",")) != len(set(projects.split(","))):
+            raise ValueError("AUTOMAP_FAST_PROJECT_IDS must not contain duplicate IDs")
+    if values.get("AUTOMAP_FAST_PATH_V1", "false") == "true" and not projects:
+        raise ValueError("AUTOMAP_FAST_PATH_V1 requires explicit AUTOMAP_FAST_PROJECT_IDS")
+    revision = values.get("AUTOMAP_FAST_CANARY_REVISION", "")
+    if not isinstance(revision, str) or (revision and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", revision)):
+        raise ValueError("AUTOMAP_FAST_CANARY_REVISION must be an empty or bounded deployment label")
     for name, (minimum, maximum) in PARALLEL_INTEGER_BOUNDS.items():
         if name not in values:
             continue
@@ -275,7 +292,7 @@ def render_template(raw_template: str, environment: dict[str, str]) -> str:
     if profile_path:
         template_values.update(load_parallel_profile(
             Path(profile_path), environment.get("AUTOMAP_DEPLOY_ENVIRONMENT", ""), environment))
-    if "${AUTOMAP_PARALLEL_CONTEXT_V1}" in raw_template:
+    if any("${" + name + "}" in raw_template for name in PARALLEL_FIELDS):
         validate_parallel_settings(template_values)
     rendered = Template(raw_template).safe_substitute(template_values)
     unresolved = sorted(

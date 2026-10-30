@@ -117,6 +117,7 @@ export type WorkbenchRequest = {
   workspace_context?: Record<string, unknown> | null;
   relation_graph?: RelationGraphContext | null;
   operation?: STTMOperation;
+  meta?: { auto_map_resolution_mode?: "preserve_and_complete" };
 };
 
 export type AutoMapJobPartial = {
@@ -155,7 +156,7 @@ function nullableNonEmptyArray<T>(items?: T[] | null): T[] | null {
 }
 
 function toEnvelope(payload: WorkbenchRequest): STTMBuilderEnvelopeRequest {
-  return buildApiEnvelope(
+  const envelope = buildApiEnvelope(
     payload.operation ?? operationByIntent[payload.interface],
     {
       intent: payload.interface,
@@ -194,6 +195,8 @@ function toEnvelope(payload: WorkbenchRequest): STTMBuilderEnvelopeRequest {
       relation_graph: payload.relation_graph ?? null,
     },
   ) as STTMBuilderEnvelopeRequest;
+  envelope.meta = { ...envelope.meta, ...payload.meta };
+  return envelope;
 }
 
 export const workbenchService = {

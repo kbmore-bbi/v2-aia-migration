@@ -7,6 +7,7 @@ import { TOUR_TARGETS } from '@/features/tour/constants/tour-targets';
 import { SqlPreviewHeader } from './sql-preview-header';
 import { SqlPreviewSqlBlock } from './sql-preview-sql-block';
 import { SQL_PREVIEW_WORKSPACE_BG } from './sql-preview-styles';
+import { readablePreviewSql } from '@/features/sttm/mapping/relation-alias';
 
 export type MappingSqlPreviewProps = {
   autoCompile?: boolean;
@@ -19,6 +20,7 @@ export type MappingSqlPreviewProps = {
   filterCount: number;
   joinCount: number;
   generatedSql: string;
+  displayRelations?: Array<{ identity: string; alias: string; displaySeed?: string | null }>;
   suggestions?: string[];
   onCompile?: () => void;
   compileDisabled?: boolean;
@@ -50,6 +52,7 @@ export function MappingSqlPreview({
   filterCount,
   joinCount,
   generatedSql,
+  displayRelations = [],
   suggestions,
   onCompile,
   compileDisabled = false,
@@ -216,7 +219,7 @@ export function MappingSqlPreview({
           ) : null}
 
           <SqlPreviewSqlBlock
-            sql={editing ? editableSql ?? generatedSql : generatedSql}
+            sql={editing ? editableSql ?? generatedSql : readablePreviewSql(generatedSql, displayRelations)}
             readOnly={!editing}
             onChange={onEditableSqlChange}
             suggestions={suggestions}

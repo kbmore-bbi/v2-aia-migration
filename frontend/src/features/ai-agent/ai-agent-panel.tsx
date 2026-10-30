@@ -2,7 +2,7 @@
 import { AiaAvatar, AiaBox, AiaButton, AiaCircularProgress, AiaIconButton, AiaInput, AiaPaper, AiaStack, AiaTooltip } from '@/components/ui';
 import { AiaText } from '@/components/ui/aia-text';
 import { formatSqlForDisplay } from '@/components/sql/format-sql';
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   AutoAwesomeRoundedIcon,
   BoltIcon,
@@ -27,6 +27,7 @@ import { CocoSessionClient, type CocoServerMessage, type CocoPermissionRequest, 
 import { recommendationService } from "@/services/recommendationService";
 import { AiChatComposer } from "@/features/ai-agent/ai-chat-composer";
 import { AssistantMarkdown } from "@/features/ai-agent/assistant-markdown";
+import { updateAssistantScroll, type AssistantScrollEvent, type AssistantScrollState } from "@/features/ai-agent/assistant-scroll";
 import { useAiChatLayout } from "@/features/ai-agent/ai-chat-layout-context";
 import {
   useAiAgentSendController,
@@ -438,6 +439,9 @@ export default function AIAgentPanel({
   const [pendingSignalResponses, setPendingSignalResponses] = useState<Record<string, { optionSelected?: string | null; rating?: number | null; comment: string }>>({});
   const [signalActionBusyId, setSignalActionBusyId] = useState<string | null>(null);
   const messagesRef = useRef<HTMLDivElement | null>(null);
+  const messageContentRef = useRef<HTMLDivElement | null>(null);
+  const scrollStatesRef = useRef(new Map<string, AssistantScrollState>());
+  const [showJumpToLatest, setShowJumpToLatest] = useState(false);
   const shownRecommendationIdsRef = useRef<Set<string>>(new Set());
   const assistantFirstName = useMemo(() => {
     const rawName =
@@ -771,11 +775,35 @@ export default function AIAgentPanel({
     );
   };
 
-  useEffect(() => {
+  const scrollScope = JSON.stringify([
+    activeProjectId, activeSttmId, cocoState.isActive,
+    variant === "sidebar" ? "assistant" : panelMode,
+  ]);
+  const syncMessageScroll = useCallback((event: AssistantScrollEvent = "layout") => {
     const node = messagesRef.current;
     if (!node) return;
-    node.scrollTop = node.scrollHeight;
-  }, [chatLoading, chatMessages, cocoMessages, cocoState.streamingText]);
+    const next = updateAssistantScroll(scrollStatesRef.current.get(scrollScope), {
+      scrollTop: node.scrollTop,
+      scrollHeight: node.scrollHeight,
+      clientHeight: node.clientHeight,
+    }, event);
+    scrollStatesRef.current.set(scrollScope, next.state);
+    if (Math.abs(node.scrollTop - next.scrollTop) > 1) node.scrollTop = next.scrollTop;
+    setShowJumpToLatest(next.showJump);
+  }, [scrollScope]);
+
+  // Follow the intent recorded BEFORE the render, not proximity after new
+  // tokens arrive or the loading indicator disappears.
+  useLayoutEffect(() => { syncMessageScroll(); });
+  useEffect(() => {
+    const node = messagesRef.current;
+    const content = messageContentRef.current;
+    if (!node || !content || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(() => syncMessageScroll());
+    observer.observe(node);
+    observer.observe(content);
+    return () => observer.disconnect();
+  }, [syncMessageScroll]);
 
   // Build workspace snapshot for CoCo
   const buildWorkspaceSnapshot = useCallback((): WorkbenchContextSnapshotV1 => {
@@ -1708,15 +1736,25 @@ export default function AIAgentPanel({
 
       <AiaBox
         ref={messagesRef}
+        onScroll={() => syncMessageScroll("scroll")}
         sx={{
-          p: 2,
           flexGrow: 1,
           minHeight: 0,
+          overflowY: "auto",
+          overflowAnchor: "none",
+          scrollBehavior: "auto",
+          backgroundColor: "#ffffff",
+        }}
+      >
+      <AiaBox
+        ref={messageContentRef}
+        sx={{
+          p: 2,
+          minHeight: "100%",
+          boxSizing: "border-box",
           display: "flex",
           flexDirection: "column",
           gap: 2,
-          overflowY: "auto",
-          backgroundColor: "#ffffff",
           ...(showWelcomeHero
             ? {
                 justifyContent: "center",
@@ -2744,6 +2782,21 @@ export default function AIAgentPanel({
           </>
         ) : null}
       </AiaBox>
+      </AiaBox>
+
+      {showJumpToLatest ? (
+        <AiaBox sx={{ px: 2, py: 0.75, flexShrink: 0, backgroundColor: "#ffffff", borderTop: "1px solid #e2e8f0" }}>
+          <AiaButton
+            size="small"
+            variant="outlined"
+            onClick={() => syncMessageScroll("jump")}
+            startIcon={<KeyboardArrowDownIcon />}
+            sx={{ width: "100%", minWidth: 0, whiteSpace: "normal", textTransform: "none", color: "#1d4ed8", backgroundColor: "#ffffff", borderColor: "#93c5fd" }}
+          >
+            Jump to latest
+          </AiaButton>
+        </AiaBox>
+      ) : null}
 
       {hideComposer && !cocoState.isActive ? null : (
       <AiaBox

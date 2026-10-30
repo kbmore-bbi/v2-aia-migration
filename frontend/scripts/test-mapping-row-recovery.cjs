@@ -98,7 +98,9 @@ graphReducers.toggleDerivedSource(unrelated, {payload:{id:'other'}});
 assert.equal(unrelated.drivingTableId, 'driver');
 console.log('Removing a derived driver invalidates compilation without choosing another population or changing mappings.');
 
-const reducerNames = ['applyAutoMapResponseToState', 'normalizeTargetKey', 'targetKeyVariants'];
+const reducerNames = ['applyAutoMapResponseToState', 'normalizeTargetKey', 'targetKeyVariants',
+  'autoMapRecord', 'autoMapCount', 'extractAutoMapPreservation', 'autoMapInputSignature',
+  'autoMapRowIsEdited', 'restoreAutoMapStatus', 'extractAutoMappingReview'];
 const reducerSource = slice.statements.filter(node => ts.isFunctionDeclaration(node)
   && reducerNames.includes(node.name?.text)).map(node => node.getText(slice)).join('\n');
 const applyAutoMap = compile(slicePath, `

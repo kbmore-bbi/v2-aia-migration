@@ -51,7 +51,8 @@ def save(tmp_path, document):
 def render(tmp_path, environment="DEV", stage="create", capacity=2):
     return infra.prepare_sql(save(tmp_path, profile(environment, capacity)), environment, stage,
                              initialize_empty_pool=stage == "initialize-pool",
-                             exclusive_deployment=stage in {"create", "initialize-pool"})
+                             exclusive_deployment=stage in {"create", "initialize-pool", "expand-pool"},
+                             previous_capacity=2 if stage == "expand-pool" else None)
 
 
 def unquote_block(sql):
@@ -71,7 +72,7 @@ def test_spec_exactly_matches_user_verified_describe():
 @pytest.mark.parametrize("environment", ["DEV", "UAT"])
 @pytest.mark.parametrize("stage", infra.STAGES)
 def test_every_stage_has_native_scope_and_transaction_guards(tmp_path, environment, stage):
-    sql = render(tmp_path, environment, stage)
+    sql = render(tmp_path, environment, stage, capacity=4 if stage == "expand-pool" else 2)
     scope = DEPLOYMENT_SCOPES[environment]
     for function in ("CURRENT_ORGANIZATION_NAME", "CURRENT_ACCOUNT_NAME", "CURRENT_ROLE",
                      "CURRENT_DATABASE", "CURRENT_SCHEMA"):
@@ -90,7 +91,7 @@ def test_every_stage_has_native_scope_and_transaction_guards(tmp_path, environme
 
 
 @pytest.mark.parametrize("environment", ["DEV", "UAT"])
-@pytest.mark.parametrize("capacity", [1, 2, 4, 8])
+@pytest.mark.parametrize("capacity", [1, 2, 4, 8, 16, 32])
 def test_capacity_and_existing_inventory_noop_contract(tmp_path, environment, capacity):
     sql = unquote_block(render(tmp_path, environment, "initialize-pool", capacity))
     assert f"GENERATOR(ROWCOUNT => {capacity})" in sql
@@ -156,11 +157,31 @@ def test_validate_agent_uses_describe_default_and_exact_tool_free_spec(tmp_path)
     assert "INSERT INTO" not in sql
 
 
-@pytest.mark.parametrize("stage", ["create", "initialize-pool"])
+@pytest.mark.parametrize("stage", ["create", "initialize-pool", "expand-pool"])
 def test_mutating_output_requires_external_gate_acknowledgement(tmp_path, stage):
     with pytest.raises(ValueError, match="exclusive-deployment"):
-        infra.prepare_sql(save(tmp_path, profile()), "DEV", stage,
-                          initialize_empty_pool=stage == "initialize-pool")
+        infra.prepare_sql(save(tmp_path, profile(capacity=4)), "DEV", stage,
+                          initialize_empty_pool=stage == "initialize-pool",
+                          previous_capacity=2 if stage == "expand-pool" else None)
+
+
+def test_expand_pool_preserves_existing_slots_and_requires_free_exact_inventory(tmp_path):
+    sql = unquote_block(infra.prepare_sql(save(tmp_path, profile(capacity=12)), "DEV", "expand-pool",
+        exclusive_deployment=True, previous_capacity=4))
+    assert "row_count <> 4 OR distinct_slots <> 4" in sql
+    assert "STATE IS NULL OR STATE <> 'FREE'" in sql
+    assert "GENERATOR(ROWCOUNT => 8)" in sql
+    assert "4 + ROW_NUMBER()" in sql
+    assert "row_count <> 12 OR distinct_slots <> 12" in sql
+    assert "AUTOMAP_POOL_EXPANDED_AND_VERIFIED" in sql
+    assert "UPDATE " not in sql and "DELETE FROM" not in sql
+
+
+@pytest.mark.parametrize("previous", [None, 0, 4, 5, True])
+def test_expand_pool_requires_exact_smaller_previous_capacity(tmp_path, previous):
+    with pytest.raises(ValueError, match="previous-capacity"):
+        infra.prepare_sql(save(tmp_path, profile(capacity=4)), "DEV", "expand-pool",
+            exclusive_deployment=True, previous_capacity=previous)
 
 
 @pytest.mark.parametrize("stage,initialize", [("initialize-pool", False), ("create", True),
@@ -172,7 +193,7 @@ def test_seeding_requires_exact_stage_and_opt_in(tmp_path, stage, initialize):
 
 
 @pytest.mark.parametrize("key,value", [
-    ("AUTOMAP_PARALLEL_POOL_CAPACITY", 0), ("AUTOMAP_PARALLEL_POOL_CAPACITY", 9),
+    ("AUTOMAP_PARALLEL_POOL_CAPACITY", 0), ("AUTOMAP_PARALLEL_POOL_CAPACITY", 33),
     ("AUTOMAP_PARALLEL_POOL_CAPACITY", True), ("AUTOMAP_PARALLEL_POOL_CAPACITY", "2"),
     ("AUTOMAP_PARALLEL_POOL_CAPACITY", 2.5), ("AUTOMAP_PARALLEL_MAX_WORKERS", 3),
     ("AUTOMAP_PARALLEL_POOL_EPOCH", "00000000-0000-0000-0000-000000000000"),
@@ -281,13 +302,15 @@ def test_cli_help_documents_exclusive_gate_without_connecting():
 
 @pytest.mark.parametrize("stage", infra.STAGES)
 def test_cli_outputs_only_requested_stage_without_modifying_profile(tmp_path, stage):
-    path = save(tmp_path, profile())
+    path = save(tmp_path, profile(capacity=4 if stage == "expand-pool" else 2))
     before = path.read_bytes()
     command = [sys.executable, str(SCRIPT), "--profile", str(path), "--environment", "DEV", "--stage", stage]
-    if stage in {"create", "initialize-pool"}:
+    if stage in {"create", "initialize-pool", "expand-pool"}:
         command.append("--exclusive-deployment")
     if stage == "initialize-pool":
         command.append("--initialize-empty-pool")
+    if stage == "expand-pool":
+        command.extend(["--previous-capacity", "2"])
     result = subprocess.run(command, capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
     assert result.stderr == ""

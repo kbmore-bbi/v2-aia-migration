@@ -74,6 +74,7 @@ interface AddDerivedModalProps {
   isOpen: boolean;
   onClose: () => void;
   editingSource?: DerivedSource | null;
+  duplicateMode?: boolean;
   draftSource?: PendingDerivedSourceDraft | null;
   onConfirm: (source: DerivedSource) => void;
 }
@@ -366,6 +367,7 @@ export function AddDerivedModal({
   isOpen,
   onClose,
   editingSource,
+  duplicateMode = false,
   draftSource,
   onConfirm,
 }: AddDerivedModalProps) {
@@ -503,6 +505,7 @@ export function AddDerivedModal({
   const [filterGroups, setFilterGroups] = useState<RuleGroup[]>([]);
   const [filterSql, setFilterSql] = useState("");
   const [customSql, setCustomSql] = useState("");
+  const [sqlExplicitlyCleared, setSqlExplicitlyCleared] = useState(false);
   const [activeTab, setActiveTab] = useState<"SQL" | "Preview">("SQL");
   const [detectedFunctions, setDetectedFunctions] = useState<DetectedFunction[]>([]);
   const [computedColumns, setComputedColumns] = useState<ComputedColumn[]>([]);
@@ -545,8 +548,9 @@ export function AddDerivedModal({
       setValidationState({ type: "error", message: "Apply the edited SQL before changing visual controls. Your SQL edits have not been discarded." });
       return false;
     }
+    if (sqlExplicitlyCleared) setSqlExplicitlyCleared(false);
     return true;
-  }, [isSaving, isApplying, customSql, sqlSynchronized]);
+  }, [isSaving, isApplying, customSql, sqlSynchronized, sqlExplicitlyCleared]);
 
   const resolveMinFlowHostHeight = useCallback(() => {
     const headerHeight = relationshipHeaderRef.current?.offsetHeight ?? 48;
@@ -616,6 +620,7 @@ export function AddDerivedModal({
       setColumnBaseline(null);
       setSqlSynchronized(false);
       setCustomSql(sqlText);
+      setSqlExplicitlyCleared(false);
       executableScope.current = null;
       setValidationState({ type: "success", message: "This query uses local CTEs. The full SQL and its physical sources are preserved in SQL mode. Validate SQL to inspect its outputs; visual controls remain locked." });
       return false;
@@ -665,7 +670,10 @@ export function AddDerivedModal({
     setColumnBaseline(JSON.stringify(selectedColumns));
     setBuilderBaseline(JSON.stringify([nextTableIds, nextDriving, selectedColumns, binding.joins, nextFilters, rawWhere]));
     setSqlSynchronized(true);
-    setCustomSql(definition);
+    // Retain authored comments and formatting when the full query is the
+    // editable scope. Scope metadata is still parsed for the visual controls.
+    setCustomSql(scope === root ? sqlText : definition);
+    setSqlExplicitlyCleared(false);
     executableScope.current = scope === root ? null : { sql: sqlText, scopeId: scope.scope_id, definitionHash: scope.definition_hash };
 
     if (!options?.preserveManualName) {
@@ -674,7 +682,8 @@ export function AddDerivedModal({
         availableTables.filter((table) => nextTableIds.includes(table.id as string)),
       );
       setSourceName((prev) => {
-        if (editingSource?.sourceName) return editingSource.sourceName;
+        if (duplicateMode) return prev;
+        if (editingSource?.sourceName && !duplicateMode) return editingSource.sourceName;
         if (draftSource?.sourceNameSuggestion && draftSource.sourceNameSuggestion.trim()) {
           return suggestBusinessName(
             draftSource.requestSummary ?? draftSource.sourceNameSuggestion,
@@ -747,7 +756,7 @@ export function AddDerivedModal({
           : Object.fromEntries(initialTableIds.map((tableId) => [tableId, []]));
 
     setSourceName(
-      editingSource?.sourceName ??
+      (duplicateMode && editingSource ? `${editingSource.sourceName}_copy` : editingSource?.sourceName) ??
         draftSource?.sourceNameSuggestion ??
         suggestBusinessName(draftSource?.requestSummary, availableTables.filter((table) => initialTableIds.includes(table.id as string)))
     );
@@ -758,6 +767,7 @@ export function AddDerivedModal({
     setFilterGroups(editingSource?.filters ?? []);
     setFilterSql("");
     setCustomSql(editingSource?.sqlText ?? draftSource?.sqlText ?? "");
+    setSqlExplicitlyCleared(false);
     setDetectedFunctions([]);
     setComputedColumns([]);
     setQueryClauses({ groupBy: [], having: null, orderBy: [] });
@@ -1293,7 +1303,8 @@ export function AddDerivedModal({
 
   const builderChanged = builderBaseline !== null
     && builderBaseline !== JSON.stringify([selectedTableIds, drivingTable, selectedColumnsByTable, joins, filterGroups, filterSql]);
-  const effectiveSqlExpression = sqlSynchronized && builderChanged ? generatedSqlExpression : customSql || generatedSqlExpression;
+  const effectiveSqlExpression = sqlExplicitlyCleared ? ""
+    : sqlSynchronized && builderChanged ? generatedSqlExpression : customSql || generatedSqlExpression;
   const currentEditorState = useRef({ isOpen, sql: effectiveSqlExpression, identity: editingSource?.id ?? draftSource?.generatedByRequestId ?? "new" });
   currentEditorState.current = { isOpen, sql: effectiveSqlExpression, identity: editingSource?.id ?? draftSource?.generatedByRequestId ?? "new" };
   useEffect(() => {
@@ -1323,7 +1334,8 @@ export function AddDerivedModal({
   );
 
   const buildDerivedPayload = () => ({
-    derived_source_id: editingSource?.id ?? null,
+    derived_source_id: !duplicateMode && editingSource?.sourceName.trim() === sourceName.trim()
+      ? editingSource.id : null,
     derived_source_name: sourceName.trim(),
     sql_text: effectiveSqlExpression,
     definition_sql: effectiveSqlExpression,
@@ -1393,6 +1405,7 @@ export function AddDerivedModal({
       validatedSql.current = effectiveSqlExpression;
       if (!executableScope.current && result.sql_text?.trim() && result.sql_text.trim() !== effectiveSqlExpression.trim()) {
         setCustomSql(result.sql_text);
+        setSqlExplicitlyCleared(false);
       }
       setPreviewColumnsState(
         (result.preview_columns ?? []).map((column: { name: string; data_type: string; is_primary_key?: boolean }) => ({
@@ -1483,11 +1496,16 @@ export function AddDerivedModal({
       setIsSaving(true);
       const sql = await executableSql();
       if (!isCurrentSave()) return;
-      const result = await dbService.saveDerivedSource({ ...buildDerivedPayload(), sql_text: sql, on_conflict: onConflict });
+      const result = await dbService.saveDerivedSource({
+        ...buildDerivedPayload(),
+        derived_source_id: onConflict === "new_version" ? null : buildDerivedPayload().derived_source_id,
+        sql_text: sql, on_conflict: onConflict,
+      });
       if (!isCurrentSave()) return;
       setNameConflict(null);
       const finalSource: DerivedSource = {
         id: result.derived_source_id,
+        projectId: result.project_id ?? activeProjectId ?? null,
         sourceName: result.derived_source_name,
         sqlText: result.sql_text,
         definitionSql: result.definition_sql ?? effectiveSqlExpression,
@@ -1845,6 +1863,7 @@ export function AddDerivedModal({
                         setIsApplying(false);
                         setSqlSynchronized(false);
                         setCustomSql(text);
+                        setSqlExplicitlyCleared(text.length === 0);
                       }}
                       title="SQL View"
                       placeholder="-- Paste, upload, or build SQL here"
@@ -1860,6 +1879,7 @@ export function AddDerivedModal({
                       sx={{ width: '100%' }}
                       onUpload={async (content, fileName) => {
                         setCustomSql(content);
+                        setSqlExplicitlyCleared(false);
                         setSqlSynchronized(false);
                         executableScope.current = null;
                         const applied = await applySqlHydration(content, { preserveManualName: false });

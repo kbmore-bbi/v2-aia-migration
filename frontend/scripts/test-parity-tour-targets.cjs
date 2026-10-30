@@ -20,5 +20,5 @@ assert.ok(text('features/sttm/source-target/table-relationship-flow.tsx').includ
 assert.ok(text('features/sttm/source-target/add-derived-modal.tsx').includes('bindScopeRelations'));
 const joinModal = text('features/sttm/source-target/join-modal.tsx');
 assert.equal((joinModal.match(/disabled=\{predicateMode\}/g)||[]).length,2);
-assert.ok(joinModal.includes("Replace predicate with column conditions"));
+assert.ok(joinModal.includes("{predicateMode ? 'Use column conditions' : 'Edit complete ON predicate'}"));
 console.log('New tour targets, sticky searches and retained scoped SQL safeguards passed.');

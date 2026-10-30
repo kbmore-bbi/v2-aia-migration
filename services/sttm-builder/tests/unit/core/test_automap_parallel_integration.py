@@ -15,7 +15,7 @@ from app.core.automap_retrieval import AutoMapContext, ParallelRegistryProjectio
 from app.core.automap_shards import MessageBudget, SnapshotScope
 from app.core.config import Settings
 from app.schema.contracts import ApiWarning
-from app.schema.sttm_builder import STTMBuilderEnvelopeRequest
+from app.schema.sttm_builder import STTMBuilderEnvelopeRequest, STTMStatus
 from scripts.automap_message_sizes import expand_packet
 from tests.unit.core.test_automap_parallel import Archive, Backend, Pool
 from tests.unit.core.test_automap_retrieval import ScriptedAgent, payload, service
@@ -309,7 +309,37 @@ def test_failed_exact_hydration_never_dispatches_final_mapping(monkeypatch):
     raw, _, metadata = invoke(builder)
     assert not builder._agent.calls
     assert json.loads(raw)["data"]["result"]["mappings"]["NAME0"]["transformation_classification"] == "unresolved"
-    assert "parallel_preparation_failed" in {warning["code"] for warning in metadata["warnings"]}
+    assert "parallel_stage_failed" in {warning["code"] for warning in metadata["warnings"]}
+
+
+def test_invoke_with_no_model_call_returns_partial_response_not_http_500(monkeypatch):
+    import app.core.sttm_builder as module
+    original = AutoMapContext.read_many
+    def fail_column(self, request, **kwargs):
+        result = original(self, request, **kwargs)
+        for item in result["results"]:
+            if item["request"].get("relation") == "a":
+                item["result"] = {"error": "unavailable"}
+        return result
+    monkeypatch.setattr(AutoMapContext, "read_many", fail_column)
+    monkeypatch.setattr(module, "attach_agent_execution_context", lambda req, memory: req)
+    builder, _ = enabled_service()
+    builder._conversation_memory = None
+    builder._with_intent_route = lambda req: req
+    builder._sanitize_request_semantic_context = lambda req: req
+    builder._with_semantic_context = lambda req: (req, None)
+    builder._with_learning_context = lambda req: req
+    builder._govern_request_for_model = lambda req, decision: req
+    builder._should_use_analyst = lambda *args: False
+    builder._postflight_guard = SimpleNamespace(finalize_sttm_response=lambda response, decision: response)
+    builder._persist_response_artifact = lambda req, response: None
+    response = builder.invoke(STTMBuilderEnvelopeRequest.model_validate(request_payload()),
+                              governance_decision=SimpleNamespace())
+    assert response.thread_id is None
+    assert response.data.status == STTMStatus.NEEDS_INPUT
+    assert response.meta["auto_map_retrieval"]["model_call_count"] == 0
+    assert "parallel_stage_failed" in {warning.code for warning in response.warnings}
+    assert not builder._agent.calls
 
 
 def test_canceled_preparation_does_not_dispatch_final_mapping():

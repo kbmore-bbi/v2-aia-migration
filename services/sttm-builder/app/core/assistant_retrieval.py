@@ -57,7 +57,7 @@ def scoped_context(payload: dict[str, Any]) -> tuple[dict[str, Any], dict[str, A
         sections['workspace.compiled_mapping_context_hash'] = workspace.pop('compiled_mapping_context_hash')
     for container, prefix, keys in (
         (context, 'context', ('semantic_context', 'learning_context', 'execution_context', 'datahub_context', 'derived_source_lineage', 'context_selection', 'key_contracts')),
-        (workspace, 'workspace', ('derived_sources', 'raw_mapping_sql', 'parsed_mapping_model', 'mapping_sql', 'mapping_preview_sql', 'compiled_mapping_sql', 'compiled_mapping_script_sql', 'compiled_mapping_preview_sql', 'pending_mapping_proposals', 'conversation_history', 'auto_map_outcome', 'validation_history')),
+        (workspace, 'workspace', ('derived_sources', 'raw_mapping_sql', 'parsed_mapping_model', 'mapping_sql', 'mapping_preview_sql', 'compiled_mapping_sql', 'compiled_mapping_script_sql', 'compiled_mapping_preview_sql', 'compiled_mapping_semantic_context', 'pending_mapping_proposals', 'conversation_history', 'auto_map_outcome', 'validation_history')),
     ):
         for key in keys:
             if container.get(key):

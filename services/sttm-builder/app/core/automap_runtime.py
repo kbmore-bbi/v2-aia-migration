@@ -22,7 +22,7 @@ import hmac
 import json
 import math
 import re
-from threading import Event, Lock
+from threading import Event, Lock, get_ident
 import time
 from uuid import UUID, uuid4
 
@@ -224,6 +224,18 @@ def _resolve_caller(service, account_namespace, expected_host):
     return caller, factory
 
 
+class ArchiveDeadlineExpired(RuntimeConfigurationError):
+    """The shared preparation deadline elapsed before an archive statement."""
+
+
+class ArchiveStorageFailure(RuntimeConfigurationError):
+    """Archive operation failed; expose only the underlying exception type."""
+
+    def __init__(self, message: str, *, cause_type: str) -> None:
+        self.cause_type = cause_type
+        super().__init__(message)
+
+
 class SnowflakeReductionArchive:
     """Exact scoped immutable blobs in an explicitly provisioned metadata table.
 
@@ -231,6 +243,9 @@ class SnowflakeReductionArchive:
     authenticated native user, access scope and snapshot. There is no memory cache,
     truncation, DDL, or local-disk fallback. Writes commit before returning a handle.
     """
+
+    max_batch_records = 32
+    max_batch_request_bytes = 1_000_000
 
     def __init__(self, *, session_factory: SessionFactory, table: str,
                  caller: RuntimeCaller, scope: SnapshotScope, deadline: float,
@@ -249,8 +264,11 @@ class SnowflakeReductionArchive:
     def _sql(self, session, sql, params=None):
         remaining = self._deadline - time.monotonic()
         if remaining <= 0:
-            raise RuntimeConfigurationError("Parallel archive deadline expired")
-        return session.sql(sql, params=params).collect(statement_params={
+            raise ArchiveDeadlineExpired("Parallel archive deadline expired")
+        # Snowpark AST otherwise embeds another encoded copy of every bound
+        # snapshot in query metadata. Keep large single binds and batch budgets
+        # about the actual SQL request, without changing caller/session settings.
+        return session.sql(sql, params=params, _emit_ast=False).collect(_emit_ast=False, statement_params={
             "STATEMENT_TIMEOUT_IN_SECONDS": str(max(1, min(5, math.ceil(remaining)))), "LOCK_TIMEOUT": "1"})
 
     def _params(self, reference):
@@ -269,14 +287,127 @@ class SnowflakeReductionArchive:
         return text
 
     def _read(self, session, reference):
-        rows = self._sql(session, f"SELECT BODY FROM {self._table} WHERE OWNER_ID = ? "
-            "AND ACCESS_SCOPE = ? AND SNAPSHOT_ID = ? AND CONTENT_HASH = ? LIMIT 2",
-            self._params(reference))
-        texts = [self._validate(reference,
-            (row.as_dict() if hasattr(row, "as_dict") else dict(row)).get("BODY")) for row in rows]
-        if texts and any(text != texts[0] for text in texts):
-            raise RuntimeConfigurationError("Conflicting immutable archive contents")
-        return texts[0] if texts else None
+        return self._read_many(session, (reference,)).get(reference)
+
+    def _references(self, references):
+        if type(references) not in (tuple, list) or not 1 <= len(references) <= self.max_batch_records:
+            raise RuntimeConfigurationError("Archive batch requires 1 to 32 references")
+        for reference in references:
+            self._params(reference)
+        if len(set(references)) != len(references):
+            raise RuntimeConfigurationError("Duplicate archive batch reference")
+        return tuple(references)
+
+    def _request_bytes(self, sql, params):
+        # Account for the SQL and qmark binding metadata, including JSON escaping
+        # of the JSON-array bind itself. Reserve space for connector request IDs.
+        envelope = {"sqlText": sql, "bindings": {
+            str(index): {"type": "TEXT", "value": value} for index, value in enumerate(params, 1)},
+            "parameters": {"STATEMENT_TIMEOUT_IN_SECONDS": "5", "LOCK_TIMEOUT": "1"}}
+        return len(json.dumps(envelope, ensure_ascii=True).encode("utf-8")) + 4096
+
+    def _read_many(self, session, references):
+        references = self._references(references)
+        # Never collect 32 full-sized snapshots at once. Oversize bodies return
+        # only metadata; at most max_blob_bytes is hydrated, using single reads.
+        inline_bytes = self._max_bytes if len(references) == 1 else self.max_batch_request_bytes // len(references)
+        sql = (f"SELECT CONTENT_HASH, COUNT(*) AS ROW_COUNT, COUNT(BODY) AS BODY_COUNT, "
+            "COUNT(DISTINCT BODY) AS BODY_VERSIONS, OCTET_LENGTH(MIN(BODY)) AS BODY_BYTES, "
+            f"IFF(OCTET_LENGTH(MIN(BODY)) <= {inline_bytes}, MIN(BODY), NULL) AS BODY "
+            f"FROM {self._table} WHERE OWNER_ID = ? AND ACCESS_SCOPE = ? AND SNAPSHOT_ID = ? "
+            f"AND CONTENT_HASH IN ({', '.join('?' for _ in references)}) GROUP BY CONTENT_HASH")
+        params = self._params(references[0])[:3] + list(references)
+        if self._request_bytes(sql, params) > self.max_batch_request_bytes:
+            raise RuntimeConfigurationError("Archive read request exceeds batch budget")
+        rows = self._sql(session, sql, params)
+        if len(rows) > len(references):
+            raise RuntimeConfigurationError("Unexpected archive batch rows")
+        found = {}
+        sizes = {}
+        total_bytes = 0
+        for raw in rows:
+            row = raw.as_dict() if hasattr(raw, "as_dict") else dict(raw)
+            reference = row.get("CONTENT_HASH")
+            count, body_count = row.get("ROW_COUNT"), row.get("BODY_COUNT")
+            size, versions = row.get("BODY_BYTES"), row.get("BODY_VERSIONS")
+            if (reference not in references or reference in found
+                    or type(count) is not int or count < 1 or type(body_count) is not int or body_count != count
+                    or type(versions) is not int or versions != 1
+                    or type(size) is not int or not 0 < size <= self._max_bytes):
+                raise RuntimeConfigurationError("Conflicting or invalid immutable archive rows")
+            total_bytes += size
+            if total_bytes > self._max_bytes:
+                raise RuntimeConfigurationError("Archive read batch exceeds body budget; use single reads")
+            text = row.get("BODY")
+            if size <= inline_bytes:
+                self._validate(reference, text)
+                if len(text.encode("utf-8")) != size:
+                    raise RuntimeConfigurationError("Archive body size mismatch")
+            elif text is not None:
+                raise RuntimeConfigurationError("Unbounded archive batch body")
+            found[reference] = text
+            sizes[reference] = size
+        for reference, text in found.items():
+            if text is None:
+                text = self._read(session, reference)
+                if text is None:
+                    raise RuntimeConfigurationError("Scoped archive reference disappeared")
+                if len(text.encode("utf-8")) != sizes[reference]:
+                    raise RuntimeConfigurationError("Archive body changed during bounded read")
+                found[reference] = text
+        return found
+
+    def _insert_many_statement(self, items):
+        sql = (f"INSERT INTO {self._table} "
+            "(OWNER_ID, ACCESS_SCOPE, SNAPSHOT_ID, CONTENT_HASH, BODY, CREATED_AT) "
+            "SELECT ?, ?, ?, VALUE:reference::VARCHAR, VALUE:body::VARCHAR, CURRENT_TIMESTAMP() "
+            "FROM TABLE(FLATTEN(INPUT => PARSE_JSON(?)))")
+        body = json.dumps([{"reference": reference, "body": text} for reference, text in items.items()],
+                          ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+        return sql, self._params(next(iter(items)))[:3] + [body]
+
+    def can_put_many(self, items):
+        """Whether a bounded dictionary fits the full encoded bulk SQL request."""
+        if type(items) is not dict or not 1 <= len(items) <= self.max_batch_records:
+            return False
+        if (any(type(text) is not str for text in items.values())
+                or sum(len(text) for text in items.values()) > self.max_batch_request_bytes):
+            return False
+        sql, params = self._insert_many_statement(items)
+        return self._request_bytes(sql, params) <= self.max_batch_request_bytes
+
+    def _ack_insert(self, rows, expected):
+        result = rows[0].as_dict() if len(rows) == 1 and hasattr(rows[0], "as_dict") else (
+            dict(rows[0]) if len(rows) == 1 else {})
+        count = result.get("number of rows inserted")
+        if type(count) is not int or count != expected:
+            raise RuntimeConfigurationError("Archive insert was not acknowledged")
+
+    def _put_many(self, session, items):
+        if not self.can_put_many(items):
+            raise RuntimeConfigurationError("Archive write batch exceeds request budget; use single put")
+        for reference, text in items.items():
+            self._params(reference)
+            self._validate(reference, text)
+        previous = self._read_many(session, tuple(items))
+        if any(previous[reference] != items[reference] for reference in previous):
+            raise RuntimeConfigurationError("Archive reference is immutable")
+        missing = {reference: text for reference, text in items.items() if reference not in previous}
+        if missing:
+            sql, params = self._insert_many_statement(missing)
+            self._ack_insert(self._sql(session, sql, params), len(missing))
+
+    def _put(self, session, reference, text):
+        params = self._params(reference)
+        self._validate(reference, text)
+        previous = self._read(session, reference)
+        if previous is None:
+            rows = self._sql(session, f"INSERT INTO {self._table} "
+                "(OWNER_ID, ACCESS_SCOPE, SNAPSHOT_ID, CONTENT_HASH, BODY, CREATED_AT) "
+                "SELECT ?, ?, ?, ?, ?, CURRENT_TIMESTAMP()", params + [text])
+            self._ack_insert(rows, 1)
+        elif previous != text:
+            raise RuntimeConfigurationError("Archive reference is immutable")
 
     def with_deadline(self, deadline):
         """New operator budget, retaining the exact authenticated archive namespace."""
@@ -284,49 +415,114 @@ class SnowflakeReductionArchive:
             caller=self._caller, scope=self._scope, deadline=deadline, max_blob_bytes=self._max_bytes)
 
     def get(self, reference):
-        self._params(reference)
+        return self.get_many((reference,))[reference]
+
+    def get_many(self, references):
+        references = self._references(references)
+        result = None
         try:
             with self._factory() as session:
-                text = self._read(session, reference)
-                if text is None:
-                    raise RuntimeConfigurationError("Scoped archive reference unavailable")
-                return text
-        except Exception:
-            raise RuntimeConfigurationError("Scoped archive read failed") from None
+                result = self._read_many(session, references)
+                if set(result) != set(references):
+                    raise RuntimeConfigurationError("Scoped archive references unavailable")
+            if result is None or set(result) != set(references):
+                raise RuntimeConfigurationError("Archive provider suppressed a read failure")
+            return result
+        except Exception as exc:
+            raise ArchiveStorageFailure("Scoped archive read failed", cause_type=type(exc).__name__) from None
 
     def put(self, reference, text):
-        params = self._params(reference)
+        self._params(reference)
         self._validate(reference, text)
+        with self.checkpoint() as checkpoint:
+            checkpoint.put(reference, text)
+
+    def put_many(self, items):
+        """Atomically persist one bounded batch; plain put remains durable too."""
+        if not self.can_put_many(items):
+            raise RuntimeConfigurationError("Archive write batch exceeds request budget; use single put")
+        items = dict(items)
+        for reference, text in items.items():
+            self._params(reference)
+            self._validate(reference, text)
+        with self.checkpoint() as checkpoint:
+            checkpoint.put_many(items)
+
+    @contextmanager
+    def checkpoint(self):
+        """Explicit atomic phase, on one exclusive caller lease and deadline.
+
+        Only the yielded transaction view may read uncommitted writes. No handle
+        is durable until this context exits successfully, including COMMIT ACK.
+        """
         committed = False
+        body_error = None
         try:
             with self._factory() as session:
+                view = _ArchiveCheckpoint(self, session)
                 try:
                     self._sql(session, "BEGIN TRANSACTION")
-                    previous = self._read(session, reference)
-                    if previous is None:
-                        rows = self._sql(session, f"INSERT INTO {self._table} "
-                            "(OWNER_ID, ACCESS_SCOPE, SNAPSHOT_ID, CONTENT_HASH, BODY, CREATED_AT) "
-                            "SELECT ?, ?, ?, ?, ?, CURRENT_TIMESTAMP()", params + [text])
-                        result = rows[0].as_dict() if len(rows) == 1 and hasattr(rows[0], "as_dict") else (
-                            dict(rows[0]) if len(rows) == 1 else {})
-                        count = result.get("number of rows inserted")
-                        if type(count) is not int or count != 1:
-                            raise RuntimeConfigurationError("Archive insert was not acknowledged")
-                    elif previous != text:
-                        raise RuntimeConfigurationError("Archive reference is immutable")
+                    try:
+                        yield view
+                    except BaseException as exc:
+                        body_error = exc
+                        raise
+                    if view.failed:
+                        raise RuntimeConfigurationError("Archive checkpoint contains a failed operation")
                     self._sql(session, "COMMIT")
                     committed = True
                 except BaseException:
                     try:
-                        session.sql("ROLLBACK").collect(statement_params={
+                        session.sql("ROLLBACK", _emit_ast=False).collect(_emit_ast=False, statement_params={
                             "STATEMENT_TIMEOUT_IN_SECONDS": "5", "LOCK_TIMEOUT": "1"})
                     except Exception:
                         pass
                     raise
+                finally:
+                    view.active = False
             if not committed:
                 raise RuntimeConfigurationError("Archive provider suppressed a write failure")
-        except Exception:
-            raise RuntimeConfigurationError("Durable archive write failed") from None
+        except Exception as exc:
+            if exc is body_error:
+                raise
+            raise ArchiveStorageFailure("Durable archive write failed", cause_type=type(exc).__name__) from None
+
+
+class _ArchiveCheckpoint:
+    """Short-lived transaction view, never shared with another thread or phase."""
+
+    def __init__(self, archive, session):
+        self.archive, self.session = archive, session
+        self.thread = get_ident()
+        self.active, self.failed = True, False
+
+    def _call(self, operation, *args):
+        try:
+            if not self.active or self.thread != get_ident() or self.failed:
+                raise RuntimeConfigurationError("Archive checkpoint is inactive or foreign")
+            return operation(self.session, *args)
+        except Exception as exc:
+            self.failed = True
+            raise ArchiveStorageFailure("Archive checkpoint operation failed", cause_type=type(exc).__name__) from None
+        except BaseException:
+            self.failed = True
+            raise
+
+    def put(self, reference, text):
+        self._call(self.archive._put, reference, text)
+
+    def put_many(self, items):
+        self._call(self.archive._put_many, items)
+
+    def get_many(self, references):
+        result = self._call(self.archive._read_many, references)
+        if set(result) != set(references):
+            self.failed = True
+            raise RuntimeConfigurationError("Scoped archive references unavailable")
+        return result
+
+    def get(self, reference):
+        return self.get_many((reference,))[reference]
 
 
 class ReconciliationStatus(str, Enum):
@@ -558,8 +754,8 @@ def build_parallel_runtime(service, *, req, decision, store, deadline):
     except ValueError:
         raise RuntimeConfigurationError("AUTOMAP_PARALLEL_POOL_EPOCH requires a canonical UUID") from None
     # Bound only this provisioned scan/reduce pool; final mapping is not admitted here.
-    capacity = _integer(getattr(settings, "automap_parallel_pool_capacity", None), "AUTOMAP_PARALLEL_POOL_CAPACITY", maximum=8)
-    workers = _integer(getattr(settings, "automap_parallel_max_workers", 2), "AUTOMAP_PARALLEL_MAX_WORKERS", maximum=8)
+    capacity = _integer(getattr(settings, "automap_parallel_pool_capacity", None), "AUTOMAP_PARALLEL_POOL_CAPACITY", maximum=32)
+    workers = _integer(getattr(settings, "automap_parallel_max_workers", 2), "AUTOMAP_PARALLEL_MAX_WORKERS", maximum=32)
     chars = min(120_000, _integer(settings.agent_outbound_message_max_chars, "AGENT_OUTBOUND_MESSAGE_MAX_CHARS", maximum=100_000_000))
     size = min(120_000, _integer(settings.agent_outbound_message_max_bytes, "AGENT_OUTBOUND_MESSAGE_MAX_BYTES", maximum=100_000_000))
     budget = MessageBudget(chars, size)
@@ -568,7 +764,8 @@ def build_parallel_runtime(service, *, req, decision, store, deadline):
         max_workers=min(workers, capacity),
         max_calls=_integer(getattr(settings, "automap_parallel_max_calls", 32), "AUTOMAP_PARALLEL_MAX_CALLS", maximum=64),
         max_reduction_rounds=_integer(getattr(settings, "automap_parallel_max_reduction_rounds", 16), "AUTOMAP_PARALLEL_MAX_REDUCTION_ROUNDS", minimum=0, maximum=32),
-        candidate_cap=8, fan_in=16, max_selected_sources=64, max_selected_records=256)
+        candidate_cap=min(15, max(8, len(store.targets))), fan_in=16,
+        max_selected_sources=64, max_selected_records=256)
     expected_host = _host(settings.rest_snowflake_host)
     account_host = namespace.lower().replace(".", "-")
     canonical_hosts = {account_host + ".snowflakecomputing.com",
@@ -594,3 +791,33 @@ def build_parallel_runtime(service, *, req, decision, store, deadline):
         http_client=_shared_http_client(service._agent._base_url),
         config=ScanTransportConfig(agent=agent, max_response_bytes=120_000), admission=gate)
     return ParallelRuntimeBundle(scope, backend, gate, archive, limits)
+
+
+def build_fast_model_runtime(service, req, decision, store, deadline):
+    """Final mapping on the existing source agent, with no scan/reducer dispatch.
+
+    Reuse the parallel factory's checked caller, settings, independent sessions,
+    archive and global pool. Its isolated test-agent checks remain unchanged, but
+    that backend is never invoked here. The service attribute is authoritative;
+    neither a request nor model output may choose an agent or another namespace.
+    deadline is the caller's absolute model cutoff, including its existing reserve.
+    """
+    from app.core.automap_fast_transport import FastModelRuntime
+
+    settings = service._settings
+    source_agent = _fqn(getattr(service, "_source_mapping_agent_name", None), "source mapping agent")
+    metadata = _fqn(f"{settings.resolved_metadata_database}.{settings.resolved_metadata_schema}.OBJECT",
+                    "metadata namespace").rsplit(".", 1)[0]
+    if source_agent != metadata + ".AGT_SOURCE_MAPPING":
+        raise RuntimeConfigurationError("Fast mapping requires the existing metadata AGT_SOURCE_MAPPING")
+    capacity = _integer(getattr(settings, "automap_parallel_pool_capacity", None),
+                        "AUTOMAP_PARALLEL_POOL_CAPACITY", maximum=32)
+    if capacity != 4:
+        raise RuntimeConfigurationError("Fast mapping requires the provisioned four-permit global pool")
+    bundle = build_parallel_runtime(service, req=req, decision=decision, store=store, deadline=deadline)
+    backend = SnowflakeScanTransport(agent_client=service._agent,
+        http_client=bundle.backend._http_client,
+        config=ScanTransportConfig(agent=source_agent, max_response_bytes=120_000),
+        admission=bundle.admission)
+    return FastModelRuntime(bundle=replace(bundle, backend=backend), service=service,
+        req=req, decision=decision, store=store, deadline=deadline)

@@ -278,6 +278,7 @@ class WorkbenchContextSnapshotV1(BaseModel):
     compiled_mapping_script_sql: str | None = None
     compiled_mapping_ready: bool = False
     compiled_mapping_context_hash: str | None = None
+    compiled_mapping_semantic_context: list[dict[str, Any]] | None = None
     semantic: WorkspaceSemanticRef = Field(default_factory=WorkspaceSemanticRef)
     semantic_bundle: WorkspaceSemanticBundleRef | None = None
     mapping_artifacts: list[dict[str, Any]] = Field(default_factory=list)

@@ -22,6 +22,7 @@ from app.core.automap_scan import (
 )
 from app.core.automap_scan_transport import (
     AUTOMAP_USER_AGENT, DiagnosticEncoding, DiagnosticMedia, DiagnosticPhase, DiagnosticReason, DiagnosticStatus,
+    DiagnosticBlockType, DiagnosticContentKind, TerminalResponseReason,
     RawResponseBudgetError, ScanTransportConfig, ScanTransportDiagnostic, ScanTransportError,
     SnowflakeScanTransport, TerminalCallFailure, TerminalOutputBudgetError, TerminalResponseError,
 )
@@ -707,6 +708,120 @@ def test_terminal_malformed_or_tool_content_is_rejected(make_transport, content)
     backend, _ = make_transport(lambda _: response(answer(content=content)))
     with pytest.raises(TerminalResponseError):
         backend(request())
+
+
+@pytest.mark.parametrize("changes,reason,kinds,count", [
+    ({"message": TOKEN}, "invalid_message", (), 0),
+    ({"role": TOKEN}, "invalid_role", ("text",), 1),
+    ({"content": TOKEN}, "invalid_content_shape", (), 0),
+    ({"content": [TOKEN]}, "invalid_block_shape", ("non_object",), 1),
+    ({"content": [{"type": "text", "error": TOKEN}]}, "block_error", ("text",), 1),
+    ({"content": [{"type": "text", "text": {"value": TOKEN, "secret": TOKEN}}]},
+     "invalid_text_value", ("text",), 1),
+    ({"content": []}, "no_text", (), 0),
+    ({"content": [{"type": "thinking", "thinking": TOKEN}]}, "no_text", ("thinking",), 1),
+    ({"content": [{"type": "text", "text": " \n"}]}, "no_text", ("text",), 1),
+    ({"content": [{"type": "text", "text": "\ud800"}]}, "invalid_extraction", ("text",), 1),
+])
+def test_precise_terminal_reason_and_safe_shape(make_transport, caplog, changes, reason, kinds, count):
+    events = []
+    backend, _ = make_transport(lambda _: response(raw=json.dumps(answer(**changes)).encode()),
+                                diagnostic_sink=events.append)
+    gate, store = admission()
+    req = request()
+    with gate(req):
+        with pytest.raises(TerminalResponseError) as caught:
+            gate.wrap_backend(backend)(req)
+    error = caught.value
+    assert isinstance(error, RemoteCallCompleted)
+    assert error.response_reason is TerminalResponseReason(reason)
+    event = events[-1]
+    assert event.reason is DiagnosticReason.TERMINAL_RESPONSE
+    assert event.response_reason is error.response_reason
+    assert event.block_count == count and tuple(item.value for item in event.block_types) == kinds
+    assert store.complete.call_args.args[1] is Completion.FAILED
+    store.quarantine.assert_not_called()
+    expected = (f"Auto-map terminal response rejected code={reason} content_kind={event.content_kind.value} "
+                f"block_count={count} block_types={','.join(kinds) or 'none'}")
+    assert [record.getMessage() for record in caplog.records if record.name == backend.__module__] == [expected]
+    assert TOKEN not in caplog.text + json.dumps(asdict(event)) + str(error)
+
+
+@pytest.mark.parametrize("kind,expected", [
+    ("tool_use", "tool_use"), ("tool_result", "tool_result"), ("citation", "citation"), ("file", "file"),
+    ("error", "error"), (TOKEN + "\nBearer secret", "unknown"), ({"credential": TOKEN}, "invalid"),
+    (None, "invalid"), ("TEXT", "unknown"),
+])
+def test_nontext_block_types_are_diagnostic_only_never_skipped(make_transport, caplog, kind, expected):
+    events = []
+    blocks = [{"type": "text", "text": "{}"}, {"type": kind, "value": TOKEN}]
+    backend, _ = make_transport(lambda _: response(answer(content=blocks)), diagnostic_sink=events.append)
+    with pytest.raises(TerminalResponseError) as caught:
+        backend(request())
+    assert caught.value.response_reason is TerminalResponseReason.INVALID_CONTENT_KIND
+    assert set(events[-1].block_types) == {DiagnosticBlockType.TEXT, DiagnosticBlockType(expected)}
+    assert events[-1].block_count == 2
+    assert TOKEN not in caplog.text + json.dumps(asdict(events[-1]))
+    assert all(record.exc_info is None for record in caplog.records)
+
+
+def test_block_shape_projection_is_bounded_and_rejects_freeform():
+    error = TerminalResponseError("static", content=[{"type": TOKEN + str(index)} for index in range(1000)])
+    assert error.block_types == (DiagnosticBlockType.UNKNOWN,)
+    event = ScanTransportDiagnostic(SCOPE, "generation", "shard", DiagnosticPhase.FAILURE)
+    for changes in ({"response_reason": TOKEN}, {"content_kind": TOKEN}, {"block_types": (TOKEN,)},
+                    {"block_count": True}, {"block_count": -1}, {"block_count": 1_000_001},
+                    {"block_types": (DiagnosticBlockType.TEXT,) * 2}):
+        with pytest.raises(ValueError):
+            replace(event, **changes)
+
+
+@pytest.mark.parametrize("status", ["in_progress", TOKEN, None, "absent"])
+def test_diagnostic_content_cannot_upgrade_unknown_to_terminal(make_transport, caplog, status):
+    data = answer(status=status, content=[{"type": "tool_use", "name": TOKEN}])
+    if status == "absent":
+        del data["status"]
+    events = []
+    backend, _ = make_transport(lambda _: response(data), diagnostic_sink=events.append)
+    gate, store = admission()
+    req = request()
+    with gate(req), pytest.raises(ScanTransportError) as caught:
+        gate.wrap_backend(backend)(req)
+    assert not isinstance(caught.value, RemoteCallCompleted)
+    assert events[-1].response_reason is None
+    assert not caplog.records
+    store.quarantine.assert_called_once()
+    store.complete.assert_not_called()
+
+
+def test_valid_thinking_and_text_unchanged_and_no_failure_log(make_transport, caplog):
+    events = []
+    data = answer(content=[{"type": "thinking", "thinking": TOKEN},
+                           {"type": "text", "text": {"value": " {"}}, {"type": "text", "text": "} "}])
+    backend, _ = make_transport(lambda _: response(data), diagnostic_sink=events.append)
+    assert backend(request()) == " {} "
+    assert not caplog.records and all(event.response_reason is None for event in events)
+
+
+def test_extractor_exception_class_and_text_never_logged(make_transport, monkeypatch, caplog):
+    backend, _ = make_transport(lambda _: response())
+    error_type = type(TOKEN, (ValueError,), {})
+    monkeypatch.setattr(backend._agent_client, "_extract_text_and_thread", Mock(side_effect=error_type(TOKEN)))
+    with pytest.raises(TerminalResponseError) as caught:
+        backend(request())
+    assert caught.value.response_reason is TerminalResponseReason.INVALID_EXTRACTION
+    assert TOKEN not in caplog.text + "".join(traceback.format_exception(caught.value))
+
+
+def test_logging_failure_does_not_change_terminal_disposition(make_transport, monkeypatch):
+    backend, _ = make_transport(lambda _: response(answer(content=[{"type": "tool_use"}])))
+    monkeypatch.setattr("app.core.automap_scan_transport.logger.warning", Mock(side_effect=RuntimeError(TOKEN)))
+    gate, store = admission()
+    req = request()
+    with gate(req), pytest.raises(TerminalResponseError):
+        gate.wrap_backend(backend)(req)
+    assert store.complete.call_args.args[1] is Completion.FAILED
+    store.quarantine.assert_not_called()
 
 
 @pytest.mark.parametrize("wrapped", [False, True])

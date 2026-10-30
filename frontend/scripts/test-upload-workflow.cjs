@@ -19,7 +19,7 @@ function load(relative) {
 }
 const {buildSqlUploadWorkspace} = load('../src/features/sttm/mapping/sql-upload-workspace.ts');
 const {buildWorkbenchContextSnapshot} = load('../src/features/sttm/context/workbench-context.ts');
-const {relationAliasFor, readablePreviewSql} = load('../src/features/sttm/mapping/relation-alias.ts');
+const {relationAliasFor, readablePreviewSql, rewriteLegacyAliasReference} = load('../src/features/sttm/mapping/relation-alias.ts');
 const {hydrateDerivedColumns} = load('../src/features/sttm/shared/derived-source-columns.ts');
 const rootScope = {scope_id:'outer',query_kind:'select',parent_scope_id:null,clauses:{},joins:[],relations:[
   {relation_instance_id:'outer:0',alias:'result',relation_name:'final',source_scope_id:'final-scope'},
@@ -263,7 +263,14 @@ assert.ok(readable.endsWith(`-- ${alias}`));
 assert.equal(readablePreviewSql(`WITH contacts AS (SELECT 1) ${sql}`,nodes),`WITH contacts AS (SELECT 1) ${sql}`);
 assert.equal(readablePreviewSql(`SELECT "${alias}".ID FROM D.S.CONTACTS ${alias}`,nodes),`SELECT "${alias}".ID FROM D.S.CONTACTS ${alias}`);
 const collisionNodes = [...nodes,{identity:'D.OTHER.CONTACTS',alias:relationAliasFor('D.OTHER.CONTACTS')}];
-assert.equal(readablePreviewSql(sql,collisionNodes),sql);
+const collisionReadable = readablePreviewSql(sql,collisionNodes);
+assert.match(collisionReadable,/SELECT contacts_1.ID/);
+assert.match(collisionReadable,/FROM D.S.CONTACTS AS contacts_1 WHERE contacts_1.ID/);
+assert.ok(collisionReadable.includes(`'${alias}.ID'`));
+assert.ok(collisionReadable.endsWith(`-- ${alias}`));
+const legacySql = "accounts.ID = target.ID AND note = 'accounts.ID' -- accounts.ID\n/* accounts.ID */ SELECT \"accounts.ID\", $$accounts.ID$$, accounts.NAME";
+const rewritten = rewriteLegacyAliasReference(legacySql,new Map([['ACCOUNTS','accounts_gophxe']]));
+assert.equal(rewritten,"accounts_gophxe.ID = target.ID AND note = 'accounts.ID' -- accounts.ID\n/* accounts.ID */ SELECT \"accounts.ID\", $$accounts.ID$$, accounts_gophxe.NAME");
 console.log('Readable preview aliases preserve literals, comments, physical identities and collisions.');
 
 const providerPath = path.resolve(__dirname,'../src/features/sttm/context/sttm-builder-context.tsx');

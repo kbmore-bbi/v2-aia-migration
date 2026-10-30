@@ -1,16 +1,18 @@
 """Offline runtime pipeline tests. No SQL, sockets, or live model requests."""
+from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import asdict, replace
 import hashlib
 import json
 from threading import Barrier, Event, Lock, Thread
+from types import SimpleNamespace
 import time
 
 import httpx
 import pytest
 
 from app.core.automap_admission import Completion, Permit, ScanCallAdmission
-from app.core.automap_parallel import ParallelArchiveError, ParallelLimits, prepare_parallel
+from app.core.automap_parallel import _Archive, ParallelArchiveError, ParallelLimits, prepare_parallel
 from app.core.automap_reduce import CandidateKey
 from app.core.automap_retrieval import AutoMapContext
 from app.core.automap_scan import CandidateRole
@@ -38,6 +40,181 @@ class Archive:
 
     def value(self, reference):
         return json.loads(self.get(reference))["value"]
+
+
+class AtomicArchive(Archive):
+    def __init__(self):
+        super().__init__()
+        self.lock = Lock()
+        self.batches = []
+        self.fail_value = None
+
+    def can_put_many(self, items):
+        return 0 < len(items) <= 32 and len(json.dumps(items).encode("utf-8")) <= 1_000_000
+
+    def get_many(self, references):
+        return {reference: self.get(reference) for reference in references}
+
+    def put_many(self, items):
+        with self.checkpoint() as transaction:
+            transaction.put_many(items)
+
+    @contextmanager
+    def checkpoint(self):
+        pending = {}
+
+        def write(items):
+            assert self.can_put_many(items)
+            if self.fail_value and any(self.fail_value in text for text in items.values()):
+                raise OSError("PRIVATE archive error")
+            self.batches.append(len(items))
+            pending.update(items)
+
+        def read(references):
+            return {reference: pending[reference] if reference in pending else self.get(reference)
+                    for reference in references}
+
+        yield SimpleNamespace(put_many=write, get_many=read,
+                              put=lambda reference, text: pending.update({reference: text}))
+        with self.lock:
+            self.blobs.update(pending)
+
+
+def scoped_blob(scope, value):
+    text = json.dumps({"scope": asdict(scope), "generation": "test", "value": value})
+    return hashlib.sha256(text.encode()).hexdigest(), text
+
+
+def test_adapter_batch_is_thread_local_and_aborting_thread_cannot_publish_or_erase_other():
+    scope = SnapshotScope("caller", "snapshot")
+    storage = AtomicArchive()
+    adapter = _Archive(storage, scope)
+    barrier = Barrier(2)
+    failures = []
+    receipts = {}
+
+    def worker(name, fail):
+        try:
+            with adapter.batch():
+                for index in range(40):
+                    reference, text = scoped_blob(scope, f"{name}:{index}")
+                    adapter.put(reference, text)
+                receipts[name] = reference
+                assert adapter.get(reference) == text
+                barrier.wait(timeout=5)
+                with pytest.raises(ParallelArchiveError):
+                    adapter.get(receipts["success" if fail else "abort"])
+                barrier.wait(timeout=5)
+                # A swallowed archive read error poisons only this checkpoint.
+                if fail:
+                    raise ValueError("abort")
+        except (ValueError, ParallelArchiveError) as exc:
+            failures.append((name, exc))
+
+    # Separate visibility check must not poison the successful phase.
+    def successful():
+        try:
+            with adapter.batch():
+                for index in range(40):
+                    reference, text = scoped_blob(scope, f"success:{index}")
+                    adapter.put(reference, text)
+                receipts["success"] = reference
+                barrier.wait(timeout=5)
+                assert adapter.get(reference) == text
+                barrier.wait(timeout=5)
+        except Exception as exc:
+            failures.append(("success", exc))
+
+    threads = [Thread(target=worker, args=("abort", True)), Thread(target=successful)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=10)
+        assert not thread.is_alive()
+    assert [name for name, _ in failures] == ["abort"]
+    assert len(storage.blobs) == 40
+    assert receipts["success"] in storage.blobs and receipts["abort"] not in storage.blobs
+    assert max(storage.batches) <= 32
+
+
+def test_adapter_cache_is_bounded_phase_local_and_scope_checked_even_for_valid_hash():
+    scope = SnapshotScope("caller", "snapshot")
+    storage = AtomicArchive()
+    adapter = _Archive(storage, scope)
+    with adapter.batch():
+        for index in range(300):
+            reference, text = scoped_blob(scope, str(index) + "x" * 20_000)
+            adapter.put(reference, text)
+        phase = adapter._local.phase
+        assert len(phase["cache"]) <= 256 and phase["bytes"] <= 4_000_000
+        assert len(phase["pending"]) <= 32
+        assert adapter.get(reference) == text
+    assert adapter._local.phase is None
+    storage.blobs[reference] += " "
+    with pytest.raises(ParallelArchiveError):
+        adapter.get(reference)
+    foreign_ref, foreign = scoped_blob(SnapshotScope("other", "snapshot"), "PRIVATE")
+    storage.put(foreign_ref, foreign)
+    with pytest.raises(ParallelArchiveError) as error:
+        adapter.get(foreign_ref)
+    assert "PRIVATE" not in str(error.value)
+
+
+def test_adapter_fallback_keeps_plain_put_durable_and_never_invokes_partial_bulk_api():
+    scope = SnapshotScope("caller", "snapshot")
+    storage = Archive()
+    storage.put_many = lambda items: pytest.fail("Incomplete bulk interface must not activate batching")
+    adapter = _Archive(storage, scope)
+    reference, text = scoped_blob(scope, "receipt")
+    with adapter.batch():
+        adapter.put(reference, text)
+        assert storage.get(reference) == text
+    assert adapter.get(reference) == text
+
+
+def test_adapter_suppressed_phase_error_is_not_a_success():
+    class Suppressing(AtomicArchive):
+        @contextmanager
+        def checkpoint(self):
+            try:
+                with super().checkpoint() as transaction:
+                    yield transaction
+            except Exception:
+                pass
+
+    adapter = _Archive(Suppressing(), SnapshotScope("caller", "snapshot"))
+    with pytest.raises(ParallelArchiveError, match="checkpoint failed"):
+        with adapter.batch():
+            raise ValueError("PRIVATE")
+
+
+def test_real_pipeline_pending_request_is_durable_before_reducer_dispatch():
+    storage = AtomicArchive()
+    delegate = Backend()
+
+    def backend(request):
+        if packet(request)["protocol"] == "automap_reduce_v1":
+            texts = list(storage.blobs.values())
+            assert any(json.loads(text)["value"] == request.message for text in texts)
+            events = [json.loads(text)["value"].get("row", {}) for text in texts
+                      if isinstance(json.loads(text)["value"], dict)]
+            assert any(row.get("event") == "prepared" and row["round_id"] == request.shard_id for row in events)
+        return delegate(request)
+
+    result, _, _, _ = run(make_store(huge=False), archive=storage, backend=backend)
+    assert result.coverage.reduction_complete
+    assert storage.batches and max(storage.batches) <= 32
+
+
+@pytest.mark.parametrize("failure", ['"event":"prepared"', '"event":"accepted"', '"event":"response"'])
+def test_bulk_archive_failure_cannot_be_downgraded_to_validated_success(failure):
+    storage = AtomicArchive()
+    storage.fail_value = failure
+    backend = Backend()
+    with pytest.raises(ParallelArchiveError):
+        run(make_store(huge=False), archive=storage, backend=backend)
+    reductions = [request for request in backend.requests if packet(request)["protocol"] == "automap_reduce_v1"]
+    assert len(reductions) == (0 if "prepared" in failure else 1)
 
 
 class Pool:
@@ -445,6 +622,17 @@ def test_fallback_reserves_complementary_roles_across_targets():
     assert {(item["target_id"], item["role"]) for item in result.candidate_manifest["candidates"]} == {
         (target, role) for target in ("TARGET_0", "TARGET_1") for role in ("source", "grain")}
     assert "selection_constraints_blocked" not in {warning.code for warning in result.warnings}
+
+
+def test_candidate_selection_spreads_sources_across_targets_before_alternatives():
+    store = make_store(tables=1, huge=False, columns=3, targets=4)
+    limits = limits_for(store, max_reduction_rounds=0, candidate_cap=4,
+                        fan_in=8, max_selected_sources=4)
+    result, _, _, _ = run(store, limits=limits)
+    chosen = result.candidate_manifest["candidates"]
+    assert len(chosen) == 4
+    assert {item["target_id"] for item in chosen} == {f"TARGET_{index}" for index in range(4)}
+    assert all(item["role"] == "source" for item in chosen)
 
 
 def test_source_warning_schema_retains_oversized_table_identity_and_counts():

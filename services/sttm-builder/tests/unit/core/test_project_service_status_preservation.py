@@ -65,6 +65,43 @@ def _snapshot(**overrides: Any) -> dict[str, Any]:
     return base
 
 
+def test_autosave_updates_dashboard_target_from_selected_workspace(monkeypatch):
+    captured: dict[str, Any] = {}
+    service = ProjectService.__new__(ProjectService)
+    monkeypatch.setattr(ProjectService, "_sttm_table", property(lambda self: "DB.META.STTM"))
+    service._has_column = lambda table, column: True
+    service._actor_column_values = lambda table, user: {}
+    service._session = SimpleNamespace(sql=lambda statement, params=None: (
+        captured.update(statement=statement, params=params)
+        or SimpleNamespace(collect=lambda: [])))
+    service._update_sttm_draft_payload(
+        sttm_id="42", snapshot=_snapshot(), snapshot_id="snap", semantic_bundle_id=None,
+        semantic_bundle_hash=None, user_id="user",
+    )
+    assert "TARGET_TABLE = ?" in captured["statement"]
+    assert "DB.CUR.ACCOUNT_DIM" in captured["params"]
+
+
+def test_existing_dashboard_row_uses_saved_target_when_header_is_empty():
+    service = ProjectService.__new__(ProjectService)
+    record = service._sttm_from_row({
+        "STTM_ID": 42, "PROJECT_ID": 7, "TARGET_TABLE": "",
+        "DRAFT_PAYLOAD": {"target_table": {"database": "DB", "schema": "CUR", "table": "ACCOUNT_DIM"}},
+        "STTM_METADATA": {},
+    }, mapping_counts={})
+    assert record.target_table == "DB.CUR.ACCOUNT_DIM"
+
+
+def test_dashboard_prefers_current_draft_target_over_stale_header():
+    service = ProjectService.__new__(ProjectService)
+    record = service._sttm_from_row({
+        "STTM_ID": 42, "PROJECT_ID": 7, "TARGET_TABLE": "DB.CUR.OLD_TABLE",
+        "DRAFT_PAYLOAD": {"target_table": {"database": "DB", "schema": "CUR", "table": "ACCOUNT_DIM"}},
+        "STTM_METADATA": {},
+    }, mapping_counts={})
+    assert record.target_table == "DB.CUR.ACCOUNT_DIM"
+
+
 def test_semantic_hash_ignores_viewing_and_derived_artifacts() -> None:
     reopened = _snapshot(
         page="mapping",

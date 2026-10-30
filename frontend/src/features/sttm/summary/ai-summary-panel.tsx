@@ -2,13 +2,14 @@
 import { APP_FONT_FAMILY } from '@/theme/fonts';
 import { AiaBox, AiaIconButton, AiaLinearProgress, AiaChip, AiaPaper, AiaStack } from '@/components/ui';
 import { AiaText } from '@/components/ui/aia-text';
-import type { ReactNode } from "react";
+import { useRef, useState, type ReactNode } from "react";
 import {
   AllInclusiveIcon,
   CheckRoundedIcon,
   ErrorOutlineRoundedIcon,
   EastRoundedIcon,
   KeyboardDoubleArrowLeftRoundedIcon,
+  KeyboardArrowUpRoundedIcon,
   SwapHorizRoundedIcon,
   TableChartOutlinedIcon,
   WarningAmberRoundedIcon,
@@ -313,6 +314,8 @@ export function AiSummaryPanel({
   narrative,
   onCollapse,
 }: AiSummaryPanelProps) {
+  const contentRef = useRef<HTMLDivElement | null>(null);
+  const [showBackToTop, setShowBackToTop] = useState(false);
   const status = summaryStatusLabel(metrics);
   const statusChipColor =
     status === "Complete" ? "success" : status === "Partial" ? "warning" : "default";
@@ -331,17 +334,31 @@ export function AiSummaryPanel({
     >
       <AiaBox
         data-tour={TOUR_TARGETS.sttmSummaryAiSummary}
-        sx={{ px: 2, py: 1.5, borderBottom: "1px solid #e5e7eb", backgroundColor: "#fff" }}
+        sx={{ px: 2, py: 1.5, borderBottom: "1px solid #e5e7eb", backgroundColor: "#fff", flexShrink: 0 }}
       >
         <AiaStack direction="row" spacing={1} sx={{ alignItems: "center" }}>
           <SttmSidebarSectionIcon kind="ai" fontSize={18} />
           <AiaText sx={{ fontSize: "0.92rem", fontWeight: 700, color: "#111827" }}>
             AI Summary
           </AiaText>
+          {showBackToTop ? (
+            <AiaIconButton
+              size="small"
+              aria-label="Scroll AI summary to top"
+              onClick={() => contentRef.current?.scrollTo({ top: 0, behavior: "smooth" })}
+              sx={{ ml: "auto !important", color: "#475569" }}
+            >
+              <KeyboardArrowUpRoundedIcon sx={{ fontSize: 18 }} />
+            </AiaIconButton>
+          ) : null}
         </AiaStack>
       </AiaBox>
 
-      <AiaBox sx={{ flex: 1, minHeight: 0, overflowY: "auto", p: 2 }}>
+      <AiaBox
+        ref={contentRef}
+        onScroll={(event) => setShowBackToTop(event.currentTarget.scrollTop > 80)}
+        sx={{ flex: "1 1 0", minHeight: 0, maxHeight: "100%", overflowY: "auto", overscrollBehaviorY: "contain", scrollbarGutter: "stable", p: 2 }}
+      >
         <AiaStack spacing={2}>
           <AiaBox>
             <AiaBox

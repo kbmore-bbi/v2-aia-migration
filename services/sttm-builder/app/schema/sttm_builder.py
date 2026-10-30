@@ -1182,8 +1182,9 @@ class STTMBuilderResponse(BaseModel):
     meta: dict[str, Any] = Field(default_factory=dict)
 
     # Legacy fields kept for existing frontend callers during the migration.
-    thread_id: str = Field(
-        description="Cortex Agent thread ID — pass back on follow-up calls."
+    thread_id: str | None = Field(
+        default=None,
+        description="Cortex Agent thread ID when an agent call completed."
     )
     parent_message_id: int | None = Field(
         default=None,
@@ -1207,7 +1208,7 @@ class STTMBuilderResponse(BaseModel):
         cls,
         request: STTMBuilderEnvelopeRequest,
         *,
-        thread_id: str,
+        thread_id: str | None,
         parent_message_id: int | None,
         agent: SubAgent | None,
         result: SourceMappingResult | TransformationResult | None,

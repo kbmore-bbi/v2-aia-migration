@@ -8,6 +8,7 @@ from copy import deepcopy
 from dataclasses import replace
 import hashlib
 import json
+import re
 from threading import Barrier, Lock, RLock
 from concurrent.futures import ThreadPoolExecutor
 import time
@@ -42,7 +43,7 @@ class Database:
         self.claims = []
         self.requests_threads = []
         self.fail_sql = None
-        self.insert_count = 1
+        self.insert_count = None
         self.commit_failure = None
         self.fail_release_commit = False
         self.release_result = None
@@ -62,11 +63,11 @@ class Session:
         assert not self.transaction
         self.closed = True
 
-    def sql(self, query, params=None):
+    def sql(self, query, params=None, _emit_ast=True):
         assert not self.closed
         assert not query.lstrip().upper().startswith(("CREATE", "ALTER", "DROP", "GRANT"))
 
-        def collect(*, statement_params=None):
+        def collect(*, statement_params=None, _emit_ast=True):
             self.database.log.append((self, query, deepcopy(params), statement_params))
             if self.database.fail_sql and self.database.fail_sql in query:
                 raise RuntimeError("PRIVATE_TOKEN_AND_PAYLOAD")
@@ -105,9 +106,34 @@ class Session:
                 return []
             if query.startswith("SELECT BODY"):
                 return [{"BODY": text} for text in self.database.blobs.get(tuple(params), [])[:2]]
+            if query.startswith("SELECT CONTENT_HASH"):
+                assert "OWNER_ID = ? AND ACCESS_SCOPE = ? AND SNAPSHOT_ID = ?" in query
+                assert "GROUP BY CONTENT_HASH" in query and "COUNT(DISTINCT BODY)" in query
+                assert query.count("?") == len(params)
+                inline_bytes = int(re.search(r"<= (\d+)", query).group(1))
+                rows = []
+                for reference in params[3:]:
+                    key = (*params[:3], reference)
+                    texts = [*self.database.blobs.get(key, []),
+                             *(text for pending_key, text in self.pending if pending_key == key)]
+                    if texts:
+                        bodies = [text for text in texts if text is not None]
+                        text = min(bodies) if bodies else None
+                        size = len(text.encode("utf-8")) if text is not None else None
+                        rows.append({"CONTENT_HASH": reference, "ROW_COUNT": len(texts),
+                            "BODY_COUNT": len(bodies), "BODY_VERSIONS": len(set(bodies)), "BODY_BYTES": size,
+                            "BODY": text if size is not None and size <= inline_bytes else None})
+                return rows
             if query.startswith("INSERT INTO"):
-                self.pending.append((tuple(params[:4]), params[4]))
-                return [{"number of rows inserted": self.database.insert_count}]
+                if "FLATTEN" in query:
+                    items = json.loads(params[3])
+                    self.pending.extend(((*params[:3], item["reference"]), item["body"]) for item in items)
+                    count = len(items)
+                else:
+                    self.pending.append((tuple(params[:4]), params[4]))
+                    count = 1
+                return [{"number of rows inserted": self.database.insert_count
+                         if self.database.insert_count is not None else count}]
             if query.startswith(("SELECT STATE, RECONCILIATION_REF", "SELECT RECONCILIATION_REF")):
                 assert query.count("?") == len(params) == 9
                 assert "LIMIT 2" in query and "CURRENT_ACCOUNT_NAME()" in query
@@ -228,6 +254,11 @@ def harness(monkeypatch):
             "thread_id") == outgoing["thread_id"] for slot in database.slots)
         assert "models" not in outgoing
         body = json.loads(outgoing["messages"][0]["content"][0]["text"])
+        archived = [json.loads(text)["value"] for texts in database.blobs.values() for text in texts]
+        assert any(isinstance(value, dict) and value.get("protocol") == "automap_exact_snapshot_v1"
+                   for value in archived)
+        assert any(isinstance(value, dict) and value.get("protocol") == "automap_prepared_snapshot_v1"
+                   for value in archived)
         if body["protocol"] == "automap_scan_context_v1":
             candidates = [{"record_id": record["record_id"], "role": "source",
                            "evidence_refs": [record["record_id"]]}
@@ -235,6 +266,9 @@ def harness(monkeypatch):
             answer = {"generation": body["generation"], "shard_id": body["batch"]["shard_id"],
                       "targets": [{"target_id": target, "candidates": candidates} for target in body["target_ids"]]}
         else:
+            assert any(isinstance(value, str) and json.loads(value) == outgoing["messages"] for value in archived)
+            assert any(isinstance(value, dict) and value.get("row", {}).get("event") == "prepared"
+                       and value["row"]["round_id"] == body["round_id"] for value in archived)
             count = body["response_schema"]["properties"]["selected_ids"]["maxItems"]
             answer = {"generation": body["generation"], "round_id": body["round_id"], "complete": True,
                       "selected_ids": [item["candidate_id"] for item in body["candidates"][:count]],
@@ -400,7 +434,7 @@ def test_missing_required_configuration_fails_before_io(harness, field):
     ("automap_parallel_permit_table_fqn", "OTHER.META.PERMITS"),
     ("automap_parallel_pool_epoch", "not-a-uuid"),
     ("automap_parallel_pool_capacity", True), ("automap_parallel_pool_capacity", 0),
-    ("automap_parallel_pool_capacity", 9), ("automap_parallel_max_workers", 9),
+    ("automap_parallel_pool_capacity", 33), ("automap_parallel_max_workers", 33),
     ("automap_parallel_pool_capacity", False), ("automap_parallel_pool_capacity", 1.0),
     ("automap_parallel_max_workers", True), ("automap_parallel_max_workers", False),
     ("automap_parallel_max_workers", 0), ("automap_parallel_max_workers", 1.0),
@@ -609,7 +643,7 @@ def test_archive_detects_corrupt_storage_and_wrong_blob_scope(harness):
         bundle.archive.put(hashlib.sha256(foreign.encode()).hexdigest(), foreign)
 
 
-@pytest.mark.parametrize("failed", ["INSERT INTO", "COMMIT", "SELECT BODY"])
+@pytest.mark.parametrize("failed", ["INSERT INTO", "COMMIT", "SELECT CONTENT_HASH"])
 def test_archive_failures_rollback_discard_and_hide_sensitive_errors(harness, failed):
     bundle = build(harness)
     reference, text = blob(bundle)
@@ -653,6 +687,18 @@ def test_runtime_bounded_capacity_clamps_workers_and_uses_matching_inventory(har
     assert result.coverage.scan_complete and result.coverage.reduction_complete
     assert len(harness.database.claims) == len(harness.requests) > 0
     assert all(slot["STATE"] == "FREE" for slot in harness.database.slots)
+
+
+@pytest.mark.parametrize("targets,expected_cap", [(1, 8), (10, 10), (18, 15)])
+def test_reduction_capacity_covers_four_batch_target_count(harness, targets, expected_cap):
+    payload = deepcopy(harness.store.original)
+    payload["data"]["attributes"] = [
+        {"target_attribute": f"TARGET_{index}"} for index in range(targets)
+    ]
+    harness.store = AutoMapContext(payload)
+    bundle = build(harness)
+    assert bundle.limits.candidate_cap == expected_cap
+    assert bundle.limits.fan_in > bundle.limits.candidate_cap
 
 
 @pytest.mark.parametrize("capacity", [1, 2, 4, 8])
@@ -701,7 +747,7 @@ def test_sql_is_parameterized_bounded_and_parses_offline(harness):
     bundle.archive.get(blob(bundle)[0])
     for _, sql, params, options in harness.database.log:
         sqlglot.parse_one(sql, dialect="snowflake")
-        if "AS NATIVE_USER" in sql or sql.startswith(("SELECT BODY", "INSERT INTO")):
+        if "AS NATIVE_USER" in sql or sql.startswith(("SELECT CONTENT_HASH", "INSERT INTO")):
             assert 1 <= int(options["STATEMENT_TIMEOUT_IN_SECONDS"]) <= 5
             assert options["LOCK_TIMEOUT"] == "1"
         if params:
@@ -771,7 +817,7 @@ def test_admission_inventory_failure_never_dispatches(harness):
 def test_archive_unavailable_blocks_all_model_dispatch(harness):
     from app.core.automap_parallel import ParallelArchiveError
     bundle = build(harness)
-    harness.database.fail_sql = "SELECT BODY"
+    harness.database.fail_sql = "SELECT CONTENT_HASH"
     with pytest.raises(ParallelArchiveError):
         prepare_parallel(harness.store, scope=bundle.scope, backend=bundle.backend,
             admission=bundle.admission, archive=bundle.archive, limits=bundle.limits, deadline=harness.deadline)
@@ -793,6 +839,399 @@ def test_archive_budget_rejects_without_truncation_or_insert(harness):
     with pytest.raises(runtime.RuntimeConfigurationError, match="budget"):
         bundle.archive.put(*blob(bundle, "private" * 100))
     assert not harness.database.blobs
+
+
+def test_bulk_archive_one_transaction_one_lookup_one_insert_and_exact_read(harness):
+    bundle = build(harness)
+    items = dict(blob(bundle, f"receipt-{index}") for index in range(32))
+    harness.database.log.clear()
+    bundle.archive.put_many(items)
+    queries = [sql for _, sql, _, _ in harness.database.log]
+    assert len(queries) == 8  # four lease/identity/cleanup calls + four archive statements
+    statements = [sql for sql in queries if sql.startswith(("BEGIN", "SELECT CONTENT_HASH", "INSERT", "COMMIT"))]
+    assert statements[0] == "BEGIN TRANSACTION" and statements[-1] == "COMMIT"
+    assert " IN (" in statements[1] and "FLATTEN" in statements[2]
+    assert len(harness.database.blobs) == 32
+    harness.database.log.clear()
+    assert bundle.archive.get_many(tuple(items)) == items
+    assert len(harness.database.log) == 5  # lease guards/cleanup + one bounded lookup
+    bundle.archive.put_many(items)
+    assert not any(sql.startswith("INSERT") for _, sql, _, _ in harness.database.log)
+    for _, sql, params, _ in harness.database.log:
+        sqlglot.parse_one(sql, dialect="snowflake")
+        if params:
+            assert sql.count("?") == len(params)
+
+
+@pytest.mark.parametrize("count", [0, 1, 3, True, "2"])
+def test_bulk_bad_ack_rolls_back_entire_checkpoint(harness, count):
+    bundle = build(harness)
+    harness.database.insert_count = count
+    with pytest.raises(runtime.ArchiveStorageFailure):
+        bundle.archive.put_many(dict(blob(bundle, index) for index in range(2)))
+    assert not harness.database.blobs
+    assert any(sql == "ROLLBACK" for _, sql, _, _ in harness.database.log)
+
+
+@pytest.mark.parametrize("failure", ["before", "after"])
+def test_bulk_ambiguous_commit_never_reports_success_or_retries(harness, failure):
+    bundle = build(harness)
+    harness.database.commit_failure = failure
+    with pytest.raises(runtime.ArchiveStorageFailure) as error:
+        bundle.archive.put_many(dict(blob(bundle, index) for index in range(2)))
+    assert "PRIVATE" not in str(error.value)
+    assert len(harness.database.blobs) == (2 if failure == "after" else 0)
+    assert sum(sql == "COMMIT" for _, sql, _, _ in harness.database.log) == 1
+    assert sum(sql.startswith("INSERT") for _, sql, _, _ in harness.database.log) == 1
+
+
+def test_phase_exception_rolls_back_flushed_chunks_and_unknown_root(harness):
+    from app.core.automap_parallel import _Archive, ParallelArchiveError
+    bundle = build(harness)
+    archive = _Archive(bundle.archive, bundle.scope)
+    items = dict(blob(bundle, index) for index in range(70))
+    with pytest.raises(ParallelArchiveError):
+        with archive.batch():
+            for reference, text in items.items():
+                archive.put(reference, text)
+                assert archive.get(reference) == text
+            assert not harness.database.blobs
+            assert sum(sql.startswith("INSERT") for _, sql, _, _ in harness.database.log) == 2
+            raise ValueError("invalid tree")
+    assert not harness.database.blobs
+    for reference in (next(iter(items)), next(reversed(items))):
+        with pytest.raises(runtime.ArchiveStorageFailure):
+            bundle.archive.get(reference)
+    # All pending/cache state was discarded; subsequent ordinary put is durable.
+    archive.put(*blob(bundle, "new phase"))
+    assert len(harness.database.blobs) == 1
+
+
+def test_checkpoint_success_commits_all_bounded_chunks_at_once(harness):
+    from app.core.automap_parallel import _Archive
+    bundle = build(harness)
+    archive = _Archive(bundle.archive, bundle.scope)
+    items = dict(blob(bundle, index) for index in range(70))
+    harness.database.log.clear()
+    with archive.batch():
+        for reference, text in items.items():
+            archive.put(reference, text)
+        assert not harness.database.blobs
+    assert len(harness.database.blobs) == 70
+    queries = [sql for _, sql, _, _ in harness.database.log]
+    assert len(queries) == 12  # four lease guards/cleanup + BEGIN + 3*(lookup+insert) + COMMIT
+    assert queries.count("COMMIT") == 1
+    for _, sql, params, _ in harness.database.log:
+        sqlglot.parse_one(sql, dialect="snowflake")
+        if "FLATTEN" in sql:
+            assert len(json.loads(params[-1])) <= 32
+            assert bundle.archive._request_bytes(sql, params) <= 1_000_000
+
+
+def test_late_chunk_bad_ack_rolls_back_earlier_successful_insert(harness, monkeypatch):
+    from app.core.automap_parallel import _Archive, ParallelArchiveError
+    bundle = build(harness)
+    original = bundle.archive._sql
+    inserts = []
+
+    def sql(session, query, params=None):
+        rows = original(session, query, params)
+        if query.startswith("INSERT"):
+            inserts.append(query)
+            if len(inserts) == 2:
+                return [{"number of rows inserted": 0}]
+        return rows
+
+    monkeypatch.setattr(bundle.archive, "_sql", sql)
+    adapter = _Archive(bundle.archive, bundle.scope)
+    with pytest.raises(ParallelArchiveError):
+        with adapter.batch():
+            for index in range(70):
+                adapter.put(*blob(bundle, index))
+    assert len(inserts) == 2 and not harness.database.blobs
+    assert any(query == "ROLLBACK" for _, query, _, _ in harness.database.log)
+
+
+@pytest.mark.parametrize("event", ["prepared", "accepted"])
+def test_native_commit_failure_cannot_dispatch_or_publish_success(harness, monkeypatch, event):
+    from app.core.automap_parallel import ParallelArchiveError
+    bundle = build(harness)
+    original = bundle.archive._sql
+
+    def sql(session, query, params=None):
+        rows = original(session, query, params)
+        if query.startswith("INSERT") and "FLATTEN" in query:
+            if any(f'"event":"{event}"' in item["body"] for item in json.loads(params[-1])):
+                harness.database.commit_failure = "after"
+        return rows
+
+    monkeypatch.setattr(bundle.archive, "_sql", sql)
+    with pytest.raises(ParallelArchiveError):
+        prepare_parallel(harness.store, scope=bundle.scope, backend=bundle.backend,
+            admission=bundle.admission, archive=bundle.archive, limits=bundle.limits, deadline=harness.deadline)
+    # Scan is already committed/executed; a lost pending-request ACK prevents
+    # even the first reducer call, and a lost accepted ACK prevents any next call.
+    protocols = [json.loads(json.loads(request.content)["messages"][0]["content"][0]["text"])["protocol"]
+                 for request in harness.requests]
+    assert protocols.count("automap_reduce_v1") == (0 if event == "prepared" else 1)
+    assert not any(json.loads(text)["value"].get("protocol") == "automap_parallel_outcome_v1"
+        for texts in harness.database.blobs.values() for text in texts if isinstance(json.loads(text)["value"], dict))
+
+
+@pytest.mark.parametrize("change", ["native_user", "role", "actor_id", "account_namespace", "snapshot", "table"])
+def test_bulk_scoped_handles_never_authorize_foreign_namespace(harness, change):
+    bundle = build(harness)
+    items = dict(blob(bundle, index) for index in range(2))
+    bundle.archive.put_many(items)
+    caller, scope, table = CALLER, bundle.scope, "DB.META.ARCHIVE"
+    if change == "snapshot":
+        scope = replace(scope, snapshot_id="other")
+    elif change == "table":
+        table = "DB.META.OTHER_ARCHIVE"
+    else:
+        caller = replace(caller, **{change: "OTHER.ACCOUNT" if change == "account_namespace" else "other"})
+        if change == "native_user":
+            scope = replace(scope, owner_id=caller.native_user)
+
+    @contextmanager
+    def provider():
+        session = Session(harness.database, caller)
+        if change == "table":
+            # Independent provisioned table, with no rows; not an owner fallback.
+            session = Session(Database(), caller)
+        yield session
+
+    foreign = runtime.SnowflakeReductionArchive(session_factory=provider, table=table,
+        caller=caller, scope=scope, deadline=harness.deadline)
+    with pytest.raises(runtime.ArchiveStorageFailure):
+        foreign.get_many(tuple(items))
+
+
+@pytest.mark.parametrize("bad_rows", ["third_conflict", "null", "bad_hash"])
+def test_bulk_verifies_all_duplicates_not_only_first_two(harness, bad_rows):
+    bundle = build(harness)
+    reference, text = blob(bundle)
+    bundle.archive.put(reference, text)
+    key = next(iter(harness.database.blobs))
+    harness.database.blobs[key] = {
+        "third_conflict": [text, text, text + " "], "null": [text, None], "bad_hash": [text + " "]}[bad_rows]
+    for operation in (lambda: bundle.archive.get_many((reference,)),
+                      lambda: bundle.archive.put_many({reference: text})):
+        with pytest.raises(runtime.ArchiveStorageFailure):
+            operation()
+
+
+def test_bulk_rejects_bad_bounds_before_insert_and_accounts_for_double_json_encoding(harness):
+    bundle = build(harness)
+    archive = bundle.archive
+    items = dict(blob(bundle, index) for index in range(33))
+    harness.database.log.clear()
+    for references in ((), tuple(items), (next(iter(items)),) * 2, ("bad",)):
+        with pytest.raises(runtime.RuntimeConfigurationError):
+            archive.get_many(references)
+    with pytest.raises(runtime.RuntimeConfigurationError):
+        archive.put_many(items)
+    assert not harness.database.log
+    reference, text = blob(bundle, "\u4e1a" * 180_000)
+    assert len(text.encode("utf-8")) < 1_000_000
+    sql, params = archive._insert_many_statement({reference: text})
+    assert archive._request_bytes(sql, params) > 1_000_000
+    assert not archive.can_put_many({reference: text})
+    with pytest.raises(runtime.RuntimeConfigurationError):
+        archive.put_many({reference: text})
+    assert not harness.database.blobs
+    # The adapter must use native single put, not split/truncate this snapshot.
+    from app.core.automap_parallel import _Archive
+    adapter = _Archive(archive, bundle.scope)
+    with adapter.batch():
+        adapter.put(reference, text)
+    assert archive.get(reference) == text
+    assert all("FLATTEN" not in sql for _, sql, _, _ in harness.database.log if sql.startswith("INSERT"))
+
+
+def test_single_exact_16mb_snapshot_and_bounded_large_read_fallback(harness):
+    bundle = build(harness)
+    archive = bundle.archive
+    _, empty = blob(bundle, "")
+    reference, text = blob(bundle, "x" * (16_000_000 - len(empty.encode("utf-8"))))
+    assert len(text.encode("utf-8")) == 16_000_000
+    archive.put(reference, text)
+    assert archive.get(reference) == text
+    small_ref, small = blob(bundle, "small")
+    archive.put(small_ref, small)
+    # Combined reads cannot materialize more than one maximum-sized body.
+    with pytest.raises(runtime.ArchiveStorageFailure):
+        archive.get_many((reference, small_ref))
+    medium_ref, medium = blob(bundle, "m" * 100_000)
+    archive.put(medium_ref, medium)
+    more = dict(blob(bundle, index) for index in range(20))
+    archive.put_many(more)
+    harness.database.log.clear()
+    assert archive.get_many((medium_ref, *more)) == {medium_ref: medium, **more}
+    assert sum(sql.startswith("SELECT CONTENT_HASH") for _, sql, _, _ in harness.database.log) == 2
+
+
+def test_checkpoint_byte_limit_splits_before_record_limit_without_losing_unicode(harness):
+    from app.core.automap_parallel import _Archive
+    bundle = build(harness)
+    adapter = _Archive(bundle.archive, bundle.scope)
+    items = dict(blob(bundle, str(index) + "\u4e1a" * 40_000) for index in range(10))
+    with adapter.batch():
+        for reference, text in items.items():
+            adapter.put(reference, text)
+    inserts = [(sql, params) for _, sql, params, _ in harness.database.log if sql.startswith("INSERT")]
+    assert len(inserts) > 1
+    for sql, params in inserts:
+        assert "FLATTEN" in sql
+        assert len(json.loads(params[-1])) < 32
+        assert bundle.archive._request_bytes(sql, params) <= 1_000_000
+    assert bundle.archive.get_many(tuple(items)) == items
+
+
+def test_checkpoint_deadline_expiry_rolls_back_without_extending_budget(harness):
+    bundle = build(harness)
+    archive = bundle.archive
+    with pytest.raises(runtime.ArchiveStorageFailure):
+        with archive.checkpoint() as checkpoint:
+            checkpoint.put_many(dict(blob(bundle, index) for index in range(2)))
+            archive._deadline = time.monotonic() - 1
+    assert not harness.database.blobs
+    assert any(sql == "ROLLBACK" for _, sql, _, _ in harness.database.log)
+    later = archive.with_deadline(harness.deadline)
+    assert later._scope == archive._scope and later._caller == archive._caller and later._table == archive._table
+    assert archive._deadline < time.monotonic() and later._deadline == harness.deadline
+
+
+def test_archive_sql_disables_snowpark_ast_payload_duplication(harness, monkeypatch):
+    bundle = build(harness)
+    options = []
+    original_sql = Session.sql
+
+    def sql(session, query, params=None, **kwargs):
+        dataframe = original_sql(session, query, params, **kwargs)
+        if "DB.META.ARCHIVE" not in query:
+            return dataframe
+        assert kwargs == {"_emit_ast": False}
+
+        def collect(**collect_kwargs):
+            assert collect_kwargs["_emit_ast"] is False
+            options.append(collect_kwargs)
+            return dataframe.collect(**collect_kwargs)
+
+        return SimpleNamespace(collect=collect)
+
+    monkeypatch.setattr(Session, "sql", sql)
+    items = dict(blob(bundle, index) for index in range(2))
+    bundle.archive.put_many(items)
+    assert bundle.archive.get_many(tuple(items)) == items
+    assert len(options) == 3
+
+
+def test_rollback_failure_cannot_turn_checkpoint_into_success(harness, monkeypatch):
+    database = Database()
+    session = Session(database)
+
+    @contextmanager
+    def provider():
+        yield session
+
+    archive = runtime.SnowflakeReductionArchive(session_factory=provider, table="DB.META.ARCHIVE",
+        caller=CALLER, scope=runtime.SnapshotScope(CALLER.native_user, "snapshot"), deadline=harness.deadline)
+    bundle = SimpleNamespace(scope=archive._scope)
+    database.insert_count = 0
+    database.fail_sql = "ROLLBACK"
+    with pytest.raises(runtime.ArchiveStorageFailure):
+        archive.put_many(dict(blob(bundle, index) for index in range(2)))
+    assert not database.blobs
+    assert not any(query == "COMMIT" for _, query, _, _ in database.log)
+    database.fail_sql = None
+    session.sql("ROLLBACK").collect()  # test-only cleanup of the deliberately failed lease
+
+
+def test_suppressing_provider_cannot_ack_failed_bulk_write(harness):
+    database = Database()
+    database.insert_count = False
+
+    @contextmanager
+    def provider():
+        try:
+            yield Session(database)
+        except Exception:
+            pass
+
+    archive = runtime.SnowflakeReductionArchive(session_factory=provider, table="DB.META.ARCHIVE",
+        caller=CALLER, scope=runtime.SnapshotScope(CALLER.native_user, "snapshot"), deadline=harness.deadline)
+    with pytest.raises(runtime.ArchiveStorageFailure):
+        archive.put_many(dict(blob(SimpleNamespace(scope=archive._scope), index) for index in range(2)))
+    assert not database.blobs
+
+
+@pytest.mark.parametrize("field,value", [("CONTENT_HASH", "0" * 64), ("ROW_COUNT", True),
+    ("BODY_COUNT", 0), ("BODY_VERSIONS", 2), ("BODY_BYTES", 16_000_001), ("BODY", "corrupt")])
+def test_bulk_rejects_malformed_or_foreign_returned_rows(harness, monkeypatch, field, value):
+    bundle = build(harness)
+    reference, text = blob(bundle)
+    bundle.archive.put(reference, text)
+    original_sql = bundle.archive._sql
+
+    def sql(session, query, params=None):
+        rows = original_sql(session, query, params)
+        if query.startswith("SELECT CONTENT_HASH"):
+            rows[0][field] = value
+        return rows
+
+    monkeypatch.setattr(bundle.archive, "_sql", sql)
+    with pytest.raises(runtime.ArchiveStorageFailure):
+        bundle.archive.get_many((reference,))
+
+
+def test_native_checkpoint_rejects_cross_thread_and_retained_views(harness):
+    bundle = build(harness)
+    with pytest.raises(runtime.ArchiveStorageFailure):
+        with bundle.archive.checkpoint() as checkpoint:
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                with pytest.raises(runtime.ArchiveStorageFailure):
+                    pool.submit(checkpoint.put, *blob(bundle)).result()
+    with pytest.raises(runtime.ArchiveStorageFailure):
+        checkpoint.put(*blob(bundle))
+    assert not harness.database.blobs
+
+
+def test_measured_initializer_sql_calls_bulk_versus_durable_legacy(harness):
+    from app.core.automap_parallel import _Archive
+    from app.core.automap_reduce import CandidateReduction, ReductionPolicy
+    from app.core.automap_scan_context import prepare_scan_context
+    from app.core.automap_scan import CandidateRole, ScanCandidate, ScanResult, ScanStatus, ShardScanResult, TargetCandidates
+
+    bundle = build(harness)
+    prepared = prepare_scan_context(harness.store, owner_id=CALLER.native_user, budget=bundle.limits.scan_budget)
+    descriptor, = prepared.registry.directory(scope=bundle.scope).payload["entries"]
+    records = prepared.registry.read_shard(scope=bundle.scope, shard_id=descriptor["shard_id"]).payload["records"]
+    candidates = tuple(ScanCandidate(record["record_id"], CandidateRole.SOURCE, (record["record_id"],))
+                       for record in records if record["kind"] == "source_column")
+    scan = ScanResult(bundle.scope, prepared.registry.generation, prepared.target_ids,
+        (ShardScanResult(bundle.scope, prepared.registry.generation, descriptor["shard_id"], prepared.target_ids,
+            ScanStatus.SUCCEEDED, tuple(TargetCandidates(target, candidates) for target in prepared.target_ids)),), 0)
+    policy = ReductionPolicy(8, 16, bundle.limits.reduction_budget, bundle.limits.output_budget, 50, harness.deadline)
+    legacy = SimpleNamespace(put=bundle.archive.put, get=bundle.archive.get)
+    measurements = []
+    results = []
+    persisted = []
+    for storage in (legacy, bundle.archive):
+        harness.database.blobs.clear()
+        harness.database.log.clear()
+        job = CandidateReduction(scan, prepared, scope=bundle.scope,
+                                 archive=_Archive(storage, bundle.scope), policy=policy)
+        results.append(job.result)
+        persisted.append(deepcopy(harness.database.blobs))
+        queries = [sql for _, sql, _, _ in harness.database.log]
+        measurements.append((len(queries), queries.count("BEGIN TRANSACTION"),
+                             sum(sql.startswith("INSERT") for sql in queries)))
+    assert results[0] == results[1] and persisted[0] == persisted[1]
+    assert measurements[1][0] < measurements[0][0] / 5
+    assert measurements[1][1] == 1
+    print(f"ARCHIVE_SQL_PROOF candidates={len(candidates)} legacy(sql,transactions,inserts)={measurements[0]} "
+          f"bulk={measurements[1]} identical_blobs={len(persisted[0])}")
 
 
 def test_model_guard_denial_does_not_initialize_resources(harness):
@@ -910,12 +1349,12 @@ def test_operator_reconciliation_commits_evidence_before_fenced_release(harness,
     insert = next(index for index, sql in enumerate(queries) if sql.startswith("INSERT INTO"))
     release = next(index for index, sql in enumerate(queries) if "SET STATE = 'FREE'" in sql)
     assert "COMMIT" in queries[insert:release]
-    assert any(sql.startswith("SELECT BODY") for sql in queries[insert + 1:release])
+    assert any(sql.startswith("SELECT CONTENT_HASH") for sql in queries[insert + 1:release])
     for _, sql, params, _ in harness.database.log:
         sqlglot.parse_one(sql, dialect="snowflake")
         if params:
             assert sql.count("?") == len(params)
-        if sql.startswith("SELECT BODY"):
+        if sql.startswith("SELECT CONTENT_HASH"):
             assert params[:3] == [CALLER.native_user, CALLER.access_scope, case.bundle.scope.snapshot_id]
 
 
@@ -993,7 +1432,7 @@ def test_operator_no_terminal_or_malformed_evidence_never_releases(harness, reco
     assert all(sql.startswith("SELECT") or sql == "ROLLBACK" for _, sql, _, _ in harness.database.log)
 
 
-@pytest.mark.parametrize("failure", ["INSERT INTO", "COMMIT", "SELECT BODY"])
+@pytest.mark.parametrize("failure", ["INSERT INTO", "COMMIT", "SELECT CONTENT_HASH"])
 def test_operator_archive_failure_leaves_quarantined(harness, recovery_case, failure):
     harness.database.fail_sql = failure
     result = reconcile(recovery_case)

@@ -514,6 +514,7 @@ class SemanticContextService:
             derived_records=derived_records,
             relationships=bundle_relationships,
             requested_level=achieved_level,
+            canonical_records=records,
         )
         lineage = [self._lineage_from_record(record) for record in derived_records]
         # DataHub enrichment is intentionally outside the interactive request
@@ -1488,11 +1489,16 @@ class SemanticContextService:
         derived_records: list[Any],
         relationships: list[dict[str, Any]],
         requested_level: SemanticLevel,
+        canonical_records: list[dict[str, Any]] | None = None,
     ) -> list[SemanticContextItem]:
-        table_records = self._semantic_model_service.get_table_records(
-            self._session,
-            selected_source_tables,
-        )
+        # Reuse the read-only snapshot used for bundle versions and composition.
+        # An explicit empty snapshot is authoritative; only legacy callers fetch.
+        table_records = canonical_records
+        if table_records is None:
+            table_records = self._semantic_model_service.get_table_records(
+                self._session,
+                selected_source_tables,
+            )
         table_records_by_name = {
             f"{record['database']}.{record['schema_name']}.{record['table_name']}".upper(): record
             for record in table_records

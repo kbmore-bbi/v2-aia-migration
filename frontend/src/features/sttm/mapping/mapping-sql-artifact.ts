@@ -1,19 +1,38 @@
+import { sha256 } from "@noble/hashes/sha256";
 import type { MappingState } from "@/features/sttm/types/sttm.types";
 import type { SemanticContextItem } from "@/types/api-contract";
 
+function compilerDigest(serialized: string): string {
+  const bytes = sha256(new TextEncoder().encode(serialized));
+  return `sha256:${Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("")}`;
+}
+
+export function normalizeCompilerContextHash(value: string | null | undefined): string | null {
+  if (!value) return null;
+  if (/^sha256:[0-9a-f]{64}$/.test(value)) return value;
+  try {
+    // Old snapshots stored the serialized compiler input in this field.
+    const parsed = JSON.parse(value);
+    return parsed && typeof parsed === "object" ? compilerDigest(value) : null;
+  } catch {
+    return null;
+  }
+}
+
 export function savedCompilerSemanticContext(
   contextHash: string | null | undefined, projectId: string | null | undefined,
+  savedSemanticContext?: unknown, savedProjectId?: string | null,
 ): SemanticContextItem[] | null {
-  if (!contextHash || !projectId) return null;
+  if (!projectId) return null;
+  const valid = (items: unknown): items is SemanticContextItem[] =>
+    Array.isArray(items) && items.every((item) =>
+      item && typeof item === "object" && item.table && item.semantic_model);
+  if (valid(savedSemanticContext) && String(savedProjectId) === String(projectId)) return savedSemanticContext;
+  if (!contextHash) return null;
   try {
-    // The compiler snapshot already persists its full semantic input. Restore
-    // that input on reopen rather than replacing it with null and invalidating
-    // the saved script. The normal hash check still detects all other changes.
+    // Compatibility with snapshots that embedded the semantic input in the hash.
     const input = JSON.parse(contextHash);
-    if (String(input.projectId) !== String(projectId)) return null;
-    if (!Array.isArray(input.semanticContext)) return null;
-    return input.semanticContext.every((item: SemanticContextItem) =>
-      item && typeof item === 'object' && item.table && item.semantic_model)
+    return String(input.projectId) === String(projectId) && valid(input.semanticContext)
       ? input.semanticContext : null;
   } catch {
     return null;
@@ -54,7 +73,7 @@ export type MappingCompilerContextHashInput = {
 export function buildMappingCompilerContextHash(
   input: MappingCompilerContextHashInput,
 ): string {
-  return JSON.stringify({
+  return compilerDigest(JSON.stringify({
     compilerContractVersion: "physical-column-case-v2",
     projectId: input.projectId,
     firmValues: input.firmValues,
@@ -80,7 +99,7 @@ export function buildMappingCompilerContextHash(
     sourceFilterSql: input.sourceFilterSql,
     sourceGroupBySql: input.sourceGroupBySql,
     sourceOrderBySql: input.sourceOrderBySql,
-  });
+  }));
 }
 
 export type MappingSqlArtifact = {
@@ -92,9 +111,9 @@ export type MappingSqlArtifact = {
 };
 
 export function selectMappingSqlArtifact(input: MappingSqlArtifactInput): MappingSqlArtifact {
+  const compiledHash = normalizeCompilerContextHash(input.compiledContextHash);
   const compiledIsCurrent = Boolean(
-    input.currentContextHash
-    && input.compiledContextHash === input.currentContextHash,
+    input.currentContextHash && compiledHash === input.currentContextHash,
   );
   if (compiledIsCurrent && input.compiledSql?.trim() && input.compiledPreviewSql?.trim()) {
     return {
@@ -118,7 +137,7 @@ export function selectMappingSqlArtifact(input: MappingSqlArtifactInput): Mappin
   // An optimized/compiled query also lives in authored state. Do not resurrect
   // that copy after its project, values or semantic context became stale.
   const staleCompiledContext = Boolean(input.compiledContextHash && input.currentContextHash
-    && input.compiledContextHash !== input.currentContextHash);
+    && compiledHash !== input.currentContextHash);
   if (authoredIsCurrent && !staleCompiledContext) {
     return {
       generatedSql: input.authoredSql ?? input.fallbackSql,

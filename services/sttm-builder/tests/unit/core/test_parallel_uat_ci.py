@@ -22,6 +22,10 @@ VALIDATE = 'Validate parallel UAT profile and render before provisioning'
 GENERATE = 'Prepare parallel UAT infrastructure SQL offline'
 PROVISION = 'Provision and validate parallel UAT infrastructure in order'
 DEPLOY = 'Deploy Single-Service SPCS Webapp'
+WORKFLOW_STAGES = {
+    'true': ('create', 'validate-agent', 'initialize-pool', 'validate-pool'),
+    'false': ('validate-agent', 'validate-pool'),
+}
 
 
 def workflow():
@@ -123,8 +127,11 @@ def test_checked_in_profile_matches_real_validator_and_four_slot_contract(host_s
     assert scope['account_namespace'] == 'MHSUEJT.FFP_HDP_SNOW_ACCOUNT_PROD'
     assert values['AUTOMAP_PARALLEL_POOL_CAPACITY'] == values['AUTOMAP_PARALLEL_MAX_WORKERS'] == '4'
     assert values['AUTOMAP_CONTEXT_BATCH_COUNT'] == '4'
+    assert values['AUTOMAP_FAST_PATH_V1'] == validated['AUTOMAP_FAST_PATH_V1'] == 'true'
+    assert values['AUTOMAP_FAST_PROJECT_IDS'] == validated['AUTOMAP_FAST_PROJECT_IDS'] == '501'
+    assert values['AUTOMAP_FAST_CANARY_REVISION'] == 'uat-fast-501-v1'
     assert validated['AUTOMAP_PARALLEL_CONTEXT_V1'] == 'true'
-    assert values['AUTO_MAPPING_PROXY_MAX_IN_FLIGHT'] == values['AUTO_MAPPING_WORKER_MAX_CONCURRENCY'] == '2'
+    assert values['AUTO_MAPPING_PROXY_MAX_IN_FLIGHT'] == values['AUTO_MAPPING_WORKER_MAX_CONCURRENCY'] == '5'
     assert values['AUTOMAP_PARALLEL_MAX_CALLS'] == '32'
     assert values['AUTOMAP_PARALLEL_MAX_REDUCTION_ROUNDS'] == '16'
     assert validated['SNOWFLAKE_WRITE_LEASE_POOL_V1'] == 'true'
@@ -161,7 +168,7 @@ def test_checked_in_profile_renders_both_services_without_losing_recovery(name):
     containers = yaml.safe_load(rendered)['spec']['containers']
     actual = containers[0]['env']
     assert actual['AUTOMAP_PARALLEL_POOL_CAPACITY'] == actual['AUTOMAP_PARALLEL_MAX_WORKERS'] == '4'
-    assert actual['AUTO_MAPPING_PROXY_MAX_IN_FLIGHT'] == '2'
+    assert actual['AUTO_MAPPING_PROXY_MAX_IN_FLIGHT'] == '5'
     assert actual['AUTOMAP_PARALLEL_CONTEXT_V1'] == 'true'
     assert 'SNOWFLAKE_ACCOUNT' not in actual
     assert '${' not in rendered
@@ -173,10 +180,12 @@ def test_checked_in_profile_renders_both_services_without_losing_recovery(name):
 def test_real_generator_cli_for_uat_is_guarded_additive_and_never_resets(stage):
     arguments = [sys.executable, str(ROOT / 'scripts/prepare_parallel_automap_infra.py'),
                  '--profile', str(PROFILE), '--environment', 'UAT', '--stage', stage]
-    if stage in ('create', 'initialize-pool'):
+    if stage in ('create', 'initialize-pool', 'expand-pool'):
         arguments.append('--exclusive-deployment')
     if stage == 'initialize-pool':
         arguments.append('--initialize-empty-pool')
+    if stage == 'expand-pool':
+        arguments.extend(['--previous-capacity', '2'])
     result = subprocess.run(arguments, capture_output=True, text=True, timeout=30)
     assert result.returncode == 0, result.stderr
     sql = result.stdout
@@ -191,6 +200,9 @@ def test_real_generator_cli_for_uat_is_guarded_additive_and_never_resets(stage):
         assert 'POOL_EPOCH <>' in sql and '9078a6fb-0c1e-45b3-9b34-ab0c8a97bf0a' in sql
         assert 'ROLLBACK;' in sql and 'RAISE inventory_mismatch;' in sql
         assert 'UUID_STRING' not in sql
+    if stage == 'expand-pool':
+        assert 'GENERATOR(ROWCOUNT => 2)' in sql
+        assert "STATE IS NULL OR STATE <> 'FREE'" in sql.replace("''", "'")
 
 
 @pytest.mark.parametrize('stage', ['validate-agent', 'validate-pool'])
@@ -204,6 +216,24 @@ def test_routine_validation_sql_is_nonmutating_and_accepts_occupied_inventory(st
         assert "STATE IN ('HELD', 'QUARANTINED') AND OWNER_TOKEN IS NULL" in body
         assert 'row_count <> 4 OR distinct_slots <> 4 OR invalid_rows <> 0' in body
         assert 'RAISE inventory_mismatch;' in body
+
+
+@pytest.mark.parametrize('previous_capacity', [None, 0, 4, 5, True, 2.0])
+def test_optional_expansion_requires_explicit_valid_previous_capacity(previous_capacity):
+    with pytest.raises(ValueError, match='expand-pool requires --previous-capacity'):
+        infra.prepare_sql(PROFILE, 'UAT', 'expand-pool', exclusive_deployment=True,
+                          previous_capacity=previous_capacity)
+
+
+def test_optional_expansion_requires_exclusive_approval_and_never_seeds():
+    with pytest.raises(ValueError, match='--exclusive-deployment'):
+        infra.prepare_sql(PROFILE, 'UAT', 'expand-pool', previous_capacity=2)
+    with pytest.raises(ValueError, match='--initialize-empty-pool'):
+        infra.prepare_sql(PROFILE, 'UAT', 'expand-pool', previous_capacity=2,
+                          exclusive_deployment=True, initialize_empty_pool=True)
+    for stage in WORKFLOW_STAGES['false']:
+        with pytest.raises(ValueError, match='only valid for expand-pool'):
+            infra.prepare_sql(PROFILE, 'UAT', stage, previous_capacity=2)
 
 
 def test_initialization_preserves_existing_occupied_uat_pool_contract():
@@ -223,7 +253,7 @@ DEPLOY_CONTEXT = ('SNOWFLAKE_ROLE', 'SNOWFLAKE_CONNECTION', 'SNOWFLAKE_REGISTRY_
 
 
 def run_actual_deploy_render(tmp_path, *, enabled='false', settings=None, omit_exports=(), ambient=None,
-                            extra_lines=''):
+                            extra_lines='', fast_settings=None):
     """Run the YAML deploy body with only the protected deployment boundary mocked.
 
     Import its real env reader and allowlisted preparation AST, not the wrapper's
@@ -239,11 +269,20 @@ def run_actual_deploy_render(tmp_path, *, enabled='false', settings=None, omit_e
     (tmp_path / '.client-tools-venv/bin').mkdir(parents=True)
     profile_path = tmp_path / 'infra/snowflake/env/parallel.uat.json'
     profile_path.parent.mkdir(parents=True)
-    profile_path.write_bytes(PROFILE.read_bytes())
+    if fast_settings is None:
+        profile_path.write_bytes(PROFILE.read_bytes())
+    else:
+        document = json.loads(PROFILE.read_text())
+        document['settings'] = {key: value for key, value in document['settings'].items()
+                                if not key.startswith('AUTOMAP_FAST_')}
+        document['settings'].update(fast_settings)
+        profile_path.write_text(json.dumps(document), encoding='utf-8')
     values = dict(dotenv_values(ROOT / 'infra/snowflake/env/client.env.example', interpolate=False))
     values.update(context(), SNOWFLAKE_OAUTH_REDIRECT_URI='https://app.example.test/api/v1/auth/callback',
                   AUTO_MAPPING_SERVICE_NAME='AUTOMAP_WORKER', SNOWFLAKE_PASSWORD='never-log-this',
-                  AUTH_SESSION_SECRET='never-log-this', PRIVATE_KEY_PASSPHRASE='env-file-not-step-secret')
+                  AUTH_SESSION_SECRET='never-log-this', PRIVATE_KEY_PASSPHRASE='env-file-not-step-secret',
+                  AUTO_MAPPING_SERVICE_MIN_INSTANCES='5', AUTO_MAPPING_SERVICE_MAX_INSTANCES='5',
+                  AUTO_MAPPING_COMPUTE_POOL_MIN_NODES='5', AUTO_MAPPING_COMPUTE_POOL_MAX_NODES='5')
     values.update(settings or {})
     env_file = tmp_path / 'synthetic.env'
     env_file.write_text('\n'.join(f'{key}="{value}"' for key, value in values.items() if value is not None)
@@ -308,7 +347,7 @@ def test_actual_deploy_step_always_applies_profile_and_preserves_recovery(tmp_pa
     assert re.findall(r'RENDERED:([a-z-]+)', result.stdout) == ['webapp', 'automap-worker']
     receipt = json.loads((tmp_path / 'preparation.json').read_text(encoding='utf-8-sig'))
     assert receipt['entryKeys'] == sorted(DEPLOY_CONTEXT)  # no blanket env-file import
-    assert receipt['minimum'] == receipt['maximum'] == '2'
+    assert receipt['minimum'] == receipt['maximum'] == '5'
     for key, value in context().items():
         assert receipt[key] == value  # every profile input, not just the first failing field
     profile_settings = json.loads(PROFILE.read_text())['settings']
@@ -319,6 +358,10 @@ def test_actual_deploy_step_always_applies_profile_and_preserves_recovery(tmp_pa
         backend = next(item for item in containers if item['name'] == ('sttm-builder' if name == 'webapp' else 'automap-worker'))
         for key, value in profile_settings.items():
             assert backend['env'][key] == (str(value).lower() if isinstance(value, bool) else str(value))
+        assert rendered_canary_receipt(backend['env']) == {
+            'revision': 'uat-fast-501-v1', 'image_version': 'offline-test',
+            'enabled': True, 'project_ids': '501', 'eligible_501': True, 'eligible_502': False,
+        }
         assert backend['env']['AUTO_MAP_PIPELINE_V2'] == 'false'
         assert 'SNOWFLAKE_ACCOUNT' not in backend['env']
         assert not set(DEPLOY_CONTEXT) & backend['env'].keys()
@@ -328,6 +371,74 @@ def test_actual_deploy_step_always_applies_profile_and_preserves_recovery(tmp_pa
             assert 'PRIVATE_KEY_PASSPHRASE' not in recovery['env']
         else:
             assert not any(item['name'] == 'publication-recovery' for item in containers)
+
+
+def rendered_canary_receipt(environment):
+    """Load the complete rendered container environment, not a mocked Settings object."""
+    from app.core.automap_batch import fast_project_enabled
+    from app.core.config import Settings
+    actual = Settings(_env_file=None, **environment)
+    return {
+        'revision': actual.automap_fast_canary_revision,
+        'image_version': actual.app_version,
+        'enabled': actual.automap_fast_path_v1,
+        'project_ids': actual.automap_fast_project_ids,
+        'eligible_501': fast_project_enabled(actual, '501'),
+        'eligible_502': fast_project_enabled(actual, '502'),
+    }
+
+
+def test_actual_deploy_fast_canary_and_rollback_change_only_three_env_fields(tmp_path):
+    from app.core.auto_mapping_proxy import AutoMappingProxyClient
+    from app.core.config import Settings
+    from tests.unit.core.test_auto_mapping_proxy import _request
+    baseline = {}
+    fast_fields = {'AUTOMAP_FAST_PATH_V1', 'AUTOMAP_FAST_PROJECT_IDS', 'AUTOMAP_FAST_CANARY_REVISION'}
+    for variant, overrides, expected in [
+        ('on', None, (True, '501', 'uat-fast-501-v1')),
+        ('off', {'AUTOMAP_FAST_PATH_V1': False, 'AUTOMAP_FAST_PROJECT_IDS': '501',
+                 'AUTOMAP_FAST_CANARY_REVISION': 'rollback-501'}, (False, '501', 'rollback-501')),
+        ('defaults', {}, (False, '', '')),
+    ]:
+        result = run_actual_deploy_render(tmp_path / variant, fast_settings=overrides, ambient={
+            'AUTOMAP_FAST_PATH_V1': 'true', 'AUTOMAP_FAST_PROJECT_IDS': '501,502',
+            'AUTOMAP_FAST_CANARY_REVISION': 'stale-ambient',
+        })
+        assert result.returncode == 0, result.stdout + result.stderr
+        for name in ('webapp', 'automap-worker'):
+            spec = yaml.safe_load((tmp_path / variant / f'{name}.yaml').read_text())
+            containers = spec['spec']['containers']
+            backend = containers[0]
+            receipt = rendered_canary_receipt(backend['env'])
+            assert (receipt['enabled'], receipt['project_ids'], receipt['revision']) == expected
+            assert receipt['eligible_501'] is expected[0]
+            assert receipt['eligible_502'] is False
+            config = Settings(_env_file=None, **backend['env'])
+            for project in ('501', '502', '1501', '5010', '0501'):
+                for opt_in in (True, False):
+                    request = _request(1)
+                    request.context.project_id = project
+                    request.meta = {'auto_map_fast_path': 'v1'}
+                    if opt_in:
+                        request.meta['auto_map_resolution_mode'] = 'preserve_and_complete'
+                    accepted = AutoMappingProxyClient(config)._accept_resolution(request)
+                    assert ('auto_map_fast_path' in accepted.meta) == (expected[0] and project == '501' and opt_in)
+            for container in containers[1:]:
+                assert not fast_fields & container.get('env', {}).keys()
+            for key in fast_fields:
+                del backend['env'][key]
+            if variant == 'on':
+                baseline[name] = spec
+            else:
+                assert spec == baseline[name]  # Includes resources, recovery, image and all other settings.
+
+
+def test_checked_in_dev_profile_does_not_inherit_uat_canary():
+    path = ROOT / 'infra/snowflake/env/parallel.dev.json'
+    _, settings = infra.load_profile(path, 'DEV')
+    assert settings['AUTOMAP_FAST_PATH_V1'] == 'false'
+    assert settings['AUTOMAP_FAST_PROJECT_IDS'] == settings['AUTOMAP_FAST_CANARY_REVISION'] == ''
+    assert settings['AUTOMAP_PARALLEL_POOL_CAPACITY'] == '2'
 
 
 @pytest.mark.parametrize('key', DEPLOY_CONTEXT)
@@ -415,8 +526,7 @@ def run_powershell(tmp_path, source, **variables):
 
 
 @pytest.mark.parametrize('enabled,failed_stage', [
-    *[('true', stage) for stage in (None, *infra.STAGES)],
-    *[('false', stage) for stage in (None, 'validate-agent', 'validate-pool')],
+    (enabled, stage) for enabled, stages in WORKFLOW_STAGES.items() for stage in (None, *stages)
 ])
 def test_actual_provision_loop_stops_on_first_failed_stage(tmp_path, enabled, failed_stage):
     source = step(PROVISION)['run']
@@ -426,6 +536,7 @@ def test_actual_provision_loop_stops_on_first_failed_stage(tmp_path, enabled, fa
 function Invoke-OfflineSnow {
     $position = [array]::IndexOf($args, '-f')
     $stage = [IO.Path]::GetFileNameWithoutExtension($args[$position + 1])
+    if ($stage -eq 'expand-pool') { throw 'automatic expansion forbidden' }
     Write-Output "EXECUTED:$stage"
     $global:LASTEXITCODE = if ($stage -eq $env:FAILED_STAGE) { 7 } else { 0 }
 }
@@ -433,7 +544,7 @@ function Invoke-OfflineSnow {
     result = run_powershell(tmp_path, fake + source + '\nWrite-Output DEPLOY_REACHABLE',
                             RUNNER_TEMP=str(tmp_path), FAILED_STAGE=failed_stage or '',
                             AUTOMAP_PARALLEL_ROLLOUT=enabled)
-    expected = list(infra.STAGES) if enabled == 'true' else ['validate-agent', 'validate-pool']
+    expected = list(WORKFLOW_STAGES[enabled])
     if failed_stage:
         expected = expected[:expected.index(failed_stage) + 1]
         assert result.returncode != 0
@@ -445,8 +556,7 @@ function Invoke-OfflineSnow {
 
 
 @pytest.mark.parametrize('enabled,failed_stage', [
-    *[('true', stage) for stage in (None, *infra.STAGES)],
-    *[('false', stage) for stage in (None, 'validate-agent', 'validate-pool')],
+    (enabled, stage) for enabled, stages in WORKFLOW_STAGES.items() for stage in (None, *stages)
 ])
 def test_actual_generation_loop_requires_exclusive_seed_and_stops_on_failure(tmp_path, enabled, failed_stage):
     source = step(GENERATE)['run']
@@ -457,6 +567,7 @@ def test_actual_generation_loop_requires_exclusive_seed_and_stops_on_failure(tmp
 function Invoke-OfflineGenerator {
     $position = [array]::IndexOf($args, '--stage')
     $stage = $args[$position + 1]
+    if ($stage -eq 'expand-pool' -or $args -contains '--previous-capacity') { throw 'automatic expansion forbidden' }
     if (($stage -in @('create', 'initialize-pool')) -ne ($args -contains '--exclusive-deployment')) { throw 'exclusive gate missing' }
     if (($stage -eq 'initialize-pool') -ne ($args -contains '--initialize-empty-pool')) { throw 'wrong seed flag' }
     Write-Output "GENERATED:$stage"
@@ -466,27 +577,41 @@ function Invoke-OfflineGenerator {
     result = run_powershell(tmp_path, fake + source + '\nWrite-Output PROVISION_REACHABLE',
                             RUNNER_TEMP=str(tmp_path), FAILED_STAGE=failed_stage or '',
                             AUTOMAP_PARALLEL_ROLLOUT=enabled)
-    expected = list(infra.STAGES) if enabled == 'true' else ['validate-agent', 'validate-pool']
+    expected = list(WORKFLOW_STAGES[enabled])
     if failed_stage:
         expected = expected[:expected.index(failed_stage) + 1]
         assert result.returncode != 0
         assert 'PROVISION_REACHABLE' not in result.stdout
     else:
         assert result.returncode == 0, result.stderr
+        assert 'PROVISION_REACHABLE' in result.stdout
     assert sorted(path.stem for path in (tmp_path / 'parallel-automap-uat').glob('*.sql')) == sorted(expected)
+    for stage in expected:
+        assert (tmp_path / 'parallel-automap-uat' / f'{stage}.sql').read_text(encoding='utf-8-sig').strip() == f'GENERATED:{stage}'
 
 
-@pytest.mark.parametrize('minimum,maximum,accepted', [(None, None, True), ('2', '2', True),
-                                                        ('4', '4', False), ('2', '4', False), ('', '2', False)])
+@pytest.mark.parametrize('minimum,maximum,pool_min,pool_max,accepted', [
+    ('5', '5', '5', '5', True),
+    (None, None, None, None, False),
+    ('2', '2', '5', '5', False),
+    ('5', '5', '2', '5', False),
+    ('5', '5', '5', '2', False),
+    ('2', '5', '5', '5', False),
+    ('', '5', '5', '5', False),
+])
 @pytest.mark.parametrize('enabled', ['true', 'false'])
-def test_preflight_keeps_two_worker_replicas_and_only_validates(tmp_path, minimum, maximum, accepted, enabled):
+def test_preflight_requires_five_workers_and_pool_nodes(tmp_path, minimum, maximum, pool_min, pool_max, accepted, enabled):
     source = step(VALIDATE)['run'].replace('${{ github.run_id }}', 'offline-test')
     assert source.count('./scripts/deploy_parallel_automap.ps1') == 1
     source = source.replace('./scripts/deploy_parallel_automap.ps1', 'Invoke-OfflineWrapper')
     (tmp_path / '.client-tools-venv/bin').mkdir(parents=True)
     env_file = tmp_path / 'synthetic.env'
-    settings = {key: value for key, value in [('AUTO_MAPPING_SERVICE_MIN_INSTANCES', minimum),
-                                             ('AUTO_MAPPING_SERVICE_MAX_INSTANCES', maximum)] if value is not None}
+    settings = {key: value for key, value in [
+        ('AUTO_MAPPING_SERVICE_MIN_INSTANCES', minimum),
+        ('AUTO_MAPPING_SERVICE_MAX_INSTANCES', maximum),
+        ('AUTO_MAPPING_COMPUTE_POOL_MIN_NODES', pool_min),
+        ('AUTO_MAPPING_COMPUTE_POOL_MAX_NODES', pool_max),
+    ] if value is not None}
     env_file.write_text('\n'.join(f'{key}={value}' for key, value in settings.items()))
     fake = """
 function Invoke-OfflineWrapper {

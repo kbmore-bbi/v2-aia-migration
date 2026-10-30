@@ -745,6 +745,52 @@ class Settings(BaseSettings):
     )
     automap_hybrid_context_v1: bool = Field(default=False, alias="AUTOMAP_HYBRID_CONTEXT_V1")
     automap_context_retrieval_v1: bool = Field(default=False, alias="AUTOMAP_CONTEXT_RETRIEVAL_V1")
+    automap_fast_path_v1: bool = Field(default=False, alias="AUTOMAP_FAST_PATH_V1")
+    automap_fast_project_ids: str = Field(
+        default="", alias="AUTOMAP_FAST_PROJECT_IDS",
+        description="Exact CSV allowlist: at most 32 unique positive decimal IDs, each at most 38 digits.",
+    )
+    automap_fast_canary_revision: str = Field(
+        default="", alias="AUTOMAP_FAST_CANARY_REVISION",
+        description="Non-secret deployment label only; never enables or expands the canary.",
+    )
+
+    @field_validator("automap_fast_path_v1", mode="before")
+    @classmethod
+    def validate_fast_boolean(cls, value):
+        if type(value) is bool:
+            return value
+        if isinstance(value, str) and value in {"true", "false"}:
+            return value == "true"
+        raise ValueError("AUTOMAP_FAST_PATH_V1 must be a boolean or canonical true/false")
+
+    @field_validator("automap_fast_project_ids", mode="before")
+    @classmethod
+    def validate_fast_project_ids(cls, value):
+        if not isinstance(value, str):
+            raise ValueError("AUTOMAP_FAST_PROJECT_IDS must be a CSV string")
+        if value == "":
+            return value
+        if len(value) > 1247 or not re.fullmatch(r"[1-9][0-9]{0,37}(?:,[1-9][0-9]{0,37}){0,31}", value):
+            raise ValueError("AUTOMAP_FAST_PROJECT_IDS requires at most 32 canonical positive decimal IDs of at most 38 digits")
+        projects = value.split(",")
+        if len(projects) != len(set(projects)):
+            raise ValueError("AUTOMAP_FAST_PROJECT_IDS must not contain duplicate IDs")
+        return value
+
+    @field_validator("automap_fast_canary_revision", mode="before")
+    @classmethod
+    def validate_fast_canary_revision(cls, value):
+        if not isinstance(value, str) or (value and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", value)):
+            raise ValueError("AUTOMAP_FAST_CANARY_REVISION must be an empty or bounded deployment label")
+        return value
+
+    @model_validator(mode="after")
+    def validate_fast_canary(self):
+        if self.automap_fast_path_v1 and not self.automap_fast_project_ids:
+            raise ValueError("AUTOMAP_FAST_PATH_V1 requires explicit AUTOMAP_FAST_PROJECT_IDS")
+        return self
+
     automap_parallel_context_v1: bool = Field(default=False, alias="AUTOMAP_PARALLEL_CONTEXT_V1")
     automap_parallel_test_agent: str = Field(default="", alias="AUTOMAP_PARALLEL_TEST_AGENT")
     automap_parallel_permit_table_fqn: str = Field(default="", alias="AUTOMAP_PARALLEL_PERMIT_TABLE_FQN")
@@ -752,10 +798,10 @@ class Settings(BaseSettings):
     automap_parallel_account_namespace: str = Field(default="", alias="AUTOMAP_PARALLEL_ACCOUNT_NAMESPACE")
     automap_parallel_pool_epoch: str = Field(default="", alias="AUTOMAP_PARALLEL_POOL_EPOCH")
     # Provisioned scan/reduce admission only, not an account-wide cap on all LLM calls.
-    # Zero is the renderer's disabled sentinel; enabling requires capacity 1..8.
-    automap_parallel_pool_capacity: int | None = Field(default=None, ge=0, le=8, alias="AUTOMAP_PARALLEL_POOL_CAPACITY")
+    # Zero is the renderer's disabled sentinel; enabling requires capacity 1..32.
+    automap_parallel_pool_capacity: int | None = Field(default=None, ge=0, le=32, alias="AUTOMAP_PARALLEL_POOL_CAPACITY")
     # Per-runtime scan workers; runtime clamps this to the provisioned capacity.
-    automap_parallel_max_workers: int = Field(default=2, ge=1, le=8, alias="AUTOMAP_PARALLEL_MAX_WORKERS")
+    automap_parallel_max_workers: int = Field(default=2, ge=1, le=32, alias="AUTOMAP_PARALLEL_MAX_WORKERS")
     automap_parallel_max_calls: int = Field(default=32, ge=1, le=64, alias="AUTOMAP_PARALLEL_MAX_CALLS")
     automap_parallel_max_reduction_rounds: int = Field(default=16, ge=0, le=32, alias="AUTOMAP_PARALLEL_MAX_REDUCTION_ROUNDS")
 
@@ -786,7 +832,7 @@ class Settings(BaseSettings):
             except ValueError:
                 raise ValueError("AUTOMAP_PARALLEL_POOL_EPOCH requires an explicit canonical UUID") from None
             if self.automap_parallel_pool_capacity is None or self.automap_parallel_pool_capacity == 0:
-                raise ValueError("AUTOMAP_PARALLEL_POOL_CAPACITY requires explicit provisioned capacity in [1, 8]")
+                raise ValueError("AUTOMAP_PARALLEL_POOL_CAPACITY requires explicit provisioned capacity in [1, 32]")
         return self
 
     automap_context_batch_count: int = Field(default=4, ge=3, le=4, alias="AUTOMAP_CONTEXT_BATCH_COUNT")

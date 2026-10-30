@@ -406,9 +406,28 @@ class DerivedSourceService:
         editing = next(
             (row for row in family if row["DERIVED_SOURCE_ID"] == body.derived_source_id), None
         ) if body.derived_source_id else None
+        if editing is not None and body.on_conflict == "ask":
+            previous = self._row_to_record(editing)
+            changed = (editing["V_SQL_HASH"] != sql_hash
+                       or self._metadata_changed(body, previous)
+                       or (previous.source_dependency_hash
+                           and previous.source_dependency_hash != definition_revision))
+            if changed:
+                next_version = max(int(row["V_VERSION"]) for row in family) + 1
+                base_name = _VERSION_SUFFIX.sub("", body.derived_source_name.strip())
+                raise DerivedSourceNameConflictError(
+                    "Choose whether to overwrite this CTE or save a new version.",
+                    details=[
+                        {"field": "existing_derived_source_id", "message": str(editing["DERIVED_SOURCE_ID"])},
+                        {"field": "existing_derived_source_name", "message": str(editing["DERIVED_SOURCE_NAME"])},
+                        {"field": "existing_version", "message": str(int(editing["V_VERSION"]))},
+                        {"field": "suggested_name", "message": f"{base_name}_v{next_version}"},
+                    ],
+                )
         if editing is None:
             identical = next(
-                (row for row in family if row["V_SQL_HASH"] == sql_hash and row["V_IS_LATEST"]), None
+                (row for row in family if row["V_FAMILY_KEY"] == family_key
+                 and row["V_SQL_HASH"] == sql_hash and row["V_IS_LATEST"]), None
             )
             if identical is not None:
                 existing = self._row_to_record(identical)

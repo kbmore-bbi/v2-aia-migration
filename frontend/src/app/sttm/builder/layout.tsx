@@ -62,6 +62,7 @@ function BuilderLayoutShell({ children }: { children: ReactNode }) {
     activeSttmId,
     activeProjectName,
     activeSttmName,
+    sourcePreviewGate,
   } = useSttmBuilderContext();
 
   const { resolvedSourceTables: selectedSourceTables, selectedTargetTable, canProceedToMapping } = useMemo(
@@ -112,7 +113,7 @@ function BuilderLayoutShell({ children }: { children: ReactNode }) {
   const showSidebarHost = !isWorkspacePage && content !== null;
 
   const proceedToMapping = async () => {
-    if (!canProceedToMapping) {
+    if (!canProceedToMapping || !sourcePreviewGate.validated || !sourcePreviewGate.synced) {
       return;
     }
 

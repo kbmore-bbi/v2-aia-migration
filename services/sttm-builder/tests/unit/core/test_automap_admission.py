@@ -314,7 +314,7 @@ def test_failed_rollback_is_not_admission_and_factory_discards_session():
     database = Database()
     database.result_override = [{"number of rows updated": 2}]
     database.fail_rollback = True
-    with pytest.raises(admission.AdmissionInvariantError):
+    with pytest.raises(admission.AdmissionClaimUncertain):
         store(database).try_claim(IDENTITY)
     assert database.sessions[-1].closed
 
@@ -490,6 +490,25 @@ def test_waiting_for_capacity_observes_cancellation_without_dispatch():
     assert all(row["STATE"] == "HELD" for row in database.rows)
 
 
+def test_retryable_lock_contention_waits_without_terminal_failure(monkeypatch):
+    database = Database()
+    gate = adapter(database, poll_seconds=0.001)
+    original = gate.store.try_claim
+    attempts = 0
+    def claim(identity):
+        nonlocal attempts
+        attempts += 1
+        if attempts < 3:
+            raise admission.AdmissionContended("lock timeout")
+        return original(identity)
+    monkeypatch.setattr(gate.store, "try_claim", claim)
+    req = request(seconds=2)
+    with gate(req):
+        gate.wrap_backend(lambda active: "completed")(req)
+    assert attempts == 3
+    assert all(row["STATE"] == "FREE" for row in database.rows)
+
+
 def test_cancellation_after_claim_before_yield_releases_not_dispatched(monkeypatch):
     database = Database()
     gate = adapter(database)
@@ -652,6 +671,36 @@ def test_coordinator_timeout_does_not_release_running_backend():
         unblock.set()
     assert finished.wait(3)
     assert database.rows[0]["STATE"] == "FREE"
+
+
+def test_twenty_waiters_complete_on_four_slots_without_terminal_refusals():
+    database = Database(capacity=4)
+    gates = [admission.ScanCallAdmission(store(database, capacity=4), job_id=f"job-{i}",
+             caller_id="caller", poll_seconds=0.002, heartbeat_seconds=10)
+             for i in range(20)]
+    lock = Lock()
+    active = 0
+    peak = 0
+    def run(gate):
+        nonlocal active, peak
+        req = request(seconds=5)
+        with gate(req):
+            def remote(active_request):
+                nonlocal active, peak
+                with lock:
+                    active += 1
+                    peak = max(peak, active)
+                try:
+                    time.sleep(0.01)
+                    return "completed"
+                finally:
+                    with lock:
+                        active -= 1
+            return gate.wrap_backend(remote)(req)
+    with ThreadPoolExecutor(20) as executor:
+        assert list(executor.map(run, gates)) == ["completed"] * 20
+    assert 1 < peak <= 4
+    assert all(row["STATE"] == "FREE" for row in database.rows)
 
 
 def test_independent_adapters_limit_actual_overlapping_simulated_remote_calls():

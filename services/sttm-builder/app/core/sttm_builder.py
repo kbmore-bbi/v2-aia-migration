@@ -245,11 +245,16 @@ class STTMBuilderService:
         query_session: Session | None = None,
         parallel_caller=None,
         parallel_session_factory=None,
+        fast_model_runtime_factory=None,
     ) -> None:
         # Server-only injection for auth modes without retained caller OAuth.
         # The provider must yield independent exclusive Snowpark Sessions.
         self._parallel_caller = parallel_caller
         self._parallel_session_factory = parallel_session_factory
+        if fast_model_runtime_factory is not None:
+            if not callable(fast_model_runtime_factory):
+                raise TypeError("Fast runtime factory must be callable")
+            self._fast_model_runtime_factory = fast_model_runtime_factory
         self._agent = agent_client
         self._analyst = analyst_client
         self._settings = settings
@@ -376,12 +381,21 @@ class STTMBuilderService:
         *,
         governance_decision: GovernanceDecision | None = None,
     ) -> STTMBuilderResponse:
+        fast = req.meta.get("auto_map_fast_path") == "v1"
+        if fast:
+            from app.core.automap_batch import canonical_model_wire_request, validate_fast_request
+            req = canonical_model_wire_request(req)
+            validate_fast_request(req, self._settings)
         req = self._with_intent_route(req)
-        req = self._sanitize_request_semantic_context(req)
+        if not fast:
+            req = self._sanitize_request_semantic_context(req)
         decision = governance_decision or self._build_governance_decision(req)
         started_at = time.perf_counter()
         semantic_started = time.perf_counter()
-        req, semantic_refresh = self._with_semantic_context(req)
+        if fast:
+            semantic_refresh = None
+        else:
+            req, semantic_refresh = self._with_semantic_context(req)
         semantic_retrieval_ms = (time.perf_counter() - semantic_started) * 1000
         prepared_execution = bool(
             req.context.prepared_context_hash
@@ -390,7 +404,8 @@ class STTMBuilderService:
         if not prepared_execution:
             req = attach_agent_execution_context(req, self._conversation_memory)
         learning_started = time.perf_counter()
-        req = self._with_learning_context(req)
+        if not fast:
+            req = self._with_learning_context(req)
         learning_retrieval_ms = (time.perf_counter() - learning_started) * 1000
         if not prepared_execution:
             req = attach_agent_execution_context(req, self._conversation_memory)
@@ -445,6 +460,8 @@ class STTMBuilderService:
             return response
 
         if self._auto_map_retrieval_enabled(req):
+            if fast:
+                validate_fast_request(req, self._settings)
             raw_text, thread_id, raw_payload = self._invoke_retrieval_auto_map(req, decision)
             parsed = self._parse_envelope(raw_text)
             result = parsed[1]
@@ -455,13 +472,16 @@ class STTMBuilderService:
                 req, thread_id=thread_id, parent_message_id=_extract_assistant_message_id(raw_payload),
                 agent=SubAgent.SOURCE_MAPPING_AGENT, result=result,
                 message=f"Scoped Auto-map returned {len(result.mappings)} targets; {unresolved_count} remain unresolved.",
-                status=STTMStatus.COMPLETED,
+                status=STTMStatus.NEEDS_INPUT if unresolved_count or any(
+                    warning.code in {"parallel_stage_failed", "parallel_read_budget_exceeded",
+                                     "parallel_message_budget_exceeded"} for warning in warnings
+                ) else STTMStatus.COMPLETED,
                 artifact_type=STTMArtifactType.SOURCE_MAPPING,
                 warnings=warnings,
                 meta={"auto_map_retrieval": raw_payload.get("auto_map_retrieval", {})},
             )
             response.warnings = self._auto_map_response_warnings(response.warnings)
-            if parallel:
+            if parallel or req.meta.get("auto_map_fast_path") == "v1":
                 response.meta["assistant_context"] = self._auto_map_assistant_context(response.warnings)
             finalized = self._postflight_guard.finalize_sttm_response(response, decision)
             self._persist_response_artifact(req, finalized)
@@ -982,6 +1002,9 @@ class STTMBuilderService:
         if req.data.intent != Interface.AUTO_MAP:
             return self.invoke(req, governance_decision=governance_decision)
 
+        if req.meta.get("auto_map_fast_path") == "v1":
+            from app.core.automap_batch import validate_fast_request
+            validate_fast_request(req, self._settings)
         attributes = list(req.data.attributes or [])
         logger.info(
             "Auto-map worker invoking source-mapping agent once for request_id=%s "
@@ -994,6 +1017,15 @@ class STTMBuilderService:
             req,
             governance_decision=governance_decision,
         )
+        if req.meta.get("auto_map_fast_path") == "v1":
+            # Fast final proposals already require complete expressions and local
+            # compilation. Neither repair nor specialist may reset the deadline.
+            response._auto_map_admitted_evidence = {}
+            response.meta = {**(response.meta or {}), "auto_mapping_worker": {
+                "batch_strategy": "deterministic_context_final_mapping_v1",
+                "complex_transformation_deferred": False, "specialist_calls": 0,
+            }}
+            return response
         response = await self._repair_direct_source_bindings(
             req, response, governance_decision=governance_decision,
         )
@@ -1047,8 +1079,11 @@ class STTMBuilderService:
         return response
 
     def _auto_map_retrieval_enabled(self, req) -> bool:
+        from app.core.automap_batch import fast_project_enabled
         return req.data.intent == Interface.AUTO_MAP and bool(
             getattr(getattr(self, "_settings", None), "automap_context_retrieval_v1", False)
+            or (req.meta.get("auto_map_fast_path") == "v1"
+                and fast_project_enabled(self._settings, req.context.project_id))
         )
 
     def _discover_auto_map_evidence(self, req, target):
@@ -1165,6 +1200,18 @@ class STTMBuilderService:
         expression = candidate.preprocessing_rule
         rule_type = str(candidate.preprocessing_rule_type or "DIRECT").upper()
         awaiting_expression = not expression and candidate.transformation_classification in {"complex", "simple_multi_source"}
+        if req.meta.get("auto_map_fast_path") == "v1":
+            if not req.context.relation_graph or not req.context.relation_graph.nodes:
+                missing.append("Fast mapping requires a complete prepared relation graph for compilation")
+            if awaiting_expression:
+                missing.append("Fast mapping requires the complete expression before acceptance")
+            from app.core.mapping_sql import MappingSqlService
+            placeholders = MappingSqlService._placeholders_in_sql(expression or "")
+            if candidate.mapping_mode == "attribute":
+                placeholders.add("$" + str(candidate.attribute_name or "").lstrip("$"))
+            resolved = MappingSqlService._resolved_placeholder_sql(req.context.relation_graph)
+            if any(value.upper() not in resolved for value in placeholders):
+                missing.append("Fast mapping requires authoritative current-project Values; unresolved placeholders are not executable")
         if candidate.mapping_mode == "attribute":
             placeholder = "$" + str(candidate.attribute_name or "").lstrip("$")
             bindings = [binding for binding in (req.context.relation_graph.value_bindings if req.context.relation_graph else [])
@@ -2014,30 +2061,32 @@ class STTMBuilderService:
         """
         if relation_graph is None or not str(project_id or "").strip():
             return relation_graph
-        from types import SimpleNamespace
-
         from app.core.mapping_sql import MappingSqlService
 
         try:
-            table = self._settings.qualify_metadata_object_name(
-                self._settings.snowflake_project_attributes_table
-            )
-            rows = self._session.sql(
-                f"""
-                SELECT ATTRIBUTE_NAME, ATTRIBUTE_TYPE, ATTRIBUTE_VALUE
-                FROM {table}
-                WHERE TO_VARCHAR(PROJECT_ID) = ?
-                  AND COALESCE(STATUS, 'ACTIVE') = 'ACTIVE'
-                ORDER BY UPPER(ATTRIBUTE_NAME), CREATED_AT
-                """,
-                params=[str(project_id)],
-            ).collect()
+            attributes = self._load_project_firm_values(project_id)
         except Exception as exc:
             logger.warning("Project firm values unavailable project_id=%s: %s", project_id, exc)
             if getattr(self._settings, "automap_context_retrieval_v1", False):
                 raise ContextPrecedentUnavailableError("Authoritative project Values could not be loaded") from exc
             return relation_graph
-        attributes = [
+        return MappingSqlService.with_project_values(relation_graph, attributes)
+
+    def _load_project_firm_values(self, project_id):
+        """Read existing project-scoped Values without creating or scanning storage."""
+        from types import SimpleNamespace
+        table = self._settings.qualify_metadata_object_name(self._settings.snowflake_project_attributes_table)
+        rows = self._session.sql(
+            f"""
+            SELECT ATTRIBUTE_NAME, ATTRIBUTE_TYPE, ATTRIBUTE_VALUE
+            FROM {table}
+            WHERE TO_VARCHAR(PROJECT_ID) = ?
+              AND COALESCE(STATUS, 'ACTIVE') = 'ACTIVE'
+            ORDER BY UPPER(ATTRIBUTE_NAME), CREATED_AT
+            """,
+            params=[str(project_id)],
+        ).collect()
+        return [
             SimpleNamespace(
                 attribute_name=str(row["ATTRIBUTE_NAME"] or ""),
                 attribute_type=str(row["ATTRIBUTE_TYPE"] or "VARCHAR"),
@@ -2045,7 +2094,6 @@ class STTMBuilderService:
             )
             for row in rows
         ]
-        return MappingSqlService.with_project_values(relation_graph, attributes)
 
     @staticmethod
     def _add_precedent_value_bindings(
@@ -2999,23 +3047,17 @@ class STTMBuilderService:
         decision: GovernanceDecision,
     ) -> STTMBuilderEnvelopeRequest:
         guardrails_meta = dict(req.meta.get("guardrails") or {})
-        policy = dict(guardrails_meta.get("policy") or {})
-        if policy.get("allow_sample_rows", False):
-            return req
-
-        payload = req.model_dump(mode="python")
-        context = dict(payload.get("context") or {})
-        for key in ("semantic_context", "datahub_context", "derived_source_lineage"):
-            if key in context:
-                from app.guardrails.adapters.snowflake import strip_sample_data
-
-                context[key] = strip_sample_data(context[key])
-        payload["context"] = context
-        decision.add_warning(
-            "MODEL_CONTEXT_SANITIZED",
-            "Sample data was removed from model-facing context after semantic enrichment.",
-        )
-        return STTMBuilderEnvelopeRequest.model_validate(payload)
+        policy = dict((getattr(decision, "meta", None) or {}).get("policy") or guardrails_meta.get("policy") or {})
+        allow_samples = policy.get("allow_sample_rows") is True
+        from app.core.automap_batch import canonical_model_wire_request
+        governed = canonical_model_wire_request(req, allow_sample_rows=allow_samples,
+            wire=req.meta.get("auto_map_fast_path") == "v1")
+        if not allow_samples:
+            decision.add_warning(
+                "MODEL_CONTEXT_SANITIZED",
+                "Sample data was removed from model-facing context after semantic enrichment.",
+            )
+        return governed
 
     def _with_semantic_context(
         self,
@@ -5229,6 +5271,8 @@ class STTMBuilderService:
     @classmethod
     def project_agent_payload(cls, req, settings, *, emergency=False):
         """Pure projection shared by batch planning and worker dispatch."""
+        from app.core.automap_batch import fast_project_enabled
+        fast = req.meta.get("auto_map_fast_path") == "v1" and fast_project_enabled(settings, req.context.project_id)
         req = cls._with_intent_route(req)
         if req.data.intent == Interface.TRANSFORM and req.meta.get("auto_map_stage") == "complex_transformation" and getattr(settings, "automap_context_retrieval_v1", False):
             from app.core.automap_transform import transformation_packet
@@ -5240,13 +5284,27 @@ class STTMBuilderService:
                             max_chars=settings.agent_outbound_message_max_chars, max_bytes=settings.agent_outbound_message_max_bytes)
             return budget_agent_payload(projected, max_chars=settings.agent_outbound_message_max_chars,
                                         max_bytes=settings.agent_outbound_message_max_bytes, enabled=False)
-        if req.data.intent == Interface.AUTO_MAP and getattr(settings, "automap_context_retrieval_v1", False):
+        if req.data.intent == Interface.AUTO_MAP and (getattr(settings, "automap_context_retrieval_v1", False)
+                                                     or fast):
             from app.core.automap_retrieval import AutoMapContext, batch_packet, encoded
             from app.core.assistant_retrieval import budget_messages
             raw = STTMAgentRequestEnvelope.from_builder_request(req).model_dump(mode="json", exclude_none=True)
             from app.core.automap_policy import focused_learning
             raw["context"]["learning_context"] = focused_learning(raw["context"].get("learning_context") or {})
             store = AutoMapContext(raw)
+            if fast:
+                from app.core.automap_fast_context import FastContextPlan
+                store.manifest()
+                plan = FastContextPlan(store, max_chars=settings.agent_outbound_message_max_chars,
+                                       max_bytes=settings.agent_outbound_message_max_bytes)
+                messages = plan.messages([])
+                result = budget_agent_payload(json.loads(messages[0]["content"][0]["text"]),
+                    max_chars=plan.max_chars, max_bytes=plan.max_bytes, enabled=False)
+                result.diagnostics["fast_preflight"] = {"baseline_only": True, "runtime_ready": False,
+                    "exact_reads_included": False, "discovery_complete": False,
+                    "model_calls": 0, "complete_message_chars": len(encoded(messages)),
+                    "complete_message_bytes": len(encoded(messages).encode("utf-8"))}
+                return result
             if getattr(settings, "automap_parallel_context_v1", False) is True:
                 from app.core.automap_scan_context import prepare_scan_context
                 from app.core.automap_shards import MessageBudget, MessageBudgetError
@@ -5257,8 +5315,15 @@ class STTMBuilderService:
                     # Local sizing identity only, never an authenticated runtime scope.
                     prepared = prepare_scan_context(store, owner_id="host-preflight-placeholder", budget=budget)
                     directory = prepared.registry.directory(scope=prepared.scope, max_entries=1).payload
+                    scan_sizes = [prepared.registry.read_shard(scope=prepared.scope, shard_id=shard.shard_id)
+                                  for shard in prepared.registry._shards]
                 except MessageBudgetError as exc:
-                    raise AgentPayloadBudgetError(f"Parallel mandatory preparation cannot fit: {exc}") from exc
+                    largest = (getattr(exc, "components", ()) or ())[:3]
+                    part = ("; largest components=" + ", ".join(
+                        f"{item['part']} ({item['bytes']} bytes)" for item in largest)
+                        if largest else "")
+                    raise AgentPayloadBudgetError(
+                        f"Parallel mandatory preparation cannot fit: {exc}{part}") from exc
                 baseline = {
                     "stage": "parallel_preparation_budget_baseline",
                     "baseline_only": True, "runtime_ready": False,
@@ -5266,6 +5331,8 @@ class STTMBuilderService:
                     "owner_scope": "placeholder_not_authorization",
                     "target_count": len(prepared.target_ids),
                     "planned_shard_count": directory["total_shards"],
+                    "max_scan_message_chars": max((message.char_count for message in scan_sizes), default=0),
+                    "max_scan_message_bytes": max((message.byte_count for message in scan_sizes), default=0),
                     "plan_complete_coverage": prepared.complete_coverage,
                     "blocked_table_count": len(prepared.blocked_table_ids),
                     "excluded_group_count": directory["excluded_group_count"],

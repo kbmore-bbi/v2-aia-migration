@@ -2089,6 +2089,11 @@ function MappingPageContent() {
             sx={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column' }}
           >
             <MappingSqlPreview
+              displayRelations={compilerRelationGraph.nodes.map((node) => ({
+                identity: node.relation_id,
+                alias: node.alias,
+                displaySeed: selectedDerivedSourceRecords.find((source) => source.id === node.relation_id)?.sourceName,
+              }))}
               autoCompile={autoCompile}
               onAutoCompileChange={changeAutoCompile}
               provisional={currentSqlArtifact.source === 'generated'}
