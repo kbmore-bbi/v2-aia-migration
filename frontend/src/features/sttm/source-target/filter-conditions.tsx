@@ -134,16 +134,29 @@ function serializeRuleNode(node: RuleNode): string {
   });
 }
 
+/**
+ * Copies a filter tree. Saved filters (e.g. CTEs from the backend) are not always in
+ * the builder's shape, so a group without a `children` list (or using `conditions` /
+ * `rules` instead) is read safely rather than crashing the builder.
+ */
 function cloneRuleNode(node: RuleNode): RuleNode {
-  if (node.type === "condition") {
+  const raw = node as unknown as Record<string, unknown>;
+  const childList = [raw.children, raw.conditions, raw.rules].find(Array.isArray) as
+    | RuleNode[]
+    | undefined;
+
+  if (node.type === "condition" || (node.type !== "group" && !childList)) {
     return {
       ...node,
-    };
+      type: "condition",
+    } as RuleCondition;
   }
 
   return {
     ...node,
-    children: node.children.map((child) => cloneRuleNode(child)) as Array<RuleGroup | RuleCondition>,
+    type: "group",
+    logic: node.logic ?? "AND",
+    children: (childList ?? []).map((child) => cloneRuleNode(child)) as Array<RuleGroup | RuleCondition>,
   };
 }
 

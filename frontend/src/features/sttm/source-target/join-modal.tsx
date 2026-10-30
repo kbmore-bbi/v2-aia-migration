@@ -72,8 +72,9 @@ function JoinModalContent({
   previewRelations = [],
   onConfirm,
 }: JoinModalProps) {
+  // New joins default to LEFT JOIN; editing keeps the join's own type.
   const [joinType, setJoinType] = useState<"INNER" | "LEFT" | "RIGHT" | "FULL">(
-    editingJoin?.joinType ?? "INNER"
+    editingJoin?.joinType ?? "LEFT"
   );
 
   type PairRow = {
@@ -82,7 +83,12 @@ function JoinModalContent({
     operator: string;
     rightColumn: string;
   };
-  const [leftTableId, setLeftTableId] = useState(editingJoin?.leftTableId ?? initialLeftTableId ?? "");
+  // New joins start from the driving table on the left (unless it is already the right table).
+  const [leftTableId, setLeftTableId] = useState(
+    editingJoin?.leftTableId
+      ?? initialLeftTableId
+      ?? (drivingTableIdOverride && drivingTableIdOverride !== initialRightTableId ? drivingTableIdOverride : ""),
+  );
   const [rightTableId, setRightTableId] = useState(editingJoin?.rightTableId ?? initialRightTableId ?? "");
   const [rows, setRows] = useState<PairRow[]>(() => editingJoin?.conditions?.length
     ? editingJoin.conditions.map((condition, index) => ({ id: `row-${index + 1}`,
@@ -107,8 +113,17 @@ function JoinModalContent({
 
   const drivingTableId = drivingTableIdOverride ?? null;
 
+  // Driving table first in both Left and Right Table lists, then the rest A–Z by name.
   const tableOptions = tables
     .filter((t) => !!t.id)
+    .sort(
+      (a, b) =>
+        Number(b.id === drivingTableId) - Number(a.id === drivingTableId)
+        || (a.name || a.schema || "").localeCompare(b.name || b.schema || "", undefined, {
+          sensitivity: "base",
+          numeric: true,
+        }),
+    )
     .map((t) => {
       const schema = t.schema ?? "";
       const name = t.name ?? "";
