@@ -43,7 +43,7 @@ def expression_within_selection(payload: dict[str, Any], selected: Any, rule: An
         return False
 
 
-def transformation_packet(payload: dict[str, Any]) -> dict[str, Any]:
+def transformation_packet(payload: dict[str, Any], *, factor: bool = True) -> dict[str, Any]:
     store = AutoMapContext(payload)
     focused_context = store.manifest()["context"]
     context = payload.get("context") or {}
@@ -142,6 +142,8 @@ def transformation_packet(payload: dict[str, Any]) -> dict[str, Any]:
         "population": {key: deepcopy(value) for key, value in store.dependencies.get("workspace", {}).items()
                        if key not in {"relation_graph", "selected_columns_by_table", "source_tables", "variable_bindings"}},
         "mapping_evidence": evidence, "cte_dependencies": dependencies}
+    if not factor:
+        return result
     from app.core.automap_retrieval import factor_exact_records, factor_exact_text_lines
     from app.core.agent_payload_budget import _factor_repeated_context_values
     # Specialist snapshots often contain the same CTE SQL inside different

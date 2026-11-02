@@ -4,6 +4,7 @@ import { createContext, useContext, useEffect, useMemo, useRef, useState, useCal
 import { usePathname } from "next/navigation";
 import { useStore } from "react-redux";
 import type { RootState } from "@/store/store";
+import { workbenchService } from "@/services/workbenchService";
 import { dbService } from "@/services/dbService";
 import { preparedContextService } from "@/services/preparedContextService";
 import { authService } from "@/services/authService";
@@ -56,9 +57,8 @@ import {
   updateMapping as updateMappingAction,
   cancelPendingManualMappingEdits as cancelPendingManualMappingEditsAction,
   commitPendingManualMappingEdits as commitPendingManualMappingEditsAction,
-  applyPendingAiMappingReview as applyPendingAiMappingReviewAction,
+  acceptPendingAiMappingReviews,
   skipPendingAiMappingReview as skipPendingAiMappingReviewAction,
-  applyAllPendingAiMappingReviews as applyAllPendingAiMappingReviewsAction,
   toggleMappingSelection as toggleMappingSelectionAction,
   selectAllMappings as selectAllMappingsAction,
   bulkMarkMapped as bulkMarkMappedAction,
@@ -78,6 +78,7 @@ import {
   preparedWorkspaceSnapshot,
   type PersistedSttmBuilderSession,
   type SttmBuilderState,
+  autoMapCompletionMessage,
 } from "@/features/sttm/store/sttm-builder-slice";
 import { autosaveSttm, getPostSaveJobStatus } from "@/services/projectService";
 import {
@@ -464,6 +465,17 @@ export function SttmBuilderProvider({
   const semanticRefreshInFlightSignatureRef = useRef<string | null>(null);
   const lastSemanticRefreshSignatureRef = useRef<string | null>(null);
   const backendHydrationAttemptRef = useRef<string | null>(null);
+  const [autoMapAdvancedEnabled, setAutoMapAdvancedEnabled] = useState(false);
+  useEffect(() => {
+    let current = true;
+    setAutoMapAdvancedEnabled(false);
+    if (state.activeProjectId) {
+      void workbenchService.getAutoMapCapabilities(state.activeProjectId).then(capabilities => {
+        if (current) setAutoMapAdvancedEnabled(capabilities.selected_scope && capabilities.reevaluation);
+      }).catch(() => { if (current) setAutoMapAdvancedEnabled(false); });
+    }
+    return () => { current = false; };
+  }, [state.activeProjectId]);
   const [sessionHydrated, setSessionHydrated] = useState(false);
   const [sourcePreviewGate, setSourcePreviewGate] = useState({ validated: false, synced: false });
   useEffect(() => {
@@ -474,8 +486,8 @@ export function SttmBuilderProvider({
   const [autoMapCompletionNotice, setAutoMapCompletionNotice] =
     useState<AutoMapCompletionNotice | null>(null);
   const showAutoMapCompletionNotice = useCallback(
-    (severity: AutoMapCompletionNotice["severity"], message: string) => {
-      setAutoMapCompletionNotice({ id: Date.now(), severity, message });
+    (severity: AutoMapCompletionNotice["severity"], message: string, reviewCount = 0) => {
+      setAutoMapCompletionNotice({ id: Date.now(), severity, message, reviewCount });
     },
     [],
   );
@@ -1787,7 +1799,8 @@ export function SttmBuilderProvider({
       clearTargets: () => dispatch(clearTargetsAction()),
 
       // Actions — AI
-      runAutoMap: () => {
+      autoMapAdvancedEnabled,
+      runAutoMap: (options) => {
         if (state.autoMapBlockedByManualEdits) {
           return;
         }
@@ -1800,7 +1813,7 @@ export function SttmBuilderProvider({
             candidateAction: "run_auto_map",
           }),
         );
-        void dispatch(runAutoMapThunk()).then((action) => {
+        void dispatch(runAutoMapThunk(options)).then((action) => {
           if (runAutoMapThunk.rejected.match(action)) {
             showAutoMapCompletionNotice(
               "error",
@@ -1812,15 +1825,12 @@ export function SttmBuilderProvider({
           // A null result means auto-map was skipped (no sources/target selected).
           if (!result) return;
           const issueCount = result.failedTargets.length;
-          const review = result.autoMappingReview;
-          const message = review
-            ? review.mapped_count === 0
-              ? `Auto-map processed ${review.total_count} targets; no new mappings generated. ${review.unresolved_count} unresolved. Existing manual mappings retained.`
-              : `Auto-map processed ${review.total_count} targets: ${review.mapped_count} mapping proposals, ${review.unresolved_count} unresolved${issueCount ? `; ${issueCount} need input` : ""}.`
-            : `Auto-map processed ${result.totalCount} targets${issueCount ? `; ${issueCount} need input` : ""}. Review mapping outcomes.`;
+          const reviewCount = result.completion.newProposals + result.completion.replacementProposals;
+          const message = autoMapCompletionMessage(result.totalCount, result.completion);
           showAutoMapCompletionNotice(
-            issueCount > 0 || review?.mapped_count === 0 ? "warning" : "success",
+            issueCount > 0 || result.completion.unresolved > 0 || reviewCount > 0 ? "warning" : "success",
             message,
+            reviewCount,
           );
         }).finally(() => {
           void dispatch(
@@ -1973,13 +1983,13 @@ export function SttmBuilderProvider({
         dispatch(sourceReconciliationAcknowledgedAction());
       },
       applyPendingAiMappingReview: () => {
-        dispatch(applyPendingAiMappingReviewAction());
+        dispatch(acceptPendingAiMappingReviews(undefined));
       },
       skipPendingAiMappingReview: () => {
         dispatch(skipPendingAiMappingReviewAction());
       },
       applyAllPendingAiMappingReviews: () => {
-        dispatch(applyAllPendingAiMappingReviewsAction());
+        dispatch(acceptPendingAiMappingReviews({ all: true }));
       },
 
       // Computed - use tree-based count if available, fall back to flat sources
@@ -2091,7 +2101,8 @@ export function SttmBuilderProvider({
     workspacePersistenceError,
     workspacePersistenceStatus,
     autoMapCompletionNotice,
-    showAutoMapCompletionNotice
+    showAutoMapCompletionNotice,
+    autoMapAdvancedEnabled
   ]);
 
   return (

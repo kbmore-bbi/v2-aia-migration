@@ -117,7 +117,14 @@ export type WorkbenchRequest = {
   workspace_context?: Record<string, unknown> | null;
   relation_graph?: RelationGraphContext | null;
   operation?: STTMOperation;
-  meta?: { auto_map_resolution_mode?: "preserve_and_complete" };
+  meta?: {
+    auto_map_resolution_mode?: "preserve_and_complete" | "reeval_selected" | "reeval_all";
+    auto_map_target_scope?: string[];
+    auto_map_target_bindings?: Record<string,string>;
+    auto_map_reevaluate_targets?: string[];
+    auto_map_shared_input_revision?: string;
+    auto_map_retry_outcomes?: Record<string, {outcome_code: string; action: string}>;
+  };
 };
 
 export type AutoMapJobPartial = {
@@ -200,6 +207,10 @@ function toEnvelope(payload: WorkbenchRequest): STTMBuilderEnvelopeRequest {
 }
 
 export const workbenchService = {
+  getAutoMapCapabilities: async (projectId: string): Promise<{selected_scope: boolean; reevaluation: boolean}> =>
+    getApiData(`${API_ROUTES.workbench.autoMapJobs.replace(/auto-map-jobs$/, "auto-map-capabilities")}?project_id=${encodeURIComponent(projectId)}`, {
+      timeout: 15000, skipGlobalError: true,
+    }),
   startAutoMapJob: async (payload: WorkbenchRequest): Promise<AutoMapJob> => {
     const envelope = toEnvelope(payload);
     const requestId = envelope.request_id;

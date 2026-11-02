@@ -10,7 +10,10 @@ const targets = {
   'features/sttm/source-target/filter-conditions.tsx':['sttmQueryPreview'],
 };
 for(const [file,names] of Object.entries(targets)) for(const name of names) {
-  assert.ok(text(file).includes(`data-tour={TOUR_TARGETS.${name}}`),`${file}: ${name}`);
+  const source = text(file);
+  const literal = `data-tour={TOUR_TARGETS.${name}}`;
+  const configurable = name === "sttmQueryPreview" && source.includes(`data-tour={previewTourTarget ?? TOUR_TARGETS.${name}}`);
+  assert.ok(source.includes(literal) || configurable,`${file}: ${name}`);
   assert.ok(text('features/tour/constants/tour-targets.ts').includes(`${name}:`));
 }
 const sidebar=text('features/sttm/source-target/source-target-db-selection.tsx');

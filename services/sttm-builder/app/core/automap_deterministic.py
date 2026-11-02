@@ -219,17 +219,11 @@ def _query_output_identifiers(query: exp.Expression) -> list[exp.Identifier]:
 
 
 def _bind_output_contract(node: RelationNode, identifiers: list[exp.Identifier]) -> None:
-    # The UI keeps the parser's display spelling plus an optional SQL spelling.
-    # Validate that association against the saved AST; never casefold quoted names.
-    for output in node.output_columns:
-        name = str(output.get("name") or output.get("column_name") or "")
-        matches = [identifier for identifier in identifiers if name in {identifier.name, _key(identifier), identifier.sql(dialect="snowflake")}]
-        if len(matches) != 1:
-            raise _Unproven("unknown_cte_output", "Declared derived outputs disagree with the current SQL definition.")
-        identifier = matches[0]
-        if output.get("sql_name") and _key(_identifier(str(output["sql_name"]))) != _key(identifier):
-            raise _Unproven("unknown_cte_output", "Derived SQL output spelling conflicts with its definition.")
-        output["sql_name"] = identifier.sql(dialect="snowflake")
+    from app.core.automap_output_identifiers import bind_output_columns
+    try:
+        node.output_columns = bind_output_columns(node.output_columns, identifiers)
+    except ValueError as exc:
+        raise _Unproven("unknown_cte_output", "Declared derived outputs disagree with the current SQL definition.") from exc
 
 
 class _Bindings:

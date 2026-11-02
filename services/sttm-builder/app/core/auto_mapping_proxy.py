@@ -50,7 +50,7 @@ _MIN_CONTEXT_PRESERVING_BATCH = 4
 _RESOLUTION_PLAN_KEY = "_automap_resolution_plan"
 _RESOLUTION_VERSION = FAST_INTEGRATION_VERSION
 _RESOLUTION_DEADLINE_SECONDS = 900.0
-_PREFLIGHT_VERSION = "fast-target-preflight-v1"
+_PREFLIGHT_VERSION = "fast-target-preflight-v5-typed-evidence"
 _PREFLIGHT_BUDGET_CODE = "AUTO_MAP_PREFLIGHT_BUDGET_EXCEEDED"
 _PREFLIGHT_DEADLINE_CODE = "AUTO_MAP_PREFLIGHT_DEADLINE_EXCEEDED"
 
@@ -102,7 +102,7 @@ class AutoMappingProxyClient:
         self._retry_attempts = max(1, settings.auto_mapping_service_retry_attempts)
         self._batch_size = max(1, settings.auto_mapping_proxy_batch_size)
         self._max_in_flight = max(1, settings.auto_mapping_proxy_max_in_flight)
-        if settings.automap_context_retrieval_v1:
+        if settings.automap_context_retrieval_v1 and not getattr(settings,"automap_native_tools_v1",False):
             self._max_in_flight = min(self._max_in_flight, settings.automap_context_batch_count + 1)
 
     def _batch_identity(self, req, attributes):
@@ -138,13 +138,18 @@ class AutoMappingProxyClient:
             _RESOLUTION_PLAN_KEY, "_automap_deadline", "auto_map_deadline_at", "automap_preserved_targets",
             "auto_mapping_review", "automap_baseline_preservation", "automap_resolution",
             "auto_map_parent_resolution_version", "auto_map_fast_path", "_automap_acceptance",
-            "_automap_fast_handoff", "auto_map_prepared_readonly",
+            "_automap_fast_handoff", "auto_map_prepared_readonly", "_automap_native_validation",
         }}
 
     def _accept_resolution(self, req):
+        if req.meta.get("auto_map_resolution_mode") is None and any(
+                req.meta.get(key) is not None for key in ("auto_map_target_scope", "auto_map_reevaluate_targets")):
+            raise HTTPException(status_code=422, detail="Explicit target scope requires an Auto-map resolution mode")
         acceptance = req.meta.get("_automap_acceptance")
         meta = self._without_resolution_meta(req.meta)
         if not fast_project_enabled(self._settings, req.context.project_id):
+            if meta.get("auto_map_target_scope") is not None or meta.get("auto_map_resolution_mode") in {"reeval_selected", "reeval_all"}:
+                raise HTTPException(status_code=422, detail="Selected-target completion and reevaluation are not enabled for this project")
             meta.pop("auto_map_resolution_mode", None)
             meta.pop("auto_map_reevaluate_targets", None)
         elif meta.get("auto_map_resolution_mode") is not None:
@@ -170,6 +175,11 @@ class AutoMappingProxyClient:
         # SourceMappingResult has one flat target namespace. Never collapse tables.
         if not names or len({fast_target_identity(name) for name in names}) != len(names) or len(tables) != 1:
             raise HTTPException(status_code=422, detail="Auto-map resolution requires unique targets in one target table")
+        scope = req.meta.get("auto_map_target_scope")
+        if scope is not None and (not isinstance(scope, list) or not scope
+                or any(not isinstance(name, str) or name not in names for name in scope)
+                or len(set(scope)) != len(scope)):
+            raise HTTPException(status_code=422, detail="auto_map_target_scope requires unique exact targets from the request")
         choices = req.meta.get("auto_map_reevaluate_targets")
         if mode == "reeval_selected":
             if (not isinstance(choices, list) or not choices
@@ -178,6 +188,8 @@ class AutoMappingProxyClient:
                 raise HTTPException(status_code=422, detail="reeval_selected requires exact auto_map_reevaluate_targets from the request")
         elif choices is not None:
             raise HTTPException(status_code=422, detail="auto_map_reevaluate_targets is only valid with reeval_selected")
+        if choices and scope is not None and not set(choices) <= set(scope):
+            raise HTTPException(status_code=422, detail="Reevaluation authority must be inside the requested target scope")
         return mode
 
     def _resolution_inputs(self, req):
@@ -198,7 +210,9 @@ class AutoMappingProxyClient:
             "actor": req.actor.model_dump(mode="json") if req.actor else None,
             "data": req.data.model_dump(mode="json"),
             "worker_variant": req.meta.get("auto_map_fast_path"),
-            "mode": self._resolution_mode(req), "selected": req.meta.get("auto_map_reevaluate_targets")}
+            "mode": self._resolution_mode(req), "selected": req.meta.get("auto_map_reevaluate_targets"),
+            "target_scope": req.meta.get("auto_map_target_scope"), "shared_input_revision": req.meta.get("auto_map_shared_input_revision"),
+            "workspace_filters": workspace.filters.model_dump(mode="json") if workspace else None}
 
     def _trusted_resolution_plan(self, req):
         plan = req.meta.get(_RESOLUTION_PLAN_KEY)
@@ -222,6 +236,8 @@ class AutoMappingProxyClient:
                     or plan["preflight"].get("version") != _PREFLIGHT_VERSION
                     or plan.get("preflight_hash") != self._resolution_digest(plan["preflight"])):
                 raise SnowflakeAgentError("Frozen Auto-map preflight changed; start a new job")
+        if plan.get("native_validation") is not None and plan.get("native_validation_hash") != self._resolution_digest(plan["native_validation"]):
+            raise SnowflakeAgentError("Frozen native validation proof changed")
         return plan
 
     def _freeze_resolution(self, req, *, project_attributes=None):
@@ -239,10 +255,11 @@ class AutoMappingProxyClient:
         from app.core.automap_deterministic import resolve_authored_targets
         resolution = resolve_authored_targets(req, project_attributes=project_attributes if project_attributes is not None else [])
         selected = set(req.meta.get("auto_map_reevaluate_targets") or [])
+        scope = set(req.meta.get("auto_map_target_scope") or [item.target_attribute for item in req.data.attributes])
         entries = []
         for target in resolution.targets:
             name = target.attribute.target_attribute
-            reevaluate = mode == "reeval_all" or (mode == "reeval_selected" and name in selected)
+            reevaluate = name in scope and (mode == "reeval_all" or (mode == "reeval_selected" and name in selected))
             # Presence is not validity: unfinished authored text still needs review.
             # Exclude empty UI/legacy labels, not explicit values (including "").
             has_baseline = bool(resolution.mapping_sql or resolution.raw_mapping_sql or any(
@@ -253,7 +270,8 @@ class AutoMappingProxyClient:
                 for row in target.baseline_rows))
             entries.append({
                 "target_attribute": name, "target_table": target.attribute.target_table.qualified_name,
-                "status": "pending" if reevaluate else "not_selected" if mode == "reeval_selected" and target.status == "pending" else target.status,
+                "status": "not_selected" if name not in scope else "pending" if reevaluate else
+                    "not_selected" if mode == "reeval_selected" and req.meta.get("auto_map_target_scope") is None and target.status == "pending" else target.status,
                 "preserve_baseline": not reevaluate and (has_baseline or target.status == "definition_preserved"),
                 "had_baseline": has_baseline, "reevaluate": reevaluate,
                 "mapping": target.mapping.model_dump(mode="json") if target.mapping else None,
@@ -303,6 +321,7 @@ class AutoMappingProxyClient:
             return req
         pending = {entry["target_attribute"] for entry in plan["targets"] if entry["status"] == "pending"}
         meta = self._without_resolution_meta(req.meta)
+        if plan.get("native_validation") is not None:meta["_automap_native_validation"]=deepcopy(plan["native_validation"])
         meta.pop("auto_map_resolution_mode", None)
         meta.pop("auto_map_reevaluate_targets", None)
         pending_req = req.model_copy(update={
@@ -356,10 +375,19 @@ class AutoMappingProxyClient:
                 mappings[target] = mapping
                 proposed[target] = mapping
             diagnostics.append({key: entry[key] for key in (
-                "target_attribute", "origin", "status", "unresolved_values", "execution_status", "requires_authored_query", "diagnostics")})
+                "target_attribute", "origin", "status", "reevaluate", "had_baseline", "unresolved_values", "execution_status", "requires_authored_query", "diagnostics")})
         _, review = self._build_mapping_review(proposed)
+        review_only=set(response.meta.get("automap_evidence_review_only_targets",[])) & set(proposed) if response else set()
+        for target in sorted(review_only):
+            if proposed[target].transformation_classification=="unresolved":continue
+            review["unresolved_count"]+=1;review["action_required_count"]+=1
+            review["recommendations"].append({"target_attribute":target,"category":"semantic_support_review",
+                "severity":"action_required","title":"Review uncertain semantic support before applying",
+                "detail":proposed[target].confidence_reason or "The bindings compile but require business review.",
+                "recommended_action":"Compare verified alternatives and explicitly accept the proposal.",
+                "candidate_sources":proposed[target].candidate_source_attributes,"evidence_ids":[]})
         new_count = sum(1 for entry in plan["targets"] if entry["target_attribute"] in proposed
-                        and not entry["had_baseline"] and self._build_mapping_review({entry["target_attribute"]: proposed[entry["target_attribute"]]})[1]["mapped_count"])
+                        and not entry["had_baseline"] and entry["target_attribute"] not in review_only and self._build_mapping_review({entry["target_attribute"]: proposed[entry["target_attribute"]]})[1]["mapped_count"])
         proposed_count = review["mapped_count"]
         review.update(total_count=len(mappings), preserved_count=len(resolved), newly_mapped_count=new_count,
                       mapped_count=new_count, proposed_count=proposed_count, execution_blocked_count=len(blocked),
@@ -429,7 +457,10 @@ class AutoMappingProxyClient:
         _, review = self._build_mapping_review(proposed)
         new_mappings = {entry["target_attribute"]: proposed[entry["target_attribute"]]
                         for entry in plan["targets"] if entry["target_attribute"] in proposed and not entry["had_baseline"]}
-        _, new_review = self._build_mapping_review(new_mappings)
+        review_only=set(response.meta.get("automap_evidence_review_only_targets",[]))
+        _, new_review = self._build_mapping_review({key:value for key,value in new_mappings.items()if key not in review_only})
+        uncertain=[target for target in review_only & proposed.keys() if proposed[target].transformation_classification!="unresolved"]
+        review["unresolved_count"]+=len(uncertain);review["action_required_count"]+=len(uncertain)
         review.update(preserved_count=0, newly_mapped_count=new_review["mapped_count"],
                       proposed_count=review["mapped_count"], mapped_count=new_review["mapped_count"],
                       completed_without_review_count=new_review["completed_without_review_count"],
@@ -1120,10 +1151,18 @@ class AutoMappingProxyClient:
             service._model_guard.assert_model_target_allowed(operation=pending.operation.value, target="agent", decision=decision)
             pending = service._govern_request_for_model(pending, decision)
             discovery = None
-            if time.time() < plan["deadline_at"] - 20:
+            from app.core.automap_native_contract import enabled as native_enabled
+            if time.time() < plan["deadline_at"] - 20 and not native_enabled(self._settings,prepared.context.project_id):
                 from app.core.automap_retrieval import target_name
                 discovery = service._discover_auto_map_batch_evidence(pending,
                     [target_name(item.target_attribute) for item in pending.data.attributes])
+            if native_enabled(self._settings,prepared.context.project_id):
+                from app.core.automap_fast_context import validate_derived_output_contracts
+                from app.core.automap_native_contract import digest
+                proofs=validate_derived_output_contracts(prepared,session)
+                proof={"graph_hash":digest(prepared.context.relation_graph.model_dump(mode="json")),"proofs":proofs}
+                frozen["native_validation"]=proof;frozen["native_validation_hash"]=self._resolution_digest(proof)
+                prepared.meta={**prepared.meta,_RESOLUTION_PLAN_KEY:frozen}
             prepared = self._bind_fast_handoff(prepared, discovery=discovery)
         return prepared
 
@@ -1354,7 +1393,7 @@ class AutoMappingProxyClient:
             attributes = [item for item in root.data.attributes if item.target_attribute in names]
             response = self._resolution_partial_metadata(root, response, attributes)
             completed += len(names) - response.meta["auto_mapping_review"]["unresolved_count"]
-        return {"completed_batch_count": len(partials), "completed_attribute_count": completed}
+        return {"completed_batch_count": sum(not ((item.get("response")or{}).get("meta")or{}).get("auto_map_native_provisional",False)for item in partials), "completed_attribute_count": completed}
 
     def _quarantine_resolution_receipts(self, job_id, req, *, headers, session):
         with _AUTO_MAP_JOBS_LOCK:
@@ -1519,7 +1558,7 @@ class AutoMappingProxyClient:
             )
             partials.sort(key=lambda item: int(item.get("batch_index", 0)))
             record["partial_responses"] = partials
-            record["completed_batch_count"] = len(partials)
+            record["completed_batch_count"] = sum(not ((item.get("response")or{}).get("meta")or{}).get("auto_map_native_provisional",False)for item in partials)
             record["completed_attribute_count"] = sum(
                 int(item.get("attribute_count") or 0) for item in partials
             )
@@ -1825,6 +1864,8 @@ class AutoMappingProxyClient:
                 partial_response = STTMBuilderResponse.model_validate(
                     partial.get("response")
                 )
+                if partial_response.meta.get("auto_map_native_provisional") is True:
+                    continue
                 if resolution_root is not None and (partial_response.request_id != req.request_id
                         or partial_response.operation != req.operation or partial_response.error is not None
                         or not partial_response.data or partial_response.data.status == STTMStatus.FAILED):
@@ -1916,7 +1957,19 @@ class AutoMappingProxyClient:
                 for index, batch in enumerate(batches)
                 if index in pending_indices
             }
-            for future in as_completed(futures, timeout=max(0.0, deadline - time.time()) if deadline else None):
+            from app.core.automap_native_contract import enabled as native_enabled
+            if native_enabled(self._settings,req.context.project_id):
+                from app.core.automap_native_delivery import completed_with_checkpoints
+                completions=completed_with_checkpoints(self,futures,req,batches,headers,
+                    resolution_root=resolution_root,progress_callback=progress_callback,deadline=deadline)
+            else:
+                completions=as_completed(futures, timeout=max(0.0, deadline - time.time()) if deadline else None)
+            for future in completions:
+                if isinstance(future,tuple) and future[0]=="checkpoint":
+                    _,checkpoint_index,checkpoint_response=future
+                    if progress_callback is not None:
+                        progress_callback(checkpoint_index,batches[checkpoint_index],checkpoint_response)
+                    continue
                 index = futures[future]
                 try:
                     if deadline and time.time() >= deadline:
@@ -1947,7 +2000,8 @@ class AutoMappingProxyClient:
         finally:
             # A running in-process call retains its permit until it exits. It
             # cannot publish a late partial after the parent stops waiting.
-            executor.shutdown(wait=resolution_root is None, cancel_futures=True)
+            from app.core.automap_native_contract import enabled as native_enabled
+            executor.shutdown(wait=resolution_root is None and not native_enabled(self._settings,req.context.project_id), cancel_futures=True)
 
         if not responses and resolution_root is None:
             first_failure = failures[min(failures)]
@@ -2051,12 +2105,22 @@ class AutoMappingProxyClient:
                 "warnings": merged_warnings,
                 "meta": {
                     **first.meta,
+                    "auto_map_target_bindings": {name:binding for response in responses.values()
+                        for name,binding in (response.meta.get("auto_map_target_bindings") or {}).items()},
+                    "automap_evidence_review_only_targets": sorted({target for response in responses.values()
+                        for target in response.meta.get("automap_evidence_review_only_targets", [])
+                        if isinstance(target, str) and target in {item.target_attribute for item in req.data.attributes or []}}),
                     **({"assistant_context": STTMBuilderService._auto_map_assistant_context(merged_warnings)}
                        if parallel else {}),
                     "auto_map_retrieval_batches": [
                         {"batch_index": index, **response.meta["auto_map_retrieval"]}
                         for index, response in sorted(responses.items())
                         if isinstance(response.meta.get("auto_map_retrieval"), dict)
+                    ],
+                    "transformation_stage_batches": [
+                        {"batch_index": index, **response.meta["transformation_stage"]}
+                        for index, response in sorted(responses.items())
+                        if isinstance(response.meta.get("transformation_stage"), dict)
                     ],
                     "auto_mapping_dispatch": {
                         "attribute_count": len(attributes),
@@ -2492,7 +2556,10 @@ class AutoMappingProxyClient:
             "limits": {"chars": self._settings.agent_outbound_message_max_chars,
                 "bytes": self._settings.agent_outbound_message_max_bytes,
                 "batch_count": self._settings.automap_context_batch_count,
-                "revision": self._settings.automap_fast_canary_revision},
+                "revision": self._settings.automap_fast_canary_revision,
+                "native": {key:getattr(self._settings,key,None)for key in (
+                    "automap_native_tools_v1","automap_native_batch_count","automap_native_source_spec_sha256",
+                    "automap_native_rule_spec_sha256","automap_native_project_ids")}},
         })
         cached = plan.get("preflight")
         if cached is None:
@@ -2560,8 +2627,11 @@ class AutoMappingProxyClient:
         diagnostic = {"code": _PREFLIGHT_BUDGET_CODE, "stage": "target_batch_preflight",
             "reason": "mandatory_exact_evidence_oversized", "model_call_count": 0,
             "complete_coverage": False, "measured_chars": None, "measured_bytes": None,
-            "limit_chars": min(120_000, self._settings.agent_outbound_message_max_chars),
-            "limit_bytes": self._settings.agent_outbound_message_max_bytes}
+            "limit_chars": min(180_000, self._settings.agent_outbound_message_max_chars),
+            "limit_bytes": min(180_000, self._settings.agent_outbound_message_max_bytes)}
+        from app.core.automap_fast_context import FastIdentityBudgetError
+        if isinstance(exc, FastIdentityBudgetError):
+            return {**diagnostic, **exc.diagnostics, "reason": "indivisible_identity_oversized"}
         cause = exc
         while cause is not None:
             if isinstance(cause, MessageBudgetError):
@@ -2576,7 +2646,10 @@ class AutoMappingProxyClient:
     @staticmethod
     def _preflight_rejection_response(req, attributes, rejection):
         detail = ("The shared request deadline expired during local preparation."
-                  if rejection["code"] == _PREFLIGHT_DEADLINE_CODE else "Mandatory exact evidence exceeds the message budget.")
+                  if rejection["code"] == _PREFLIGHT_DEADLINE_CODE else
+                  "A required atomic identifier or datatype exceeds the message allowance; correct that input."
+                  if rejection.get("reason") == "indivisible_identity_oversized" else
+                  "Mandatory exact evidence exceeds the message budget.")
         reason = (f"{rejection['code']}: {detail} "
             "No worker or model was called; this is not a model no-match. "
             "The original evidence and existing definition remain unchanged.")
@@ -2589,7 +2662,9 @@ class AutoMappingProxyClient:
 
     def _balanced_retrieval_batches(self, req):
         from app.core.automap_batching import dependency_batches
-        return dependency_batches(req, self._settings.automap_context_batch_count)
+        from app.core.automap_native_contract import enabled as native_enabled
+        count=self._settings.automap_native_batch_count if native_enabled(self._settings,req.context.project_id) else self._settings.automap_context_batch_count
+        return dependency_batches(req, count)
 
     def _build_legacy_batches(self, req):
         attributes = list(req.data.attributes or [])
@@ -2939,7 +3014,8 @@ class AutoMappingProxyClient:
             budget_diagnostics["compacted"],
         )
         last_error: Exception | None = None
-        attempts = 1 if req.meta.get("auto_map_fast_path") == "v1" else self._retry_attempts
+        from app.core.automap_native_contract import enabled as native_enabled
+        attempts = 1 if native_enabled(self._settings,req.context.project_id) or req.meta.get("auto_map_fast_path") == "v1" else self._retry_attempts
         if self._base_url == "inprocess":
             # Local/integration compatibility adapter: exercise the private worker
             # ASGI application without opening a second listening socket. SPCS keeps

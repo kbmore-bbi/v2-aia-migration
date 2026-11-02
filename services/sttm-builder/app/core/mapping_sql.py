@@ -1422,6 +1422,14 @@ class MappingSqlService:
         if owners:
             return owners[0] if len(owners) == 1 else None
         qualifier, separator, _ = token.rpartition(".")
+        try:
+            reference = parse_one(token, read="snowflake")
+            if isinstance(reference, exp.Column) and len(reference.parts) >= 2:
+                qualifier = reference.table if len(reference.parts) == 2 else ".".join(
+                    part.sql(dialect="snowflake") for part in reference.parts[:-1])
+                separator = "."
+        except (ParseError, TokenError, ValueError):
+            pass  # Exact opaque graph IDs retain the existing guarded lookup.
         if not separator:
             return None
         if qualifier.upper() in alias_to_id:

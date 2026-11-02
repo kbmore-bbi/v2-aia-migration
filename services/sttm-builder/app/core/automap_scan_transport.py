@@ -416,7 +416,7 @@ class ThreadRecoveryObservation:
 
 
 def _thread_terminal(messages: list[dict], request: ScanRequest,
-                     reference: ThreadReference) -> ThreadTerminalEvidence | None:
+                     reference: ThreadReference, *, max_payload_bytes: int = 120_000) -> ThreadTerminalEvidence | None:
     # This lifecycle creates one exclusive root and sends exactly one model POST.
     # More records/branches (including compaction) are outside that proof. A full
     # page cannot prove exclusivity, even if it happens to contain the root.
@@ -435,7 +435,7 @@ def _thread_terminal(messages: list[dict], request: ScanRequest,
         payloads = []
         for message in (user, assistant):
             text = message["message_payload"]
-            if len(text.encode("utf-8")) > 120_000:
+            if len(text.encode("utf-8")) > max_payload_bytes:
                 return None
             payload = _load_json(text)
             if (type(payload) is not dict or payload.get("schema_version") != "v2"
@@ -593,13 +593,16 @@ class SnowflakeScanTransport:
         headers["Accept-Encoding"] = "identity"
         return headers
 
+    def _thread_recovery_cap(self):
+        return 120_000
+
     def _thread_exchange(self, request: ScanRequest, *, thread_id: int | None = None,
                          emit=None) -> object:
         """Same caller, one HTTP request, no prompts/retries/redirects/SDK."""
         request.check_active()
         method = "POST" if thread_id is None else "GET"
         url = self._threads_url if thread_id is None else f"{self._threads_url}/{thread_id}?page_size=100"
-        cap = 4096 if thread_id is None else min(self._config.max_response_bytes, 120_000)
+        cap = 4096 if thread_id is None else min(self._config.max_response_bytes, self._thread_recovery_cap())
         try:
             headers = self._headers()
             headers["Accept"] = "application/json"
@@ -666,7 +669,7 @@ class SnowflakeScanTransport:
             seen.add(message["message_id"])
             if message["role"] == "assistant" and message["message_type"] == "conversation":
                 assistants.append(message["message_id"])
-        terminal = _thread_terminal(data["messages"], request, reference)
+        terminal = _thread_terminal(data["messages"], request, reference, max_payload_bytes=self._thread_recovery_cap())
         request.check_active()
         if gate.store.read_reconciliation(permit) != reference:
             raise AdmissionError("Recovery reference changed during GET")

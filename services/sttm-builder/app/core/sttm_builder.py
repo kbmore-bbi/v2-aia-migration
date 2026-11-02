@@ -478,7 +478,8 @@ class STTMBuilderService:
                 ) else STTMStatus.COMPLETED,
                 artifact_type=STTMArtifactType.SOURCE_MAPPING,
                 warnings=warnings,
-                meta={"auto_map_retrieval": raw_payload.get("auto_map_retrieval", {})},
+                meta={"auto_map_retrieval": raw_payload.get("auto_map_retrieval", {}),
+                      "automap_evidence_review_only_targets": raw_payload.get("automap_evidence_review_only_targets", [])},
             )
             response.warnings = self._auto_map_response_warnings(response.warnings)
             if parallel or req.meta.get("auto_map_fast_path") == "v1":
@@ -1003,6 +1004,10 @@ class STTMBuilderService:
         if req.data.intent != Interface.AUTO_MAP:
             return self.invoke(req, governance_decision=governance_decision)
 
+        from app.core.automap_native_contract import enabled as native_enabled
+        if native_enabled(self._settings,req.context.project_id):
+            from app.core.automap_native import invoke_native
+            return await invoke_native(self,req,governance_decision=governance_decision)
         if req.meta.get("auto_map_fast_path") == "v1":
             from app.core.automap_batch import validate_fast_request
             validate_fast_request(req, self._settings)
@@ -1267,7 +1272,10 @@ class STTMBuilderService:
                 expression_tree = sqlglot.parse_one(expression, read="snowflake")
                 references = [column.sql(dialect="snowflake") for column in expression_tree.find_all(exp.Column)]
                 missing.extend(store.missing_reads(target, {"source_attributes": references}))
-            except Exception:
+            except Exception as error:
+                from app.core.automap_feedback import CompilerFeedbackError, compiler_feedback
+                if req.meta.get("auto_map_fast_path") == "v1":
+                    raise CompilerFeedbackError(compiler_feedback(error)) from None
                 missing.append("unparseable attribute expression")
         if req.context.relation_graph and req.context.relation_graph.nodes and not missing:
             from app.core.mapping_sql import MappingSqlService
@@ -1300,9 +1308,18 @@ class STTMBuilderService:
                     )],
                 ))
                 if not compiled.ready:
+                    from app.core.automap_feedback import CompilerFeedbackError, compiler_feedback
+                    if req.meta.get("auto_map_fast_path") == "v1":
+                        raise CompilerFeedbackError(compiler_feedback(code="mapping_not_ready", stage="mapping_compile",
+                            issues=compiled.warnings))
                     missing.append("compiler binding validation: mapping has no ready executable binding")
             except ValueError as exc:
-                missing.append(f"compiler binding validation:{exc}")
+                from app.core.automap_feedback import CompilerFeedbackError, compiler_feedback
+                if req.meta.get("auto_map_fast_path") == "v1":
+                    if isinstance(exc, CompilerFeedbackError):
+                        raise
+                    raise CompilerFeedbackError(compiler_feedback(exc, stage="mapping_compile")) from None
+                missing.append("compiler binding validation:" + json.dumps(compiler_feedback(exc, stage="mapping_compile")))
         return sorted(set(missing))
 
     def _auto_map_analyst_evidence(self, req, delegation, decision, snapshot_hash):
@@ -1534,9 +1551,17 @@ class STTMBuilderService:
                 "override_evidence": sorted({*selected.override_evidence, *rule.override_evidence}),
             })
 
+        rule_feedback = {}
+        specialist_reviews = []
+        review_targets = set(response.meta.get("automap_evidence_review_only_targets") or [])
+
         def usable_rule(rule, *, specialist=False) -> bool:
             key = identity(rule.target_attribute)
             selected = mappings_by_leaf.get(key)
+            from app.core.automap_feedback import compiler_feedback
+            def reject(code, stage, *, error=None, issues=()):
+                rule_feedback[key] = compiler_feedback(error, code=code, stage=stage, issues=issues)
+                return False
             if selected is None:
                 return False
             if specialist:
@@ -1546,9 +1571,14 @@ class STTMBuilderService:
                            | set(selected.override_evidence))
                 cited = set(rule.learning_evidence + rule.used_inference_ids + rule.used_recommendation_ids + rule.override_evidence)
                 if not cited <= allowed:
-                    return False
+                    return reject("invalid_evidence_citation", "rule_evidence")
             if not valid_attribute_expression(rule.rule):
-                return False
+                try:
+                    if rule.rule:
+                        sqlglot.parse_one(rule.rule, read="snowflake")
+                except Exception as error:
+                    return reject("invalid_expression", "rule_parse", error=error)
+                return reject("invalid_expression", "rule_parse", issues=["Provide one executable scalar SQL expression, not a label or query."])
             if not req.context.relation_graph:
                 return True
             from app.core.mapping_sql import MappingSqlService
@@ -1557,13 +1587,13 @@ class STTMBuilderService:
                 selected = mappings_by_leaf.get(identity(rule.target_attribute))
                 if self._outer_source_binding_error(req.context.relation_graph, driving_id,
                     [rule.rule, *rule.source_dependencies, *(selected.source_attributes if selected else [])]):
-                    return False
+                    return reject("out_of_scope_binding", "rule_binding", issues=["Use only exposed selected source bindings and dependencies."])
                 if (getattr(getattr(self, "_settings", None), "automap_context_retrieval_v1", False)
                         or req.meta.get("auto_map_fast_path") == "v1") and selected:
                     from app.core.automap_transform import expression_within_selection
                     payload = STTMAgentRequestEnvelope.from_builder_request(req).model_dump(mode="json", exclude_none=True)
                     if not expression_within_selection(payload, selected, rule):
-                        return False
+                        return reject("selection_mismatch", "rule_binding", issues=["Rule references must remain within the selected sources, dependencies and approved Values."])
                 compiled = MappingSqlService(session=None, analyst_client=None).compile(MappingSqlCompileRequest(
                     relation_graph=req.context.relation_graph,
                     driving_relation_id=driving_id,
@@ -1574,15 +1604,16 @@ class STTMBuilderService:
                     validate_with_explain=False, allow_unresolved_placeholders=True,
                 ))
                 if compiled is not None and not compiled.ready:
-                    return False
+                    return reject("mapping_not_ready", "rule_compile", issues=compiled.warnings)
                 if specialist and evidence_store is not None:
                     attribute = next((item for item in req.data.attributes or []
                                       if identity(item.target_attribute) == key), None)
-                    if attribute is None or self._validate_auto_map_candidate(
-                            req, evidence_store, attribute, apply_rule(selected, rule)):
-                        return False
+                    missing = self._validate_auto_map_candidate(req, evidence_store, attribute, apply_rule(selected, rule)) if attribute else ["Target is outside this batch"]
+                    if missing:
+                        return reject("missing_required_evidence", "rule_validation", issues=missing)
                 return True
-            except (ValueError, TypeError, AttributeError):
+            except Exception as error:
+                rule_feedback[key] = getattr(error, "feedback", None) or compiler_feedback(error, stage="rule_compile")
                 return False
         attributes_by_target = {identity(attribute.target_attribute): attribute for attribute in req.data.attributes or []}
         complex_targets: list[str] = []
@@ -1656,6 +1687,8 @@ class STTMBuilderService:
         valid_rules = {}
         stage_warnings = []
         failure = None
+        failure_detail = None
+        target_outcomes = {}
 
         def check_deadline():
             if fast:
@@ -1673,6 +1706,9 @@ class STTMBuilderService:
             else:
                 answer = await asyncio.to_thread(self.invoke, request, governance_decision=governance_decision)
             check_deadline()
+            review_targets.update(answer.meta.get("automap_evidence_review_only_targets") or [])
+            if answer.meta.get("specialist_evidence_review"):
+                specialist_reviews.append(answer.meta["specialist_evidence_review"])
             return answer
 
         def keep_valid(answer, requested):
@@ -1702,13 +1738,21 @@ class STTMBuilderService:
             if missing:
                 repair_req = transform_req.model_copy(update={"data": transform_req.data.model_copy(update={
                     "attributes": missing,
-                    "message": (transform_req.data.message or "") + " Repair these missing or invalid expressions only.",
+                    "message": (transform_req.data.message or "") + " Repair these missing or invalid expressions only. Compiler feedback: "
+                        + json.dumps({item.target_attribute: rule_feedback.get(identity(item.target_attribute), {}) for item in missing}, separators=(",", ":")),
                 })})
                 repaired = await invoke_rules(repair_req)
                 stage_warnings.extend(repaired.warnings)
                 keep_valid(repaired, {identity(item.target_attribute) for item in missing})
         except Exception as exc:
             failure = type(exc).__name__
+            from app.core.automap_evidence_blocks import EvidenceBlockError
+            if isinstance(exc, EvidenceBlockError):
+                failure_detail = "Transformation evidence incomplete: " + str(exc)
+            elif isinstance(exc, AgentPayloadBudgetError):
+                failure_detail = "Transformation context framing exceeded the configured message allowance."
+            else:
+                failure_detail = "Transformation execution stopped (" + failure + "); no uncertain model call was replayed."
             logger.warning("Complex transformation stage failed request_id=%s targets=%s error_type=%s",
                            req.request_id, len(transform_attributes), failure)
             stage_warnings.append(ApiWarning(code="AUTO_MAP_TRANSFORMATION_STAGE_SKIPPED",
@@ -1720,9 +1764,13 @@ class STTMBuilderService:
         for target in complex_targets:
             rule = rule_by_target.get(identity(target))
             if rule is None:
+                feedback = rule_feedback.get(identity(target))
+                detail = failure_detail or ("Compiler feedback: " + json.dumps(feedback, separators=(",", ":")) if feedback else
+                    "The specialist did not supply a valid expression after bounded repair.")
+                target_outcomes[target] = "evidence_block_incomplete" if failure else "invalid_expression"
                 merged[target] = merged[target].model_copy(update={
                     "transformation_classification": "unresolved",
-                    "unmatched_reason": "A valid transformation expression is still required for this target.",
+                    "unmatched_reason": "A valid transformation expression is still required for this target. " + detail,
                 })
                 continue
             current = merged[target]
@@ -1745,12 +1793,16 @@ class STTMBuilderService:
                 "warnings": [*response.warnings, *stage_warnings],
                 "meta": {
                     **response.meta,
+                    "automap_evidence_review_only_targets": sorted(review_targets),
                     **({"auto_map_retrieval": retrieval_meta} if retrieval_meta else {}),
                     "transformation_stage": {
                         "target_count": len(transform_attributes),
                         "agent": "AGT_TRANSFORMATION_RULE",
                         "validated_rules": len(valid_rules),
                         "failure_type": failure,
+                        "compiler_feedback": {target: rule_feedback[identity(target)] for target in complex_targets if identity(target) in rule_feedback},
+                        "specialist_evidence_reviews": specialist_reviews,
+                        "target_outcomes": target_outcomes,
                         "total_model_calls": runtime.next_call_index - 1 if fast and runtime is not None else None,
                         **({"fast_diagnostics": diagnostics} if diagnostics else {}),
                     },
@@ -3855,7 +3907,8 @@ class STTMBuilderService:
             raw_text, _, raw_payload = self._invoke_retrieval_auto_map(req)
             result = self._parse_envelope(raw_text)[1]
             return {"result": result, "message": "Scoped evidence mapping", "warnings": [],
-                    "meta": {"auto_map_retrieval": raw_payload.get("auto_map_retrieval", {})},
+                    "meta": {"auto_map_retrieval": raw_payload.get("auto_map_retrieval", {}),
+                             "automap_evidence_review_only_targets": raw_payload.get("automap_evidence_review_only_targets", [])},
                     "semantic_level_achieved": None, "semantic_refresh_status": None}
         user_text = self._build_agent_payload(req)
         messages, _ = self._prepare_agent_messages(req, user_text)
@@ -5339,6 +5392,10 @@ class STTMBuilderService:
     @classmethod
     def project_agent_payload(cls, req, settings, *, emergency=False):
         """Pure projection shared by batch planning and worker dispatch."""
+        from app.core.automap_native_contract import enabled as native_enabled
+        if req.data.intent == Interface.AUTO_MAP and native_enabled(settings,req.context.project_id):
+            from app.core.automap_native import project_native
+            return project_native(req,settings)
         from app.core.automap_batch import fast_project_enabled
         fast = req.meta.get("auto_map_fast_path") == "v1" and fast_project_enabled(settings, req.context.project_id)
         req = cls._with_intent_route(req)
@@ -5350,32 +5407,56 @@ class STTMBuilderService:
             projected = transformation_packet(raw)
             from app.core.assistant_retrieval import budget_messages
             text = json.dumps(projected, ensure_ascii=False, separators=(",", ":"))
-            budget_messages([{"role": "user", "content": [{"type": "text", "text": text}]}],
-                            max_chars=settings.agent_outbound_message_max_chars, max_bytes=settings.agent_outbound_message_max_bytes)
-            return budget_agent_payload(projected, max_chars=settings.agent_outbound_message_max_chars,
-                                        max_bytes=settings.agent_outbound_message_max_bytes, enabled=False)
+            from app.core.automap_input_budget import input_limits, wire_messages
+            chars, size = input_limits(settings)
+            budget_messages(wire_messages([{"role": "user", "content": [{"type": "text", "text": text}]}]), max_chars=chars, max_bytes=size)
+            return budget_agent_payload(projected, max_chars=chars, max_bytes=size, enabled=False)
         if req.data.intent == Interface.AUTO_MAP and (getattr(settings, "automap_context_retrieval_v1", False)
                                                      or fast):
-            from app.core.automap_retrieval import AutoMapContext, batch_packet, encoded
+            from app.core.automap_retrieval import AutoMapContext, batch_packet, encoded, digest
             from app.core.assistant_retrieval import budget_messages
             raw = STTMAgentRequestEnvelope.from_builder_request(req).model_dump(mode="json", exclude_none=True)
             from app.core.automap_policy import focused_learning
             raw["context"]["learning_context"] = focused_learning(raw["context"].get("learning_context") or {})
-            store = AutoMapContext(raw)
+            from app.core.automap_batch import _FastAutoMapContext
+            store = _FastAutoMapContext(raw) if fast else AutoMapContext(raw)
             if fast:
                 from app.core.automap_fast_context import FastContextPlan, validate_derived_output_contracts
                 store.manifest()
+                handoff = req.meta.get("_automap_fast_handoff") or {}
+                discovered = isinstance(handoff.get("discovery"), dict)
+                if discovered:
+                    store.replay_parent_discovery(handoff)
+                else:
+                    store.discover_batch(lambda targets: {target: {"diagnostics": {"status": "not_prepared"}} for target in targets})
                 proofs = validate_derived_output_contracts(req, None)
                 plan = FastContextPlan(store, max_chars=settings.agent_outbound_message_max_chars,
                                        max_bytes=settings.agent_outbound_message_max_bytes,
-                                       validated_derived=proofs)
-                messages = plan.messages([])
+                                       validated_derived=proofs, retry_outcomes=req.meta.get("auto_map_retry_outcomes"))
+                from app.core.automap_exact_reads import initial_operations, read_operations
+                from app.core.automap_policy import source_preparation_issues
+                results, events = [], []
+                from app.core.automap_exact_reads import ExactReadBudgetError
+                from app.core.automap_fast_context import FINAL_RESERVE_SECONDS, FastContextDeadlineError
+                cutoff = plan.deadline - FINAL_RESERVE_SECONDS if plan.deadline else None
+                try:
+                    read_operations(store, initial_operations(store, plan), settings=settings, results=results,
+                        events=events, remaining=lambda: (cutoff - time.monotonic()) if cutoff else float("inf"))
+                except ExactReadBudgetError as exc:
+                    if cutoff is not None and time.monotonic() >= cutoff:
+                        raise FastContextDeadlineError("Auto-map deadline reached during complete input preflight") from None
+                    raise AgentPayloadBudgetError("Required exact-read preparation exceeds the operation budget") from exc
+                messages = plan.messages(results, issues=source_preparation_issues(raw.get("context") or {}))
+                block_manifest = plan.evidence_read_manifest()
+                messages = plan.messages(results, issues=source_preparation_issues(raw.get("context") or {}))
                 result = budget_agent_payload(json.loads(messages[0]["content"][0]["text"]),
                     max_chars=plan.max_chars, max_bytes=plan.max_bytes, enabled=False)
-                result.diagnostics["fast_preflight"] = {"baseline_only": True, "runtime_ready": False,
-                    "exact_reads_included": False, "discovery_complete": False,
+                result.diagnostics["fast_preflight"] = {"baseline_only": not discovered, "runtime_ready": False, "input_sizing_ready": True,
+                    "exact_reads_included": True, "discovery_complete": discovered, "exact_read_count": len(results),
                     "model_calls": 0, "complete_message_chars": len(encoded(messages)),
-                    "complete_message_bytes": len(encoded(messages).encode("utf-8"))}
+                    "complete_message_bytes": len(encoded(messages).encode("utf-8")), "complete_message_digest": digest(messages),
+                    "evidence_review_required": bool(plan.blocks.active), "pending_evidence_blocks": len(plan.blocks.pending),
+                    "evidence_read_sizing": block_manifest}
                 return result
             if getattr(settings, "automap_parallel_context_v1", False) is True:
                 from app.core.automap_scan_context import prepare_scan_context

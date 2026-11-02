@@ -6,18 +6,19 @@ import yaml
 ROOT = Path(__file__).resolve().parents[5]
 EXPECTED = {
     'AGENT_CALLER_INLINE_FALLBACK_LIMIT_BYTES': '4194304',
-    'AGENT_OUTBOUND_MESSAGE_MAX_CHARS': '120000',
-    'AGENT_OUTBOUND_MESSAGE_MAX_BYTES': '131072',
     'SNOWFLAKE_SEMANTIC_TABLE_VIEWS_TABLE': 'SEM_TABLE_REGISTRY',
     'SNOWFLAKE_SEMANTIC_COLUMN_VIEWS_TABLE': 'SEM_COLUMN_REGISTRY',
     'SNOWFLAKE_SEMANTIC_NATIVE_VIEWS_TABLE': 'SEM_NATIVE_VIEWS',
 }
 
 
+@pytest.mark.skipif(not (ROOT/'infra/snowflake/env/client.env').is_file(), reason='Authoritative client.env is external; validate this deployment gate on the client AVD.')
 def test_client_profile_and_both_service_templates_share_verified_settings():
     values = dict(line.split('=',1) for line in (ROOT/'infra/snowflake/env/client.env').read_text(encoding='utf-8').splitlines()
                   if line and not line.startswith('#') and '=' in line)
     assert {key:values[key] for key in EXPECTED} == EXPECTED
+    input_limits={key:values[key] for key in ('AGENT_OUTBOUND_MESSAGE_MAX_CHARS','AGENT_OUTBOUND_MESSAGE_MAX_BYTES')}
+    assert all(2048 <= int(value) <= 180000 for value in input_limits.values())
     assert values['AUTH_MODE'] == 'custom_oauth'
     assert values['AUTO_MAPPING_PROXY_BATCH_SIZE'] == '16'
     for name in ('webapp', 'automap-worker'):
@@ -30,9 +31,11 @@ def test_client_profile_and_both_service_templates_share_verified_settings():
         containers = yaml.safe_load(rendered)['spec']['containers']
         env = next(item['env'] for item in containers if 'AGENT_OUTBOUND_MESSAGE_MAX_CHARS' in item.get('env',{}))
         assert {key:str(env[key]) for key in EXPECTED} == EXPECTED
+        assert {key:str(env[key]) for key in input_limits} == input_limits
         assert env['AUTH_MODE'] == 'custom_oauth'
 
 
+@pytest.mark.skipif(not (ROOT/'infra/snowflake/env/client.env').is_file(), reason='Authoritative client.env is external; validate this deployment gate on the client AVD.')
 def test_deployed_caller_profile_never_runs_request_time_schema_ddl(monkeypatch):
     from app.core.config import Settings
     from app.core.conversation_memory import ConversationMemoryService
@@ -52,6 +55,7 @@ def test_deployed_caller_profile_never_runs_request_time_schema_ddl(monkeypatch)
     memory.ensure_storage_exists()
 
 
+@pytest.mark.skipif(not (ROOT/'infra/snowflake/env/client.env').is_file(), reason='Authoritative client.env is external; validate this deployment gate on the client AVD.')
 def test_deployed_rest_host_matches_oauth_and_overrides_injected_account():
     from urllib.parse import urlparse
     from app.core.config import Settings

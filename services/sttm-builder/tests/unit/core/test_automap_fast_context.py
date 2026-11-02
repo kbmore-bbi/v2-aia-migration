@@ -88,8 +88,9 @@ def test_physical_source_pages_continue_without_claiming_exhaustive_absence():
     assert unread
     pages, reads = plan.advance_pages(["NAME0"], [])
     assert pages and reads
-    assert pages[0] not in plan.omitted
-    assert plan.next_pages["NAME0"] != pages[0]
+    assert plan.requested_pins
+    # A partially consumed page remains unread until its remaining members are shown.
+    assert any(identity not in plan.shown["NAME0"] for identity in plan.groups[pages[0]])
     assert plan.messages([])
     assert unpack(plan.messages([]))["context"]["auto_map_retrieval"]["coverage"]["exhaustive"] is False
     assert vars(store) == before
@@ -152,18 +153,27 @@ def test_oversized_whole_group_or_globals_never_clipped(kind):
     else:
         value["data"]["message"] = "Required global rule " * 12_000
     store, plan = plan_for(value)
-    with pytest.raises(AgentPayloadBudgetError):
-        plan.messages([])
-    assert "table:D.S.A" in plan.selected
+    assert plan.messages([])
+    assert plan.blocks.enabled and plan.required_pending_blocks()
+    original = value["data"].get("message") if kind == "global" else value["context"]["semantic_context"][0]["semantic_model"]["semantic_notes"]
+    assert any(original in ''.join(plan.blocks.blocks[identity]['text'] for identity in ids)
+               for ids in plan.blocks.roots.values())
+    assert any(group.startswith("table:D.S.A") for group in plan.selected)
     assert not store.reads - {("discover", "NAME0")}
 
 
 def test_utf8_complete_message_byte_budget_enforced():
     value = fast_payload()
     value["data"]["message"] = "\u754c" * 5000
+    from app.core.automap_input_budget import wire_text
     _, plan = plan_for(value, max_bytes=22_000)
-    with pytest.raises(AgentPayloadBudgetError):
-        plan.messages([])
+    text = wire_text(plan.messages([]))
+    assert len(text.encode('utf-8')) <= 22_000
+    assert plan.blocks.enabled and plan.required_pending_blocks()
+    for identity in list(plan.required_pending_blocks()):
+        message = plan.blocks.request(identity)
+        if message is not None:
+            assert len(wire_text(message).encode('utf-8')) <= 22_000
 
 
 @pytest.mark.parametrize("source", ["UNUSED.OTHER0", "T.NAME0", "X47", "a.MISSING", "a.X47; SELECT 1", '"A".X47'])
@@ -308,11 +318,15 @@ def test_real_ft_pitt_available_fixture_message_measurements(available_ft_pitt_r
     assert len(store.targets) == 35
     assert next(count for relation, count in counts.items() if relation.endswith(".ACCOUNTS")) == 24
     assert len([group for group in plan.groups if group.startswith("table:")]) >= 11
-    assert {record["record_id"] for record in packet["context"]["global_records"]} == {
+    globals_value = packet["context"]["global_records"]
+    if isinstance(globals_value, dict) and 'exact_evidence_root' in globals_value:
+        globals_value = json.loads(''.join(plan.blocks.blocks[identity]['text']
+            for identity in plan.blocks.roots[globals_value['exact_evidence_root']]))
+    assert {record["record_id"] for record in globals_value} == {
         record.record_id for record in plan.prepared.global_records if record.kind != "workspace_graph"}
     assert len(encoded(messages)) < len(encoded(legacy_messages))
     assert {record["record_id"] for record in packet["context"]["table_records"]} == {
-        identity for group in plan.selected for identity in plan.groups[group]}
+        record.record_id for record in plan.admitted_records()}
     monkeypatch.setattr(context_module, "factor_fast_packet", lambda packet, **kwargs: deepcopy(packet))
     assert json.loads(plan._render([])[0]["content"][0]["text"]) == packet
 
@@ -441,45 +455,42 @@ def optional_ranked_table(value, *, size=200_000):
     return value
 
 
-def test_oversized_optional_lexical_winner_is_omitted_whole_without_failing_batch():
+def test_oversized_optional_candidate_is_indexed_without_authorizing_unread_evidence():
     value = optional_ranked_table(fast_payload())
     store, plan = plan_for(value)
     packet = unpack(plan.messages([]))
-    assert plan.target_groups["NAME0"] == ("table:D.S.A",)
-    assert any(group.startswith("table:D.S.NAME0") for group in plan.omitted)
-    assert not any(group.startswith("table:D.S.NAME0") for group in plan.selected)
-    assert any(warning["code"] == "auto_map_fast_optional_table_budget_exceeded" for warning in plan.warnings)
-    assert all(card["body"].get("relation") != "D.S.NAME0" for card in packet["context"]["table_records"])
-    assert len(store.inventory["D.S.NAME0"]) == 4
-    assert packet["context"]["auto_map_retrieval"]["coverage"]["exhaustive"] is False
-    plan.validate_candidate(AttributeMapping(source_attributes=["a.X47"], confidence_score=0.8))
+    assert 'table:D.S.A' in plan.target_groups['NAME0']
+    assert len(store.inventory['D.S.NAME0']) == 4
+    assert plan.blocks.enabled
+    deferred = [card for card in packet['context']['table_records']
+                if card['kind'] == 'source_column' and card['body'].get('relation') == 'D.S.NAME0']
+    assert deferred and all(card['body'].get('admission_status') == 'requires_evidence_read' for card in deferred)
+    assert all('eligible' not in card['body'] for card in deferred)
+    assert not any(row['source_ref'].startswith('NAME0.') for row in packet['context']['selectable_sources'])
+    assert packet['context']['auto_map_retrieval']['coverage']['exhaustive'] is False
+    plan.validate_candidate(AttributeMapping(source_attributes=['a.X47'], confidence_score=.8))
     with pytest.raises(ValueError):
-        plan.validate_candidate(AttributeMapping(source_attributes=["NAME0.OTHER0"], confidence_score=0.8))
+        plan.validate_candidate(AttributeMapping(source_attributes=['NAME0.OTHER0'], confidence_score=.8))
 
-
-def test_required_driver_overflow_has_structured_target_partition_without_reads():
+def test_required_driver_large_evidence_becomes_mandatory_blocks_without_claiming_reads():
     value = fast_payload(2)
-    value["context"]["semantic_context"][0]["semantic_model"]["semantic_notes"] = "Business rule " * 15_000
+    original = 'Business rule ' * 15_000
+    value['context']['semantic_context'][0]['semantic_model']['semantic_notes'] = original
     store, plan = plan_for(value)
     reads = deepcopy(store.reads)
-    with pytest.raises(AgentPayloadBudgetError) as captured:
-        plan.messages([])
-    error = captured.value
-    assert error.target_ids == ("NAME0", "NAME1")
-    assert error.diagnostics["code"] == "auto_map_fast_mandatory_context_oversized"
-    assert error.diagnostics["model_calls"] == 0
-    assert error.diagnostics["complete_message_chars"] > 120_000
-    assert error.diagnostics["max_chars"] == 120_000
-    assert "table:D.S.A" in error.diagnostics["required_groups"]
-    assert error.__cause__.char_count == error.diagnostics["complete_message_chars"]
+    assert plan.messages([])
+    assert plan.blocks.enabled and plan.required_pending_blocks()
+    assert any(original in ''.join(plan.blocks.blocks[identity]['text'] for identity in ids)
+               for ids in plan.blocks.roots.values())
+    assert not plan.blocks.reviews
     assert store.reads == reads
-
 
 def test_budget_diagnostic_handoff_is_size_only():
     from tests.test_automap_fast_job import proxy
     value = fast_payload()
     value["data"]["message"] = "private mandatory evidence " * 20_000
-    _, plan = plan_for(value)
+    # Irreducible protocol framing, rather than evidence length, still fails safely.
+    _, plan = plan_for(value, max_chars=1_024, max_bytes=1_024)
     with pytest.raises(AgentPayloadBudgetError) as captured:
         plan.messages([])
     diagnostic = proxy()._preflight_budget_diagnostic(captured.value)
@@ -521,7 +532,7 @@ def test_optional_parent_closure_rolls_back_as_whole_groups():
     plan.messages([])
     assert any(group.startswith("table:D.S.NAME0") for group in plan.selected)
     assert any(group.startswith("table:D.S.LARGE_PARENT") for group in plan.omitted)
-    assert plan.target_groups["NAME0"] == ("table:D.S.NAME0",)
+    assert "table:D.S.NAME0" in plan.target_groups["NAME0"]
     assert "LARGE_PARENT" not in {operation.get("relation_id") for operation in plan.read_operations}
 
 
@@ -559,8 +570,8 @@ def test_optional_admission_worker_reads_and_singleton_preflight_isolation():
     value = fast_payload(2)
     value["data"]["attributes"][1]["target_description"] = "Required rule " * 15_000
     _, combined = plan_for(value)
-    with pytest.raises(FastContextBudgetError):
-        combined.messages([])
+    assert combined.messages([])
+    assert combined.required_pending_blocks()
     for attribute in value["data"]["attributes"]:
         single = deepcopy(value)
         single["data"]["attributes"] = [attribute]
@@ -568,9 +579,10 @@ def test_optional_admission_worker_reads_and_singleton_preflight_isolation():
         if attribute["target_attribute"] == "NAME0":
             plan.messages([])
         else:
-            with pytest.raises(FastContextBudgetError) as captured:
-                plan.messages([])
-            assert captured.value.target_ids == ("NAME1",)
+            assert plan.messages([])
+            assert plan.required_pending_blocks()
+        if attribute['target_attribute'] == 'NAME0':
+            assert not plan.blocks.enabled
 
 
 @pytest.mark.parametrize("reserved", ["$exact_record", "exact_record_dictionary", "exact_record_encoding"])
@@ -598,11 +610,12 @@ def test_factoring_selects_candidate_fitting_both_complete_message_limits(max_ch
     from app.core.automap_fast_context import factor_fast_packet
     from app.core.automap_retrieval import batch_messages
     from app.core.assistant_retrieval import budget_messages
+    from app.core.automap_input_budget import wire_text, wire_messages
     packet = {"columns": [{"v": "\u754c" * 64}] * 3, "instructions": ""}
-    packet["instructions"] = "x" * (120_000 - len(encoded(batch_messages(packet))))
+    packet["instructions"] = "x" * (120_000 - len(wire_text(batch_messages(packet))))
     saved = deepcopy(packet)
-    raw_text = encoded(batch_messages(packet))
-    unconstrained = encoded(batch_messages(factor_fast_packet(packet)))
+    raw_text = wire_text(batch_messages(packet))
+    unconstrained = wire_text(batch_messages(factor_fast_packet(packet)))
     assert (len(raw_text), len(raw_text.encode("utf-8"))) == (120_000, 120_384)
     assert len(unconstrained) > len(raw_text)
     assert len(unconstrained.encode("utf-8")) < len(raw_text.encode("utf-8"))
@@ -610,10 +623,10 @@ def test_factoring_selects_candidate_fitting_both_complete_message_limits(max_ch
     assert expand_packet(selected) == saved == packet
     if max_chars == 119_999:
         with pytest.raises(AgentPayloadBudgetError):
-            budget_messages(batch_messages(selected), max_chars=max_chars, max_bytes=max_bytes)
+            budget_messages(wire_messages(batch_messages(selected)), max_chars=max_chars, max_bytes=max_bytes)
     else:
-        budget_messages(batch_messages(selected), max_chars=max_chars, max_bytes=max_bytes)
-        text = encoded(batch_messages(selected))
+        budget_messages(wire_messages(batch_messages(selected)), max_chars=max_chars, max_bytes=max_bytes)
+        text = wire_text(batch_messages(selected))
         assert len(text) <= max_chars and len(text.encode("utf-8")) <= max_bytes
 
 

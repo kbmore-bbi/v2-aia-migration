@@ -282,7 +282,7 @@ class AutoMapContext:
                             "embedded_in_relation_id": node["relation_id"], "parent_relation_ids": []}
             except Exception:
                 pass  # Unparseable or genuinely missing parents remain unresolved.
-        for relation in self.tables:
+        for relation in self.tables.keys() | self.inventory.keys():
             self.aliases.setdefault(relation, set()).add(relation)
         learning = context.get("learning_context") or {}
         execution = context.get("execution_context") or {}
@@ -1407,7 +1407,15 @@ def factor_exact_text_lines(payload: dict[str, Any]) -> dict[str, Any]:
     def segments(value):
         # Delimiters and whitespace stay in their original segment. This is text
         # interning, not SQL parsing/rewriting, including commas inside literals.
-        chunks = re.findall(r"[^,;\n]*[,;\n][ \t]*|[^,;\n]+$", value)
+        # A leading unanchored greedy alternative retries at every character
+        # on a long delimiter-free suffix (quadratic work). Locate delimiters
+        # once instead; retain each delimiter and its trailing spaces verbatim.
+        chunks, start = [], 0
+        for match in re.finditer(r"[,;\n][ \t]*", value):
+            chunks.append(value[start:match.end()])
+            start = match.end()
+        if start < len(value):
+            chunks.append(value[start:])
         # Standalone historical wrappers often render their shared joins on one
         # long line, unlike the current graph SQL. Split at reproducible word
         # boundaries too; this is lossless text segmentation, not SQL rewriting.

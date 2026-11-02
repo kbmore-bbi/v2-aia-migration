@@ -174,6 +174,7 @@ def test_exact_single_post_source_agent_and_archive_before_consumer(harness):
 
 
 def test_source_and_specialist_consume_one_shared_call_budget(harness):
+    harness.service._settings.automap_parallel_max_calls = 8
     model = build(harness)
     model.run(MESSAGES, 1)
     for index in range(2, 9):
@@ -561,12 +562,13 @@ def test_four_independent_runtime_jobs_overlap_fifth_waits_under_shared_cas(harn
     assert all(slot["STATE"] == "FREE" for slot in harness.database.slots)
 
 
-@pytest.mark.parametrize("mutation", [None, "wrong_prompt", "plain_model_status", "extra_branch", "wrong_digest"])
-def test_generic_terminal_reconciliation_requires_original_prompt_not_scan_schema(harness, mutation):
+@pytest.mark.parametrize("stage", ["source_mapping", "transformation_rule"])
+@pytest.mark.parametrize("mutation", [None, "wrong_prompt", "plain_model_status", "extra_branch", "wrong_digest", "wrong_backend"])
+def test_generic_terminal_reconciliation_requires_original_prompt_not_scan_schema(harness, mutation, stage):
     model = build(harness)
     harness.state.mode = "lost_ack"
     with pytest.raises(ScanTransportError):
-        model.run(MESSAGES, 1)
+        model.run(MESSAGES, 1, stage=stage)
     request = model.request_for(1)
     permit = harness.state.permits[0]
     user = dict(json.loads(request.message)[0], schema_version="v2")
@@ -587,8 +589,14 @@ def test_generic_terminal_reconciliation_requires_original_prompt_not_scan_schem
     if mutation == "wrong_digest":
         request = replace(request, message=request.message + " ")
     before_posts = len([outgoing for outgoing in harness.wire if outgoing.method == "POST"])
-    result = runtime.reconcile_parallel_runtime(model.bundle, permit=permit, original_request=request,
-        snapshot_archive_ref=model.snapshot_archive_ref, retired_dispatcher=True, deadline=time.monotonic() + 20)
+    bundle = model.recovery_bundle_for(1)
+    if mutation == "wrong_backend":
+        bundle = replace(bundle, backend=model.bundle.backend if stage == "transformation_rule" else model._specialist_backend)
+    if mutation is None:
+        result = model.reconcile_call(1, permit=permit, retired_dispatcher=True, deadline=time.monotonic() + 20)
+    else:
+        result = runtime.reconcile_parallel_runtime(bundle, permit=permit, original_request=request,
+            snapshot_archive_ref=model.snapshot_archive_ref, retired_dispatcher=True, deadline=time.monotonic() + 20)
     assert (result.status is runtime.ReconciliationStatus.RELEASED) is (mutation is None)
     assert len([outgoing for outgoing in harness.wire if outgoing.method == "POST"]) == before_posts
     if mutation is None:
@@ -596,3 +604,5 @@ def test_generic_terminal_reconciliation_requires_original_prompt_not_scan_schem
         assert any(value["protocol"] == "automap_terminal_reconciliation_v1" for value in values(harness))
     else:
         assert any(slot["STATE"] == "QUARANTINED" for slot in harness.database.slots)
+        if mutation == "wrong_backend":
+            assert not any(outgoing.method == "GET" for outgoing in harness.wire)

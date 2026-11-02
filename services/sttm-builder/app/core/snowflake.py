@@ -226,7 +226,11 @@ def _direct_connection_kwargs(
         "account": settings.snowflake_account,
         "user": settings.snowflake_user,
     }
-    if settings.local_dev_uses_externalbrowser:
+    if settings.normalized_snowflake_authenticator == "programmatic_access_token":
+        if not settings.snowflake_password:
+            raise SnowflakeConnectionError("Explicit PAT authentication requires the configured local credential.")
+        kwargs.update(authenticator="PROGRAMMATIC_ACCESS_TOKEN", token=settings.snowflake_password)
+    elif settings.local_dev_uses_externalbrowser:
         kwargs["authenticator"] = "externalbrowser"
     else:
         if not settings.snowflake_password:
@@ -653,13 +657,15 @@ class SnowflakeClient:
 
 def get_local_transaction_pool(settings: Settings, role: str | None,
                                workload: WarehouseWorkload = WarehouseWorkload.CONTROL,
-                               *, purpose: str = "request") -> "SnowflakeSessionLeasePool":
-    key = f"{_local_cache_key(settings, role, workload)}:{purpose}"
+                               *, purpose: str = "request", maximum: int = 2) -> "SnowflakeSessionLeasePool":
+    if type(maximum)is not int or not 1<=maximum<=32:
+        raise SnowflakeConnectionError("Local caller pool capacity must be in 1..32")
+    key = f"{_local_cache_key(settings, role, workload)}:{purpose}:{maximum}"
     with _LOCAL_CLIENT_LOCK:
         pool = _LOCAL_TRANSACTION_POOLS.get(key)
         if pool is None:
             pool = SnowflakeSessionLeasePool(settings=settings, user_token="", role=role,
-                                            workload=workload, maximum=2)
+                                            workload=workload, maximum=maximum)
             _LOCAL_TRANSACTION_POOLS[key] = pool
         return pool
 

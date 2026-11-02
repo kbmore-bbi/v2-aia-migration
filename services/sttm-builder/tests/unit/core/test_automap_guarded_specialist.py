@@ -123,3 +123,80 @@ def test_specialist_fabricated_or_other_target_citations_never_become_grounded(t
     assert final.result.mappings["NAME1"].transformation_classification == "unresolved"
     assert evidence not in final.result.mappings["NAME1"].used_learning_ids
     assert len(h.state.models) == 3  # source, initial, one focused repair
+
+
+@pytest.mark.parametrize("level,field,value", [
+    ("data", "status", "in_progress"), ("root", "status", "failed"),
+    ("data", "status", "unknown"), ("root", "status", None),
+    ("data", "error", "Rule generation failed"), ("root", "error", "failed"),
+    ("data", "error", {}), ("root", "error", False), ("root", "error_code", "FAILED"),
+    ("data", "meta", {"delegation": {"tool": "CORTEX_ANALYST"}}),
+])
+def test_model_failure_never_becomes_completed_rule_after_provider_completion(transport_harness, level, field, value):
+    h = transport_harness
+    builder, models, req, source = setup(h, 1)
+    invalid = json.loads(rules("NAME0"))
+    invalid["status"] = invalid["data"]["status"] = "completed"
+    (invalid if level == "root" else invalid["data"])[field] = value
+    def hook(outgoing):
+        h.state.answer = source if "AGT_SOURCE_MAPPING" in outgoing.url.path else json.dumps(invalid)
+    h.state.hook = hook
+    final = asyncio.run(builder.invoke_auto_map_parallel(req))
+    assert final.result.mappings["NAME0"].transformation_classification == "unresolved"
+    assert final.result.mappings["NAME0"].source_attributes == ["a.X47"]
+    assert len(h.state.models) == 2
+    assert all(slot["STATE"] == "FREE" for slot in h.database.slots)  # remote completion is known
+
+
+def test_valid_completed_model_envelope_with_null_errors_remains_accepted(transport_harness):
+    h = transport_harness
+    builder, models, req, source = setup(h, 1)
+    valid = json.loads(rules("NAME0"))
+    valid.update(status="completed", error=None)
+    valid["data"].update(status="completed", error=None)
+    h.state.hook = lambda outgoing: setattr(h.state, "answer", source if "AGT_SOURCE_MAPPING" in outgoing.url.path else json.dumps(valid))
+    final = asyncio.run(builder.invoke_auto_map_parallel(req))
+    assert final.result.mappings["NAME0"].transformation_classification == "complex"
+
+
+def test_duplicate_model_status_fields_are_rejected_before_normalization():
+    from app.core.automap_specialist import _completed_model_envelope
+    with pytest.raises(ValueError, match="duplicate"):
+        _completed_model_envelope('{"status":"failed","status":"completed","data":{}}')
+
+
+@pytest.mark.parametrize("kind", ["embedded", "conflicting_result", "conflicting_agent", "nonfinite"])
+def test_specialist_model_envelope_cannot_bypass_checks_through_legacy_normalization(kind):
+    from app.core.automap_specialist import _completed_model_envelope
+    value = json.loads(rules("NAME0"))
+    if kind == "embedded":
+        value = {"data": {"message": json.dumps({**value, "status": "failed"})}}
+    elif kind == "conflicting_result":
+        value["result"] = {"rules": []}
+    elif kind == "conflicting_agent":
+        value["data"]["agent"] = "AGT_SOURCE_MAPPING"
+    else:
+        value["meta"] = {"unused": float("nan")}
+    with pytest.raises(ValueError):
+        _completed_model_envelope(json.dumps(value))
+
+
+def test_model_failure_in_repair_preserves_previously_validated_rule(transport_harness):
+    h = transport_harness
+    builder, models, req, source = setup(h)
+    posts = []
+    def hook(outgoing):
+        if "AGT_SOURCE_MAPPING" in outgoing.url.path:
+            h.state.answer = source
+        else:
+            posts.append(outgoing)
+            answer = json.loads(rules("NAME0" if len(posts) == 1 else "NAME1"))
+            if len(posts) == 2:
+                answer["data"]["status"] = "in_progress"
+            h.state.answer = json.dumps(answer)
+    h.state.hook = hook
+    final = asyncio.run(builder.invoke_auto_map_parallel(req))
+    assert final.result.mappings["NAME0"].preprocessing_rule == "TRIM(a.X47)"
+    assert final.result.mappings["NAME0"].transformation_classification == "complex"
+    assert final.result.mappings["NAME1"].transformation_classification == "unresolved"
+    assert len(h.state.models) == 3 and all(slot["STATE"] == "FREE" for slot in h.database.slots)

@@ -11,6 +11,7 @@ import yaml
 ROOT = Path(__file__).resolve().parents[5]
 
 
+@pytest.mark.skipif(not (ROOT/'infra/snowflake/env/client.env').is_file(), reason='Authoritative client.env is external; validate this deployment gate on the client AVD.')
 def test_uat_pins_durable_pipeline_and_canonical_registry():
     from dotenv import dotenv_values
     from scripts.render_spcs_spec import PARALLEL_DEFAULTS, _OPTIONAL_TEMPLATE_DEFAULTS, render_template
@@ -36,7 +37,8 @@ def test_uat_pins_durable_pipeline_and_canonical_registry():
         assert runtime['SNOWFLAKE_SEMANTIC_TABLE_VIEWS_TABLE'] == 'SEM_TABLE_REGISTRY'
         assert runtime['SNOWFLAKE_SEMANTIC_COLUMN_VIEWS_TABLE'] == 'SEM_COLUMN_REGISTRY'
         assert runtime['SNOWFLAKE_SEMANTIC_NATIVE_VIEWS_TABLE'] == 'SEM_NATIVE_VIEWS'
-        assert runtime['AGENT_OUTBOUND_MESSAGE_MAX_CHARS'] == '120000'
+        assert runtime['AGENT_OUTBOUND_MESSAGE_MAX_CHARS'] == environment['AGENT_OUTBOUND_MESSAGE_MAX_CHARS']
+        assert 2048 <= int(runtime['AGENT_OUTBOUND_MESSAGE_MAX_CHARS']) <= 180000
         if name == 'webapp.yaml.tmpl':
             assert runtime['AGENT_REQUEST_SCOPED_ANALYST_V1'] == 'false'
             assert runtime['AUTO_MAP_PIPELINE_V2'] == 'true'

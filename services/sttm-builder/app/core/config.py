@@ -791,6 +791,48 @@ class Settings(BaseSettings):
             raise ValueError("AUTOMAP_FAST_PATH_V1 requires explicit AUTOMAP_FAST_PROJECT_IDS")
         return self
 
+    automap_native_tools_v1: bool = Field(default=False, alias="AUTOMAP_NATIVE_TOOLS_V1")
+    automap_native_project_ids: str = Field(default="501", alias="AUTOMAP_NATIVE_PROJECT_IDS")
+    automap_native_source_spec_sha256: str = Field(default="", alias="AUTOMAP_NATIVE_SOURCE_SPEC_SHA256")
+    automap_native_rule_spec_sha256: str = Field(default="", alias="AUTOMAP_NATIVE_RULE_SPEC_SHA256")
+    automap_native_permit_table_fqn: str = Field(default="", alias="AUTOMAP_NATIVE_PERMIT_TABLE_FQN")
+    automap_native_archive_table_fqn: str = Field(default="", alias="AUTOMAP_NATIVE_ARCHIVE_TABLE_FQN")
+    automap_native_account_namespace: str = Field(default="", alias="AUTOMAP_NATIVE_ACCOUNT_NAMESPACE")
+    automap_native_pool_epoch: str = Field(default="", alias="AUTOMAP_NATIVE_POOL_EPOCH")
+    automap_native_pool_capacity: int = Field(default=0,ge=0,le=32,alias="AUTOMAP_NATIVE_POOL_CAPACITY")
+    automap_native_batch_count: int = Field(default=4, ge=1, le=32, alias="AUTOMAP_NATIVE_BATCH_COUNT")
+    automap_native_max_tool_calls: int = Field(default=64, ge=8, le=128, alias="AUTOMAP_NATIVE_MAX_TOOL_CALLS")
+    automap_native_window_tool_calls: int = Field(default=32, ge=4, le=64, alias="AUTOMAP_NATIVE_WINDOW_TOOL_CALLS")
+    automap_native_max_windows: int = Field(default=2, ge=1, le=3, alias="AUTOMAP_NATIVE_MAX_WINDOWS")
+
+    @model_validator(mode="after")
+    def validate_native_automap(self):
+        if self.automap_native_tools_v1:
+            self.validate_fast_project_ids(self.automap_native_project_ids)
+            if not self.automap_native_project_ids:
+                raise ValueError("Native Auto-map requires explicit project scope")
+            if not self.automap_fast_path_v1:
+                raise ValueError("Native Auto-map requires the prepared handoff")
+            if self.automap_native_pool_capacity:
+                namespace=self.resolved_metadata_database+'.'+self.resolved_metadata_schema+'.'
+                for name in ('automap_native_permit_table_fqn','automap_native_archive_table_fqn'):
+                    if not getattr(self,name).startswith(namespace)or not re.fullmatch(r'[A-Z_][A-Z0-9_$]*(?:\.[A-Z_][A-Z0-9_$]*){2}',getattr(self,name)):
+                        raise ValueError("Native pool/archive resources must be explicit metadata FQNs")
+                if self.automap_native_permit_table_fqn==self.automap_native_archive_table_fqn:
+                    raise ValueError("Native pool and archive must be distinct")
+                if not re.fullmatch(r'[A-Z0-9_]+\.[A-Z0-9_]+',self.automap_native_account_namespace):
+                    raise ValueError("Native pool requires canonical ORG.ACCOUNT")
+                if str(UUID(self.automap_native_pool_epoch))!=self.automap_native_pool_epoch:
+                    raise ValueError("Native pool requires a canonical UUID epoch")
+            elif not self.automap_parallel_context_v1:
+                raise ValueError("Native Auto-map requires explicit durable admission")
+            if not set(self.automap_native_project_ids.split(',')) <= set(self.automap_fast_project_ids.split(',')):
+                raise ValueError("Native projects must be enabled for the prepared handoff")
+            for value in (self.automap_native_source_spec_sha256,self.automap_native_rule_spec_sha256):
+                if not re.fullmatch('[0-9a-f]{64}',value):
+                    raise ValueError("Native agent specifications require pinned SHA256 values")
+        return self
+
     automap_parallel_context_v1: bool = Field(default=False, alias="AUTOMAP_PARALLEL_CONTEXT_V1")
     automap_parallel_test_agent: str = Field(default="", alias="AUTOMAP_PARALLEL_TEST_AGENT")
     automap_parallel_permit_table_fqn: str = Field(default="", alias="AUTOMAP_PARALLEL_PERMIT_TABLE_FQN")

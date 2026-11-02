@@ -815,6 +815,10 @@ def build_fast_model_runtime(service, req, decision, store, deadline):
     if capacity != 4:
         raise RuntimeConfigurationError("Fast mapping requires the provisioned four-permit global pool")
     bundle = build_parallel_runtime(service, req=req, decision=decision, store=store, deadline=deadline)
+    from app.core.automap_input_budget import input_limits
+    # Final decision/rule inputs have their own allowance. Scan, provider output
+    # and recovery payload limits remain at their existing sizes.
+    bundle = replace(bundle, limits=replace(bundle.limits, selection_budget=MessageBudget(*input_limits(settings))))
     backend = SnowflakeScanTransport(agent_client=service._agent,
         http_client=bundle.backend._http_client,
         config=ScanTransportConfig(agent=source_agent, max_response_bytes=120_000),

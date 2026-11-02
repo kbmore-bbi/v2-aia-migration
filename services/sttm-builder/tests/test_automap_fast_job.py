@@ -1,4 +1,8 @@
-"""Offline integration of the real resolver, proxy, batching and durable runner."""
+"""Offline integration of resolver, proxy, batching and durable runner.
+
+Budget-rejection fixtures deliberately use an oversized identity field: ordinary
+large descriptions are now blockable evidence and must no longer be rejected.
+"""
 from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
@@ -153,7 +157,7 @@ def test_fast_preflight_oversize_is_local_partial_not_job_failure(monkeypatch, b
     req = authored(pending=2)
     for attribute in req.data.attributes:
         if attribute.target_attribute in blocked:
-            attribute.target_description = "Exact evidence must remain intact. " + "e" * 250_000
+            attribute.target_data_type = "Irreducible synthetic identity. " + "e" * 250_000
     before = req.model_dump(mode="json")
     projections, calls, partials = [], [], []
     original = STTMBuilderService.project_agent_payload
@@ -203,7 +207,7 @@ def test_durable_preflight_preserves_27_and_terminates_with_blocked_targets(monk
     blocked = {f"COL_{index}" for index in range(27, 27 + blocked_count)}
     for attribute in req.data.attributes:
         if attribute.target_attribute in blocked:
-            attribute.target_description = "Mandatory exact target context " + "x" * 250_000
+            attribute.target_data_type = "Irreducible synthetic identity " + "x" * 250_000
     before = req.model_dump(mode="json")
     original = STTMBuilderService.project_agent_payload
     projections, persisted, posts, freezes = [], [], [], []
@@ -222,7 +226,8 @@ def test_durable_preflight_preserves_27_and_terminates_with_blocked_targets(monk
         request.context.execution_context = AgentExecutionContextV2(context_key="preflight-test")
         return request
     monkeypatch.setattr(STTMBuilderService, "prepare_auto_map_request", prepare_context)
-    monkeypatch.setattr(STTMBuilderService, "_discover_auto_map_batch_evidence", lambda *args: {})
+    monkeypatch.setattr(STTMBuilderService, "_discover_auto_map_batch_evidence",
+        lambda self, request, targets: {target: {"diagnostics": {"status": "no_match"}} for target in targets})
     headers = {"X-Workbench-OAuth-User": "ALICE", "X-Workbench-OAuth-Role": "READER"}
     monkeypatch.setattr(client, "_forward_headers", lambda request: headers)
     monkeypatch.setattr(client, "_load_persisted_job", lambda *args, **kwargs: deepcopy(persisted[-1]) if persisted else None)
@@ -291,7 +296,7 @@ def test_frozen_preflight_restart_reuses_only_unchanged_authority(monkeypatch, c
     from app.core.sttm_builder import STTMBuilderService
     first = proxy()
     request = authored(pending=2)
-    request.data.attributes[2].target_description = "q" * 250_000
+    request.data.attributes[2].target_data_type = "q" * 250_000
     frozen = first._freeze_resolution(request)
     batches = first._build_batches(frozen)
     original_deadline = frozen.meta[module._RESOLUTION_PLAN_KEY]["deadline_at"]
@@ -336,7 +341,7 @@ def test_runner_quarantines_invalid_resume_receipts_before_publication(monkeypat
     from app.core.sttm_builder import STTMBuilderService
     client = proxy(AUTO_MAP_PIPELINE_V2=True)
     req = authored(pending=2)
-    req.data.attributes[2].target_description = "q" * 250_000
+    req.data.attributes[2].target_data_type = "q" * 250_000
     root = client._freeze_resolution(req)
     batches = client._build_batches(root)
     pending = client._pending_resolution_request(root)
@@ -562,7 +567,7 @@ def test_durable_runner_deadline_retains_completed_receipt_and_truthful_counts(m
 @pytest.mark.parametrize("outcome", ["success", "wrong_request", "wrong_target", "failed", "omitted"])
 def test_mixed_preflight_block_does_not_bypass_worker_result_validation(monkeypatch, outcome):
     request = authored(pending=2)
-    request.data.attributes[2].target_description = "z" * 250_000
+    request.data.attributes[2].target_data_type = "z" * 250_000
     client = proxy()
     partials = []
     def invoke(batch, **kwargs):
@@ -593,7 +598,7 @@ def test_mixed_preflight_block_does_not_bypass_worker_result_validation(monkeypa
 def test_preflight_ack_failure_cannot_dispatch_or_publish_locally_blocked_receipt(monkeypatch):
     client = proxy(AUTO_MAP_PIPELINE_V2=True)
     req = authored(pending=2)
-    req.data.attributes[2].target_description = "x" * 250_000
+    req.data.attributes[2].target_data_type = "x" * 250_000
     finished = threading.Event()
     persisted = []
     monkeypatch.setattr(client, "_prepare_job_request", lambda request, **kwargs: client._freeze_resolution(request))
@@ -624,7 +629,7 @@ def test_preflight_rejected_invalid_baseline_keeps_original_rows_and_sql(monkeyp
     sql = "SELECT src.COL_0 AS COL_0\r\nFROM DB.SRC.SOURCE src;\n"
     req.context.workspace_context.mapping_sql = sql
     req.context.workspace_context.raw_mapping_sql = sql
-    req.data.attributes[1].target_description = "e" * 250_000
+    req.data.attributes[1].target_data_type = "e" * 250_000
     before = req.model_dump(mode="json")
     monkeypatch.setattr(client, "_invoke_batch", deny)
     response = client._invoke_with_headers(req, headers={})
@@ -646,7 +651,7 @@ def test_caller_json_cannot_reuse_a_backend_preflight_to_skip_work(monkeypatch):
     frozen = client._freeze_resolution(authored(pending=1))
     client._build_batches(frozen)
     raw = frozen.model_dump(mode="json")
-    raw["data"]["attributes"][2]["target_description"] = "e" * 250_000
+    raw["data"]["attributes"][2]["target_data_type"] = "e" * 250_000
     request = STTMBuilderEnvelopeRequest.model_validate(raw)
     monkeypatch.setattr(client, "_invoke_batch", deny)
     response = client._invoke_with_headers(request, headers={})
@@ -803,6 +808,9 @@ def test_deadline_returns_without_waiting_or_persisting_late_results(monkeypatch
     client = proxy()
     req = client._freeze_resolution(authored(pending=1))
     expire_plan(req, time.time() + 0.4)
+    # Isolate the dispatch deadline: complete preflight now correctly reserves
+    # the model/validation window and refuses to start work with 0.4s left.
+    monkeypatch.setattr(client, "_build_batches", lambda request, **kwargs: [client._pending_resolution_request(request).data.attributes])
     started, release, finished = threading.Event(), threading.Event(), threading.Event()
     partials = []
     def invoke(batch, **kwargs):

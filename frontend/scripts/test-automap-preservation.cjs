@@ -21,7 +21,7 @@ const functions = (ast, names) => names.map(name => {
   assert.ok(declaration, name);
   return declaration.getText(ast).replace(/^export\s+/, '');
 }).join('\n');
-const helperNames = ['normalizeTargetKey', 'targetKeyVariants', 'isStructuredSqlExpression', 'applyMappingSuggestion',
+const helperNames = ['autoMapTargetBindingId', 'autoMapCompletionCounts', 'autoMapCompletionMessage', 'autoMapReviewIsApplicable', 'autoMapReviewFromRun', 'autoMapRetryPlan', 'autoMapTargetOutcomeCodes', 'autoMapReviewValueProofIsCurrent', 'autoMapRevisionHash', 'autoMapScope', 'autoMapHasDefinition', 'autoMapSourceInputs', 'autoMapSharedInputs', 'autoMapInputsMatch', 'autoMapReviewIsCurrent', 'autoMapValuesSignature', 'stablePreparedContextValue', 'compactPreparedContextHash', 'preparedWorkspaceSnapshot', 'normalizeTargetKey', 'targetKeyVariants', 'isStructuredSqlExpression', 'applyMappingSuggestion',
   'extractSemanticViewNameFromStatus', 'normalizeSemanticContextItems', 'applyAutoMapResponseToState',
   'autoMapRecord', 'autoMapCount', 'extractAutoMapPreservation', 'autoMapInputSignature', 'autoMapRowIsEdited',
   'restoreAutoMapStatus', 'isCurrentAutoMapRun', 'cloneMappingSnapshot',
@@ -29,6 +29,7 @@ const helperNames = ['normalizeTargetKey', 'targetKeyVariants', 'isStructuredSql
   'resolveAgentResponseParts', 'getStructuredAgentResult', 'buildPendingAiMappingReviews', 'buildPendingAiMappingReviewRows',
   'extractAutoMappingReview', 'formatAutoMappingReview'];
 const helpers = compile(`${functions(slice, helperNames)}; return {${helperNames.join(',')}};`, {
+  sha256: require('@noble/hashes/sha256').sha256,
   isValuePlaceholder: value => typeof value === 'string' && /^\$\w+$/.test(value),
 });
 const blank = (id = 'NAME') => ({id, targetColumn: id, targetType: 'VARCHAR', status: 'UNMAPPED',
@@ -37,7 +38,7 @@ const imported = () => ({...blank(), status: 'MAPPED', sourceColumn: 'src.Name',
   expression: "COALESCE(src.Name, 'MiXeD ''literal''')", rule: 'Custom', sourceDependencies: ['D.S.SOURCE'],
   description: 'Imported rule', targetOrdinal: 3});
 const stateFor = (...rows) => ({mappings: rows, mappingSuggestions: [], pendingManualEditSnapshots: {},
-  pendingAiMappingReviews: [], selectedMappingIds: ['NAME'], autoMapProcessingIds: [], chatMessages: [],
+  pendingAiMappingReviews: [], selectedMappingIds: [], targetAttributeGroup: {columns: rows.map(row => ({name: row.targetColumn}))}, autoMapProcessingIds: [], chatMessages: [],
   assistantUnreadCount: 0, errorState: {}, activeSttmId: 'one', activeProjectId: 'project'});
 const unresolved = {source_attributes: [], confidence_score: 0, transformation_classification: 'unresolved', unmatched_reason: 'Current output unavailable'};
 const direct = {source_attributes: ['src.NewName'], confidence_score: 0.95, preprocessing_rule_type: 'Direct'};
@@ -55,7 +56,7 @@ test('unresolved proposals preserve imported inputs exactly without certifying v
   assert.equal(row.unmatchedReason, unresolved.unmatched_reason);
   assert.equal(row.transformationClassification, 'unresolved');
   assert.equal(state.mappingSuggestions[0].unmatchedReason, unresolved.unmatched_reason);
-  assert.deepEqual(state.selectedMappingIds, ['NAME']);
+  assert.deepEqual(state.selectedMappingIds, []);
   const first = structuredClone(state);
   helpers.applyAutoMapResponseToState(state, response(unresolved));
   assert.deepEqual(state, first, 'terminal replay must be idempotent');
@@ -136,6 +137,7 @@ test('infrastructure failure and precedent override retain mapped imported input
     const row = imported();
     const original = structuredClone(row);
     const state = stateFor(row);
+    begin(state);
     helpers.applyAutoMapResponseToState(state, result);
     assert.deepEqual(row, original);
     if (!result.warnings) assert.equal(state.pendingAiMappingReviews[0].mappingId, 'NAME');
@@ -167,7 +169,7 @@ function visit(node) {
 }
 visit(slice);
 const reducer = source => compile(`return (${source});`, {...helpers, createChatMessageId: () => 'result'});
-const begin = (state, requestId = 'run-one') => reducer(pendingReducer)(state, {meta: {requestId}});
+const begin = (state, requestId = 'run-one') => reducer(pendingReducer)(state, {meta: {requestId, arg: {action: 'complete'}}});
 const finish = (state, payload = {}, requestId = 'run-one') => reducer(fulfilledReducer)(state, {
   meta: {requestId}, payload: {failedTargets: [], autoMapOutcome: null, ...payload},
 });
@@ -188,7 +190,7 @@ test('batch progress does not change a pending manual row or its selected IDs', 
   state.pendingManualEditSnapshots.PENDING = blank('PENDING');
   reducer(startReducer)(state, {payload: {processingIds: state.mappings.map(row => row.id), processedCount: 0, totalCount: 4}});
   assert.deepEqual(state.mappings.map(row => row.status), ['UNMAPPED', 'UNMAPPED', 'UNMAPPED', 'PROCESSING']);
-  assert.deepEqual(state.selectedMappingIds, ['NAME']);
+  assert.deepEqual(state.selectedMappingIds, []);
 });
 
 test('completion displays authoritative merged review counts rather than batch prose', () => {
@@ -503,6 +505,7 @@ test('durable and compatibility requests carry mode, full inventory and selected
       targetAttributeGroup: {qualifiedName: 'D.T.TARGET', columns: [{name: 'NAME'}, {name: 'NEW'}, {name: 'EXTRA'}]},
       semanticBundleId: 'bundle', semanticContextItems: [{}], relationships: [], activeSttmId: 'one', activeProjectId: 'project'};
     const requests = [];
+    state.semanticDependencySignature = helpers.autoMapSourceInputs(state);
     begin(state);
     const actionCreator = type => payload => ({type, payload});
     const resultResponse = preservationResponse(unresolved);
@@ -514,7 +517,7 @@ test('durable and compatibility requests carry mode, full inventory and selected
       makeTableRef: qualified => {const [database, schema, table] = qualified.split('.'); return {database, schema, table};},
       estimateAutoMapComplexity: () => 0,
       autoMapBatchesInitialized: actionCreator('initialized'), autoMapStreamStatus: actionCreator('status'),
-      autoMapBatchStarted: actionCreator('started'), autoMapBatchApplied: actionCreator('applied'),
+      autoMapSemanticPrepared: actionCreator('semantic-prepared'), autoMapBatchStarted: actionCreator('started'), autoMapBatchApplied: actionCreator('applied'),
       getSelectedDerivedSourceIds: () => [], listProjectAttributes: async () => [], snapshotFromState,
       preparedWorkspaceSnapshot: () => ({dependencyHash: 'snapshot-hash'}),
       findTargetDescription: () => null, qualifiedTableRefOrNull: () => null, buildRelationshipPayload: () => [],
@@ -526,7 +529,7 @@ test('durable and compatibility requests carry mode, full inventory and selected
         invokeStream: async function* (request) {requests.push(toEnvelope(request)); yield {event: 'final', data: resultResponse};},
       },
     });
-    const result = await thunk(undefined, {requestId: 'run-one', getState: () => ({sttmBuilder: state}), dispatch: action => {
+    const result = await thunk({action: 'complete'}, {requestId: 'run-one', getState: () => ({sttmBuilder: state}), dispatch: action => {
       if (action.type === 'started') reducer(startReducer)(state, action);
       if (action.type === 'applied') reducer(appliedReducer)(state, action);
     }, rejectWithValue: message => {throw new Error(message);}});
@@ -536,13 +539,13 @@ test('durable and compatibility requests carry mode, full inventory and selected
     for (const envelope of requests) {
       assert.equal(envelope.meta.auto_map_resolution_mode, 'preserve_and_complete');
       assert.deepEqual(envelope.data.attributes.map(item => item.target_attribute), ['NAME', 'NEW', 'EXTRA']);
-      assert.deepEqual(envelope.context.workspace_context.checked_mapping_row_ids, ['NAME']);
+      assert.deepEqual(envelope.context.workspace_context.checked_mapping_row_ids, []);
       assert.equal(envelope.context.workspace_context.mapping_rows.length, 2);
       assert.equal(envelope.context.workspace_context.mapping_rows[0].expression, imported().expression);
       assert.equal(envelope.context.workspace_context.mapping_rows[0].manually_saved, true);
       assert.equal(envelope.context.workspace_context.mapping_rows[1].status, 'UNMAPPED', 'backend receives original status, not PROCESSING');
     }
-    assert.deepEqual(state.selectedMappingIds, ['NAME']);
+    assert.deepEqual(state.selectedMappingIds, []);
     assert.deepEqual(state.mappings[0], {...imported(), manuallySaved: true});
     assert.equal(state.mappings[1].status, 'MAPPED');
     assert.equal(state.autoMapOutcome.resolution.execution_status, 'not_validated');
@@ -567,3 +570,5 @@ if (proxyReplay) {
   process.stdout.write(JSON.stringify({trace, rows: state.mappings, reviews: state.pendingAiMappingReviews,
     suggestions: state.mappingSuggestions}));
 }
+module.exports = {helpers, compile, slice, functions, reducer, pendingReducer, fulfilledReducer, rejectedReducer,
+  appliedReducer, startReducer, blank, imported, stateFor, response, direct, unresolved, thunkSource};

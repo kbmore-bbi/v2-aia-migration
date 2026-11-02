@@ -7,7 +7,7 @@ from fastapi import Request
 from fastapi import testclient as fastapi_testclient
 
 from app.auth.models import AppPersona, CurrentPrincipal, PermissionSet
-from app.core.auto_mapping_proxy import AutoMappingProxyClient
+from app.core.auto_mapping_proxy import AutoMappingProxyClient, _RESOLUTION_DEADLINE_SECONDS
 from app.core.config import Settings
 from app.schema.common import TableRef
 from app.schema.sttm_builder import (
@@ -155,7 +155,7 @@ def test_resolution_optin_requires_server_flag_and_exact_project_allowlist(enabl
     frozen = proxy._freeze_resolution(req)
     if allowed:
         assert frozen.meta["auto_map_fast_path"] == "v1"
-        assert 0 < frozen.meta["_automap_acceptance"]["deadline_at"] - time.time() <= 180
+        assert 0 < frozen.meta["_automap_acceptance"]["deadline_at"] - time.time() <= _RESOLUTION_DEADLINE_SECONDS
     else:
         assert "auto_map_resolution_mode" not in frozen.meta
         assert "auto_map_fast_path" not in frozen.meta

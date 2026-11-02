@@ -65,6 +65,17 @@ router.include_router(recommendation_actions.router)
 router.include_router(bundle_curation.router)
 
 
+@router.get("/workbench/auto-map-capabilities")
+def auto_map_capabilities(request: Request, project_id: str,
+    proxy: Annotated[AutoMappingProxyClient, Depends(get_auto_mapping_proxy_client)]) -> ApiResponseEnvelope[dict]:
+    get_current_principal(request)
+    from app.core.automap_batch import fast_project_enabled
+    enabled = fast_project_enabled(proxy._settings, project_id)
+    return build_response_envelope(operation="sttm.auto_map.capabilities", request=request,
+        data={"selected_scope": enabled, "reevaluation": enabled,
+              "modes": ["preserve_and_complete", "reeval_selected", "reeval_all"] if enabled else ["preserve_and_complete"]})
+
+
 @router.post("/workbench/auto-map-jobs", status_code=202)
 def start_auto_map_job(
     request: Request,

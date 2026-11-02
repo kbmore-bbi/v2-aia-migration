@@ -224,6 +224,11 @@ export type MappingSuggestion = {
 export type MappingMode = "source" | "constant" | "attribute";
 
 export type PendingAiMappingReview = {
+  autoMapInputSignature?: string;
+  autoMapRevisionOrigin?: "run-start-v1";
+  autoMapRunId?: string;
+  autoMapSharedRevision?: string;
+  autoMapValuesRevision?: string;
   generatedByRequestId?: string | null;
   artifactType?: string | null;
   mappingId: string;
@@ -328,6 +333,7 @@ export type SttmBuilderData = {
 
 export type AutoMapCompletionNotice = {
   id: number;
+  reviewCount?: number;
   severity: "success" | "warning" | "error";
   message: string;
 };
@@ -429,7 +435,8 @@ export type SttmBuilderContextValue = {
   clearDerivedSources: () => void;
 
   // Actions — AI
-  runAutoMap: () => void;
+  autoMapAdvancedEnabled?: boolean;
+  runAutoMap: (options?: { action?: "complete" | "retry_unresolved" | "reeval_all" }) => void;
   dismissAutoMapCompletionNotice: () => void;
   sendChatMessage: (message: string) => void;
   setActiveProjectIdentity: (payload: {

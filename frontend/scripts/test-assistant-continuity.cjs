@@ -20,7 +20,7 @@ const ast = ts.createSourceFile(slicePath, source, ts.ScriptTarget.Latest, true)
 const functions = [];
 const reducers = {};
 function visit(node) {
-  if (ts.isFunctionDeclaration(node) && ['stablePreparedContextValue','compactPreparedContextHash','preparedWorkspaceSnapshot'].includes(node.name?.text)) functions.push(node.getText(ast));
+  if (ts.isFunctionDeclaration(node) && ['stablePreparedContextValue','compactPreparedContextHash','preparedWorkspaceSnapshot','autoMapSourceInputs'].includes(node.name?.text)) functions.push(node.getText(ast));
   if (ts.isPropertyAssignment(node) && ['setDrivingTable','setRelationships','resetChatSession','applyPreparedWorkspaceContext'].includes(node.name.getText(ast))) reducers[node.name.getText(ast)] = node.initializer.getText(ast);
   ts.forEachChild(node, visit);
 }
@@ -46,7 +46,7 @@ for (const [name,payload] of [['setDrivingTable',{tableId:'cte:two'}],['setRelat
   assert.equal(state.agentLogicalConversationId,'logical-1');
   assert.equal(state.agentThreadId,null);
 }
-const apply = compile(slicePath,`module.exports = (snapshotFromState,preparedWorkspaceSnapshot) => (${reducers.applyPreparedWorkspaceContext});`)(()=>workspace,preparedWorkspaceSnapshot);
+const apply = compile(slicePath,`module.exports = (snapshotFromState,preparedWorkspaceSnapshot,autoMapSourceInputs) => (${reducers.applyPreparedWorkspaceContext});`)(()=>workspace,preparedWorkspaceSnapshot,()=>"source-fingerprint");
 const state={workspaceContextPendingSnapshotHash:prepared.dependencyHash,workspaceContextId:'old'};
 apply(state,{payload:{snapshotHash:'stale',context:{workspace_context_id:'stale'}}});
 assert.equal(state.workspaceContextId,'old');

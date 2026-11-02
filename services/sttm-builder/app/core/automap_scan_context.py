@@ -290,7 +290,8 @@ def _bindings(store: AutoMapContext, context: dict) -> tuple[dict, dict]:
             node_relation = table_name(node.get("table")) or str(node["relation_id"])
             if relation != node_relation:
                 continue
-            outputs = {column["name"] for column in node.get("output_columns") or [] if isinstance(column, dict) and column.get("name")}
+            from app.core.automap_output_identifiers import output_sql_columns
+            outputs = output_sql_columns(node, strict=False)
             qualifier = node.get("alias")
             owners.append({"relation_id": node["relation_id"], "sql_qualifier": qualifier,
                            "outer_mapping_source": node["relation_id"] in connected,
@@ -477,11 +478,16 @@ def prepare_scan_context(store: AutoMapContext, *, owner_id: str,
                 selection_keys = [relation]
                 if owner:
                     selection_keys.extend([owner["relation_id"], owner["sql_qualifier"]])
-                body = {"relation": relation, "column": _quote(name), "name": name,
+                sql_column = owner["outputs"][name] if owner and name in owner["outputs"] else _quote(name)
+                exact_name = exact._column_name(relation, sql_column)
+                meanings = list(exact.columns.get(relation, {}).get(name, []))
+                if exact_name is not None and exact_name != name:
+                    meanings.extend(exact.columns.get(relation, {}).get(exact_name, []))
+                body = {"relation": relation, "column": sql_column, "name": name,
                         "data_type": data_type, "eligible": eligible, "binding": binding,
                         "selected": any(name in selected.get(key, []) or _quote(name) in selected.get(key, [])
                                         for key in selection_keys),
-                        "semantics": semantic_projection(exact.columns.get(relation, {}).get(name, [])),
+                        "semantics": semantic_projection(meanings),
                         "owner_ref": capsule_record.record_id if capsule_record else target_capsule.record_id}
                 card = local_record("target_column" if relation == exact.target_table else
                                     "source_column" if eligible else "lineage_column", body,

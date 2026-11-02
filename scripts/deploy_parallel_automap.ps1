@@ -84,7 +84,7 @@ try {
     # Do not inherit rollout flags or unrelated render overrides from the shell.
     foreach ($key in @([System.Environment]::GetEnvironmentVariables('Process').Keys)) {
         if ($key -match '^(AUTOMAP_|AUTO_MAPPING_|AUTO_MAP_|SNOWFLAKE_WRITE_LEASE_POOL_V1$|PUBLICATION_RECOVERY_)') {
-            [System.Environment]::SetEnvironmentVariable($key, $null, 'Process')
+            Remove-Item -LiteralPath ('Env:' + $key) -ErrorAction SilentlyContinue
         }
     }
     $templates = @('webapp', 'automap-worker') | ForEach-Object {
@@ -94,7 +94,7 @@ try {
         $text = [System.IO.File]::ReadAllText($template)
         foreach ($match in [regex]::Matches($text, '\$\{([A-Z][A-Z0-9_]*)\}')) {
             $key = $match.Groups[1].Value
-            [System.Environment]::SetEnvironmentVariable($key, $null, 'Process')
+            Remove-Item -LiteralPath ('Env:' + $key) -ErrorAction SilentlyContinue
             if ($cfg.ContainsKey($key)) {
                 [System.Environment]::SetEnvironmentVariable($key, $cfg[$key], 'Process')
             }
@@ -137,7 +137,7 @@ try {
     } finally {
         foreach ($key in @([System.Environment]::GetEnvironmentVariables('Process').Keys)) {
             if (-not $BeforeEnvironment.ContainsKey($key)) {
-                [System.Environment]::SetEnvironmentVariable($key, $null, 'Process')
+                Remove-Item -LiteralPath ('Env:' + $key) -ErrorAction SilentlyContinue
             }
         }
         $CurrentEnvironment = [System.Environment]::GetEnvironmentVariables('Process')

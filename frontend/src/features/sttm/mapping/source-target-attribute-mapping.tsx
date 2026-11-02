@@ -4,6 +4,7 @@ import { AiaText } from '@/components/ui/aia-text';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { CheckRoundedIcon, CloseRoundedIcon, DeleteOutlinedIcon, FileUploadOutlinedIcon, UndoRoundedIcon } from '@/utils/icons';
 import { TOUR_TARGETS } from '@/features/tour/constants/tour-targets';
+import { useAiChatLayout } from '@/features/ai-agent/ai-chat-layout-context';
 import { useTour } from '@/features/tour/engine/tour-context';
 
 import { useSttmBuilderContext } from '@/features/sttm/context/sttm-builder-context';
@@ -331,6 +332,7 @@ const scrollableHeaderCellSx = {
 } as const;
 
 const SourceTargetAttributeMapping = () => {
+  const { openChat, setPanelView } = useAiChatLayout();
   const {
     mappings,
     selectedMappingIds,
@@ -1727,6 +1729,8 @@ const SourceTargetAttributeMapping = () => {
           <AiaText sx={{ fontSize: '0.8rem', color: '#e2e8f0', fontWeight: 600 }}>
             {autoMapCompletionNotice.message}
           </AiaText>
+          {!!autoMapCompletionNotice.reviewCount && <AiaButton size="small" sx={{ color: '#93c5fd', flexShrink: 0 }}
+            onClick={() => { setPanelView('chat'); openChat(); }}>Review proposals</AiaButton>}
           <AiaIconButton
             size="small"
             aria-label="Dismiss auto-map status"

@@ -24,6 +24,11 @@ class FinalAgent:
 
     def run_detailed(self, messages, **kwargs):
         self.calls.append((deepcopy(messages), kwargs))
+        packet = unpack(messages)
+        if packet.get("protocol") == "auto_map_exact_evidence_block_v1":
+            block = packet["context"]["evidence_block"]
+            return json.dumps({"agent": "AGT_SOURCE_MAPPING", "data": {"status": "completed", "result": {"mappings": {}}},
+                "meta": {"evidence_review": {"block_id": block["block_id"], "facts": [{"quote": block["text"][:60]}]}}}), None, self.final_payload
         if self.answers:
             answer = self.answers.pop(0)
             if isinstance(answer, Exception):
@@ -100,7 +105,7 @@ def test_single_final_call_no_scan_reducer_complete_exact_reads_and_none_thread(
     packet = unpack(builder._agent.calls[0][0])
     reads = packet["retrieved_auto_map_context"]
     assert all(item["result"]["complete"] for item in reads)
-    assert any(item["request"] == {"operation": "columns", "relation": "D.S.A"} for item in reads)
+    assert any(item["request"] == {"operation": "column", "relation": "D.S.A", "column": "X47"} for item in reads)
     fast = metadata["auto_map_retrieval"]["auto_map_fast_path"]
     assert fast["scan_model_calls"] == fast["reducer_model_calls"] == 0
     assert fast["global_admission"] is False
@@ -125,7 +130,7 @@ def test_wide_parent_catalog_does_not_block_validated_cte_output():
     assert metadata["auto_map_retrieval"]["model_call_count"] == 1
     packet = unpack(builder._agent.calls[0][0])
     assert len(json.dumps(builder._agent.calls[0][0]).encode()) < 120_000
-    assert {item["source_ref"] for item in packet["context"]["selectable_sources"]} == {'a."X47"'}
+    assert {item["source_ref"] for item in packet["context"]["selectable_sources"]} == {'a.X47'}
     assert not any(item.get("body", {}).get("relation") == "D.S.ACCOUNTS"
                    for item in packet["context"]["table_records"])
     from app.schema.sttm_builder import AttributeMapping
@@ -232,7 +237,7 @@ def test_thirty_seven_target_country_control_keeps_unrelated_targets_unresolved(
 
 
 @pytest.mark.parametrize("kind", ["table", "global"])
-def test_oversized_packet_returns_unresolved_without_any_model_call(kind):
+def test_oversized_packet_uses_exact_blocks_and_marks_the_proposal_review_only(kind):
     value = fast_payload()
     if kind == "table":
         value["context"]["semantic_context"][0]["semantic_model"]["semantic_notes"] = "Meaning " * 60_000
@@ -240,9 +245,11 @@ def test_oversized_packet_returns_unresolved_without_any_model_call(kind):
         value["data"]["message"] = "Global rule " * 40_000
     builder, _, (raw, thread, metadata) = invoke(value)
     mapping = json.loads(raw)["data"]["result"]["mappings"]["NAME0"]
-    assert mapping["transformation_classification"] == "unresolved"
-    assert not builder._agent.calls and thread is None
-    assert "auto_map_fast_message_budget_exceeded" in {item["code"] for item in metadata["warnings"]}
+    assert mapping["transformation_classification"] == "direct"
+    assert builder._agent.calls and thread is None
+    assert 'AUTO_MAP_EVIDENCE_REVIEW_REQUIRED' in {item['code'] for item in metadata['warnings']}
+    from app.core.automap_input_budget import wire_text
+    assert all(len(wire_text(messages).encode('utf-8')) <= 120000 for messages, _ in builder._agent.calls)
 
 
 @pytest.mark.parametrize("answer", ["not json", "[]", "{", "x" * 130_000], ids=["prose", "array", "truncated", "oversized"])
@@ -274,7 +281,7 @@ def test_bad_target_does_not_discard_completed_mapping():
     mappings = json.loads(raw)["data"]["result"]["mappings"]
     assert mappings["NAME0"]["source_attributes"] == ["a.X47"]
     assert mappings["NAME1"]["transformation_classification"] == "unresolved"
-    assert len(agent.calls) == 1
+    assert len(agent.calls) == 2
 
 
 def test_unresolved_never_claims_absence_from_omitted_tables():
@@ -394,7 +401,7 @@ def test_validation_reserve_keeps_completed_targets_on_deadline(monkeypatch):
     assert mappings["NAME1"]["transformation_classification"] == "unresolved"
 
 
-def test_full_service_budget_failure_is_needs_input_and_none_thread():
+def test_full_service_large_evidence_returns_review_only_proposal_and_none_thread():
     value = fast_payload()
     value["data"]["message"] = "Mandatory context " * 40_000
     builder = service(FinalAgent())
@@ -405,8 +412,9 @@ def test_full_service_budget_failure_is_needs_input_and_none_thread():
     builder._postflight_guard = SimpleNamespace(finalize_sttm_response=lambda response, decision: response)
     req = prepared_request(value)
     response = builder.invoke(req)
-    assert response.data.status == STTMStatus.NEEDS_INPUT
-    assert response.thread_id is None and not builder._agent.calls
+    assert response.data.status == STTMStatus.COMPLETED
+    assert response.thread_id is None and builder._agent.calls
+    assert response.meta['automap_evidence_review_only_targets'] == ['NAME0']
 
 
 def test_fast_preflight_uses_same_bounded_packet_not_scan_plan(monkeypatch):
@@ -760,7 +768,7 @@ def test_live_warning_shape_nine_unresolved_is_not_batch_validation_failure(capl
     targets = [item["target_attribute"] for item in value["data"]["attributes"]]
     warning = "  Insufficient evidence for the requested targets.\nNo absence established.  "
     answer = warning_answer(targets, [warning], unresolved=True)
-    agent = FinalAgent([json.dumps(answer)])
+    agent = FinalAgent([json.dumps(answer)] * 8)
     builder = service(agent)
     parsed = builder._parse_envelope(json.dumps(answer))
     assert parsed[4] is None and parsed[6] != STTMStatus.FAILED
@@ -772,7 +780,7 @@ def test_live_warning_shape_nine_unresolved_is_not_batch_validation_failure(capl
     assert all(item["source_attributes"] == [] and item["confidence_score"] == 0
                and item["transformation_classification"] == "unresolved"
                and "non-exhaustive" in item["unmatched_reason"] for item in mappings.values())
-    assert len(agent.calls) == metadata["auto_map_retrieval"]["model_call_count"] == 1
+    assert len(agent.calls) == metadata["auto_map_retrieval"]["model_call_count"] <= 8
     assert "auto_map_fast_stage_failed" not in {item["code"] for item in metadata["warnings"]}
     assert {"code": "agent_warning", "message": warning, "field": None} in metadata["warnings"]
     assert "stage=mapping_validation" not in caplog.text
@@ -886,13 +894,18 @@ def test_warning_tolerance_never_bypasses_candidate_validation(candidate):
     value = warning_request(2)
     answer = warning_answer(["BILLINGCOUNTRY", "NAME1"], ["Ancillary literal warning"])
     answer["data"]["result"]["mappings"]["NAME1"].update(candidate)
-    agent = FinalAgent([json.dumps(answer)])
+    agent = FinalAgent([json.dumps(answer)] * (1 if "confidence_score" in candidate else 8))
     _, _, (raw, _, metadata) = invoke(value, agent=agent)
     mappings = json.loads(raw)["data"]["result"]["mappings"]
     assert mappings["BILLINGCOUNTRY"]["source_attributes"] == ["a.X47"]
-    assert mappings["NAME1"]["source_attributes"] == []
-    assert mappings["NAME1"]["transformation_classification"] == "unresolved"
-    assert len(agent.calls) == 1
+    if "confidence_score" in candidate:
+        # A new, focused format repair must pass the normal validator.
+        assert mappings["NAME1"]["source_attributes"] == ["a.X47"]
+        assert len(agent.calls) == 2
+    else:
+        assert mappings["NAME1"]["source_attributes"] == []
+        assert mappings["NAME1"]["transformation_classification"] == "unresolved"
+        assert len(agent.calls) == 2
     assert "auto_map_fast_stage_failed" not in {item["code"] for item in metadata["warnings"]}
 
 

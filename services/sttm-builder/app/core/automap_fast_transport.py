@@ -7,7 +7,7 @@ before archive I/O and consumer validation. Uncertain exchanges remain occupied.
 from __future__ import annotations
 
 from copy import deepcopy
-from dataclasses import asdict
+from dataclasses import asdict, replace
 import hashlib
 import json
 import logging
@@ -39,7 +39,7 @@ class FastModelRuntime:
     monotonic MODEL cutoff (the batch must subtract its validation reserve once).
     run uses 1-based call_index; a parse repair is a new operation, never a retry.
 
-    Operator recovery uses reconcile_parallel_runtime(bundle, original_request=
+    Operator recovery uses reconcile_parallel_runtime(recovery_bundle_for(call_index), original_request=
     request_for(call_index), snapshot_archive_ref=..., permit=original_permit,
     retired_dispatcher=True, deadline=fresh_deadline). That generic thread proof
     requires the exact archived normalized prompt and structured v2 terminal state;
@@ -54,12 +54,17 @@ class FastModelRuntime:
         self._operation = req.operation.value
         self._target_ids = tuple(sorted(store.targets))
         self._budget = bundle.limits.selection_budget
+        from app.core.automap_input_budget import OUTPUT_HARD_LIMIT
+        from app.core.automap_shards import MessageBudget
+        self._output_budget = MessageBudget(min(OUTPUT_HARD_LIMIT, self._budget.max_chars),
+                                           min(OUTPUT_HARD_LIMIT, self._budget.max_bytes))
         from app.core.automap_fast_context import MAX_FAST_MODEL_CALLS
         self._max_calls = min(MAX_FAST_MODEL_CALLS, bundle.limits.max_calls)
         self._cancel = bundle.cancellation if bundle.cancellation is not None else Event()
         self._stop = Event()
         self._lock = Lock()
         self._requests = {}
+        self._backends = {}
         self._failure_diagnostics = None
         self._snapshot_text = self._archive_text({
             "protocol": "automap_exact_snapshot_v1", "state": _snapshot(vars(store)),
@@ -94,6 +99,24 @@ class FastModelRuntime:
     def request_for(self, call_index):
         """Original immutable request for explicit same-owner operator recovery."""
         return self._requests[call_index]
+
+    def recovery_bundle_for(self, call_index):
+        """Use the exact factory-owned backend recorded for this original call."""
+        return replace(self.bundle, backend=self._backends[call_index])
+
+    def reconcile_call(self, call_index, *, permit, retired_dispatcher, deadline):
+        """Explicit operator recovery, retaining the original agent and all fences.
+
+        Use this entry point for source and specialist calls, instead of passing
+        the source-only .bundle to generic recovery. The caller must retain the
+        original owner Permit and attest dispatcher retirement; no capability is
+        reconstructed and no uncertain remote call is replayed here.
+        """
+        from app.core.automap_runtime import reconcile_parallel_runtime
+        return reconcile_parallel_runtime(self.recovery_bundle_for(call_index),
+            permit=permit, original_request=self.request_for(call_index),
+            snapshot_archive_ref=self.snapshot_archive_ref,
+            retired_dispatcher=retired_dispatcher, deadline=deadline)
 
     @property
     def failure_diagnostics(self):
@@ -164,11 +187,12 @@ class FastModelRuntime:
             shard_id = _hash(_json([self.bundle.admission.job_id, operation, call_index]))
             request = ScanRequest(scope=self.bundle.scope, generation=self.bundle.scope.snapshot_id,
                 shard_id=shard_id, target_ids=self._target_ids, record_ids=(),
-                message=message, output_budget=self._budget, deadline=self._deadline,
+                message=message, output_budget=self._output_budget, deadline=self._deadline,
                 _cancel=self._cancel, _stop=self._stop)
             request.check_active()
             _request_body(request, new_thread=True)  # Reject history/tools before admission or archive I/O.
             self._requests[call_index] = request
+            self._backends[call_index] = backend
             if not self._snapshot_committed:
                 self._save_text(self._snapshot_text)
                 self._snapshot_committed = True
@@ -203,7 +227,7 @@ class FastModelRuntime:
             # Do not put archive writes inside the gate or its diagnostic sink:
             # provider completion and model-schema correctness are separate.
             metadata = {**self._metadata(request, call_index, request_ref, diagnostics),
-                "global_admission": True, "pool_capacity": 4, "model_post_attempts": 1}
+                "global_admission": True, "pool_capacity": self.bundle.admission.store.capacity, "model_post_attempts": 1}
             response_ref = self._save_text(self._archive_text({
                 "protocol": "automap_fast_model_response_v1", "request_archive_ref": request_ref,
                 "raw": raw, "fast_diagnostics": metadata,
