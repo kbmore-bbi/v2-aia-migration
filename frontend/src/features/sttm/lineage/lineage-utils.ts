@@ -4,6 +4,7 @@ import type {
   DerivedSource,
   JoinConfig,
   MappingState,
+  RuleCondition,
   RuleGroup,
   TableNode,
 } from "@/features/sttm/types/sttm.types";
@@ -103,17 +104,18 @@ const NODE_COLORS = {
   },
 } as const;
 
-function countFilterConditions(groups: RuleGroup[]): number {
-  return groups.reduce((count, group) => {
-    return (
-      count +
-      group.children.reduce((childCount, child) => {
-        if (child.type === "condition") {
-          return childCount + 1;
-        }
-        return childCount + countFilterConditions([child]);
-      }, 0)
-    );
+// CTE filters come from saved snapshots and the backend CTE library without shape
+// validation, so a group may lack `children` or the list may hold bare conditions.
+function ruleChildren(group: RuleGroup): Array<RuleGroup | RuleCondition> {
+  return Array.isArray(group?.children) ? group.children : [];
+}
+
+function countFilterConditions(groups: Array<RuleGroup | RuleCondition>): number {
+  if (!Array.isArray(groups)) return 0;
+  return groups.reduce((count, node) => {
+    if (!node) return count;
+    if (node.type === "condition") return count + 1;
+    return count + countFilterConditions(ruleChildren(node));
   }, 0);
 }
 
@@ -796,17 +798,16 @@ export function summarizeNode(node: LineageGraphNode, edges: LineageGraphEdge[])
   return `${outboundMappingCount || outbound.length} downstream path${(outboundMappingCount || outbound.length) === 1 ? "" : "s"} from source`;
 }
 
-export function describeRuleGroup(group: RuleGroup): string[] {
-  return group.children.flatMap((child) => {
-    if (child.type === "condition") {
-      const rightValue =
-        child.valueMode === "field" && child.valueField
-          ? child.valueField
-          : child.value || "…";
-      return [`${child.field} ${child.operator} ${rightValue}`];
-    }
-    return describeRuleGroup(child);
-  });
+export function describeRuleGroup(group: RuleGroup | RuleCondition): string[] {
+  if (!group) return [];
+  if (group.type === "condition") {
+    const rightValue =
+      group.valueMode === "field" && group.valueField
+        ? group.valueField
+        : group.value || "…";
+    return [`${group.field} ${group.operator} ${rightValue}`];
+  }
+  return ruleChildren(group).flatMap((child) => describeRuleGroup(child));
 }
 
 export function formatColumnReference(value: string) {

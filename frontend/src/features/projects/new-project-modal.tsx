@@ -17,6 +17,8 @@ import {
 import type { ProjectItem } from "./projects-data";
 import { createProjectItem } from "./project-utils";
 import { listProjectTemplates, type ProjectTemplateRecord } from "@/services/projectService";
+import { TOUR_TARGETS } from "@/features/tour/constants/tour-targets";
+import { useTour } from "@/features/tour/engine/tour-context";
 
 type NewProjectModalProps = {
   open: boolean;
@@ -37,7 +39,7 @@ const inputSx = {
   "& .MuiOutlinedInput-root": {
     borderRadius: "10px",
     fontSize: 14,
-    color: "#111827",
+    color: "var(--aia-text-color)",
     backgroundColor: "#FFFFFF",
     "& fieldset": {
       borderColor: "#E5E7EB",
@@ -63,6 +65,7 @@ function newBootstrapKey() {
 }
 
 export default function NewProjectModal({ open, onClose, onCreate, availableProjects = [] }: NewProjectModalProps) {
+  const { registerModalTour, startTour } = useTour();
   const [projectName, setProjectName] = useState("");
   const [description, setDescription] = useState("");
   const [domain, setDomain] = useState("");
@@ -79,6 +82,15 @@ export default function NewProjectModal({ open, onClose, onCreate, availableProj
   const [selectedTargetTables, setSelectedTargetTables] = useState<string[]>([]);
   const [createError, setCreateError] = useState<string | null>(null);
   const [bootstrapIdempotencyKey, setBootstrapIdempotencyKey] = useState(newBootstrapKey);
+
+  useEffect(() => {
+    if (!open) {
+      registerModalTour(null);
+      return;
+    }
+    registerModalTour("new-project");
+    return () => registerModalTour(null);
+  }, [open, registerModalTour]);
 
   useEffect(() => {
     if (!open) return;
@@ -243,7 +255,7 @@ export default function NewProjectModal({ open, onClose, onCreate, availableProj
               <FolderOutlinedIcon sx={{ fontSize: 18 }} />
             </AiaBox>
             <AiaBox>
-              <AiaText sx={{ fontSize: 16, fontWeight: 700, color: "#111827", lineHeight: 1.2 }}>
+              <AiaText sx={{ fontSize: 16, fontWeight: 700, color: "var(--aia-text-color)", lineHeight: 1.2 }}>
                 New Project
               </AiaText>
               <AiaText sx={{ fontSize: 12, color: "#64748B", mt: 0.35, lineHeight: 1.35 }}>
@@ -252,6 +264,30 @@ export default function NewProjectModal({ open, onClose, onCreate, availableProj
             </AiaBox>
           </AiaStack>
 
+          <AiaStack direction="row" spacing={1} sx={{ alignItems: "center", flexShrink: 0 }}>
+            <AiaButton
+              variant="contained"
+              size="small"
+              onClick={() => startTour("new-project")}
+              aria-label="Start New Project tour guide"
+              sx={{
+                textTransform: "none",
+                fontWeight: 700,
+                fontSize: 11,
+                borderRadius: "8px",
+                px: 1.25,
+                py: 0.4,
+                minHeight: 28,
+                backgroundColor: "var(--aia-primary-bg-color)",
+                color: "var(--aia-primary-bg-text-color)",
+                boxShadow: "none",
+                "&:hover": {
+                  backgroundColor: "var(--aia-primary-bg-hover-color)",
+                },
+              }}
+            >
+              Tour Guide
+            </AiaButton>
           <AiaIconButton
             onClick={handleClose}
             aria-label="Close"
@@ -266,6 +302,7 @@ export default function NewProjectModal({ open, onClose, onCreate, availableProj
           >
             <CloseOutlinedIcon sx={{ fontSize: 18 }} />
           </AiaIconButton>
+          </AiaStack>
         </AiaBox>
 
         <AiaBox sx={{ px: 2.5, py: 2.25, overflowY: "auto", minHeight: 0, flex: 1 }}>
@@ -285,7 +322,10 @@ export default function NewProjectModal({ open, onClose, onCreate, availableProj
             />
           </AiaBox>
 
-          <AiaBox sx={{ display: "grid", gridTemplateColumns: { xs: "1fr", sm: "1fr 1fr" }, gap: 1.5, mb: 2 }}>
+          <AiaBox
+            data-tour={TOUR_TARGETS.newProjectDomainSourceCrm}
+            sx={{ display: "grid", gridTemplateColumns: { xs: "1fr", sm: "1fr 1fr" }, gap: 1.5, mb: 2 }}
+          >
             <AiaBox>
               <AiaText sx={fieldLabelSx}>PROJECT TEMPLATE *</AiaText>
               <AiaSelect
@@ -311,7 +351,7 @@ export default function NewProjectModal({ open, onClose, onCreate, availableProj
             </AiaBox>
           </AiaBox>
 
-          <AiaBox sx={{ mb: 2 }}>
+          <AiaBox data-tour={TOUR_TARGETS.newProjectSetup} sx={{ mb: 2 }}>
             <AiaText sx={fieldLabelSx}>PROJECT SETUP *</AiaText>
             <AiaSelect
               value={bootstrapMode}
@@ -325,6 +365,13 @@ export default function NewProjectModal({ open, onClose, onCreate, availableProj
               <AiaText sx={{ mt: 0.75, fontSize: 11, color: '#64748B', lineHeight: 1.45 }}>
                 {selectedTemplate.target_database}.{selectedTemplate.target_schema}: {selectedTemplate.available_targets.length} approved target table(s) available
                 {selectedTemplate.missing_targets.length ? `, ${selectedTemplate.missing_targets.length} missing` : ""}.
+              </AiaText>
+            ) : null}
+            {/* Automatic setup needs at least one approved target table; say why Create Project stays disabled. */}
+            {selectedTemplate && bootstrapMode === "AUTO" && !selectedTemplate.available_targets.length ? (
+              <AiaText role="alert" sx={{ mt: 0.5, fontSize: 13, color: '#DC2626', lineHeight: 1.45 }}>
+                <AiaBox component="span" sx={{ textDecoration: 'underline', mr: 0.5 }}>NOTE:</AiaBox> No approved target tables are available for this template, so mappings can&apos;t be created
+                automatically. Choose &quot;Create empty project&quot; or get the target tables approved.
               </AiaText>
             ) : null}
           </AiaBox>
@@ -356,7 +403,7 @@ export default function NewProjectModal({ open, onClose, onCreate, availableProj
           </AiaBox>
 
           <AiaBox sx={{ display: "grid", gridTemplateColumns: { xs: "1fr", sm: "1fr 1fr" }, gap: 1.5, mb: 2 }}>
-            <AiaBox>
+            <AiaBox data-tour={TOUR_TARGETS.newProjectBusinessDomain}>
               <AiaText sx={fieldLabelSx}>BUSINESS DOMAIN (optional)</AiaText>
               <AiaInput
                 fullWidth
@@ -378,7 +425,7 @@ export default function NewProjectModal({ open, onClose, onCreate, availableProj
             </AiaBox>
           </AiaBox>
 
-          <AiaBox sx={{ mb: 2 }}>
+          <AiaBox data-tour={TOUR_TARGETS.newProjectIntendedOutcome} sx={{ mb: 2 }}>
             <AiaText sx={fieldLabelSx}>INTENDED OUTCOME (optional)</AiaText>
             <AiaInput
               fullWidth
@@ -389,7 +436,7 @@ export default function NewProjectModal({ open, onClose, onCreate, availableProj
             />
           </AiaBox>
 
-          <AiaBox sx={{ mb: 2 }}>
+          <AiaBox data-tour={TOUR_TARGETS.newProjectBusinessProcess} sx={{ mb: 2 }}>
             <AiaText sx={fieldLabelSx}>IMPORTANT BUSINESS PROCESS (optional)</AiaText>
             <AiaInput
               fullWidth
@@ -486,7 +533,7 @@ export default function NewProjectModal({ open, onClose, onCreate, availableProj
                   sx={{
                     fontSize: 14,
                     fontWeight: 700,
-                    color: projectName.trim() ? "#111827" : "#64748B",
+                    color: projectName.trim() ? "var(--aia-text-color)" : "#64748B",
                     lineHeight: 1.25,
                   }}
                 >

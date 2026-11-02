@@ -494,7 +494,7 @@ export function SqlBundleReviewPanel({
                   />
                   <AiaBox sx={{ minWidth: 0 }}>
                     <AiaText sx={{ fontSize: 12.5, fontWeight: 800, color: "#0f172a", overflowWrap: "anywhere" }}>
-                      {item.name} <AiaBox component="span" sx={{ color: "#7c3aed", fontFamily: "monospace" }}>{item.placeholder ?? `$${item.name}`}</AiaBox>
+                      {item.name} <AiaBox component="span" sx={{ color: "#7c3aed", fontFamily: APP_FONT_FAMILY }}>{item.placeholder ?? `$${item.name}`}</AiaBox>
                     </AiaText>
                     <AiaText sx={{ fontSize: 11.25, color: "#334155", mt: 0.25, overflowWrap: "anywhere" }}>
                       Value: {label(item.resolved_value)} · Type: {label(item.inferred_type)}

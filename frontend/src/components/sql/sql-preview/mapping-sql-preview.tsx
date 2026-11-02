@@ -195,10 +195,10 @@ export function MappingSqlPreview({
                   </AiaButton>
                 ) : null}
                 <AiaButton
+                  data-tour={TOUR_TARGETS.sttmRunPreview}
                   variant="outlined"
                   size="small"
                   disabled={runDisabled}
-                  data-tour={TOUR_TARGETS.sttmRunPreview}
                   onClick={onRunPreview}
                   startIcon={runLoading ? <AiaCircularProgress size={14} color="inherit" /> : undefined}
                   customColor="#e2e8f0"

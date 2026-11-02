@@ -57,7 +57,8 @@ import type { TestCaseGenerationRequest } from "@/types/api-contract";
 type SummaryTab = "sttm-sheet" | "sql-preview" | "data-lineage" | "dbt-conversion" | "test-cases";
 
 const MIN_AI_SUMMARY_WIDTH = 280;
-const MAX_AI_SUMMARY_WIDTH = 420;
+// Dragging can widen the AI Summary sidebar up to half of the window.
+const MAX_AI_SUMMARY_VIEWPORT_RATIO = 0.5;
 const COLLAPSED_AI_SUMMARY_WIDTH = 54;
 const DEFAULT_AI_SUMMARY_WIDTH = 320;
 
@@ -214,8 +215,9 @@ export function SummaryWorkspace() {
       if (!state) {
         return;
       }
+      const maxWidth = Math.max(MIN_AI_SUMMARY_WIDTH, Math.floor(window.innerWidth * MAX_AI_SUMMARY_VIEWPORT_RATIO));
       const nextWidth = Math.min(
-        MAX_AI_SUMMARY_WIDTH,
+        maxWidth,
         Math.max(MIN_AI_SUMMARY_WIDTH, state.startWidth + (event.clientX - state.startX)),
       );
       setAiSummaryWidth(nextWidth);
@@ -748,7 +750,7 @@ export function SummaryWorkspace() {
             display: "flex",
             width: aiSummaryCollapsed ? COLLAPSED_AI_SUMMARY_WIDTH : aiSummaryWidth,
             minWidth: aiSummaryCollapsed ? COLLAPSED_AI_SUMMARY_WIDTH : MIN_AI_SUMMARY_WIDTH,
-            maxWidth: aiSummaryCollapsed ? COLLAPSED_AI_SUMMARY_WIDTH : MAX_AI_SUMMARY_WIDTH,
+            maxWidth: aiSummaryCollapsed ? COLLAPSED_AI_SUMMARY_WIDTH : "50vw",
             flexShrink: 0,
             borderRight: "1px solid #e5e7eb",
             overflow: "hidden",

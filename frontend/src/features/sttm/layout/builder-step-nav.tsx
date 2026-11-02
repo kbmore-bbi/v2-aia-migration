@@ -171,6 +171,7 @@ export function BuilderStepNav({
                 sx={{
                   fontSize: "13px",
                   fontWeight: active ? 600 : 400,
+                  letterSpacing: "0.25px",
                   lineHeight: 1.2,
                   whiteSpace: "nowrap",
                   color:

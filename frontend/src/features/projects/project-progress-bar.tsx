@@ -17,7 +17,7 @@ export default function ProjectProgressBar({
     <AiaBox>
       <AiaBox sx={{ display: "flex", alignItems: "center", justifyContent: "space-between", mb: 0.75 }}>
         <AiaText sx={{ fontSize: 11, color: "#94A3B8" }}>{label}</AiaText>
-        <AiaText sx={{ fontSize: 12, fontWeight: 700, color: "#111827" }}>{percent}%</AiaText>
+        <AiaText sx={{ fontSize: 12, fontWeight: 700, color: "var(--aia-text-color)" }}>{percent}%</AiaText>
       </AiaBox>
       <AiaBox
         sx={{

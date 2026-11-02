@@ -255,7 +255,7 @@ export default function ImportAttributesModal({
             >
               <FileUploadOutlinedIcon sx={{ fontSize: 18 }} />
             </AiaBox>
-            <AiaText sx={{ fontSize: 16, fontWeight: 700, color: "#111827" }}>
+            <AiaText sx={{ fontSize: 16, fontWeight: 700, color: "var(--aia-text-color)" }}>
               Import Attributes
             </AiaText>
           </AiaStack>

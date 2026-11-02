@@ -26,7 +26,7 @@ export default function WorkspaceShell({ children }: { children: ReactNode }) {
   return (
     <WorkspaceProviders>
       {/* Public pages (/home, /landing) have no session yet; every other screen
-          waits for /auth/session and asks to sign in again if it is expired. */}
+          waits for /auth/session and sends signed-out users to /home. */}
       {showHeader ? <SessionGate>{shell}</SessionGate> : shell}
     </WorkspaceProviders>
   );

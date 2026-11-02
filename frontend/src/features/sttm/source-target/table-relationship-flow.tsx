@@ -877,7 +877,7 @@ export default function SttmTableRelationshipFlow({
         id: `${leftTableId}__${rightTableId}`,
         leftTableId,
         rightTableId,
-        joinType: "INNER",
+        joinType: "LEFT",
           source: "USER_DEFINED",
           locked: false,
           conditions:
@@ -1065,7 +1065,7 @@ export default function SttmTableRelationshipFlow({
               sx={{
                 ...sttmSelectTablesTitleSx,
                 textTransform: "capitalize",
-                letterSpacing: "-0.01em",
+                ...sttmSelectTablesTitleSx,
               }}
             >
               Table relationships
@@ -1167,11 +1167,13 @@ export default function SttmTableRelationshipFlow({
         <FilterConditions
           tables={activeTables}
           sqlCatalogTables={sqlCatalogTables}
+          titleSx={sttmSelectTablesTitleSx}
           initialGroups={sourceFilterGroups}
           previewSql={queryPreviewSql}
           previewRelations={previewRelations}
           preservedClauses={{whereSql: sourceFilterSql, groupBySql: sourceGroupBySql,
             orderBySql: sourceOrderBySql, modifiers: sourceQueryModifiers}}
+          previewTourTarget={TOUR_TARGETS.sttmQueryPreview}
           expandedPreviewSql={
             expandedPreview?.sql !== queryPreviewSql ? expandedPreview?.sql : undefined
           }

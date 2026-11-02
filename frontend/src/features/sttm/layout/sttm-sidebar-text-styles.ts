@@ -5,6 +5,12 @@ export const sttmSidebarBodyTextSx: SxProps<Theme> = {
   ...BODY_SX,
 };
 
+/**
+ * Section titles on Select Tables: sidebar (Source Selection, Target Selection,
+ * CTE Library), main panels (Source Tables, Target Tables, CTE Sources), Table
+ * relationships and Filter conditions. Card-title size/line height/color so the
+ * sidebar titles match the main-area titles.
+ */
 export const sttmSelectTablesTitleSx = {
   fontSize: 'var(--aia-card-title-font-size)',
   lineHeight: 'var(--aia-card-title-line-height)',
@@ -13,6 +19,7 @@ export const sttmSelectTablesTitleSx = {
   letterSpacing: '0.25px',
 } as const;
 
+/** Icon beside a Select Tables section title: same size and color as the main-area title icons. */
 export const sttmSelectTablesTitleIconSx = {
   fontSize: 'calc(var(--aia-card-title-font-size) + 2px)',
   color: 'var(--aia-card-title-color)',

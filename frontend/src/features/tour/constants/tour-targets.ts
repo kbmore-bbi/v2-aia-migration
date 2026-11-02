@@ -99,6 +99,7 @@ export const TOUR_TARGETS = {
   derivedAvailableTables: "derived-available-tables",
   derivedSqlViewTab: "derived-sql-view-tab",
   derivedColumnsPreviewTab: "derived-columns-preview-tab",
+  derivedFunctionLibraryRoot: "derived-function-library-root",
   derivedFunctionLibrary: "derived-function-library",
   derivedFunctionPanel: "derived-function-panel",
   derivedValidateSql: "derived-validate-sql",
@@ -125,6 +126,7 @@ export const TOUR_TARGETS = {
   // Pre-processing modal
   preprocessSourceTables: "preprocess-source-tables",
   preprocessSqlEditor: "preprocess-sql-editor",
+  preprocessFunctionLibraryRoot: "preprocess-function-library-root",
   preprocessFunctionLibrary: "preprocess-function-library",
   preprocessFunctionTabs: "preprocess-function-tabs",
   preprocessApplyRule: "preprocess-apply-rule",

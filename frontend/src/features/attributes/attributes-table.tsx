@@ -291,7 +291,7 @@ export default function AttributesTable({
                     </AiaText>
                   </AiaTableCellPrimitive>
                   <AiaTableCellPrimitive sx={columnSxByKey.attributeName}>
-                    <AiaText sx={{ ...cellTextSx, fontWeight: 700, color: "#111827" }}>
+                    <AiaText sx={{ ...cellTextSx, fontWeight: 700, color: "var(--aia-text-color)" }}>
                       {row.attributeName}
                     </AiaText>
                   </AiaTableCellPrimitive>

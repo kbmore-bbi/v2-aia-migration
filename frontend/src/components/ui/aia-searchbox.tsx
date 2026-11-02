@@ -68,7 +68,7 @@ const defaultInputSx: SxProps<Theme> = {
     height: "auto",
     lineHeight: "20px",
     fontSize: 13,
-    color: "var(--color-text, #111827)",
+    color: "var(--color-text, var(--aia-text-color))",
     "&::placeholder": {
       color: "var(--color-muted, #9ca3af)",
       opacity: 1,
@@ -141,7 +141,7 @@ export function AiaSearchbox({
             flexShrink: 0,
             color: "var(--color-muted, #9ca3af)",
             "&:hover": {
-              color: "var(--color-text, #111827)",
+              color: "var(--color-text, var(--aia-text-color))",
               backgroundColor: "rgba(15, 23, 42, 0.06)",
             },
           }}

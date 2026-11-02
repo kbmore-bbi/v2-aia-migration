@@ -28,6 +28,9 @@ import {
   resolveSelectedTargetTable,
 } from "@/features/sttm/shared/sttm-selection-utils";
 
+/** Source Tables list height before it scrolls (about 8 table cards). */
+const SOURCE_TABLE_LIST_MAX_HEIGHT = 460;
+
 const HEADER_TEXT_BUTTON_SX = {
   minWidth: 0,
   px: 0.75,
@@ -329,7 +332,7 @@ export default function SourceTargetPanel({ type }: { type: "source" | "target" 
             sx={{
               ...sttmSelectTablesTitleSx,
               textTransform: "capitalize",
-              letterSpacing: "-0.01em",
+              ...sttmSelectTablesTitleSx,
             }}
           >
             {title}
@@ -448,6 +451,11 @@ export default function SourceTargetPanel({ type }: { type: "source" | "target" 
           minWidth: 0,
           flex: type === "derived" ? 1 : undefined,
           alignSelf: "stretch",
+          // Source Tables can hold many tables: cap the list and scroll it, keeping the
+          // title, search and driving table visible above.
+          ...(type === "source"
+            ? { maxHeight: SOURCE_TABLE_LIST_MAX_HEIGHT, overflowY: "auto", overflowX: "hidden" }
+            : {}),
         }}
       >
         <AiaStack spacing={0.5} sx={{ width: "100%", minWidth: 0, alignItems: "stretch" }}>

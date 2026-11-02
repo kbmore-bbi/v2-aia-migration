@@ -25,6 +25,7 @@ import BuilderContentHeader, {
   builderHeaderActionStrokeColor,
 } from "@/features/sttm/layout/builder-content-header";
 import PublishMappingModal from "@/features/sttm/summary/publish-mapping-modal";
+import PublishSuccessDialog from "@/features/sttm/summary/publish-success-dialog";
 import { buildSummaryMetrics } from "@/features/sttm/summary/summary-utils";
 import {
   evaluateFirRecommendations,
@@ -41,6 +42,7 @@ import {
   getSttm,
   getPostSaveJobStatus,
   listProjects,
+  invalidateProjectMetadataCache,
   publishSttm,
   type ProjectRecord,
 } from "@/services/projectService";
@@ -186,6 +188,8 @@ export default function AppHeader({
     }, 3000);
     return () => { cancelled = true; window.clearInterval(timer); };
   }, [publicationLearning]);
+  // Mapping (and project) just published; non-null shows the success popup.
+  const [publishedSuccess, setPublishedSuccess] = useState<{ mappingName: string; projectName: string | null } | null>(null);
   const [publishedMapping, setPublishedMapping] = useState<{
     name: string; description: string; version: number; snapshot: Record<string, unknown> | null; loading: boolean; error?: string;
   } | null>(null);
@@ -586,9 +590,11 @@ export default function AppHeader({
         snapshotId: String(publishResult.snapshot_id ?? "") || null,
       }));
       setIsPublishModalOpen(false);
-      if (process.env.NEXT_PUBLIC_DURABLE_STTM_ROUTE_V1 !== "false") {
-        router.replace(`/sttm/builder/${encodeURIComponent(sttmId)}/summary`);
-      }
+      // Confirm success; its OK button continues to the Mappings list.
+      setPublishedSuccess({
+        mappingName: payload.mappingName,
+        projectName: payload.projectName || activeProjectName || null,
+      });
 
       void dispatch(
         evaluateFirRecommendations({
@@ -931,6 +937,18 @@ export default function AppHeader({
         </AiaText>
         <AiaButton size="small" onClick={() => setPublicationLearning(null)}>Dismiss</AiaButton>
       </AiaBox> : null}
+      <PublishSuccessDialog
+        open={publishedSuccess !== null}
+        mappingName={publishedSuccess?.mappingName ?? ""}
+        projectName={publishedSuccess?.projectName ?? null}
+        onStay={() => setPublishedSuccess(null)}
+        onConfirm={() => {
+          setPublishedSuccess(null);
+          // Drop cached project/mapping lists so Mappings shows the new publication.
+          invalidateProjectMetadataCache();
+          router.push("/mappings");
+        }}
+      />
       <SttmNoticeDialog
         open={publishBlockedOpen}
         title="Compile & Validate required"

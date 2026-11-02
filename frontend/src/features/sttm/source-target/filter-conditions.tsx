@@ -86,6 +86,10 @@ interface FilterConditionsProps {
   drivingTableId?: string | null;
   previewLabel?: string;
   showPreview?: boolean;
+  /** `data-tour` value for the query preview editor. */
+  previewTourTarget?: string;
+  /** Extra styles for the "Filter conditions" title (Select Tables passes its title style). */
+  titleSx?: Record<string, string | number>;
   /** Validate and hydrate edited preview SQL back into the visual builder. */
   onApplySql?: (sql: string) => void | { message?: string } | Promise<void | { message?: string }>;
   requireSyncForNext?: boolean;
@@ -130,16 +134,29 @@ function serializeRuleNode(node: RuleNode): string {
   });
 }
 
+/**
+ * Copies a filter tree. Saved filters (e.g. CTEs from the backend) are not always in
+ * the builder's shape, so a group without a `children` list (or using `conditions` /
+ * `rules` instead) is read safely rather than crashing the builder.
+ */
 function cloneRuleNode(node: RuleNode): RuleNode {
-  if (node.type === "condition") {
+  const raw = node as unknown as Record<string, unknown>;
+  const childList = [raw.children, raw.conditions, raw.rules].find(Array.isArray) as
+    | RuleNode[]
+    | undefined;
+
+  if (node.type === "condition" || (node.type !== "group" && !childList)) {
     return {
       ...node,
-    };
+      type: "condition",
+    } as RuleCondition;
   }
 
   return {
     ...node,
-    children: node.children.map((child) => cloneRuleNode(child)) as Array<RuleGroup | RuleCondition>,
+    type: "group",
+    logic: node.logic ?? "AND",
+    children: (childList ?? []).map((child) => cloneRuleNode(child)) as Array<RuleGroup | RuleCondition>,
   };
 }
 
@@ -165,9 +182,11 @@ export function FilterConditions({
   drivingTableId,
   previewLabel = "QUERY PREVIEW",
   showPreview = true,
+  previewTourTarget,
   onApplySql,
   requireSyncForNext = false,
   previewRevision = "",
+  titleSx,
 }: FilterConditionsProps) {
   const { setSourcePreviewGate } = useSttmBuilderContext();
   const cw = { ...DEFAULT_CONTROL_SIZES, ...controlSizes };
@@ -1333,6 +1352,7 @@ export function FilterConditions({
               ...textStyleCssVars("cardTitle"),
               textTransform: "capitalize",
               letterSpacing: "-0.01em",
+              ...titleSx,
             }}
           >
             Filter conditions
@@ -1603,7 +1623,7 @@ export function FilterConditions({
     </AiaBox>
 
       {showPreview && tables.length > 0 && (
-        <AiaBox className="filter-preview" data-tour={TOUR_TARGETS.sttmQueryPreview}>
+        <AiaBox className="filter-preview" data-tour={previewTourTarget ?? TOUR_TARGETS.sttmQueryPreview}>
           <SqlEditor
             className="filter-preview__sql-editor"
             value={editablePreviewSql}
