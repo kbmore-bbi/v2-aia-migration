@@ -28,7 +28,7 @@ class FIRAssetTableResolver:
         defaults = self._project_defaults(project_id)
         catalog = self._catalog([identifier for identifier, _role in references])
         self._session.sql(
-            f"DELETE FROM {self._references_table} WHERE SQL_ASSET_ID = ? AND PROJECT_ID = ?",
+            f"DELETE FROM {self._references_table} WHERE SQL_ASSET_ID = ? AND PROJECT_ID = ? AND COALESCE(ATTRIBUTES:verification_generation::STRING,'')=''",
             [asset_id, project_id],
         ).collect()
         resolved = [
@@ -59,13 +59,26 @@ class FIRAssetTableResolver:
         except Exception:
             return "", ""
 
-    def store_resolved(self, *, asset_id: str, project_id: str, items: list[dict[str, Any]]) -> None:
-        """Replace one document's completed resolution atomically."""
+    def load_resolved(self, *, asset_id: str, project_id: str, processing_generation: str | None = None) -> list[dict[str, Any]]:
+        generation_filter = " AND ATTRIBUTES:verification_generation::STRING=?" if processing_generation else ''
+        rows = self._session.sql(f"SELECT ATTRIBUTES FROM {self._references_table} WHERE SQL_ASSET_ID=? AND PROJECT_ID=?{generation_filter}",
+            [asset_id, project_id] + ([processing_generation] if processing_generation else [])).collect()
+        result = []
+        for row in rows:
+            value = row['ATTRIBUTES']
+            value = json.loads(value) if isinstance(value, str) else value
+            if isinstance(value, dict):
+                result.append(value)
+        return result
+
+    def store_resolved(self, *, asset_id: str, project_id: str, items: list[dict[str, Any]], processing_generation: str | None = None) -> None:
+        """Replace one processing snapshot's progress atomically."""
+        generation_filter = " AND COALESCE(ATTRIBUTES:verification_generation::STRING,'')=?"
         self._session.sql("BEGIN TRANSACTION").collect()
         try:
             self._session.sql(
-                f"DELETE FROM {self._references_table} WHERE SQL_ASSET_ID = ? AND PROJECT_ID = ?",
-                [asset_id, project_id],
+                f"DELETE FROM {self._references_table} WHERE SQL_ASSET_ID = ? AND PROJECT_ID = ?{generation_filter}",
+                [asset_id, project_id, processing_generation or ''],
             ).collect()
             self._persist_many(asset_id=asset_id, project_id=project_id, items=items)
             self._session.sql("COMMIT").collect()

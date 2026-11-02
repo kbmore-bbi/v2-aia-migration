@@ -213,3 +213,43 @@ def test_quoted_physical_case_is_distinct_while_unquoted_columns_fold():
         ports.validate_analyst_sql('SELECT C_1 FROM "d".S.V', "D.S.V", {"C_1"})
     with pytest.raises(NativeToolError):
         ports.validate_analyst_sql('SELECT "c_1" FROM D.S.V', "D.S.V", {"C_1"})
+
+
+def test_explicit_nonterminal_analyst_response_keeps_nested_permit(monkeypatch):
+    snap, ids, config = prepared()
+    session = Session()
+    monkeypatch.setattr(
+        ports,
+        "api",
+        lambda *a, **kw: {
+            "status": "in_progress",
+            "message": {"role": "analyst", "content": []},
+        },
+    )
+    with pytest.raises(NativeToolError):
+        ports.ask_analyst(session, snap, ids, "Question", config)
+    assert sum(slot["STATE"] == "QUARANTINED" for slot in session.slots) == 1
+    assert not any(query.startswith("EXPLAIN") for query in session.events)
+
+
+@pytest.mark.parametrize('body',[None,{}, {'message':{'role':'analyst','content':[]}}],ids=['truncated','no-message','empty-statusless'])
+def test_unknown_analyst_completion_does_not_release_permit(monkeypatch,body):
+    snap, ids, config = prepared()
+    session=Session()
+    monkeypatch.setattr(ports,'api',lambda *a,**kw:body)
+    with pytest.raises(NativeToolError): ports.ask_analyst(session,snap,ids,'Question',config)
+    assert sum(slot['STATE']=='QUARANTINED' for slot in session.slots)==1
+
+
+@pytest.mark.parametrize('status',[None,'completed'],ids=['unknown-completion','terminal-invalid-role'])
+def test_non_analyst_message_never_executes_sql(monkeypatch,status):
+    snap,ids,config=prepared();session=Session()
+    def api(*args,**kwargs):
+        assert session.view
+        body={'message':{'role':'assistant','content':[{'type':'sql','statement':'SELECT COUNT(*) FROM '+session.view}]}}
+        if status: body['status']=status
+        return body
+    monkeypatch.setattr(ports,'api',api)
+    with pytest.raises(NativeToolError): ports.ask_analyst(session,snap,ids,'Question',config)
+    assert not any(query.startswith('EXPLAIN')for query in session.events)
+    assert sum(slot['STATE']=='QUARANTINED'for slot in session.slots)==(0 if status else 1)

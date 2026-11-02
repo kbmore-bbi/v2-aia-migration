@@ -68,7 +68,7 @@ type RelationReference = { source: string; alias: string };
 
 function defaultRelationReference(table: TableMeta): RelationReference {
   const source = renderSqlTableReference(table);
-  return { source, alias: relationAliasFor(source) };
+  return { source, alias: relationAliasFor(String(table.id).startsWith('sql-instance:') ? String(table.id) : source) };
 }
 
 function buildRelationshipQuery(
@@ -915,14 +915,14 @@ export default function SttmTableRelationshipFlow({
   );
   const previewRelations = activeTables.map((table) => {
     const derived = selectedDerivedById.get(table.id as string);
-    const identity = derived?.id ?? renderSqlTableReference(table);
+    const identity = derived?.id ?? (String(table.id).startsWith('sql-instance:') ? String(table.id) : renderSqlTableReference(table));
     return { identity, alias: relationAliasFor(identity, derived?.sourceName), displaySeed: derived?.sourceName };
   });
   const relationshipQueryPreviewSql = useMemo(() => {
     return buildRelationshipQuery(activeTables, currentJoins, effectiveDrivingTableId, (table) => {
       const derived = selectedDerivedById.get(table.id as string);
       const source = derived?.physicalViewName?.trim() || renderSqlTableReference(table);
-      return { source, alias: relationAliasFor(derived?.id ?? source, derived?.sourceName) };
+      return { source, alias: relationAliasFor(derived?.id ?? (String(table.id).startsWith('sql-instance:') ? String(table.id) : source), derived?.sourceName) };
     }, Boolean(sourceQueryModifiers?.distinct));
   }, [activeTables, currentJoins, effectiveDrivingTableId, selectedDerivedById, sourceQueryModifiers]);
 
@@ -944,7 +944,7 @@ export default function SttmTableRelationshipFlow({
         if (derivedAlias) return { source: derivedAlias, alias: derivedAlias };
         const derived = selectedDerivedById.get(table.id as string);
         const source = derived?.physicalViewName?.trim() || renderSqlTableReference(table);
-        return { source, alias: relationAliasFor(derived?.id ?? source, derived?.sourceName) };
+        return { source, alias: relationAliasFor(derived?.id ?? (String(table.id).startsWith('sql-instance:') ? String(table.id) : source), derived?.sourceName) };
       },
       Boolean(sourceQueryModifiers?.distinct),
     );

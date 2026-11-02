@@ -98,14 +98,14 @@ export function buildCompilerRelationGraph(params: {
   const selectedDerived = derivedSources.filter((source) => source.isSelected);
   const nodes: RelationGraphContext['nodes'] = [
     ...sourceTables.map((table) => {
-      const relationId = qualifiedTableName(table);
+      const relationId = table.relation_id ?? qualifiedTableName(table);
       return {
         relation_id: relationId,
         kind: 'PHYSICAL_TABLE' as const,
         alias: relationAliasFor(relationId),
         table,
         grain: semanticGrainForTable(params.semanticContext, table),
-        output_columns: (sourceColumnsByTable[relationId] ?? []).map((column) => ({
+        output_columns: (sourceColumnsByTable[qualifiedTableName(table)] ?? []).map((column) => ({
           name: column.name,
           data_type: column.type,
         })),
@@ -455,17 +455,21 @@ export function getDerivedDisplayColumns(source: DerivedSource): Array<{ name: s
 export function buildSourceColumnOptions(
   sourceAttributeGroups: ColumnGroup[],
   derivedSources: DerivedSource[],
+  sourceRelations: Array<{tableId: string; qualifiedName: string; isSelected: boolean}> = [],
 ): SourceColumnOption[] {
   const options: SourceColumnOption[] = [];
 
   for (const group of sourceAttributeGroups) {
-    for (const column of group.columns) {
+    const instances = sourceRelations.filter(table => table.isSelected && table.tableId.startsWith('sql-instance:')
+      && table.qualifiedName === group.qualifiedName);
+    const owners = instances.length ? instances.map(table => relationAliasFor(table.tableId)) : [group.qualifiedName];
+    for (const owner of owners) for (const column of group.columns) {
       if (!column.name) continue;
       options.push({
-        label: `${group.table}.${column.name}`,
-        value: `${group.qualifiedName}.${column.name}`,
+        label: `${instances.length ? owner : group.table}.${column.name}`,
+        value: `${owner}.${column.name}`,
         dataType: column.type || 'VARCHAR',
-        group: group.table,
+        group: instances.length ? owner : group.table,
       });
     }
   }
@@ -640,9 +644,11 @@ function buildSourceAliasLookup(params: {
 
   for (const table of sourceTables) {
     const qualified = qualifiedTableName(table);
-    const alias = relationAliasFor(qualified);
-    lookup.set(qualified, alias);
-    lookup.set(tableAlias(table.table), alias);
+    const alias = relationAliasFor(table.relation_id ?? qualified);
+    if (sourceTables.filter(other => qualifiedTableName(other) === qualified).length === 1) {
+      lookup.set(qualified, alias);
+      lookup.set(tableAlias(table.table), alias);
+    }
   }
 
   for (const source of derivedSources.filter((item) => item.isSelected !== false)) {
@@ -947,8 +953,10 @@ function buildSnowflakeConstantExpression(
   value: string | null | undefined,
   targetType: string | null | undefined,
 ) {
-  const trimmed = String(value ?? "").trim();
-  if (!trimmed || trimmed.toUpperCase() === "NULL") {
+  const raw = String(value ?? "");
+  const trimmed = raw.trim();
+  const blankTypedValue = !trimmed && /^(NUMBER|DECIMAL|NUMERIC|INT|INTEGER|BIGINT|FLOAT|DOUBLE|BOOLEAN|BOOL|DATE|TIME)/i.test(String(targetType ?? ''));
+  if (value == null || blankTypedValue || trimmed.toUpperCase() === "NULL") {
     return "NULL";
   }
   // A firm-value placeholder stays SQL code so it resolves to the project's
@@ -973,7 +981,7 @@ function buildSnowflakeConstantExpression(
     return trimmed.toUpperCase();
   }
 
-  const quoted = `'${trimmed.replaceAll("'", "''")}'`;
+  const quoted = `'${raw.replaceAll('\\', '\\\\').replaceAll("'", "''")}'`;
   if (/^(DATE|TIME|TIMESTAMP)/.test(normalizedType)) {
     return `CAST(${quoted} AS ${normalizedType})`;
   }

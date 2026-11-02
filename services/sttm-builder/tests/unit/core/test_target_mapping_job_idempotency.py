@@ -41,11 +41,15 @@ class _Session:
     def __init__(self) -> None:
         self.statements: list[str] = []
         self.job_ids: list[str] = []
+        self.work_batches = []
 
     def sql(self, statement: str, params=None):
         self.statements.append(statement)
+        if 'AS WORK_ITEM_TYPE' in statement and params:
+            import json
+            self.work_batches.extend(json.loads(params[0]))
         marker = "AS LEARNING_JOB_ID"
-        if marker in statement and "MERGE INTO" in statement:
+        if marker in statement and "MERGE INTO" in statement and "TBL_FIR_LEARNING_JOBS" in statement:
             prefix = statement.split(marker, 1)[0]
             self.job_ids.append(prefix.rsplit("'", 2)[1])
         return _Query(self, statement)
@@ -91,21 +95,18 @@ def test_identical_asset_and_extraction_reuses_learning_job() -> None:
     )
     assert "'initializing', 'target_row_extraction'" in session.statements[1]
     activation = next(index for index, sql in enumerate(session.statements) if sql.startswith("UPDATE"))
-    assert activation == 8  # Canonical read, job plus six work items, before activation.
+    assert activation == 3  # Canonical read, job, one bound work-item batch, activation.
     assert "STATUS = 'initializing'" in session.statements[activation]
-    assert any(
-        "'agent_semantic_enrichment' AS WORK_ITEM_TYPE" in statement
-        for statement in session.statements
-    )
+    assert any(item['WORK_ITEM_TYPE'] == 'agent_semantic_enrichment' for item in session.work_batches)
 
 
 def test_queue_uses_persisted_id_instead_of_transient_extracted_id():
     session = _Session()
     service = TargetMappingPatternService(session, Settings())
     service.create_learning_job(asset_id="asset", project_id="project", patterns=[_pattern()])
-    work_sql = " ".join(sql for sql in session.statements if "AS WORK_ITEM_TYPE" in sql)
-    assert '"pattern_id": "canonical_1"' in work_sql
-    assert '"pattern_id": "pattern_1"' not in work_sql
+    payloads = [item['PAYLOAD'] for item in session.work_batches if item['WORK_ITEM_TYPE']=='semantic_enrichment']
+    assert payloads == [{'pattern_id': 'canonical_1', 'content_hash': 'pattern-content-hash'}]
+    assert sum('AS WORK_ITEM_TYPE' in sql for sql in session.statements) == 1
 
 
 def test_missing_canonical_pattern_does_not_enqueue_orphan_work():
@@ -130,3 +131,12 @@ def test_retry_classifier_only_retries_transient_failures() -> None:
     assert not TargetMappingPatternService._is_transient_failure(
         ValueError("Target mapping pattern is invalid")
     )
+
+
+def test_processing_generations_separate_failed_reuploads_but_resume_same_run():
+    session=_Session(); service=TargetMappingPatternService(session,Settings())
+    def job(generation):
+        return service.create_learning_job(asset_id='asset',project_id='project',patterns=[_pattern()],
+            processing_generation=generation).learning_job_id
+    assert job('old-failed-request')!=job('new-explicit-request')
+    assert job('new-explicit-request')==job('new-explicit-request')

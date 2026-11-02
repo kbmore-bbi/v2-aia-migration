@@ -180,6 +180,7 @@ def enqueue_fir_document_event(
     priority: bool = False,
     workspace_context: dict[str, Any] | None = None,
     settings: Settings | None = None,
+    processing_generation: str | None = None,
 ) -> None:
     """Queue an uploaded document for the offline FIR pipeline."""
     table = (settings or get_settings()).qualify_metadata_object_name("TBL_WORKBENCH_FIR_EVENTS")
@@ -196,17 +197,22 @@ def enqueue_fir_document_event(
             "deferred_for_resolution" if unresolved else "ready_for_enrichment"
         ),
     }
-    session.sql(
-        f"""
-        INSERT INTO {table} (
-            EVENT_ID, EVENT_TYPE, PAGE, SURFACE, ENTITY_TYPE, ENTITY_IDS,
-            EVENT_PAYLOAD, MILESTONE
-        ) SELECT UUID_STRING(), ?, 'upload', 'DOCUMENT', 'sql_asset',
-                 PARSE_JSON(?), PARSE_JSON(?), 'document_resolved'
-        """,
-        [
-            event_type,
-            json.dumps([asset_id]),
-            json.dumps(payload),
-        ],
-    ).collect()
+    if processing_generation:
+        payload['processing_generation'] = processing_generation
+        event_id = 'upload_' + hashlib.sha256(json.dumps([project_id, asset_id,
+            processing_generation, event_type], separators=(',', ':')).encode()).hexdigest()[:40]
+        session.sql(f"""MERGE INTO {table} target USING (SELECT ? EVENT_ID) source
+            ON target.EVENT_ID=source.EVENT_ID WHEN NOT MATCHED THEN INSERT (
+              EVENT_ID,EVENT_TYPE,PAGE,SURFACE,ENTITY_TYPE,ENTITY_IDS,EVENT_PAYLOAD,MILESTONE)
+            VALUES(source.EVENT_ID,?,'upload','DOCUMENT','sql_asset',PARSE_JSON(?),PARSE_JSON(?),'document_resolved')""",
+            [event_id,event_type,json.dumps([asset_id]),json.dumps(payload)]).collect()
+    else:
+        session.sql(
+            f"""
+            INSERT INTO {table} (
+                EVENT_ID, EVENT_TYPE, PAGE, SURFACE, ENTITY_TYPE, ENTITY_IDS,
+                EVENT_PAYLOAD, MILESTONE
+            ) SELECT UUID_STRING(), ?, 'upload', 'DOCUMENT', 'sql_asset',
+                     PARSE_JSON(?), PARSE_JSON(?), 'document_resolved'
+            """, [event_type,json.dumps([asset_id]),json.dumps(payload)],
+        ).collect()

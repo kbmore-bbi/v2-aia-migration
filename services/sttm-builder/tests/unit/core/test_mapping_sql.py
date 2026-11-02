@@ -244,9 +244,12 @@ def test_imported_cte_renames_bound_child_references_and_preserves_explicit_alia
     assert 'SELECT\n  cte_parent.ID' in result
 
 
-def test_quoted_relation_alias_stays_rejected_until_binding_contract_supports_it():
+def test_quoted_relation_alias_has_case_preserving_binding_contract():
+    assert MappingSqlService._safe_sql_identifier('"Mixed"', label='relation alias') == '"Mixed"'
+    assert MappingSqlService._sql_alias_key('"Mixed"') == 'Mixed'
+    assert MappingSqlService._sql_alias_key('mixed') == 'MIXED'
     with pytest.raises(ValueError, match='relation alias'):
-        MappingSqlService._safe_sql_identifier('"A"', label='relation alias')
+        MappingSqlService._safe_sql_identifier('"A"; SELECT 1', label='relation alias')
 
 
 def test_missing_current_project_value_cannot_reuse_snapshot_resolution():
@@ -2271,3 +2274,8 @@ def test_review_stops_before_snowflake_when_a_firm_value_is_not_defined() -> Non
     assert "session variable" not in response.review_summary.lower()
     assert [item.code for item in response.repair_options] == ["resolve_value_binding", "edit_sql"]
     assert response.repair_options[0].identifier == "$ClientStartDate"
+@pytest.mark.parametrize('value',['',' ',' leading and trailing '],ids=['empty','space','padded'])
+def test_text_constants_preserve_authored_empty_and_whitespace(value):
+    from sqlglot import parse_one,exp
+    expression=parse_one(MappingSqlService._compile_constant(value,'VARCHAR'),read='snowflake')
+    assert isinstance(expression,exp.Literal) and expression.is_string and expression.this==value

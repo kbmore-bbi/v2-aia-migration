@@ -199,9 +199,9 @@ function relationGraph(
     (value && derivedIdByUiId.get(value)) || value || "";
   const nodes: RelationGraphContext["nodes"] = [
     ...sourceTables.map((table) => ({
-      relation_id: table.qualifiedName,
+      relation_id: table.tableId.startsWith("sql-instance:") ? table.tableId : table.qualifiedName,
       kind: "PHYSICAL_TABLE" as const,
-      alias: relationAliasFor(table.qualifiedName),
+      alias: relationAliasFor(table.tableId.startsWith("sql-instance:") ? table.tableId : table.qualifiedName),
       table: tableRefFromQualifiedName(table.qualifiedName),
       output_columns: table.columnItems?.map((column) => ({
         name: column.name,

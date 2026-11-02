@@ -83,7 +83,7 @@ def test_exact_checks_take_priority_over_semantics_with_fixed_call_limit(monkeyp
     session = ClockSession(monkeypatch, accessible)
     result = inspect_upload_references(session, SETTINGS, references(*(f"DB.S.T{i:04}" for i in range(count))))
     assert len(session.calls) <= 8
-    verified = min(count, 8)
+    verified = min(count, 6)
     assert all(item["catalog_status"] == "available" for item in result[:verified])
     assert all(item["catalog_status"] == "lookup_failed" for item in result[verified:])
     assert all(call[0] == "DESCRIBE TABLE IDENTIFIER(?)" for call in session.calls[:verified])
@@ -91,10 +91,10 @@ def test_exact_checks_take_priority_over_semantics_with_fixed_call_limit(monkeyp
         assert result[8]["metadata_warnings"][0]["reason"] == "call_limit"
     if count > 200:
         assert result[200]["metadata_warnings"][0]["reason"] == "reference_limit"
-    if count >= 8:
-        assert all(item["semantic_status"] == "lookup_failed" for item in result)
-    else:
+    if count <= 100:
         assert all(item["semantic_status"] == "missing" for item in result)
+    else:
+        assert all(item['semantic_status'] != 'missing' for item in result)
 
 
 @pytest.mark.parametrize("failure", ["statement timed out", "metadata unavailable", "access denied"])
@@ -223,3 +223,45 @@ def test_expired_budget_and_no_references_make_no_sql_calls(monkeypatch):
     result = inspect_upload_references(session, SETTINGS, references("DB.S.T"))
     assert not session.calls
     assert result[0]["metadata_warnings"][0]["reason"] == "deadline_exhausted"
+
+
+def test_multiple_passes_keep_verified_sources_and_reach_all_eleven(monkeypatch):
+    session=ClockSession(monkeypatch,accessible);context=UploadLookupContext(session)
+    refs=references(*(f'DB.S.T{i:02}'for i in range(11)))
+    first=inspect_upload_references(session,SETTINGS,refs,lookup_context=context)
+    assert sum(item['catalog_status']=='available'for item in first)==6
+    context.next_pass()
+    final=inspect_upload_references(session,SETTINGS,first,lookup_context=context)
+    assert all(item['catalog_status']=='available'for item in final)
+    describes=[params[0]for sql,params,*_ in session.calls if sql.startswith('DESCRIBE')]
+    assert len(describes)==11 and len(set(describes))==11
+
+
+def test_restart_retains_proofs_and_prioritizes_unread_after_slow_source(monkeypatch):
+    def slow_first(session,query,params,timeout):
+        if query=='DESCRIBE TABLE IDENTIFIER(?)' and params[0]=='DB.S.T00':
+            session.now+=timeout
+            raise TimeoutError('slow source')
+        return accessible(session,query,params,timeout)
+    session=ClockSession(monkeypatch,slow_first)
+    result=inspect_upload_references(session,SETTINGS,references(*(f'DB.S.T{i:02}' for i in range(11))))
+    for _ in range(5):
+        # New context simulates process restart; only persisted reference data survives.
+        session.now+=1
+        result=inspect_upload_references(session,SETTINGS,result)
+    assert all(item['catalog_status']=='available' for item in result[1:])
+    assert result[0]['catalog_status']=='lookup_failed'
+    assert result[0]['resolution_status']!='missing'
+    names=[params[0] for query,params,*_ in session.calls if query=='DESCRIBE TABLE IDENTIFIER(?)']
+    assert all(names.count(f'DB.S.T{i:02}')==1 for i in range(1,11))
+
+
+def test_more_than_page_limit_eventually_verifies_without_downgrading_proofs(monkeypatch):
+    session=ClockSession(monkeypatch,accessible)
+    result=references(*(f'DB.S.T{i:03}' for i in range(210)))
+    for _ in range(40):
+        result=inspect_upload_references(session,SETTINGS,result)
+    assert all(item['catalog_status']=='available' for item in result)
+    assert all(item['semantic_status']=='missing' for item in result)
+    described=[params[0] for query,params,*_ in session.calls if query=='DESCRIBE TABLE IDENTIFIER(?)']
+    assert len(described)==len(set(described))==210

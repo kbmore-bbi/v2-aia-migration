@@ -4,6 +4,7 @@ import { getApiErrorMessage } from "@/api/axiosInstance";
 import { conversationService } from "@/services/conversationService";
 import { recommendationService } from "@/services/recommendationService";
 import { dbService } from "@/services/dbService";
+import { restoreImportedPhysicalInstances } from "@/features/sttm/shared/imported-physical-instances";
 import { workbenchService, type TableRef } from "@/services/workbenchService";
 import {
   type PreparedWorkspaceContext,
@@ -360,9 +361,9 @@ function buildRelationGraph(
   const selectedDerived = derivedSources.filter((source) => source.isSelected);
   const nodes: RelationGraphContext["nodes"] = [
     ...sourceTables.map((table) => ({
-      relation_id: table.qualifiedName,
+      relation_id: table.tableId.startsWith("sql-instance:") ? table.tableId : table.qualifiedName,
       kind: "PHYSICAL_TABLE" as const,
-      alias: relationAliasFor(table.qualifiedName),
+      alias: relationAliasFor(table.tableId.startsWith("sql-instance:") ? table.tableId : table.qualifiedName),
       table: makeTableRef(table.qualifiedName),
       output_columns: table.columnItems?.map((column) => ({
         name: column.name,
@@ -5490,6 +5491,22 @@ export const sttmBuilderSlice = createSlice({
         ...table,
         isSelected: sourceFqns.has(table.qualifiedName.toUpperCase()),
       })), ...sourcePlaceholders];
+      const instances = action.payload.sourceInstances ?? [];
+      if (instances.length) {
+        const represented = new Set(instances.map(item => item.qualifiedName.toUpperCase()));
+        const physical = state.sources.filter(table => !table.tableId.startsWith("sql-instance:"));
+        state.sources = [
+          ...physical.map(table => ({...table, isSelected: table.isSelected && !represented.has(table.qualifiedName.toUpperCase())})),
+          ...instances.map(instance => {
+            const template = physical.find(table => table.qualifiedName.toUpperCase() === instance.qualifiedName.toUpperCase());
+            return {...template, tableId: instance.relationId, qualifiedName: instance.qualifiedName,
+              tableName: instance.qualifiedName.split(".").pop() ?? instance.qualifiedName,
+              isSelected: true, tag: template?.tag ?? "Source", rows: template?.rows ?? "--", columns: template?.columns ?? 0};
+          }),
+        ];
+      } else {
+        state.sources = state.sources.filter(table => !table.tableId.startsWith("sql-instance:"));
+      }
       const targetPlaceholder: TableNode[] =
         action.payload.targetTableFqn &&
         !state.targets.some(
@@ -5719,7 +5736,7 @@ export const sttmBuilderSlice = createSlice({
           (type === "source"
             ? resolveSelectedSourceTables(state)
             : state.targets.filter((table) => table.isSelected)
-          ).map((table) => [table.qualifiedName.toUpperCase(), table]),
+          ).map((table) => [table.tableId.startsWith('sql-instance:') ? table.tableId : table.qualifiedName.toUpperCase(), table]),
         );
         const db = branch.find((d) => d.dbId === dbId);
 
@@ -5767,12 +5784,15 @@ export const sttmBuilderSlice = createSlice({
           const selectedOutsideActiveSchema = [...selectedBeforeLoad.values()].filter(
             (table) =>
               table.isSelected &&
-              !flatTables.some(
+              (table.tableId.startsWith('sql-instance:') || !flatTables.some(
                 (candidate) =>
                   candidate.qualifiedName.toUpperCase() === table.qualifiedName.toUpperCase(),
-              ),
+              )),
           );
-          state.sources = [...flatTables, ...selectedOutsideActiveSchema];
+          const represented = new Set(selectedOutsideActiveSchema.filter(table => table.tableId.startsWith('sql-instance:'))
+            .map(table => table.qualifiedName.toUpperCase()));
+          state.sources = [...flatTables.map(table => ({...table,
+            isSelected: table.isSelected && !represented.has(table.qualifiedName.toUpperCase())})), ...selectedOutsideActiveSchema];
           state.sourceInfo = { dbName: databaseName, schemaName };
         } else {
           const selectedTarget = [...selectedBeforeLoad.values()].find((table) => table.isSelected);
@@ -6597,13 +6617,16 @@ export const sttmBuilderSlice = createSlice({
         const snapshotRelationNodes = Array.isArray(snapshotRelationGraph?.nodes)
           ? (snapshotRelationGraph.nodes as Array<Record<string, unknown>>)
           : [];
+        const importedNodes = snapshotRelationNodes.filter(node => node.kind === 'PHYSICAL_TABLE'
+          && String(node.relation_id ?? '').startsWith('sql-instance:'));
+        state.sources = restoreImportedPhysicalInstances(state.sources, snapshotRelationNodes);
         const legacyAliasRewrites = buildLegacyAliasRewrites(
           snapshotRelationNodes.map((node) => {
             const nodeTable = node.table as Record<string, unknown> | null | undefined;
             if (nodeTable) {
               return {
                 alias: node.alias,
-                identity: `${nodeTable.database}.${nodeTable.schema}.${nodeTable.table}`,
+                identity: String(node.relation_id ?? `${nodeTable.database}.${nodeTable.schema}.${nodeTable.table}`),
               };
             }
             const derivedId = node.derived_source_id ?? node.relation_id;
@@ -6628,6 +6651,7 @@ export const sttmBuilderSlice = createSlice({
           addRelation(ref.table);
           addRelation(relationAliasFor(identity));
         }
+        for (const node of importedNodes) addRelation(node.alias);
         snapshotDerivedSources.forEach((item, index) => {
           const id = String(item.id ?? item.derived_source_id ?? `derived-${index}`);
           const name = String(item.name ?? item.source_name ?? id);

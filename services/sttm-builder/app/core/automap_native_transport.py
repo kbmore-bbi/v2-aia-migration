@@ -74,6 +74,23 @@ class NativeAgentTransport(SnowflakeScanTransport):
                     self.provider_usage[key] = usage[key]
         message = data.get("message", data) if isinstance(data, dict) else None
         levels = [data] if message is data else [data, message]
+        statuses = [
+            level["status"]
+            for level in levels
+            if isinstance(level, dict) and "status" in level
+        ]
+        # Snowflake documents a synchronous non-streaming assistant envelope
+        # that can omit status. Admit that shape only after ALL content/tool
+        # pairing and final-answer checks pass; invalid statusless content is
+        # uncertain, never a permit-releasing terminal error.
+        implicit_completion = not statuses
+        if implicit_completion and not (
+            message is data and isinstance(data, dict)
+            and data.get('role') == 'assistant'
+            and isinstance(data.get('content'), list)
+            and set(data) <= {'role','content','metadata','warnings'}
+        ):
+            raise ScanTransportError("Native response completion is unknown")
         # Let the original parser classify nonterminal, failure and malformed
         # envelopes before attempting native ancillary-content normalization.
         if (
@@ -88,6 +105,8 @@ class NativeAgentTransport(SnowflakeScanTransport):
         kept = []
 
         def invalid():
+            if implicit_completion:
+                raise ScanTransportError('Invalid statusless native content; completion unknown')
             raise TerminalResponseError(
                 "Completed native response contains invalid or unregistered tools",
                 response_reason=TerminalResponseReason.INVALID_CONTENT_KIND,
@@ -169,8 +188,13 @@ class NativeAgentTransport(SnowflakeScanTransport):
         # Original parser retains explicit status/error, role, text, output
         # budget, unknown-content and final-completion checks. Tool results are
         # never concatenated into or parsed as the mapping answer.
-        result = super()._extract(
-            json.dumps(normalized, ensure_ascii=False).encode(), request, emit
-        )
+        try:
+            result = super()._extract(
+                json.dumps(normalized, ensure_ascii=False).encode(), request, emit
+            )
+        except TerminalResponseError:
+            if implicit_completion:
+                raise ScanTransportError('Statusless native final response is invalid; completion unknown') from None
+            raise
         self.provider_parsed_at = time.time()
         return result

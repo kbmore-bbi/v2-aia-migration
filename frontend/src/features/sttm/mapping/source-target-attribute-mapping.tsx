@@ -443,7 +443,8 @@ const SourceTargetAttributeMapping = () => {
     );
 
   const sortedMappings = mappings;
-  const sourceColumnOptions = buildSourceColumnOptions(sourceAttributeGroups, derivedSources);
+  const { sources: sourceRelations } = useSttmBuilderContext();
+  const sourceColumnOptions = buildSourceColumnOptions(sourceAttributeGroups, derivedSources, sourceRelations);
   const projectAttributesForActiveProject = useMemo(
     () => filterAttributesForProject(projectAttributes, activeProjectId),
     [projectAttributes, activeProjectId],

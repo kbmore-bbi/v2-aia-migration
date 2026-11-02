@@ -1969,10 +1969,15 @@ class AutoMappingProxyClient:
                     _,checkpoint_index,checkpoint_response=future
                     if progress_callback is not None:
                         progress_callback(checkpoint_index,batches[checkpoint_index],checkpoint_response)
+                    # This checkpoint was admitted before cutoff and persistence
+                    # ACKed above. Terminal assembly must retain it even if no
+                    # worker HTTP result arrives before the deadline.
+                    responses[checkpoint_index] = checkpoint_response
                     continue
                 index = futures[future]
                 try:
-                    if deadline and time.time() >= deadline:
+                    accepted = getattr(future, 'native_accepted_before_deadline', None)
+                    if deadline and time.time() >= deadline and accepted is not future.result():
                         raise SnowflakeAgentError("Auto-map request deadline exceeded; late result was not accepted")
                     responses[index] = future.result()
                     if resolution_root is not None:

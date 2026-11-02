@@ -25,6 +25,7 @@ import sttmBuilderReducer, {
   setPublishedMappingIdentity,
   snapshotFromState,
 } from "@/features/sttm/store/sttm-builder-slice";
+import { observeSqlUpload, uploadRecoveryKey, readSqlUploadHandle, sqlUploadFingerprint } from "@/features/sttm/mapping/sql-upload-recovery";
 import { buildSqlUploadWorkspace } from "@/features/sttm/mapping/sql-upload-workspace";
 import type { ParsedSqlWorkspaceApplyPayload } from "@/features/sttm/types/sttm.types";
 import {
@@ -337,6 +338,56 @@ export default function NewMappingDialog({
   const [learningStatus, setLearningStatus] = useState("queued");
   const [selectedProjectValueNames, setSelectedProjectValueNames] = useState<string[]>([]);
 
+  const [uploadRecoveryNotice, setUploadRecoveryNotice] = useState("");
+  const recoverSqlUpload = async (requestId: string, project: string, signal: AbortSignal) => {
+    const receipt = await observeSqlUpload(resolveApiBaseUrl(), project, requestId, signal);
+    if (signal.aborted) return;
+    const clearHandle = () => {
+      const key = uploadRecoveryKey(project, existingSttmId || '');
+      if (readSqlUploadHandle(localStorage.getItem(key))?.requestId === requestId) localStorage.removeItem(key);
+    };
+    if (receipt.result) {
+      const uploaded = receipt.result as UploadResult;
+      setUploadResult(uploaded);
+      const bindings = uploaded.import_preview?.project_value_candidates ?? uploaded.parsed_summary?.variable_bindings ?? [];
+      setSelectedProjectValueNames(bindings.filter(item => item.project_value_candidate).map(item => item.name));
+      setUploadRecoveryNotice(receipt.status === 'failed' ? 'The preview is saved; background processing failed. You can review the SQL and retry the upload.' : receipt.status !== 'completed' ? 'The preview is saved. Reference and learning preparation continue; Check upload refreshes their status.' : '');
+      // Only a known terminal outcome retires the browser's recovery handle.
+      if (['completed','failed'].includes(receipt.status)) clearHandle();
+    } else if (receipt.status === 'needs_reupload') {
+      clearHandle();
+      setUploadRecoveryNotice('The upload processor changed. Select the file again for a new processing run; the earlier run remains in history.');
+    } else if (receipt.status === 'not_accepted') {
+      clearHandle();
+      setUploadRecoveryNotice('No accepted upload was found. Select the file again to retry; compatible accepted uploads are deduplicated.');
+    } else if (receipt.status === 'failed') {
+      clearHandle();
+      setUploadRecoveryNotice('SQL processing failed. Select the file again to start a new processing run.');
+    } else {
+      setUploadRecoveryNotice('SQL processing may still be running. Check the saved request again; no duplicate upload was sent.');
+    }
+  };
+  const checkSavedUpload = async () => {
+    abortControllerRef.current?.abort();
+    const project = selectedProjectId || projectId || 'default';
+    const saved = readSqlUploadHandle(localStorage.getItem(uploadRecoveryKey(project, existingSttmId || '')));
+    if (!saved) return;
+    const controller = new AbortController();
+    abortControllerRef.current?.abort(); abortControllerRef.current = controller;
+    setUploading(true); setUploadingOperation('Recovering SQL upload...');
+    try { await recoverSqlUpload(saved.requestId, project, controller.signal); }
+    catch (error) { if (!isAbortError(error)) setUploadRecoveryNotice('Unable to check the saved upload. Sign in and try Check upload again.'); }
+    finally { setUploading(false); setUploadingOperation(''); }
+  };
+  useEffect(() => {
+    if (!open) return;
+    setUploadRecoveryNotice('');
+    void checkSavedUpload();
+    return () => abortControllerRef.current?.abort();
+    // Recovery is scoped to the same project and mapping across reloads.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, selectedProjectId, projectId, existingSttmId]);
+
   const handleFileUpload = async (
     e: React.ChangeEvent<HTMLInputElement>,
     type: "sql" | "excel"
@@ -376,7 +427,37 @@ export default function NewMappingDialog({
         : [];
       if (knownTables.length) formData.append("known_tables", JSON.stringify(knownTables));
 
-      const endpoint = type === "sql" ? API_ROUTES.upload.sql : API_ROUTES.upload.excel;
+      if (type === 'sql') {
+        const project = selectedProjectId || projectId || 'default';
+        const key = uploadRecoveryKey(project, existingSttmId || '');
+        const fingerprint = await sqlUploadFingerprint(file, Array.from(formData.entries())
+          .filter(([name])=>name !== 'file').map(([name,value])=>[name,String(value)]));
+        if (controller.signal.aborted) return;
+        const existing = readSqlUploadHandle(localStorage.getItem(key));
+        if (existing?.fingerprint === fingerprint) {
+          await recoverSqlUpload(existing.requestId, project, controller.signal);
+          return;
+        }
+        const requestId = crypto.randomUUID();
+        localStorage.setItem(key, JSON.stringify({requestId,fingerprint})); // Before POST: its acknowledgment can be lost.
+        formData.append('upload_request_id', requestId);
+        let accepted: Response | undefined;
+        try {
+          accepted = await fetch(`${resolveApiBaseUrl()}${API_ROUTES.upload.sql}`, {
+            method:'POST', body:formData, signal:AbortSignal.any([controller.signal,AbortSignal.timeout(30000)]),
+          });
+        } catch (error) {
+          if (controller.signal.aborted) throw error;
+          // Transport uncertainty and server errors reconcile the durable identity.
+        }
+        if (accepted && !accepted.ok && accepted.status < 500) {
+          localStorage.removeItem(key);
+          throw new Error(await accepted.text());
+        }
+        await recoverSqlUpload(requestId, project, controller.signal);
+        return;
+      }
+      const endpoint = API_ROUTES.upload.excel;
       const response = await fetch(`${resolveApiBaseUrl()}${endpoint}`, {
         method: "POST",
         body: formData,
@@ -570,6 +651,7 @@ export default function NewMappingDialog({
     try {
       const formData = new FormData();
       formData.append("asset_id", uploadResult.asset_id);
+      if (uploadResult.upload_request_id) formData.append('upload_request_id', uploadResult.upload_request_id);
       formData.append("project_id", selectedProjectId || projectId || "default");
       formData.append("approved_project_values", JSON.stringify(selectedProjectValueNames));
       const response = await fetch(
@@ -1079,6 +1161,12 @@ export default function NewMappingDialog({
           </AiaBox>
           )}
 
+          {uploadRecoveryNotice && (
+            <AiaBox role="status">
+              <AiaText>{uploadRecoveryNotice}</AiaText>
+              <AiaButton onClick={() => void checkSavedUpload()} disabled={uploading}>Check upload</AiaButton>
+            </AiaBox>
+          )}
           {selectedMode && !uploadResult && (
             <AiaBox sx={{ px: 4, pb: selectedMode === "manual" ? 0 : 3 }}>
               <AiaText sx={{ fontSize: 11, fontWeight: 700, color: "#64748B", mb: 0.75 }}>

@@ -271,6 +271,11 @@ assert.ok(collisionReadable.endsWith(`-- ${alias}`));
 const legacySql = "accounts.ID = target.ID AND note = 'accounts.ID' -- accounts.ID\n/* accounts.ID */ SELECT \"accounts.ID\", $$accounts.ID$$, accounts.NAME";
 const rewritten = rewriteLegacyAliasReference(legacySql,new Map([['ACCOUNTS','accounts_gophxe']]));
 assert.equal(rewritten,"accounts_gophxe.ID = target.ID AND note = 'accounts.ID' -- accounts.ID\n/* accounts.ID */ SELECT \"accounts.ID\", $$accounts.ID$$, accounts_gophxe.NAME");
+const instancePreview = 'SELECT ccMail.COUNTRY_CODE, "ccOther".COUNTRY_CODE FROM D.S.COUNTRY_CODES ccMail LEFT JOIN D.S.COUNTRY_CODES "ccOther" ON ccMail.COUNTRY_CODE="ccOther".COUNTRY_CODE';
+assert.equal(readablePreviewSql(instancePreview,[
+  {identity:'sql-instance:fixture:D.S.COUNTRY_CODES:outer0:ccMail',alias:'ccMail'},
+  {identity:'sql-instance:fixture:D.S.COUNTRY_CODES:outer1:%22ccOther%22',alias:'"ccOther"'},
+]),instancePreview,'authored instance aliases must never become encoded graph IDs in visible SQL');
 console.log('Readable preview aliases preserve literals, comments, physical identities and collisions.');
 
 const providerPath = path.resolve(__dirname,'../src/features/sttm/context/sttm-builder-context.tsx');
@@ -406,10 +411,26 @@ if (process.argv.includes('--upload-json')) {
     const actual = buildSqlUploadWorkspace(input.uploaded);
     const state = {sources:[],targets:[],sourceDatabases:[],targetDatabases:[],derivedSources:[]};
     apply(state, {payload:actual});
+    if (actual.sourceInstances?.length) {
+      let catalogSource;
+      const findCatalog = node => {
+        if (ts.isCallExpression(node) && node.arguments[0]?.getText(slice)==='fetchTables.fulfilled') catalogSource=node.arguments[1].getText(slice);
+        ts.forEachChild(node,findCatalog);
+      };
+      findCatalog(slice);
+      const refresh = compile(slicePath,`module.exports = resolveSelectedSourceTables => (${catalogSource});`)(resolveSelectedSourceTables);
+      state.sourceDatabases=[{dbId:'fixture-db',dbName:'REGRESSION_DB',schemas:[{schemaId:'REGRESSION_DB:EVERNEST',schemaName:'EVERNEST',
+        tables:actual.sourceTableFqns.map(qualifiedName=>({tableId:qualifiedName,qualifiedName,tableName:qualifiedName.split('.').pop(),isSelected:true,columns:0})),tablesLoaded:true}]}];
+      state.loadState={tablesBySchema:{}};
+      refresh(state,{payload:{type:'source',dbId:'fixture-db',schemaId:'REGRESSION_DB:EVERNEST',cached:true}});
+      for (const instance of actual.sourceInstances) assert.ok(state.sources.some(table=>table.tableId===instance.relationId && table.isSelected));
+      assert.ok(!state.sources.some(table=>!table.tableId.startsWith('sql-instance:') && table.isSelected
+        && actual.sourceInstances.some(instance=>instance.qualifiedName===table.qualifiedName)),'catalog refresh must not add a default duplicate binding');
+    }
     const {sqlIdentifierParts} = load('../src/features/sttm/shared/sql-identifiers.ts');
     const tables = resolveSelectedSourceTables(state).map(table => {
       const [database,schema,name] = sqlIdentifierParts(table.qualifiedName);
-      return {database,schema,table:name};
+      return {database,schema,table:name,...(table.tableId.startsWith('sql-instance:') ? {relation_id:table.tableId}: {})};
     });
     const graph = buildCompilerRelationGraph({sourceTables:tables, queryModifiers:state.sourceQueryModifiers,
       derivedSources:state.derivedSources,relationships:state.relationships,mappings:state.mappings});
@@ -422,7 +443,13 @@ if (process.argv.includes('--upload-json')) {
         .then(result=>console.log('HYDRATION_RESULT:' + JSON.stringify(result)))
         .catch(error=>{console.error(error);process.exitCode=1;});
     }
-    console.log('UPLOAD_RESULT:' + JSON.stringify({workspace:actual,state,graph,expressions,regeneratedSql}));
+    const {restoreImportedPhysicalInstances} = load('../src/features/sttm/shared/imported-physical-instances.ts');
+    const snapshot = JSON.parse(JSON.stringify(buildWorkbenchContextSnapshot({action:'import.completed',page:'builder',surface:'SOURCE_SELECTION',
+      sourceTables:resolveSelectedSourceTables(state),derivedSources:state.derivedSources,drivingTableId:state.drivingTableId,
+      mappings:state.mappings,relationships:state.relationships,sourceFilterSql:state.sourceFilterSql,
+      sourceGroupBySql:state.sourceGroupBySql,sourceOrderBySql:state.sourceOrderBySql,sourceQueryModifiers:state.sourceQueryModifiers})));
+    const reopenedSources = restoreImportedPhysicalInstances(state.sources.filter(table => !table.tableId.startsWith('sql-instance:')), snapshot.relation_graph.nodes);
+    console.log('UPLOAD_RESULT:' + JSON.stringify({workspace:actual,state,graph,expressions,regeneratedSql,snapshot,reopenedSources}));
   } catch (error) {
     if (!input.expectedError) throw error;
     assert.match(error.message, new RegExp(input.expectedError));

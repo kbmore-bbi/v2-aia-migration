@@ -506,7 +506,7 @@ def _row_expression(row: WorkspaceMappingRow) -> str | None:
         if row.constant_value is None or row.constant_value == "":
             raise _Unproven("missing_value", "No explicit constant or placeholder is defined; NULL was not invented.")
         if row.constant_value != row.constant_value.strip():
-            raise _Unproven("unrepresentable_value", "The legacy constant renderer would trim this explicit value; the baseline was preserved.")
+            raise _Unproven("unrepresentable_value", "Whitespace-valued definitions require the authored-expression proof; the baseline was preserved.")
         return MappingSqlService._compile_constant(row.constant_value, row.target_type)
     label = (row.rule or row.preprocessing_rule_type or "").strip().upper()
     if label not in {"", "DIRECT", "IDENTITY"}:
@@ -575,7 +575,11 @@ def _mapping(text: str, tree: exp.Expression, references: list[str], ids: list[s
     value = None
     if isinstance(tree, (exp.Literal, exp.Null, exp.Boolean, exp.Parameter)):
         value = str(tree.this) if isinstance(tree, exp.Literal) else tree.sql(dialect="snowflake")
-        if _equivalent(_one(MappingSqlService._compile_constant(value, target_type)), tree):
+        # Retain the established authored-query proof boundary for blank/padded
+        # scalars, even though the SQL renderer now preserves their text exactly.
+        # Renderer support alone must not broaden deterministic certification.
+        authored_only_text = isinstance(tree, exp.Literal) and tree.is_string and (not value or value != value.strip())
+        if not authored_only_text and _equivalent(_one(MappingSqlService._compile_constant(value, target_type)), tree):
             mode = "constant"
         else:
             value = None

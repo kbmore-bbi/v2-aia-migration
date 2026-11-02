@@ -393,7 +393,7 @@ class MappingSqlService:
         alias_to_id: dict[str, str] = {}
         for node in graph.nodes:
             alias = self._safe_sql_identifier(node.alias, label="relation alias")
-            alias_key = alias.upper()
+            alias_key = self._sql_alias_key(alias)
             if alias_key in alias_to_id:
                 raise ValueError(f"Duplicate relation alias: {alias}")
             aliases[node.relation_id] = alias
@@ -893,11 +893,18 @@ class MappingSqlService:
     def _safe_sql_identifier(value: str, *, label: str) -> str:
         token = str(value or "").strip()
         valid = bool(re.fullmatch(r'[A-Za-z_][A-Za-z0-9_$]*', token))
-        if label in {'column', 'join column', 'target column'}:
+        if label in {'column', 'join column', 'target column', 'relation alias'}:
             valid = valid or bool(re.fullmatch(r'"(?:[^"]|"")+"', token))
         if not valid:
             raise ValueError(f"Invalid {label}: {value}")
         return token
+
+    @staticmethod
+    def _sql_alias_key(value) -> str:
+        if isinstance(value, exp.Identifier):
+            return value.name if value.args.get('quoted') else value.name.upper()
+        text = str(value or '')
+        return text[1:-1].replace('""', '"') if text.startswith('"') and text.endswith('"') else text.upper()
 
     @staticmethod
     def _is_placeholder(value: str | None) -> bool:
@@ -1085,9 +1092,13 @@ class MappingSqlService:
 
     @classmethod
     def _compile_constant(cls, value: str | None, target_type: str | None) -> str:
-        token = str(value or "").strip()
-        if not token or token.upper() == "NULL":
+        raw = str(value) if value is not None else ''
+        token = raw.strip()
+        data_type = str(target_type or '').upper()
+        if value is None or token.upper() == "NULL":
             return "NULL"
+        if not token and re.match(r'^(NUMBER|DECIMAL|NUMERIC|INT|INTEGER|BIGINT|FLOAT|DOUBLE|BOOLEAN|BOOL|DATE|TIME)', data_type):
+            return "NULL"  # Existing typed non-text blank-input contract.
         if cls._is_placeholder(token):
             return token
         data_type = str(target_type or "").upper()
@@ -1096,7 +1107,7 @@ class MappingSqlService:
         if re.match(r"^(BOOLEAN|BOOL)", data_type) and token.upper() in {"TRUE", "FALSE"}:
             return token.upper()
         # Snowflake interprets backslash escapes as well as doubled quotes.
-        return "'" + token.replace("\\", "\\\\").replace("'", "''") + "'"
+        return "'" + raw.replace("\\", "\\\\").replace("'", "''") + "'"
 
     @staticmethod
     def _reject_query_level_expression(expression: str, *, target: str) -> None:
@@ -1425,24 +1436,26 @@ class MappingSqlService:
         try:
             reference = parse_one(token, read="snowflake")
             if isinstance(reference, exp.Column) and len(reference.parts) >= 2:
-                qualifier = reference.table if len(reference.parts) == 2 else ".".join(
+                qualifier = reference.args['table'].sql(dialect='snowflake') if len(reference.parts) == 2 else ".".join(
                     part.sql(dialect="snowflake") for part in reference.parts[:-1])
                 separator = "."
         except (ParseError, TokenError, ValueError):
             pass  # Exact opaque graph IDs retain the existing guarded lookup.
         if not separator:
             return None
-        if qualifier.upper() in alias_to_id:
-            return alias_to_id[qualifier.upper()]
+        if MappingSqlService._sql_alias_key(qualifier) in alias_to_id:
+            return alias_to_id[MappingSqlService._sql_alias_key(qualifier)]
         if qualifier in nodes:
             return qualifier
         qualifier_upper = qualifier.upper()
         resolved_node_id = (nodes_by_upper_id or {}).get(qualifier_upper)
         if resolved_node_id is not None:
             return resolved_node_id
+        physical_matches = [relation_id for relation_id, node in nodes.items()
+                            if node.table and node.table.qualified_name.upper() == qualifier_upper]
+        if physical_matches:
+            return physical_matches[0] if len(physical_matches) == 1 else None
         for relation_id, node in nodes.items():
-            if node.table and node.table.qualified_name.upper() == qualifier_upper:
-                return relation_id
             if node.physical_view_name and node.physical_view_name.upper() == qualifier_upper:
                 return relation_id
         return MappingSqlService._resolve_legacy_alias_relation(
@@ -1470,7 +1483,9 @@ class MappingSqlService:
             alias = aliases[relation_id]
             replacements.append((relation_id, alias))
             if node.table:
-                replacements.append((node.table.qualified_name, alias))
+                # A physical name shared by query instances cannot choose one.
+                if sum(other.table == node.table for other in nodes.values()) == 1:
+                    replacements.append((node.table.qualified_name, alias))
                 collect_short_forms(node.table.qualified_name, relation_id)
             if node.physical_view_name:
                 replacements.append((node.physical_view_name, alias))
@@ -1517,7 +1532,9 @@ class MappingSqlService:
             )
             if relation_id is None:
                 continue
-            column.set("table", exp.to_identifier(aliases[relation_id]))
+            alias = aliases[relation_id]
+            column.set("table", exp.to_identifier(alias[1:-1].replace('""','"'), quoted=True)
+                       if alias.startswith('"') else exp.to_identifier(alias))
             changed = True
         return tree.sql(dialect="snowflake") if changed else expression
 
@@ -1541,7 +1558,7 @@ class MappingSqlService:
         for column in columns:
             if column.this.args.get("quoted") or column.db or column.catalog:
                 continue
-            relation_id = alias_to_id.get(column.table.upper())
+            relation_id = alias_to_id.get(MappingSqlService._sql_alias_key(column.args.get("table")))
             node = nodes.get(relation_id)
             if node is None or node.kind != RelationNodeKind.PHYSICAL_TABLE:
                 continue
@@ -1579,11 +1596,10 @@ class MappingSqlService:
         for column in qualified_columns:
             qualifier = column.table
             qualifier_identifier = column.args.get("table")
-            if (column.db or column.catalog or qualifier.upper() not in known
-                or (qualifier_identifier.args.get("quoted") and qualifier != qualifier.upper())):
+            if (column.db or column.catalog or MappingSqlService._sql_alias_key(qualifier_identifier) not in known):
                 raise ValueError(f"Undefined SQL alias in mapping expression: {qualifier}")
         for column in qualified_columns:
-            relation_id = alias_to_id.get(column.table.upper())
+            relation_id = alias_to_id.get(MappingSqlService._sql_alias_key(column.args.get("table")))
             if relation_id is None:
                 continue
             node = nodes[relation_id]
@@ -1754,7 +1770,7 @@ class MappingSqlService:
         """Return relations referenced by qualified columns in an expression."""
         found: set[str] = set()
         for column in parse_one(expression, read="snowflake").find_all(exp.Column):
-            relation_id = alias_to_id.get(column.table.upper())
+            relation_id = alias_to_id.get(MappingSqlService._sql_alias_key(column.args.get("table")))
             if relation_id is not None:
                 found.add(relation_id)
         return found
@@ -2300,7 +2316,7 @@ class MappingSqlService:
             raise ValueError("Source comparison requires a single SELECT projection.")
         nodes = {node.relation_id: node for node in (graph.nodes if graph else [])}
         aliases = {relation_id: node.alias for relation_id, node in nodes.items()}
-        alias_to_id = {alias.upper(): relation_id for relation_id, alias in aliases.items()}
+        alias_to_id = {cls._sql_alias_key(alias): relation_id for relation_id, alias in aliases.items()}
         expressions = []
         for source_expr, sample_alias in alias_map.items():
             expression = cls._normalize_expression_namespace(source_expr, nodes, aliases)

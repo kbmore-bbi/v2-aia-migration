@@ -129,8 +129,14 @@ def read_documents(session, limit_count: int = 10, status_filter: str = 'active'
                        SEMANTIC_STATUS, RESOLUTION_METHOD, RESOLUTION_CONFIDENCE
                 FROM __STTM_METADATA_NAMESPACE__.TBL_FIR_ASSET_TABLE_REFERENCES
                 WHERE SQL_ASSET_ID = ?
+                  AND COALESCE(ATTRIBUTES:verification_generation::STRING,'') = COALESCE((
+                    SELECT PROCESSING_ID FROM __STTM_METADATA_NAMESPACE__.TBL_SQL_UPLOAD_REQUESTS
+                    WHERE RESULT_PAYLOAD:asset_id::STRING = ?
+                      AND REQUEST_PAYLOAD:reuse_request_id IS NULL
+                    ORDER BY CREATED_AT DESC LIMIT 1
+                  ),'')
                 ORDER BY REFERENCE_ROLE, RAW_IDENTIFIER
-            """, [row['SQL_ASSET_ID']]).collect()
+            """, [row['SQL_ASSET_ID'], row['SQL_ASSET_ID']]).collect()
             references = []
             resolved_fqns = []
             for reference in reference_rows:

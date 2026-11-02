@@ -611,7 +611,10 @@ function MappingPageContent() {
     () =>
       sources
         .filter((table) => table.isSelected)
-        .map((table) => qualifiedNameToTableRef(table.qualifiedName))
+        .map((table) => {
+          const ref = qualifiedNameToTableRef(table.qualifiedName);
+          return ref && table.tableId.startsWith('sql-instance:') ? {...ref, relation_id: table.tableId} : ref;
+        })
         .filter((table): table is TableRef => Boolean(table)),
     [sources],
   );

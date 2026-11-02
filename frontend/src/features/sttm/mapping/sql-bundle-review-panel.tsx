@@ -10,6 +10,7 @@ import { formatSqlForDisplay } from "@/components/sql/format-sql";
 
 export type SqlUploadResult = {
   asset_id: string;
+  upload_request_id?: string;
   project_id?: string;
   filename?: string;
   learning_job_id?: string | null;
@@ -305,8 +306,12 @@ export function SqlBundleReviewPanel({
     const refresh = async () => {
       attempts += 1;
       try {
+        if (result.upload_request_id) {
+          await fetch(`${resolveApiBaseUrl()}/v1/upload/sql/requests/${encodeURIComponent(result.upload_request_id)}?project_id=${encodeURIComponent(projectId)}`,
+            {signal:controller.signal, credentials:'include'});
+        }
         const response = await fetch(
-          `${resolveApiBaseUrl()}${API_ROUTES.upload.sqlReferences(result.asset_id)}?project_id=${encodeURIComponent(projectId)}`,
+          `${resolveApiBaseUrl()}${API_ROUTES.upload.sqlReferences(result.asset_id)}?project_id=${encodeURIComponent(projectId)}${result.upload_request_id ? `&upload_request_id=${encodeURIComponent(result.upload_request_id)}` : ''}`,
           { signal: controller.signal, credentials: "include" },
         );
         if (!response.ok && response.status < 500) {
@@ -316,11 +321,11 @@ export function SqlBundleReviewPanel({
         if (!response.ok) throw new Error(`Reference lookup failed (${response.status})`);
         const body = await response.json();
         if (controller.signal.aborted) return;
-        if (body.status === "ready" && Array.isArray(body.table_references)) {
+        if (Array.isArray(body.table_references) && body.table_references.length) {
           setReferenceWarning(null);
           setTableReferences(body.table_references);
           onReferencesChangeRef.current?.(result.asset_id, body.table_references);
-          return;
+          if (body.status === "ready") return;
         }
       } catch {
         if (controller.signal.aborted) return;

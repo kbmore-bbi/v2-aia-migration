@@ -427,7 +427,13 @@ def enrich_context(session, batch_size=100):
             asset_references = _rows(session, f"""
                 SELECT * FROM {NS}.TBL_FIR_ASSET_TABLE_REFERENCES
                 WHERE ? <> '' AND SQL_ASSET_ID = ?
-            """, [asset_id, asset_id])
+                  AND COALESCE(ATTRIBUTES:verification_generation::STRING,'') = COALESCE(NULLIF(?,''),(
+                    SELECT PROCESSING_ID FROM {NS}.TBL_SQL_UPLOAD_REQUESTS
+                    WHERE RESULT_PAYLOAD:asset_id::STRING = ?
+                      AND REQUEST_PAYLOAD:reuse_request_id IS NULL
+                    ORDER BY CREATED_AT DESC LIMIT 1
+                  ),'')
+            """, [asset_id, asset_id, str(payload.get('processing_generation') or ''), asset_id])
             asset_rows = _rows(session, f"""
                 SELECT SQL_ASSET_ID, PROJECT_ID, TITLE, SQL_KIND, DIALECT,
                        DESCRIPTION, TAGS, ATTRIBUTES,

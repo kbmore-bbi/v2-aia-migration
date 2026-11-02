@@ -33,6 +33,8 @@ export type ApiEnvelope<TContext = Record<string, unknown>, TData = Record<strin
 };
 
 export type TableRef = {
+  /** Optional query binding; physical catalog coordinates remain unchanged. */
+  relation_id?: string;
   database: string;
   schema: string;
   table: string;

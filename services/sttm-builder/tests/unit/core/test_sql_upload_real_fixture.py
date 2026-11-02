@@ -428,9 +428,9 @@ def test_nine_fqns_use_real_bounded_qualification_and_continue_offline(monkeypat
     references = _qualified_upload_references(
         session, Settings(), project_id='offline',
         references=[(name, 'source') for name in parsed['source_tables']], use_context={}, known_tables=[])
-    assert len(session.calls) == 8
+    assert len(session.calls) == 6  # Two calls are reserved for semantic inspection.
     unknown = [ref for ref in references if ref['catalog_status'] == 'lookup_failed']
-    assert len(unknown) == 1
+    assert len(unknown) == 3
     assert any(warning['reason'] == 'call_limit' for warning in unknown[0]['metadata_warnings'])
     result = run_frontend(dict(asset_id='nine-fqns', parsed_summary=parsed,
                                import_preview=dict(sql=text, table_references=references)))
@@ -439,7 +439,7 @@ def test_nine_fqns_use_real_bounded_qualification_and_continue_offline(monkeypat
     assert set(result['workspace']['sourceTableFqns']) == expected
     assert {source['tableId'] for source in result['state']['sources'] if source['isSelected']} == expected
     assert {node['relation_id'] for node in result['graph']['nodes'] if node['kind'] == 'PHYSICAL_TABLE'} == expected
-    assert result['state']['unresolvedSourceTables'] == [unknown[0]['raw_identifier']]
+    assert result['state']['unresolvedSourceTables'] == [item['raw_identifier'] for item in unknown]
     assert result['workspace']['targetTableFqn'] is None
     assert result['state']['compiledMappingReady'] is False
     assert result['state']['mappingSql'] == text
@@ -449,4 +449,19 @@ def test_nine_fqns_use_real_bounded_qualification_and_continue_offline(monkeypat
     if use_ft_pitt:
         assert len(result['workspace']['mappings']) == 35
         assert_parent_ids_survive_apply(result, 'ReferralLookup', ['JimsHH'])
-    assert len(session.calls) == 8
+    assert len(session.calls) == 6
+
+
+@pytest.mark.parametrize('literal,value',[("'NULL'",'NULL'),("'null'",'null'),("' NULL '",' NULL ')],ids=['literal-null','lower-null','padded-null'])
+def test_reserved_text_literals_remain_exact_expressions_through_upload(literal,value):
+    text=f'SELECT {literal} AS VALUE FROM D.S.T'
+    result=run_frontend(dict(asset_id='literal-reserved',parsed_summary=parse_sql_document(text).to_dict(),
+                             import_preview=dict(sql=text)))
+    row=result['state']['mappings'][0]
+    assert row['mappingMode']=='source' and row['constantValue'] is None
+    assert row['expression']==literal
+    compiled=compile_frontend_rows(result)
+    tree=parse_one(compiled.generated_sql,read='snowflake')
+    item=tree.expressions[0].this
+    assert isinstance(item,exp.Literal) and item.is_string and item.this==value
+    assert compiled.ready and not compiled.unresolved_placeholders

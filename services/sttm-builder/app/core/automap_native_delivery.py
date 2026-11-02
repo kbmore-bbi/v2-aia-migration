@@ -42,6 +42,67 @@ def _read_checkpoints(proxy, req, batches, indices, headers):
             client.close()
 
 
+def reconcile_checkpoint(recovered, worker):
+    """Only combine authenticated equivalent native generations, never choose
+    an older partial over a successful complete worker response."""
+    identity = recovered.meta.get("auto_map_native_identity")
+    if not identity or identity != worker.meta.get("auto_map_native_identity"):
+        raise ValueError("Native result generation or input revision mismatch")
+    bindings = recovered.meta.get("auto_map_target_bindings", {})
+    if bindings != worker.meta.get("auto_map_target_bindings", {}):
+        raise ValueError("Native target bindings changed")
+    result = worker.model_copy(deep=True)
+    mappings = result.result.mappings
+    checkpointed = set(worker.meta.get("auto_map_native_checkpoint_targets", []))
+    hashes = dict(worker.meta.get("auto_map_native_proposal_hashes", {}))
+    conflicts = []
+    for name in recovered.meta.get("auto_map_native_checkpoint_targets", []):
+        binding = bindings.get(name)
+        old_hash = recovered.meta.get("auto_map_native_proposal_hashes", {}).get(
+            binding
+        )
+        if not binding or not old_hash:
+            raise ValueError("Native checkpoint provenance missing")
+        if name in checkpointed:
+            if (
+                hashes.get(binding) != old_hash
+                or mappings.get(name) != recovered.result.mappings[name]
+            ):
+                # Keep the independently accepted checkpoint for this target;
+                # do not discard compatible newer siblings in the worker result.
+                conflicts.append(name)
+                mappings[name] = recovered.result.mappings[name].model_copy(deep=True)
+                hashes[binding] = old_hash
+        else:
+            mappings[name] = recovered.result.mappings[name].model_copy(deep=True)
+            checkpointed.add(name)
+            hashes[binding] = old_hash
+    from app.schema.sttm_builder import STTMStatus
+    recovered_coverage = {item['target']: item for item in recovered.meta.get('auto_map_retrieval', {}).get('targets', [])}
+    retrieval = dict(result.meta.get('auto_map_retrieval', {}))
+    retrieval['targets'] = [recovered_coverage.get(item['target'], item)
+        if item['target'] in checkpointed and item['target'] not in worker.meta.get('auto_map_native_checkpoint_targets', [])
+        else item for item in retrieval.get('targets', [])]
+    review_targets = sorted(set(result.meta.get('automap_evidence_review_only_targets', []))
+        | (set(recovered.meta.get('automap_evidence_review_only_targets', [])) & checkpointed))
+    if conflicts:
+        from app.schema.contracts import ApiWarning
+        result.warnings.append(ApiWarning(code='AUTO_MAPPING_NATIVE_DELIVERY_CONFLICT',
+            message='Conflicting worker delivery was rejected for previously checkpointed targets; accepted checkpoints and compatible sibling results were retained.'))
+    status = STTMStatus.NEEDS_INPUT if conflicts or review_targets or any(
+        item.transformation_classification == 'unresolved' for item in mappings.values()) else STTMStatus.COMPLETED
+    result.data = result.data.model_copy(update={"result": result.result, 'status': status})
+    result.meta = {
+        **result.meta,
+        "auto_map_native_checkpoint_targets": sorted(checkpointed),
+        **({'auto_map_native_delivery_conflict': True, 'auto_map_native_delivery_conflict_targets': sorted(conflicts)} if conflicts else {}),
+        'auto_map_retrieval': retrieval,
+        'automap_evidence_review_only_targets': review_targets,
+        "auto_map_native_proposal_hashes": hashes,
+    }
+    return result
+
+
 def completed_with_checkpoints(
     proxy,
     futures,
@@ -89,6 +150,8 @@ def completed_with_checkpoints(
                     ),
                     "auto_map_native_parent_received_at": time.time(),
                 }
+                if deadline and time.time() >= deadline:
+                    continue  # do not admit a newly observed late checkpoint
                 latest[index] = recovered
                 token = recovered.meta["auto_map_native_checkpoint_token"]
                 targets = recovered.meta["auto_map_native_checkpoint_targets"]
@@ -150,12 +213,34 @@ def completed_with_checkpoints(
             ):
                 if recovered is not None:
                     terminal = recovered.model_copy(deep=True)
+                    if (
+                        future.done()
+                        and future.exception() is None
+                        and (not deadline or time.time() < deadline)
+                    ):
+                        # Successful worker output can contain checkpoints newer
+                        # than the most recent parent poll.
+                        try:
+                            terminal = reconcile_checkpoint(recovered, future.result())
+                        except ValueError:
+                            from app.schema.contracts import ApiWarning
+                            terminal.warnings.append(ApiWarning(code='AUTO_MAPPING_NATIVE_IDENTITY_CONFLICT',
+                                message='Worker delivery did not match the accepted checkpoint identity; only accepted checkpoints were retained.'))
+                            # Preserve the accepted checkpoint, but surface the
+                            # incompatible worker rather than overwrite it.
+                            terminal.meta = {
+                                **terminal.meta,
+                                "auto_map_native_delivery_conflict": True,
+                            }
                     terminal.meta = {
                         **terminal.meta,
                         "auto_map_native_provisional": False,
                     }
                     ready = Future()
                     ready.set_result(terminal)
+                    # Server-only receipt: parent may finalize this already
+                    # admitted checkpoint after cutoff; no late worker is trusted.
+                    ready.native_accepted_before_deadline = terminal
                     futures[ready] = index
                     del remaining[future]
                     yield ready

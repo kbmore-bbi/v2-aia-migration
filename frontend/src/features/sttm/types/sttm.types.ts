@@ -565,6 +565,7 @@ export type ParsedSqlWorkspaceApplyPayload = {
   sourceQuerySql?: string;
   queryModifiers?: Record<string, string>;
   sourceTableFqns: string[];
+  sourceInstances?: Array<{ relationId: string; qualifiedName: string; sqlAlias: string }>;
   /** Source identifiers that could not be qualified to DATABASE.SCHEMA.TABLE. */
   unresolvedSourceTables?: string[];
   targetTableFqn?: string | null;

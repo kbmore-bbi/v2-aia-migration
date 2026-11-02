@@ -188,6 +188,16 @@ def make_response(req, row, *, incomplete_reason=None):
                 for identity, target in row["SNAPSHOT"]["targets"].items()
             },
             "auto_map_native_checkpoint_targets": checkpointed,
+            "auto_map_native_identity": {
+                "batch_identity": batch_identity(req),
+                "snapshot_hash": row["SNAPSHOT_HASH"],
+                "input_revision": req.meta.get("auto_map_shared_input_revision"),
+            },
+            "auto_map_native_proposal_hashes": {
+                identity: proposal["proposal_hash"]
+                for identity, proposal in row["STATE"]["proposals"].items()
+                if proposal["stage"] == "validated"
+            },
             "auto_map_native_checkpoint_token": digest(
                 {
                     identity: proposal["proposal_hash"]

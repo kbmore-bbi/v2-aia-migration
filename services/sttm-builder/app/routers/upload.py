@@ -46,6 +46,7 @@ from app.core.fir_document_ingestion import (
 )
 from app.core.project_service import ProjectService
 from app.core.performance import observe
+from app.core.sql_upload_jobs import SqlUploadJobs, fingerprint as upload_fingerprint
 from app.core.upload_reference_status import (
     UploadLookupContext, classify_reference, identifier_parts, inspect_upload_references, qualified_identifier,
 )
@@ -424,8 +425,9 @@ def _qualified_upload_references(
     references: list[tuple[str, str]],
     use_context: dict[str, str | None],
     known_tables: list[str],
+    lookup_context: UploadLookupContext | None = None,
 ) -> list[dict[str, object]]:
-    lookup_context = UploadLookupContext(session)
+    lookup_context = lookup_context or UploadLookupContext(session)
     try:
         qualified = qualify_upload_references(
             session,
@@ -604,28 +606,45 @@ def _finish_sql_upload_enrichment(
     settings: Settings,
     parsed: ParsedSqlDocument,
     priority: bool,
-) -> None:
+    processing_generation: str | None = None,
+    learning_document: dict | None = None,
+) -> dict:
     """Resolve/create the semantic-view bundle, then release FIR work."""
     references: list[dict[str, object]] = []
+    failures: list[str] = []
     pattern_service: TargetMappingPatternService | None = None
     learning_job_id: str | None = None
+    deterministic_saved = None
+    learning_state = 'disabled'
     enriched_workspace = dict(workspace_context)
     semantic = dict(enriched_workspace.get("semantic") or {})
     try:
         resolution_started = time.perf_counter()
-        references = _qualified_upload_references(
-            session,
-            settings,
-            project_id=project_id,
-            references=reference_candidates,
-            use_context=parsed.use_context,
-            known_tables=[],
-        )
-        FIRAssetTableResolver(session, settings).store_resolved(
-            asset_id=asset_id,
-            project_id=project_id,
-            items=references,
-        )
+        resolver = FIRAssetTableResolver(session, settings)
+        stored = resolver.load_resolved(asset_id=asset_id, project_id=project_id, processing_generation=processing_generation) if processing_generation else []
+        compatible = [item for item in stored if item.get('verification_generation') == processing_generation]
+        references = compatible or _qualified_upload_references(
+            session, settings, project_id=project_id, references=reference_candidates,
+            use_context=parsed.use_context, known_tables=[])
+        for item in references:
+            item['verification_generation'] = processing_generation
+        resolver.store_resolved(asset_id=asset_id, project_id=project_id, items=references,
+            **({'processing_generation': processing_generation} if processing_generation else {}))
+        # Fresh bounded passes prioritize unread references and retain successful
+        # catalog proofs. Persist every pass, so partial progress remains visible.
+        lookup = UploadLookupContext(session)
+        for item in references:
+            parts = identifier_parts(str(item.get('resolved_fqn') or ''))
+            if len(parts) == 3 and item.get('catalog_status') == 'available':
+                lookup.catalog[parts] = None
+        for _ in range(4):
+            if all(item.get('catalog_status') == 'available'
+                   and item.get('semantic_status') in {'active','missing','stale'} for item in references):
+                break
+            lookup.next_pass()
+            references = inspect_upload_references(session, settings, references, lookup_context=lookup)
+            resolver.store_resolved(asset_id=asset_id, project_id=project_id, items=references,
+            **({'processing_generation': processing_generation} if processing_generation else {}))
         observe(
             "sql_upload.background.reference_resolution.duration_ms",
             (time.perf_counter() - resolution_started) * 1000,
@@ -646,7 +665,15 @@ def _finish_sql_upload_enrichment(
                 )
         if settings.fir_target_mapping_patterns_v2:
             pattern_service = TargetMappingPatternService(session, settings)
-            job = pattern_service.get_latest_job_for_asset(asset_id)
+            if processing_generation:
+                patterns = pattern_service.extract_document_patterns(asset_id=asset_id,
+                    project_id=project_id, parsed_document=learning_document or parsed.to_dict(),
+                    evidence_class="unvalidated_authored_sql", base_confidence=0.72)
+                deterministic_saved = pattern_service.upsert_patterns(patterns)
+                job = pattern_service.create_learning_job(asset_id=asset_id, project_id=project_id,
+                    patterns=patterns, processing_generation=processing_generation)
+            else:
+                job = pattern_service.get_latest_job_for_asset(asset_id)
             learning_job_id = job.learning_job_id if job else None
         if priority:
             _record_uploaded_joins(
@@ -710,7 +737,7 @@ def _finish_sql_upload_enrichment(
                 semantic_bundle_id=str(semantic["bundle_id"]),
                 base_bundle_hash=str(semantic.get("bundle_hash") or "") or None,
             )
-        if semantic.get("bundle_id"):
+        if semantic.get("bundle_id") and not processing_generation:
             session.sql(
                 f"""
                 UPDATE {settings.qualify_metadata_object_name('TBL_WORKBENCH_CLIENT_SQL_ASSETS')}
@@ -726,6 +753,7 @@ def _finish_sql_upload_enrichment(
                 [json.dumps(enriched_workspace, default=str), asset_id],
             ).collect()
     except Exception:
+        failures.append('semantic_or_learning_preparation_failed')
         logger.exception(
             "Semantic bundle preparation failed for SQL asset %s",
             asset_id,
@@ -741,8 +769,10 @@ def _finish_sql_upload_enrichment(
                 priority=priority,
                 workspace_context=enriched_workspace,
                 settings=settings,
+                **({'processing_generation': processing_generation} if processing_generation else {}),
             )
         except Exception:
+            failures.append('fir_event_enqueue_failed')
             logger.exception(
                 "FIR event enqueue failed for SQL asset %s",
                 asset_id,
@@ -760,10 +790,27 @@ def _finish_sql_upload_enrichment(
                 settings=settings,
             )
         except Exception:
+            failures.append('learning_execution_failed')
             logger.exception(
                 "Immediate asynchronous FIR processing failed for SQL asset %s",
                 asset_id,
             )
+
+    if pattern_service is not None and learning_job_id:
+        try:
+            learning_job = pattern_service.get_job(learning_job_id)
+            learning_state = str(learning_job.status) if learning_job else 'unknown'
+            if learning_state == 'failed': failures.append('learning_job_failed')
+        except Exception:
+            learning_state = 'unknown'
+            failures.append('learning_status_unavailable')
+    verification_ready = bool(references) and all(item.get('catalog_status') == 'available'
+        and item.get('semantic_status') in {'active','missing','stale'} for item in references)
+    return {'verification_status': 'ready' if verification_ready else 'incomplete',
+        'learning_job_id': learning_job_id,
+        'learning_status': 'failed' if failures else learning_state,
+        'deterministic_saved': deterministic_saved,
+        'failures': failures, 'semantic': semantic}
 
 
 async def _sql_upload_client_guard(
@@ -773,8 +820,10 @@ async def _sql_upload_client_guard(
     # Keep the existing caller/lease policy, but ensure cancellation cannot skip
     # its synchronous finally (CancelledError is not caught by older FastAPI).
     manager = contextmanager(get_upload_snowflake_client)(request, settings)
+    lease_started = time.perf_counter()
     with anyio.CancelScope(shield=True):
         client = await run_in_threadpool(manager.__enter__)
+    observe('sql_upload.connection_lease.duration_ms', (time.perf_counter()-lease_started)*1000)
     try:
         yield client
     finally:
@@ -794,6 +843,7 @@ async def upload_sql(
     project_service: Annotated[ProjectService, Depends(get_project_service)],
     file: UploadFile = File(...),
     project_id: str = Form(...),
+    upload_request_id: str = Form(""),
     mode: str = Form("auto_populate"),
     source_table_hints: str = Form(""),
     target_table_hint: str = Form(""),
@@ -824,6 +874,30 @@ async def upload_sql(
     if len(content) > MAX_FILE_SIZE:
         raise HTTPException(413, f"File exceeds {MAX_FILE_SIZE // (1024*1024)}MB limit")
 
+    if isinstance(upload_request_id, str) and upload_request_id:
+        options = dict(mode=mode, source_table_hints=source_table_hints,
+            target_table_hint=target_table_hint, workspace_context=workspace_context,
+            import_behavior=import_behavior, sttm_id=sttm_id,
+            expected_target_table=expected_target_table, logical_target_key=logical_target_key,
+            source_system_key=source_system_key, known_tables=known_tables)
+        identity = upload_fingerprint(content, project_id, options)
+        def accept():
+            return SqlUploadJobs(client.session, settings).accept(request_id=upload_request_id,
+                project_id=project_id, identity=identity,
+                payload={'sql_text': content.decode('utf-8', errors='replace'),
+                         'filename': file.filename, 'options': options})
+        try:
+            with anyio.CancelScope(shield=True):
+                row = await run_in_threadpool(accept)
+                observe('sql_upload.durable_accept.duration_ms', (time.perf_counter()-upload_started)*1000)
+                logger.info('sql_upload.phase request_id=%s stage=accepted duration_ms=%.1f', upload_request_id, (time.perf_counter()-upload_started)*1000)
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        background_tasks.add_task(_resume_sql_upload_job, session_lease=session_lease,
+            settings=settings, request_id=upload_request_id, project_id=project_id)
+        from fastapi.responses import JSONResponse
+        return JSONResponse(SqlUploadJobs.public(row), status_code=202)
+
     # One awaited worker owns parse/persist/qualification through COMMIT or
     # ROLLBACK. Never detach timed-out work that still holds this exclusive lease.
     with anyio.CancelScope(shield=True):
@@ -840,11 +914,96 @@ async def upload_sql(
         )
 
 
+def _resume_sql_upload_job(*, session_lease, settings, request_id, project_id):
+    started = time.perf_counter()
+    row = None
+    try:
+        with session_lease() as client:
+            jobs = SqlUploadJobs(client.session, settings)
+            original = jobs.get(request_id, project_id)
+            if not original or not SqlUploadJobs.is_current(original):
+                return
+            alias = (original.get('REQUEST_PAYLOAD') or {}).get('reuse_request_id')
+            if alias:
+                request_id = alias
+            row = jobs.claim(request_id, project_id)
+            if not row:
+                return
+            payload = row['REQUEST_PAYLOAD']
+            pending = BackgroundTasks()
+            response = _prepare_sql_upload(content=payload['sql_text'].encode(),
+                filename=payload['filename'], background_tasks=pending, client=client,
+                settings=settings, project_service=None, project_id=project_id,
+                session_lease=session_lease, upload_started=started,
+                processing_generation=row['PROCESSING_ID'], **payload['options'])
+            response['upload_request_id'] = request_id
+            jobs.save(row, status='preview_ready', stage='verification_and_learning', result=response)
+            logger.info('sql_upload.phase request_id=%s stage=preview_persisted duration_ms=%.1f', request_id, (time.perf_counter()-started)*1000)
+        # Release the foreground lease before acquiring any background lease.
+        # A pool of size one must make progress as well.
+        failed = False
+        verification_pending = False
+        for task in pending.tasks:
+            outcome = task.func(*task.args, **task.kwargs)
+            if isinstance(outcome, dict):
+                response['reference_enrichment'] = {'status': outcome['verification_status']}
+                response['learning_job_id'] = outcome['learning_job_id']
+                if outcome.get('deterministic_saved') is not None:
+                    response['extracted_pattern_count'] = outcome['deterministic_saved']
+                    response['learning_coverage'] = _learning_coverage(response['parsed_summary'],
+                        deterministic_saved=outcome['deterministic_saved'], learning_job_id=outcome['learning_job_id'])
+                response['learning_coverage']['semantic_enrichment'] = {
+                    'status': outcome['learning_status'], 'learning_job_id': outcome['learning_job_id']}
+                if outcome.get('semantic', {}).get('bundle_id'):
+                    response['bundle_context'].update(semantic_bundle_id=outcome['semantic']['bundle_id'],
+                        semantic_bundle_hash=outcome['semantic'].get('bundle_hash'), semantic_bundle_resolution='existing')
+                response['processing_failures'] = outcome['failures']
+                failed = bool(outcome['failures'])
+                verification_pending = outcome['verification_status'] != 'ready'
+        # Repeated GETs can resume bounded verification passes after a restart.
+        # They do not create a fresh learning generation or replay completed work.
+        pending_status = verification_pending and not failed and row['GENERATION'] < 12
+        status = 'failed' if failed or (verification_pending and not pending_status) else 'queued' if pending_status else 'completed'
+        with session_lease() as client:
+            SqlUploadJobs(client.session, settings).save(row, status=status,
+                stage='background_failed' if failed else 'verification_pending' if verification_pending else 'completed',
+                result=response, error='upload_enrichment_failed' if failed else 'verification_incomplete' if verification_pending and not pending_status else None)
+            logger.info('sql_upload.phase request_id=%s stage=%s duration_ms=%.1f', request_id, status, (time.perf_counter()-started)*1000)
+    except Exception:
+        logger.exception('SQL upload processing failed: request_id=%s', request_id)
+        if row:
+            with session_lease() as client:
+                SqlUploadJobs(client.session, settings).save(row, status='failed', error='upload_processing_failed')
+    finally:
+        observe('sql_upload.durable_worker.duration_ms', (time.perf_counter()-started)*1000)
+
+
+@router.get('/sql/requests/{request_id}')
+def get_sql_upload_request(request_id: str, background_tasks: BackgroundTasks,
+    client: Annotated[SnowflakeClient, Depends(get_snowflake_client)],
+    settings: Annotated[Settings, Depends(get_settings)],
+    project_id: str = Query(...), session_lease=Depends(get_background_session_lease)):
+    jobs = SqlUploadJobs(client.session, settings)
+    row = jobs.get(request_id, project_id)
+    if not row:
+        raise HTTPException(404, 'Upload request not found for this caller/project')
+    alias = (row.get('REQUEST_PAYLOAD') or {}).get('reuse_request_id')
+    if alias:
+        row = jobs.get(alias, project_id)
+        if not row or (row.get('REQUEST_PAYLOAD') or {}).get('reuse_request_id'):
+            raise HTTPException(409, 'Conflicting upload recovery identity')
+    if SqlUploadJobs.is_current(row) and row['STATUS'] in {'queued','running','preview_ready'}:
+        background_tasks.add_task(_resume_sql_upload_job, session_lease=session_lease,
+            settings=settings, request_id=row['REQUEST_ID'], project_id=project_id)
+    return SqlUploadJobs.public(row)
+
+
 def _prepare_sql_upload(
     *, content, filename, background_tasks, client, settings, project_service,
     project_id, mode, source_table_hints, target_table_hint, workspace_context,
     import_behavior, sttm_id, expected_target_table, logical_target_key,
     source_system_key, known_tables, session_lease, upload_started,
+    processing_generation: str | None = None,
 ):
     """Synchronous foreground unit; the upload dependency supplies an exclusive session."""
     sql_text = content.decode("utf-8", errors="replace")
@@ -919,7 +1078,8 @@ def _prepare_sql_upload(
         curation_service.document_version_id(
             asset_id=asset_id,
             project_id=project_id,
-            context_key=active_workspace.context_key if active_workspace else None,
+            context_key=(f"{active_workspace.context_key if active_workspace else 'upload'}:{processing_generation}"
+                         if processing_generation else active_workspace.context_key if active_workspace else None),
             target_table=parsed.target_table,
         )
         if settings.fir_document_lineage_v3
@@ -976,7 +1136,11 @@ def _prepare_sql_upload(
             *[(table, "target") for table in target_candidates],
         ]
         qualification_started = time.perf_counter()
-        references = _qualified_upload_references(
+        stored_references = FIRAssetTableResolver(session, settings).load_resolved(asset_id=asset_id,
+            project_id=project_id, processing_generation=processing_generation) if processing_generation else []
+        resumed_references = [item for item in stored_references
+            if item.get('verification_generation') == processing_generation]
+        references = resumed_references or _qualified_upload_references(
             session,
             settings,
             project_id=project_id,
@@ -1001,7 +1165,7 @@ def _prepare_sql_upload(
             "sql_upload.qualification.duration_ms",
             (time.perf_counter() - qualification_started) * 1000,
         )
-        if settings.fir_target_mapping_patterns_v2:
+        if settings.fir_target_mapping_patterns_v2 and not processing_generation:
             pattern_service = TargetMappingPatternService(session, settings)
             patterns = pattern_service.extract_document_patterns(
                 asset_id=asset_id,
@@ -1013,6 +1177,7 @@ def _prepare_sql_upload(
             extracted_pattern_count = pattern_service.upsert_patterns(patterns, _in_transaction=True)
             job = pattern_service.create_learning_job(
                 asset_id=asset_id, project_id=project_id, patterns=patterns,
+                processing_generation=processing_generation,
             )
             learning_job_id = job.learning_job_id
         # Background resolution persists the synchronously qualified identity
@@ -1021,7 +1186,9 @@ def _prepare_sql_upload(
             (str(item.get("resolved_fqn") or item.get("raw_identifier") or ""), str(item.get("reference_role") or "source"))
             for item in references
         ]
+        commit_started = time.perf_counter()
         session.sql("COMMIT").collect()
+        observe('sql_upload.commit.duration_ms',(time.perf_counter()-commit_started)*1000)
     except Exception as exc:
         session.sql("ROLLBACK").collect()
         logger.exception("Failed to store or queue SQL asset")
@@ -1037,6 +1204,8 @@ def _prepare_sql_upload(
         settings=settings,
         parsed=parsed,
         priority=mode == "learn_from_it",
+        processing_generation=processing_generation,
+        learning_document=parsed_document,
     )
 
     selected_source_fqns = {
@@ -1162,7 +1331,7 @@ def _prepare_sql_upload(
         learning_job_id=learning_job_id,
     )
     learning_coverage["semantic_enrichment"] = {
-        "status": "queued" if learning_job_id else "disabled",
+        "status": "queued" if learning_job_id or processing_generation else "disabled",
         "learning_job_id": learning_job_id,
     }
     response = {
@@ -1209,8 +1378,18 @@ def get_sql_upload_references(
     client: Annotated[SnowflakeClient, Depends(get_snowflake_client)],
     settings: Annotated[Settings, Depends(get_settings)],
     project_id: str = Query(...),
+    upload_request_id: str | None = Query(None),
 ):
     """Return background table resolutions for an uploaded SQL asset."""
+    requests_table = settings.qualify_metadata_object_name('TBL_SQL_UPLOAD_REQUESTS')
+    generation_filter = f" AND COALESCE(ATTRIBUTES:verification_generation::STRING,'') = COALESCE((SELECT PROCESSING_ID FROM {requests_table} WHERE RESULT_PAYLOAD:asset_id::STRING=? AND PROJECT_ID=? AND REQUEST_PAYLOAD:reuse_request_id IS NULL ORDER BY CREATED_AT DESC LIMIT 1),'')"
+    params = [asset_id, project_id, asset_id, project_id]
+    if isinstance(upload_request_id, str) and upload_request_id:
+        job = SqlUploadJobs(client.session, settings).get(upload_request_id, project_id)
+        if not job or (job.get('RESULT_PAYLOAD') or {}).get('asset_id') != asset_id:
+            raise HTTPException(404, 'Upload processing snapshot not found for this caller/project')
+        generation_filter = ' AND ATTRIBUTES:verification_generation::STRING=?'
+        params = [asset_id, project_id, job['PROCESSING_ID']]
     table = settings.qualify_metadata_object_name("TBL_FIR_ASSET_TABLE_REFERENCES")
     try:
         rows = client.session.sql(
@@ -1219,9 +1398,10 @@ def get_sql_upload_references(
                    CANDIDATE_FQNS, RESOLUTION_METHOD, RESOLUTION_CONFIDENCE,
                    SEMANTIC_STATUS, SEMANTIC_TABLE_VIEW_ID, ATTRIBUTES
             FROM {table}
-            WHERE SQL_ASSET_ID = ? AND PROJECT_ID = ?
+            WHERE SQL_ASSET_ID = ? AND PROJECT_ID = ?{generation_filter}
+            ORDER BY CREATED_AT DESC
             """,
-            [asset_id, project_id],
+            params,
         ).collect(statement_params={"STATEMENT_TIMEOUT_IN_SECONDS": 10})
     except Exception as exc:
         logger.warning("SQL reference lookup failed for %s: %s", asset_id, exc)
@@ -1258,7 +1438,10 @@ def get_sql_upload_references(
         item["classification"] = classify_reference(item)
     return {
         "asset_id": asset_id,
-        "status": "ready" if references else "pending",
+        "status": "ready" if references and all(
+            item.get('catalog_status') == 'available'
+            and item.get('semantic_status') in {'active','missing','stale'} for item in references
+        ) else "pending",
         "table_references": references,
     }
 
@@ -1502,9 +1685,20 @@ async def trigger_learning(
     asset_id: str = Form(...),
     project_id: str = Form(...),
     approved_project_values: str = Form(""),
+    upload_request_id: str = Form(""),
+    session_lease=Depends(get_background_session_lease),
 ):
     """Prioritize a previously uploaded document for an offline FIR cycle."""
     session = client.session
+    request_job_id = None
+    if isinstance(upload_request_id, str) and upload_request_id:
+        receipt = SqlUploadJobs(session, settings).get(upload_request_id, project_id)
+        preview = (receipt or {}).get('RESULT_PAYLOAD') or {}
+        if preview.get('asset_id') != asset_id:
+            raise HTTPException(404, 'Upload processing snapshot not found for this caller/project')
+        request_job_id = preview.get('learning_job_id')
+        if not request_job_id:
+            raise HTTPException(409, 'The preview is saved; learning preparation is still pending. Check the upload status before trying again.')
 
     rows = session.sql(
         "SELECT SQL_ASSET_ID, ATTRIBUTES FROM TBL_WORKBENCH_CLIENT_SQL_ASSETS WHERE SQL_ASSET_ID = ?",
@@ -1547,11 +1741,13 @@ async def trigger_learning(
     learning_job = None
     if settings.fir_durable_jobs_v2:
         pattern_service = TargetMappingPatternService(agent_client.session, settings)
-        learning_job = pattern_service.get_latest_job_for_asset(asset_id)
+        learning_job = pattern_service.get_job(request_job_id) if request_job_id else pattern_service.get_latest_job_for_asset(asset_id)
+        if request_job_id and (not learning_job or learning_job.asset_id != asset_id or str(learning_job.project_id) != str(project_id)):
+            raise HTTPException(409, 'Learning job does not match this upload/project')
         if learning_job and learning_job.status not in {"completed", "failed"}:
             background_tasks.add_task(
-                _drain_fir_learning_job,
-                pattern_service=pattern_service,
+                _drain_fir_learning_on_lease,
+                session_lease=session_lease,
                 learning_job_id=learning_job.learning_job_id,
                 worker_id="upload-priority",
                 settings=settings,

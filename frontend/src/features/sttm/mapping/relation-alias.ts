@@ -52,6 +52,13 @@ function identityDigest(identity: string): string {
 export function relationAliasFor(identity: string, displaySeed?: string | null): string {
   const key = String(identity || "").trim();
   if (!key) return "source";
+  // Imported physical occurrences retain the authored alias, including quoting.
+  // The opaque ID separates query binding identity from physical catalog identity.
+  if (key.startsWith("sql-instance:")) {
+    const alias = decodeURIComponent(key.slice(key.lastIndexOf(":") + 1));
+    if (/^(?:[A-Za-z_][A-Za-z0-9_$]*|"(?:""|[^"])+")$/.test(alias)) return alias;
+    throw new Error("Invalid imported relation-instance alias");
+  }
   // Imported SQL CTEs already have a query-scoped, meaningful identity. Keep
   // that name in generated SQL instead of appending an opaque numeric digest.
   // Ids are `sql-cte:<name>` or upload-scoped `sql-cte:<scope>:<name>`.
@@ -73,6 +80,8 @@ export function buildRelationDisplayAliases(
   const used = new Set<string>();
   const aliases = new Map<string, string>();
   for (const { node, label } of labels) {
+    // Query occurrences already carry authored user-visible aliases.
+    if (node.identity.startsWith('sql-instance:')) continue;
     if (node.alias !== relationAliasFor(node.identity, node.displaySeed)) continue;
     let ordinal = (ordinals.get(label) ?? 0) + 1;
     while (counts.get(label) !== 1 && (reserved.has(`${label}_${ordinal}`) || used.has(`${label}_${ordinal}`))) ordinal += 1;

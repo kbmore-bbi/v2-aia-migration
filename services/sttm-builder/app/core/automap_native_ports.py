@@ -644,11 +644,31 @@ def ask_analyst(session, snap, ids, question, config):
             },
             timeout=config.get("analyst_seconds", 30) * 1000,
         )
-        terminal = True
+        message = body.get("message") if isinstance(body, dict) else None
+        levels = [body, message] if isinstance(message, dict) else [body]
+        statuses = [
+            level["status"]
+            for level in levels
+            if isinstance(level, dict) and "status" in level
+        ]
+        supported = {"completed", "failed", "error", "timed_out", "cancelled"}
+        # Analyst's synchronous contract normally has no status; a typed Analyst
+        # message with a content list establishes a returned response. An explicit
+        # unknown/nonterminal status always overrides that shape.
+        terminal = (
+            all(type(status) is str and status in supported for status in statuses)
+            if statuses
+            else isinstance(message, dict)
+            and message.get("role") == "analyst"
+            and isinstance(message.get("content"), list)
+            and bool(message['content'])
+        )
     finally:
         pool.finish(permit, terminal)
+    if not terminal or not isinstance(body, dict):
+        raise NativeToolError('analyst_completion_unknown')
     message = body.get("message")
-    if type(message) is not dict or any(
+    if type(message) is not dict or message.get('role') != 'analyst' or any(
         level.get("status", "completed") != "completed"
         or any(level.get(key) is not None for key in ("error", "error_code", "code"))
         for level in (body, message)

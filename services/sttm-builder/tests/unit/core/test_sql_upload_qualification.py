@@ -320,8 +320,8 @@ def test_late_reference_cap_does_not_erase_already_verified_fqns():
                                          references=[(f"DB.S.T{index:04}", "source") for index in reversed(range(210))],
                                          use_context={}, known_tables=[])
     assert len(session.calls) == 8
-    assert all(item["catalog_status"] == "available" for item in result[:8])
-    assert all(item["catalog_status"] == "lookup_failed" for item in result[8:])
+    assert all(item["catalog_status"] == "available" for item in result[:6])
+    assert all(item["catalog_status"] == "lookup_failed" for item in result[6:])
 
 
 def test_qualifier_inspector_share_one_caller_cache_for_duplicate_roles():

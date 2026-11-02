@@ -15,7 +15,7 @@ from snowflake.snowpark import Session
 
 from app.core.config import Settings
 from app.core.mapping_contracts import column_identity, optional_identifier, published_expression, relationship_signature
-from app.core.performance import increment
+from app.core.performance import increment, observe
 from app.schema.fir_patterns import (
     FIRLearningJobResponse,
     TargetMappingPatternCandidate,
@@ -952,6 +952,7 @@ class TargetMappingPatternService:
         asset_id: str,
         project_id: str,
         patterns: list[TargetMappingPatternV2],
+        processing_generation: str | None = None,
     ) -> FIRLearningJobResponse:
         patterns = self._persisted_job_patterns(patterns)
         # A re-upload of identical evidence must resume the same durable job,
@@ -963,6 +964,7 @@ class TargetMappingPatternService:
                 "asset_id": asset_id,
                 "project_id": project_id,
                 "extraction_version": extraction_version,
+                **({'processing_generation': processing_generation} if processing_generation else {}),
                 "pattern_content_hashes": sorted(
                     pattern.content_hash for pattern in patterns
                 ),
@@ -1029,45 +1031,36 @@ class TargetMappingPatternService:
                 {"asset_id": asset_id, "pattern_count": len(patterns)},
             ),
         ]
+        # One bound batch avoids a lock/round trip for every pattern. Keep
+        # item IDs stable so an interrupted initialization can be resumed.
+        documents = []
         for item_type, identity, payload in items:
-            item_hash = _stable_hash(
-                {
-                    "job": job_id,
-                    "type": item_type,
-                    "identity": identity,
-                    "version": extraction_version,
-                }
-            )
-            initial_status = (
-                "completed"
-                if item_type in {"document_parse"}
-                else "pending"
-            )
-            self._session.sql(
-                f"""
-                MERGE INTO {self._items_table} target
-                USING (
-                    SELECT
-                        {self._quote(f'firitem_{item_hash[:24]}')} AS WORK_ITEM_ID,
-                        {self._quote(job_id)} AS LEARNING_JOB_ID,
-                        {self._quote(item_type)} AS WORK_ITEM_TYPE,
-                        {self._quote(item_hash)} AS IDEMPOTENCY_KEY,
-                        PARSE_JSON({self._quote(json.dumps(payload))}) AS PAYLOAD,
-                        {self._quote(initial_status)} AS STATUS
-                ) source
-                ON target.IDEMPOTENCY_KEY = source.IDEMPOTENCY_KEY
-                WHEN NOT MATCHED THEN INSERT (
-                    WORK_ITEM_ID, LEARNING_JOB_ID, WORK_ITEM_TYPE,
-                    IDEMPOTENCY_KEY, PAYLOAD, STATUS, ATTEMPT_COUNT,
-                    CREATED_AT, UPDATED_AT
-                ) VALUES (
-                    source.WORK_ITEM_ID, source.LEARNING_JOB_ID,
-                    source.WORK_ITEM_TYPE, source.IDEMPOTENCY_KEY,
-                    source.PAYLOAD, source.STATUS, 0,
-                    CURRENT_TIMESTAMP(), CURRENT_TIMESTAMP()
-                )
-                """
-            ).collect()
+            item_hash = _stable_hash({'job': job_id, 'type': item_type,
+                'identity': identity, 'version': extraction_version})
+            documents.append({'WORK_ITEM_ID': f'firitem_{item_hash[:24]}',
+                'LEARNING_JOB_ID': job_id, 'WORK_ITEM_TYPE': item_type,
+                'IDEMPOTENCY_KEY': item_hash, 'PAYLOAD': payload,
+                'STATUS': 'completed' if item_type == 'document_parse' else 'pending'})
+        # Bounded metadata batches; no caller/model text is interpolated into SQL.
+        work_started = time.perf_counter()
+        for offset in range(0, len(documents), 100):
+            self._session.sql(f"""
+                MERGE INTO {self._items_table} target USING (
+                  SELECT VALUE:WORK_ITEM_ID::VARCHAR AS WORK_ITEM_ID,
+                    VALUE:LEARNING_JOB_ID::VARCHAR AS LEARNING_JOB_ID,
+                    VALUE:WORK_ITEM_TYPE::VARCHAR AS WORK_ITEM_TYPE,
+                    VALUE:IDEMPOTENCY_KEY::VARCHAR AS IDEMPOTENCY_KEY,
+                    VALUE:PAYLOAD AS PAYLOAD, VALUE:STATUS::VARCHAR AS STATUS
+                  FROM TABLE(FLATTEN(INPUT => PARSE_JSON(?)))
+                ) source ON target.IDEMPOTENCY_KEY = source.IDEMPOTENCY_KEY
+                WHEN NOT MATCHED THEN INSERT (WORK_ITEM_ID, LEARNING_JOB_ID,
+                  WORK_ITEM_TYPE, IDEMPOTENCY_KEY, PAYLOAD, STATUS, ATTEMPT_COUNT,
+                  CREATED_AT, UPDATED_AT) VALUES (source.WORK_ITEM_ID,
+                  source.LEARNING_JOB_ID, source.WORK_ITEM_TYPE,
+                  source.IDEMPOTENCY_KEY, source.PAYLOAD, source.STATUS, 0,
+                  CURRENT_TIMESTAMP(), CURRENT_TIMESTAMP())
+            """, params=[json.dumps(documents[offset:offset+100])]).collect()
+        observe('sql_upload.learning_work_items.duration_ms',(time.perf_counter()-work_started)*1000)
         self._session.sql(
             f"UPDATE {self._jobs_table} SET STATUS = 'running', STAGE = 'semantic_enrichment', "
             "UPDATED_AT = CURRENT_TIMESTAMP() WHERE LEARNING_JOB_ID = ? AND STATUS = 'initializing'",

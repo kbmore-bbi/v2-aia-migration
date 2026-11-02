@@ -40,7 +40,7 @@ function mergeSelectedTables(...groups: TableNode[][]): TableNode[] {
   for (const group of groups) {
     for (const table of group) {
       if (!table.isSelected) continue;
-      const key = table.qualifiedName.toUpperCase();
+      const key = table.tableId.startsWith("sql-instance:") ? table.tableId : table.qualifiedName.toUpperCase();
       const current = merged.get(key);
       merged.set(key, {
         ...current,
@@ -64,9 +64,11 @@ export function resolveSelectedSourceTables(state: {
   sourceDatabases: DatabaseNode[];
   sources: TableNode[];
 }): TableNode[] {
+  const represented = new Set(state.sources.filter(table => table.isSelected && table.tableId.startsWith("sql-instance:"))
+    .map(table => table.qualifiedName.toUpperCase()));
   return mergeSelectedTables(
-    state.sources.filter((table) => table.isSelected),
-    getSelectedSourceTables(state.sourceDatabases),
+    state.sources.filter((table) => table.isSelected && (table.tableId.startsWith('sql-instance:') || !represented.has(table.qualifiedName.toUpperCase()))),
+    getSelectedSourceTables(state.sourceDatabases).filter(table => !represented.has(table.qualifiedName.toUpperCase())),
   );
 }
 

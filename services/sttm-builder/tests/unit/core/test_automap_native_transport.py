@@ -8,7 +8,7 @@ from dataclasses import replace
 import json
 import pytest
 from app.core.automap_native_transport import NativeAgentTransport
-from app.core.automap_scan_transport import TerminalResponseError, ScanTransportError
+from app.core.automap_scan_transport import TerminalResponseError, ScanTransportError, TerminalCallFailure
 from tests.test_automap_fast_transport import harness, build, MESSAGES, SOURCE
 
 
@@ -173,3 +173,48 @@ def test_native_rule_transport_only_accepts_its_registered_subset(harness):
     h.state.provider_response = reply()
     with pytest.raises(TerminalResponseError):
         model.run(MESSAGES, 1)
+
+
+@pytest.mark.parametrize(
+    "status", [None, "in_progress"], ids=["statusless", "nonterminal"]
+)
+def test_native_tool_payload_without_confirmed_completion_keeps_permit(harness, status):
+    h = harness
+    model, _ = native(h)
+    body = reply()
+    if status is None:
+        body.pop("status")
+        body["content"].pop(1)
+    else:
+        body["status"] = status
+    h.state.provider_response = body
+    with pytest.raises(ScanTransportError):
+        model.run(MESSAGES, 1)
+    assert (
+        sum(slot["STATE"] in {"HELD", "QUARANTINED"} for slot in h.database.slots) == 1
+    )
+    assert len(h.state.models) == 1
+
+
+def test_documented_complete_statusless_native_response_remains_supported(harness):
+    h=harness;model,_=native(h)
+    body=reply();body.pop('status')
+    h.state.provider_response=body
+    model.run(MESSAGES,1)
+    assert all(slot['STATE']=='FREE' for slot in h.database.slots)
+    assert len(h.state.models)==1
+
+
+def test_statusless_unknown_content_does_not_claim_remote_completion(harness):
+    h=harness;model,_=native(h)
+    body=reply();body.pop('status');body['content'].append({'type':'unknown'})
+    h.state.provider_response=body
+    with pytest.raises(ScanTransportError): model.run(MESSAGES,1)
+    assert sum(slot['STATE']in{'HELD','QUARANTINED'}for slot in h.database.slots)==1
+
+
+def test_explicit_terminal_native_failure_releases_permit(harness):
+    h=harness;model,_=native(h)
+    body=reply();body['status']='error';h.state.provider_response=body
+    with pytest.raises(TerminalCallFailure): model.run(MESSAGES,1)
+    assert all(slot['STATE']=='FREE'for slot in h.database.slots)

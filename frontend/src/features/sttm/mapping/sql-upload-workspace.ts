@@ -113,7 +113,9 @@ export function buildSqlUploadWorkspace(
   for (const queryScope of outerScopes) {
     const relations = (queryScope.relations ?? []) as Array<Record<string, unknown>>;
     const identities = relations.map((item) => String(item.source_scope_id ?? normalizeIdentifier(item.relation_name)));
-    if (new Set(identities).size !== identities.length) throw new Error("Repeated source relations require separate relation-instance controls. SQL is unchanged; no partial graph was applied.");
+    // Repeated CTE occurrences still need independent derived-source instances.
+    if (relations.some((item, index) => item.source_scope_id && identities.indexOf(identities[index]) !== index))
+      throw new Error("Repeated derived sources require separate relation-instance controls. SQL is unchanged; no partial graph was applied.");
   }
   const outerCteScopes = new Set(outerScopes.flatMap((item) => (item.relations as Array<Record<string, unknown>> ?? [])
     .map((relation) => String(relation.source_scope_id ?? ""))));
@@ -164,13 +166,25 @@ export function buildSqlUploadWorkspace(
       sqlIdentifierSuffixMatches(candidate, value));
     return suffixMatches.length === 1 ? suffixMatches[0] : null;
   };
+  const outerPhysicalRelations = ((outerScopes[0]?.relations ?? []) as Array<Record<string, unknown>>)
+    .filter(relation => !relation.source_scope_id);
+  const sourceInstances = outerPhysicalRelations.flatMap(relation => {
+    const qualifiedName = resolvePhysical(relation.relation_name);
+    if (!qualifiedName || outerPhysicalRelations.filter(other =>
+      normalizeIdentifier(other.relation_name) === normalizeIdentifier(relation.relation_name)).length < 2) return [];
+    const sqlAlias = String(relation.alias_sql ?? (relation.alias_quoted
+      ? `"${String(relation.alias).replaceAll('"', '""')}"` : relation.alias));
+    const relationId = `sql-instance:${scope}:${encodeURIComponent(qualifiedName)}:${encodeURIComponent(String(relation.relation_instance_id))}:${encodeURIComponent(sqlAlias)}`;
+    return [{relationId, qualifiedName, sqlAlias, parserInstanceId: String(relation.relation_instance_id)}];
+  });
   const resolveScopedRelation = (relation: Record<string, unknown>): string | null => {
     if (relation.source_scope_id) {
       const id = cteIdByScope.get(String(relation.source_scope_id));
       if (!id) throw new Error(`The SQL relation scope ${relation.source_scope_id} is unavailable. The original SQL is preserved; no partial graph was applied.`);
       return id;
     }
-    return resolvePhysical(relation.relation_name);
+    return sourceInstances.find(instance => instance.parserInstanceId === String(relation.relation_instance_id))?.relationId
+      ?? resolvePhysical(relation.relation_name);
   };
   const resolveRelation = (value: unknown): string | null => {
     const name = String(value ?? "").trim();
@@ -240,7 +254,9 @@ export function buildSqlUploadWorkspace(
   const qualifierRewrites = new Map<string, string>();
   const outerRelationIds: string[] = [];
   for (const [sqlAlias, relation] of Object.entries(outerAliases)) {
-    const relationId = resolveRelation(relation);
+    const scoped = ((outerScopes[0]?.relations ?? []) as Array<Record<string, unknown>>).find(item =>
+      sqlIdentifierKey(item.alias_sql ?? (item.alias_quoted ? `"${String(item.alias).replaceAll('"', '""')}"` : item.alias)) === sqlIdentifierKey(sqlAlias));
+    const relationId = scoped ? resolveScopedRelation(scoped) : resolveRelation(relation);
     if (!relationId) continue;
     qualifierRewrites.set(sqlIdentifierKey(sqlAlias), workspaceAliasFor(relationId));
     if (!outerRelationIds.includes(relationId)) outerRelationIds.push(relationId);
@@ -302,6 +318,11 @@ export function buildSqlUploadWorkspace(
         ? Array.from(new Set(logical.map(toWorkspaceColumn)))
         : physical;
     const rawConstantValue = isConstant ? String(item.constant_value ?? "") : "";
+    const decodedConstant = uploadedConstantValue(rawConstantValue);
+    // The text NULL collides with the legacy UI's SQL-NULL sentinel. Preserve
+    // an authored NULL string as an exact expression instead of changing its value.
+    const literalNeedsExpression = isConstant && rawConstantValue.startsWith("'")
+      && decodedConstant.trim().toUpperCase() === 'NULL';
     const variableName = rawConstantValue.match(/^\$([A-Za-z_][A-Za-z0-9_]*)$/)?.[1];
     const resolvedVariableValue = variableName
       ? sqlVariables[variableName.toUpperCase()]
@@ -320,16 +341,16 @@ export function buildSqlUploadWorkspace(
       sourceColumns,
       sourceDependencies: sourceColumns,
       sourceType: null,
-      mappingMode: isProjectAttribute ? "attribute" : isConstant ? "constant" : "source",
+      mappingMode: literalNeedsExpression ? "source" : isProjectAttribute ? "attribute" : isConstant ? "constant" : "source",
       constantValue:
-        isProjectAttribute
+        literalNeedsExpression ? null : isProjectAttribute
           ? resolvedVariableValue
           : isConstant
             ? resolvedVariableValue ?? uploadedConstantValue(rawConstantValue)
             : null,
       attributeName: isProjectAttribute ? variableName ?? null : null,
-      expression: isConstant ? null : workspaceTransformation,
-      rule: isConstant ? "Value" : transformation ? "Custom" : "Direct",
+      expression: literalNeedsExpression ? rawConstantValue : isConstant ? null : workspaceTransformation,
+      rule: literalNeedsExpression ? "Custom" : isConstant ? "Value" : transformation ? "Custom" : "Direct",
       status: sourceColumns.length || isConstant ? "MAPPED" : "UNMAPPED",
       nlRule: workspaceTransformation,
     };
@@ -402,6 +423,7 @@ export function buildSqlUploadWorkspace(
 
   return {
     sourceTableFqns,
+    sourceInstances: sourceInstances.map(({relationId, qualifiedName, sqlAlias}) => ({relationId, qualifiedName, sqlAlias})),
     queryModifiers: Object.fromEntries(Object.entries((outerScopes[0]?.clauses ?? {}) as Record<string, string>)
       .filter(([key, value]) => ['having', 'qualify', 'distinct', 'limit', 'offset'].includes(key) && value)
       .map(([key, value]) => [key, toWorkspaceSql(value)])),
