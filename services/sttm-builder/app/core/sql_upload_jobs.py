@@ -95,6 +95,27 @@ class SqlUploadJobs:
         row = self.get(request_id, project_id)
         return row if row and row.get('LEASE_TOKEN') == token else None
 
+    def publish(self, row, operation):
+        self.session.sql('BEGIN TRANSACTION').collect()
+        try:
+            self.lock_publication(row)
+            result = operation()
+            self.session.sql('COMMIT').collect()
+            return result
+        except Exception:
+            self.session.sql('ROLLBACK').collect()
+            raise
+
+    def lock_publication(self, row):
+        rows = self.session.sql(f"""UPDATE {self.table} SET UPDATED_AT=CURRENT_TIMESTAMP()
+          WHERE REQUEST_ID=? AND PROJECT_ID=? AND REQUESTED_BY=CURRENT_USER()
+          AND REQUESTED_ROLE=CURRENT_ROLE() AND PROCESSING_ID=? AND GENERATION=? AND LEASE_TOKEN=?
+          AND LEASE_EXPIRES_AT>CURRENT_TIMESTAMP() AND STATUS IN ('running','preview_ready')""",
+          [row['REQUEST_ID'],row['PROJECT_ID'],row['PROCESSING_ID'],row['GENERATION'],row['LEASE_TOKEN']]).collect()
+        data = rows[0].as_dict() if rows and hasattr(rows[0],'as_dict') else dict(rows[0]) if rows else {}
+        if data.get('number of rows updated', data.get('updated',0)) != 1:
+            raise RuntimeError('Stale upload worker cannot publish evidence')
+
     def save(self, row, *, status, result=None, stage=None, error=None):
         rows = self.session.sql(f'''UPDATE {self.table} SET STATUS=?, STAGE=?,
           RESULT_PAYLOAD=COALESCE(PARSE_JSON(?),RESULT_PAYLOAD), ERROR_CODE=?,

@@ -33,6 +33,7 @@ class ColumnMapping:
     mapping_mode: str = "source"
     constant_value: str | None = None
     target_table: str | None = None
+    target_sql_name: str | None = None
     physical_source_columns: list[str] = field(default_factory=list)
     lineage_path: list[dict[str, Any]] = field(default_factory=list)
     unresolved_references: list[str] = field(default_factory=list)
@@ -42,6 +43,7 @@ class ColumnMapping:
             "source_table": self.source_table,
             "source_column": self.source_column,
             "target_alias": self.target_alias,
+            "target_sql_name": self.target_sql_name,
             "transformation": self.transformation,
             "source_columns": self.source_columns,
             "mapping_mode": self.mapping_mode,
@@ -1230,6 +1232,7 @@ def _extract_column_mapping(col_expr) -> ColumnMapping | None:
                 source_table=None,
                 source_column="",
                 target_alias=alias,
+                target_sql_name=col_expr.args['alias'].sql(dialect='snowflake') if isinstance(col_expr,exp.Alias) else None,
                 transformation=None,
                 source_columns=[],
                 mapping_mode="constant",
@@ -1242,6 +1245,7 @@ def _extract_column_mapping(col_expr) -> ColumnMapping | None:
             source_table=str(first.table or "") or None,
             source_column=first.name,
             target_alias=alias or first.name,
+            target_sql_name=col_expr.args['alias'].sql(dialect='snowflake') if isinstance(col_expr,exp.Alias) else first.this.sql(dialect='snowflake'),
             transformation=None if direct else rendered,
             source_columns=source_columns,
             mapping_mode="source",

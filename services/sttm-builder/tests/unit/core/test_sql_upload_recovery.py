@@ -37,6 +37,13 @@ class Session:
                     PROCESSOR_VERSION=version,PROCESSING_ID=processing_id,REQUESTED_BY=self.caller,REQUESTED_ROLE=self.role,
                     REQUEST_PAYLOAD=json.loads(payload),STATUS='queued',GENERATION=0))
                 return [{'inserted':1}]
+            if query.startswith('UPDATE') and 'SET UPDATED_AT=CURRENT_TIMESTAMP()' in query and 'PROCESSING_ID=?' in query:
+                request,project,processing,generation,token=params
+                matches=[row for row in mine if row['REQUEST_ID']==request and row['PROJECT_ID']==project
+                    and row['PROCESSING_ID']==processing and row['GENERATION']==generation and row['LEASE_TOKEN']==token
+                    and not row.get('expired') and row['STATUS'] in {'running','preview_ready'}]
+                return [{'updated':len(matches)}]
+            if query.startswith('DELETE FROM'): return [{'deleted':0}]
             if "SET STATUS='running'" in query:
                 token,request,project=params
                 matches=[row for row in mine if row['REQUEST_ID']==request and row['PROJECT_ID']==project
@@ -267,3 +274,62 @@ def test_processor_change_does_not_present_old_completed_work_as_current(monkeyp
     newer=accept(jobs,'request-upgrade123')
     assert newer['PROCESSOR_VERSION']=='new-processor'
     assert 'reuse_request_id' not in newer['REQUEST_PAYLOAD']
+
+
+def test_stale_worker_cannot_replace_newer_reference_evidence(monkeypatch):
+    from app.core.fir_asset_resolver import FIRAssetTableResolver
+    db=Database();jobs=service(db);row=accept(jobs);old=jobs.claim(row['REQUEST_ID'],'501')
+    db.rows[0]['expired']=True
+    new=jobs.claim(row['REQUEST_ID'],'501')
+    references=[{'catalog_status':'available','semantic_status':'active'}]
+    jobs.save(new,status='completed',result={'reference_enrichment':{'status':'ready'}})
+    resolver=FIRAssetTableResolver(jobs.session,Settings())
+    monkeypatch.setattr(resolver,'_persist_many',lambda **kwargs:references.__setitem__(slice(None),kwargs['items']))
+    with pytest.raises(RuntimeError,match='Stale upload worker'):
+        resolver.store_resolved(asset_id='asset',project_id='501',processing_generation=old['PROCESSING_ID'],
+            publication_owner=old,items=[{'catalog_status':'lookup_failed'}])
+    assert references==[{'catalog_status':'available','semantic_status':'active'}]
+    assert jobs.get(row['REQUEST_ID'],'501')['STATUS']=='completed'
+    assert not any('DELETE FROM' in query for query in jobs.session.statements)
+
+
+def test_reference_publication_locks_current_worker_in_same_transaction(monkeypatch):
+    from app.core.fir_asset_resolver import FIRAssetTableResolver
+    db=Database();jobs=service(db);row=accept(jobs);current=jobs.claim(row['REQUEST_ID'],'501')
+    resolver=FIRAssetTableResolver(jobs.session,Settings())
+    published=[]
+    monkeypatch.setattr(resolver,'_persist_many',lambda **kwargs:published.extend(kwargs['items']))
+    resolver.store_resolved(asset_id='asset',project_id='501',processing_generation=current['PROCESSING_ID'],
+        publication_owner=current,items=[{'catalog_status':'available'}])
+    writes=jobs.session.statements
+    begin=max(i for i,text in enumerate(writes)if text=='BEGIN TRANSACTION')
+    assert 'PROCESSING_ID=? AND GENERATION=? AND LEASE_TOKEN=?' in writes[begin+1]
+    assert 'DELETE FROM' in writes[begin+2]
+    assert writes[-1]=='COMMIT' and published
+
+
+def test_reference_route_refuses_legacy_guess_when_durable_snapshot_exists(monkeypatch):
+    from app.routers import upload
+    session=Session(Database())
+    original=session.sql
+    def sql(query,params=None):
+        if query.startswith('SELECT REQUEST_ID'):
+            assert 'REQUESTED_BY=CURRENT_USER()' in query and 'REQUESTED_ROLE=CURRENT_ROLE()' in query
+            return SimpleNamespace(collect=lambda:[{'REQUEST_ID':'specific-request'}])
+        assert 'ORDER BY CREATED_AT' not in query
+        return original(query,params)
+    session.sql=sql
+    response=upload.get_sql_upload_references('asset',SimpleNamespace(session=session),Settings(),'501',None)
+    assert response['status']=='request_identity_required' and not response['table_references']
+
+
+def test_stale_optional_publication_is_rejected_before_callback():
+    jobs=service();row=accept(jobs);old=jobs.claim(row['REQUEST_ID'],'501')
+    jobs.session.db.rows[0]['expired']=True
+    current=jobs.claim(row['REQUEST_ID'],'501')
+    invoked=[]
+    with pytest.raises(RuntimeError,match='Stale upload worker'):
+        jobs.publish(old,lambda:invoked.append('stale'))
+    jobs.publish(current,lambda:invoked.append('current'))
+    assert invoked==['current']
+    assert jobs.session.statements[-1]=='COMMIT'

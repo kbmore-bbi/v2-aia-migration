@@ -32,3 +32,10 @@ export function sqlIdentifierSuffixMatches(candidate: unknown, suffix: unknown) 
   return end.length > 0 && end.length <= full.length
     && end.every((part, index) => part === full[full.length - end.length + index]);
 }
+/** Keep catalog components as safe SQL identifiers, preserving quoted dots/case. */
+export function sqlTableReference(value: string) {
+  const parts = sqlIdentifierParts(value);
+  if (parts.length !== 3) return null;
+  const [database,schema,table] = parts.map(part => renderSqlIdentifier([part]));
+  return {database,schema,table};
+}

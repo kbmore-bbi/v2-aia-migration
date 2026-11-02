@@ -434,7 +434,7 @@ class MappingSqlService:
         for mapping in body.mappings:
             if str(mapping.status or "MAPPED").upper() not in {"MAPPED", "COMPLETE", "ACCEPTED"}:
                 raise ValueError(f"Target {mapping.target_column} is not mapped.")
-            target = self._safe_sql_identifier(mapping.target_column, label="target column")
+            target = self._target_sql_identifier(mapping)
             selected_sources = mapping.source_columns or ([mapping.source_column] if mapping.source_column else [])
             dependencies = list(dict.fromkeys([*mapping.source_dependencies, *selected_sources]))
             target_relation_ids[mapping.target_column] = set()
@@ -888,6 +888,16 @@ class MappingSqlService:
             warnings=warnings,
             input_hash=body.input_hash,
         )
+
+    @classmethod
+    def _target_sql_identifier(cls, mapping):
+        if not mapping.target_sql_name:
+            return cls._safe_sql_identifier(mapping.target_column,label='target column')
+        token = cls._safe_sql_identifier(mapping.target_sql_name,label='target column')
+        identifier = parse_one(token,read='snowflake',into=exp.Identifier)
+        if identifier.name != mapping.target_column:
+            raise ValueError('Target SQL identifier does not match target display identity')
+        return token
 
     @staticmethod
     def _safe_sql_identifier(value: str, *, label: str) -> str:

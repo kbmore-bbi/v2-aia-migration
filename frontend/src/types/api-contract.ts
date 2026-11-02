@@ -631,6 +631,7 @@ export type FIRRecommendationEvaluationResponse = {
 
 export type MappingSqlMappingItem = {
   target_column: string;
+  target_sql_name?: string;
   target_type?: string | null;
   source_column?: string | null;
   source_columns?: string[];

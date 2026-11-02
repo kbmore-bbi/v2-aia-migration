@@ -1,4 +1,5 @@
 "use client";
+import { sqlTableReference } from '@/features/sttm/shared/sql-identifiers';
 import { AiaAlert, AiaBox, AiaIconButton, AiaLinearProgress } from '@/components/ui';
 import { AiaText } from '@/components/ui/aia-text';
 
@@ -63,9 +64,7 @@ const COLLAPSED_AI_SUMMARY_WIDTH = 54;
 const DEFAULT_AI_SUMMARY_WIDTH = 320;
 
 function qualifiedNameToTableRef(qualifiedName: string) {
-  const [database, schema, table] = qualifiedName.split(".", 3);
-  if (!database || !schema || !table) return null;
-  return { database, schema, table };
+  return sqlTableReference(qualifiedName);
 }
 
 function countFilterConditions(
@@ -614,6 +613,7 @@ export function SummaryWorkspace() {
         .filter((mapping) => mapping.status === "MAPPED")
         .map((mapping) => ({
           target_column: mapping.targetColumn,
+          target_sql_name: mapping.targetSqlName,
           target_type: mapping.targetType,
           source_column: mapping.sourceColumn,
           source_columns:

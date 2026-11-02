@@ -10,6 +10,7 @@ from app.schema.sttm_builder import RelationGraphContext, RelationshipContextIte
 
 class MappingSqlMappingItem(BaseModel):
     target_column: str
+    target_sql_name: str | None = None
     target_type: str | None = None
     source_column: str | None = None
     source_columns: list[str] = Field(default_factory=list)

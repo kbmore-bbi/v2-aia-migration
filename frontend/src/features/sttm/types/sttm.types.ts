@@ -233,6 +233,7 @@ export type PendingAiMappingReview = {
   artifactType?: string | null;
   mappingId: string;
   targetColumn: string;
+  targetSqlName?: string;
   sourceAttributes: string[];
   confidenceScore: number;
   confidenceReason?: string | null;
@@ -600,6 +601,7 @@ export type MappingStatus = "MAPPED" | "UNMAPPED" | "PROCESSING";
 export type MappingRuleType = "Direct" | "Select..." | "Custom" | string;
 
 export interface MappingState {
+  targetSqlName?: string;
   learningOrigin?: { kind: "assistant_apply"; requestId: string | null; artifactType: string | null } | null;
   id: string;
   targetColumn: string;

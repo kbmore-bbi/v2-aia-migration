@@ -1,3 +1,5 @@
+import { sqlTableReference } from '@/features/sttm/shared/sql-identifiers';
+import { sqlIdentifierKey } from '@/features/sttm/shared/sql-identifiers';
 import { sha256 } from "@noble/hashes/sha256";
 import { createSlice, createAsyncThunk, createAction, type PayloadAction } from "@reduxjs/toolkit";
 import { getApiErrorMessage } from "@/api/axiosInstance";
@@ -101,8 +103,9 @@ function isSemanticRelationshipCompatibilityError(error: unknown): boolean {
 }
 
 function makeTableRef(qualifiedName: string): TableRef {
-  const [database, schema, table] = qualifiedName.split(".", 3);
-  return { database, schema, table };
+  const ref = sqlTableReference(qualifiedName);
+  if (!ref) throw new Error('Expected a fully qualified physical table identifier');
+  return ref;
 }
 
 /** TableRef only for complete DATABASE.SCHEMA.TABLE names; derived ids and partial names yield null. */
@@ -5467,14 +5470,14 @@ export const sttmBuilderSlice = createSlice({
       state,
       action: PayloadAction<ParsedSqlWorkspaceApplyPayload>,
     ) => {
-      const sourceFqns = new Set(action.payload.sourceTableFqns.map((value) => value.toUpperCase()));
+      const sourceFqns = new Set(action.payload.sourceTableFqns.map(sqlIdentifierKey));
       const targetFqn = action.payload.targetTableFqn?.toUpperCase()
         ?? (action.payload.preserveMappingRows ? state.targets.find((table) => table.isSelected)?.qualifiedName.toUpperCase() : null);
       const sourcePlaceholders: TableNode[] = action.payload.sourceTableFqns
         .filter(
           (qualifiedName) =>
             !state.sources.some(
-              (table) => table.qualifiedName.toUpperCase() === qualifiedName.toUpperCase(),
+              (table) => sqlIdentifierKey(table.qualifiedName) === sqlIdentifierKey(qualifiedName),
             ),
         )
         .map((qualifiedName) => ({
@@ -5489,16 +5492,16 @@ export const sttmBuilderSlice = createSlice({
         }));
       state.sources = [...state.sources.map((table) => ({
         ...table,
-        isSelected: sourceFqns.has(table.qualifiedName.toUpperCase()),
+        isSelected: sourceFqns.has(sqlIdentifierKey(table.qualifiedName)),
       })), ...sourcePlaceholders];
       const instances = action.payload.sourceInstances ?? [];
       if (instances.length) {
-        const represented = new Set(instances.map(item => item.qualifiedName.toUpperCase()));
+        const represented = new Set(instances.map(item => sqlIdentifierKey(item.qualifiedName)));
         const physical = state.sources.filter(table => !table.tableId.startsWith("sql-instance:"));
         state.sources = [
-          ...physical.map(table => ({...table, isSelected: table.isSelected && !represented.has(table.qualifiedName.toUpperCase())})),
+          ...physical.map(table => ({...table, isSelected: table.isSelected && !represented.has(sqlIdentifierKey(table.qualifiedName))})),
           ...instances.map(instance => {
-            const template = physical.find(table => table.qualifiedName.toUpperCase() === instance.qualifiedName.toUpperCase());
+            const template = physical.find(table => sqlIdentifierKey(table.qualifiedName) === sqlIdentifierKey(instance.qualifiedName));
             return {...template, tableId: instance.relationId, qualifiedName: instance.qualifiedName,
               tableName: instance.qualifiedName.split(".").pop() ?? instance.qualifiedName,
               isSelected: true, tag: template?.tag ?? "Source", rows: template?.rows ?? "--", columns: template?.columns ?? 0};
@@ -5534,7 +5537,7 @@ export const sttmBuilderSlice = createSlice({
       for (const database of state.sourceDatabases) {
         for (const schema of database.schemas) {
           for (const table of schema.tables) {
-            table.isSelected = sourceFqns.has(table.qualifiedName.toUpperCase());
+            table.isSelected = sourceFqns.has(sqlIdentifierKey(table.qualifiedName));
           }
         }
       }
@@ -5736,7 +5739,7 @@ export const sttmBuilderSlice = createSlice({
           (type === "source"
             ? resolveSelectedSourceTables(state)
             : state.targets.filter((table) => table.isSelected)
-          ).map((table) => [table.tableId.startsWith('sql-instance:') ? table.tableId : table.qualifiedName.toUpperCase(), table]),
+          ).map((table) => [table.tableId.startsWith('sql-instance:') ? table.tableId : sqlIdentifierKey(table.qualifiedName), table]),
         );
         const db = branch.find((d) => d.dbId === dbId);
 
@@ -5748,7 +5751,7 @@ export const sttmBuilderSlice = createSlice({
               (t: { table_name: string; row_count?: number | null; column_count?: number }) => {
                 const qualifiedName = `${databaseName}.${schemaName}.${t.table_name}`;
                 const existing = previousTables.find((item) => item.qualifiedName === qualifiedName);
-                const hydrated = selectedBeforeLoad.get(qualifiedName.toUpperCase());
+                const hydrated = selectedBeforeLoad.get(sqlIdentifierKey(qualifiedName));
                 return {
                   tableId: qualifiedName,
                   tableName: t.table_name,
@@ -5786,13 +5789,13 @@ export const sttmBuilderSlice = createSlice({
               table.isSelected &&
               (table.tableId.startsWith('sql-instance:') || !flatTables.some(
                 (candidate) =>
-                  candidate.qualifiedName.toUpperCase() === table.qualifiedName.toUpperCase(),
+                  sqlIdentifierKey(candidate.qualifiedName) === sqlIdentifierKey(table.qualifiedName),
               )),
           );
           const represented = new Set(selectedOutsideActiveSchema.filter(table => table.tableId.startsWith('sql-instance:'))
-            .map(table => table.qualifiedName.toUpperCase()));
+            .map(table => sqlIdentifierKey(table.qualifiedName)));
           state.sources = [...flatTables.map(table => ({...table,
-            isSelected: table.isSelected && !represented.has(table.qualifiedName.toUpperCase())})), ...selectedOutsideActiveSchema];
+            isSelected: table.isSelected && !represented.has(sqlIdentifierKey(table.qualifiedName))})), ...selectedOutsideActiveSchema];
           state.sourceInfo = { dbName: databaseName, schemaName };
         } else {
           const selectedTarget = [...selectedBeforeLoad.values()].find((table) => table.isSelected);
@@ -5800,7 +5803,7 @@ export const sttmBuilderSlice = createSlice({
             selectedTarget &&
             !flatTables.some(
               (candidate) =>
-                candidate.qualifiedName.toUpperCase() === selectedTarget.qualifiedName.toUpperCase(),
+                sqlIdentifierKey(candidate.qualifiedName) === sqlIdentifierKey(selectedTarget.qualifiedName),
             )
               ? [...flatTables, selectedTarget]
               : flatTables;
@@ -6749,6 +6752,7 @@ export const sttmBuilderSlice = createSlice({
             id: String(row.id ?? row.mapping_row_id ?? row.MAPPING_ROW_ID ?? row.attribute_id ?? ''),
             ...savedMappingEvidence(row),
             targetColumn: String(row.target_column ?? row.TARGET_COLUMN ?? row.ATTRIBUTE_NAME ?? ''),
+            targetSqlName: typeof row.target_sql_name === 'string' ? row.target_sql_name : undefined,
             targetType: String(row.target_type ?? row.TARGET_DATA_TYPE ?? row.DATA_TYPE ?? ''),
             sourceColumn: sourceColumns.length ? sourceColumns.join(", ") : null,
             sourceType: null,

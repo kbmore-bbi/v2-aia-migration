@@ -71,11 +71,16 @@ class FIRAssetTableResolver:
                 result.append(value)
         return result
 
-    def store_resolved(self, *, asset_id: str, project_id: str, items: list[dict[str, Any]], processing_generation: str | None = None) -> None:
+    def store_resolved(self, *, asset_id: str, project_id: str, items: list[dict[str, Any]], processing_generation: str | None = None, publication_owner: dict | None = None) -> None:
         """Replace one processing snapshot's progress atomically."""
         generation_filter = " AND COALESCE(ATTRIBUTES:verification_generation::STRING,'')=?"
         self._session.sql("BEGIN TRANSACTION").collect()
         try:
+            if processing_generation:
+                if not publication_owner:
+                    raise RuntimeError('Durable reference publication requires its worker lease')
+                from app.core.sql_upload_jobs import SqlUploadJobs
+                SqlUploadJobs(self._session,self._settings).lock_publication(publication_owner)
             self._session.sql(
                 f"DELETE FROM {self._references_table} WHERE SQL_ASSET_ID = ? AND PROJECT_ID = ?{generation_filter}",
                 [asset_id, project_id, processing_generation or ''],

@@ -1,4 +1,5 @@
 "use client";
+import { sqlTableReference } from '@/features/sttm/shared/sql-identifiers';
 import { resolveReviewSemanticContext } from '@/features/sttm/mapping/review-semantic-context';
 import { APP_FONT_FAMILY } from '@/theme/fonts';
 import { AiaAlert, AiaBox, AiaButton, AiaCircularProgress, AiaDialog, AiaDialogActions, AiaDialogContent, AiaDialogTitle, AiaIconButton, AiaCheckbox, AiaPaper, AiaStack, AiaTableBody, AiaTableCellPrimitive, AiaTableHead, AiaTablePrimitive, AiaTableRowPrimitive, AiaTooltip } from '@/components/ui';
@@ -114,11 +115,7 @@ function countFilterConditions(
 }
 
 function qualifiedNameToTableRef(qualifiedName: string): TableRef | null {
-  const [database, schema, table] = qualifiedName.split('.', 3);
-  if (!database || !schema || !table) {
-    return null;
-  }
-  return { database, schema, table };
+  return sqlTableReference(qualifiedName);
 }
 
 function buildEditedInsertSql(
@@ -831,6 +828,7 @@ function MappingPageContent() {
         target_grain: semanticGrainForTable(semanticContextItems, selectedTargetTableRef),
         mappings: activeMappings.map(mapping => canonicalizeMappingBindings(mapping, compilerRelationGraph)).map((mapping) => ({
           target_column: mapping.targetColumn,
+          target_sql_name: mapping.targetSqlName,
           target_type: mapping.targetType,
           source_column: mapping.sourceColumn,
           source_columns: mapping.sourceColumns ?? parseSourceColumns(mapping.sourceColumn),
@@ -1077,6 +1075,7 @@ function MappingPageContent() {
         .filter((mapping) => mapping.status === 'MAPPED')
         .map((mapping) => ({
           target_column: mapping.targetColumn,
+          target_sql_name: mapping.targetSqlName,
           target_type: mapping.targetType,
           source_column: mapping.sourceColumn,
           source_columns:
@@ -1487,6 +1486,7 @@ function MappingPageContent() {
         .filter((table): table is TableRef => Boolean(table));
       const parsedReviewMappings = parsed.parsedMappings.map((mapping) => ({
         target_column: mapping.targetColumn,
+          target_sql_name: mapping.targetSqlName,
         target_type: mapping.targetType,
         source_column: mapping.sourceColumn,
         source_columns: mapping.sourceColumns ?? parseSourceColumns(mapping.sourceColumn),

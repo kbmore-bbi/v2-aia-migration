@@ -6,7 +6,7 @@ import type {
 } from "@/features/sttm/types/sttm.types";
 import type { SqlUploadResult } from "@/features/sttm/mapping/sql-bundle-review-panel";
 import { relationAliasFor } from "@/features/sttm/mapping/relation-alias";
-import { sqlIdentifierKey, sqlIdentifierParts, sqlIdentifierSuffixMatches } from "@/features/sttm/shared/sql-identifiers";
+import { sqlIdentifierKey, sqlIdentifierParts, sqlIdentifierSuffixMatches, renderSqlIdentifier } from "@/features/sttm/shared/sql-identifiers";
 import { scopedJoinEditing, type ScopedJoin } from '@/features/sttm/shared/scoped-join';
 
 const normalizeIdentifier = sqlIdentifierKey;
@@ -157,8 +157,8 @@ export function buildSqlUploadWorkspace(
     if (!sqlIdentifierParts(value).length) return null;
     if (rejectedIdentifiers.has(normalized)) return null;
     const direct = resolvedByIdentifier.get(normalized);
-    if (direct) return direct;
-    if (sqlIdentifierParts(value).length === 3) return String(value).trim();
+    if (direct) return renderSqlIdentifier(sqlIdentifierParts(direct));
+    if (sqlIdentifierParts(value).length === 3) return renderSqlIdentifier(sqlIdentifierParts(value));
     // Unknown short names cannot borrow a candidate or another table's suffix.
     if (references.some(reference => normalizeIdentifier(reference.raw_identifier) === normalized
       && !isResolvedReference(reference))) return null;
@@ -293,9 +293,31 @@ export function buildSqlUploadWorkspace(
   );
   const toWorkspaceSql = (sql: unknown) =>
     rewriteQualifiers(inlineVariables(String(sql ?? "")), qualifierRewrites);
+  const bareOwners = new Map<string,string[]>();
+  for (const relation of (outerScopes[0]?.relations ?? []) as Array<Record<string,unknown>>) {
+    const owner = resolveScopedRelation(relation);
+    if (!owner) continue;
+    const source = ctes.find(cte => String(cte.scope_id) === String(relation.source_scope_id));
+    const outputs = (source?.output_columns ?? []) as Array<Record<string,unknown>>;
+    for (const column of outputs) {
+      const key = sqlIdentifierKey(column.sql_name ?? column.name);
+      bareOwners.set(key,[...(bareOwners.get(key) ?? []),owner]);
+    }
+  }
+  const bareBindings = new Map<string,string>();
   const toWorkspaceColumn = (column: string) => {
     const rewritten = toWorkspaceSql(column);
-    if (!rewritten.includes(".") && singleRelationAlias) return `${singleRelationAlias}.${rewritten}`;
+    if (sqlIdentifierParts(rewritten).length === 1) {
+      const matches = bareOwners.get(sqlIdentifierKey(rewritten)) ?? [];
+      // Physical contracts are not necessarily available at upload. Only bind
+      // a unique proven CTE output; server compilation still verifies its scope.
+      if (matches.length > 1) throw new Error(`Ambiguous unqualified SQL column: ${rewritten}`);
+      const alias = matches.length === 1 ? workspaceAliasFor(matches[0]) : singleRelationAlias;
+      if (alias) {
+        bareBindings.set(sqlIdentifierKey(rewritten),`${alias}.${rewritten}`);
+        return `${alias}.${rewritten}`;
+      }
+    }
     return rewritten;
   };
 
@@ -331,11 +353,17 @@ export function buildSqlUploadWorkspace(
     const isProjectAttribute = hasResolvedSqlVariable
       && (!approvedProjectValueKeys || approvedProjectValueKeys.has(String(variableName).toUpperCase()));
     const transformation = item.transformation ?? item.expression ?? item.preprocessing_rule;
-    const workspaceTransformation = transformation ? toWorkspaceSql(transformation) : null;
+    const workspaceTransformation = transformation ? toWorkspaceSql(transformation).replace(
+      /'(?:''|\\[\s\S]|[^'\\])*'|"(?:""|[^"])*"|--[^\r\n]*|\/\*[\s\S]*?\*\/|[A-Za-z_][A-Za-z0-9_$]*/g,
+      (token, offset: number, text: string) => {
+        if (/^'|^--|^\/\*/.test(token) || /\.\s*$/.test(text.slice(0,offset)) || /^\s*\./.test(text.slice(offset+token.length))) return token;
+        return bareBindings.get(sqlIdentifierKey(token)) ?? token;
+      }) : null;
 
     return {
       id: `upload:${targetColumn}:${index}`,
       targetColumn,
+      targetSqlName: String(item.target_sql_name ?? '') || undefined,
       targetType: String(item.target_data_type ?? item.target_type ?? "TEXT"),
       sourceColumn: isConstant ? null : sourceColumns[0] ?? null,
       sourceColumns,

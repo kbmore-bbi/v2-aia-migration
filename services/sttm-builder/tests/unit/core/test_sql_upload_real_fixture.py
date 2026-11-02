@@ -132,7 +132,7 @@ def compile_frontend_rows(result):
         relation_graph=result['graph'], driving_relation_id=state['drivingTableId'],
         validate_with_explain=False,
         mappings=[MappingSqlMappingItem(
-            target_column=row['targetColumn'], target_type=row['targetType'],
+            target_column=row['targetColumn'], target_sql_name=row.get('targetSqlName'), target_type=row['targetType'],
             mapping_mode=row['mappingMode'], constant_value=row['constantValue'],
             source_columns=row['sourceColumns'], expression=row['expression'],
             rule=row['rule'], status=row['status'],

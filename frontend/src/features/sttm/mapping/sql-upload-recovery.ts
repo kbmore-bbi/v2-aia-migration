@@ -2,8 +2,8 @@
 export type UploadReceipt = {
   request_id: string; status: string; stage?: string; result?: unknown; error_code?: string;
 };
-export const uploadRecoveryKey = (project: string, mapping: string) =>
-  `sql-upload-recovery:v1:${encodeURIComponent(project)}:${encodeURIComponent(mapping || 'new')}`;
+export const uploadRecoveryKey = (project: string, mapping: string, identity = 'legacy') =>
+  `sql-upload-recovery:v2:${encodeURIComponent(identity)}:${encodeURIComponent(project)}:${encodeURIComponent(mapping || 'new')}`;
 
 export async function observeSqlUpload(
   baseUrl: string, project: string, requestId: string, signal: AbortSignal,
@@ -32,7 +32,7 @@ export async function observeSqlUpload(
     }
     await (options?.delay?.() ?? new Promise(resolve => setTimeout(resolve, 1500)));
   }
-  return notFound === attempts && attempts >= 3 ? {...last, status:'not_accepted'} : last;
+  return notFound ? {...last, status:'not_visible'} : last;
 }
 
 export type SavedSqlUpload = {requestId: string; fingerprint: string};

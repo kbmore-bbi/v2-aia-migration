@@ -716,14 +716,14 @@ const {computeAuthoredSqlSemanticKey} = load('frontend/src/features/sttm/mapping
 const {hydrateDerivedColumns} = load('frontend/src/features/sttm/shared/derived-source-columns.ts');
 const {buildCompilerRelationGraph} = load('frontend/src/features/sttm/mapping/mapping-utils.ts');
 const {buildWorkbenchContextSnapshot} = load('frontend/src/features/sttm/context/workbench-context.ts');
-const {sqlIdentifierParts} = load('frontend/src/features/sttm/shared/sql-identifiers.ts');
+const {sqlIdentifierParts,sqlIdentifierKey} = load('frontend/src/features/sttm/shared/sql-identifiers.ts');
 const applyModule = new Module(slicePath, module);
-applyModule._compile(ts.transpileModule(tableRef + '\nmodule.exports = (authoredSqlKeyFromState, hydrateDerivedColumns) => (' + reducer + ');',
+applyModule._compile(ts.transpileModule(tableRef + '\nmodule.exports = (authoredSqlKeyFromState, hydrateDerivedColumns,sqlIdentifierKey) => (' + reducer + ');',
   {compilerOptions: {module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020}}).outputText, slicePath);
 const input = JSON.parse(fs.readFileSync(0, 'utf8'));
 const workspace = buildSqlUploadWorkspace(input.uploaded);
 const state = {sources:[], targets:[], sourceDatabases:[], targetDatabases:[], derivedSources:[]};
-applyModule.exports(computeAuthoredSqlSemanticKey, hydrateDerivedColumns)(state, {payload:workspace});
+applyModule.exports(computeAuthoredSqlSemanticKey, hydrateDerivedColumns,sqlIdentifierKey)(state, {payload:workspace});
 const tables = workspace.sourceTableFqns.map(fqn => {
   const [database, schema, table] = sqlIdentifierParts(fqn); return {database, schema, table};
 });

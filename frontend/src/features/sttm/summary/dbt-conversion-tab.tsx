@@ -154,6 +154,7 @@ function buildSelectedColumnsByTable(
 function mapSummaryMappings(
   mappings: Array<{
     targetColumn: string;
+    targetSqlName?: string;
     targetType: string;
     sourceColumn: string | null;
     sourceColumns?: string[];
@@ -169,6 +170,7 @@ function mapSummaryMappings(
 ): MappingSqlMappingItem[] {
   return mappings.map((mapping) => ({
     target_column: mapping.targetColumn,
+          target_sql_name: mapping.targetSqlName,
     target_type: mapping.targetType || null,
     source_column: mapping.sourceColumn ?? null,
     source_columns: mapping.sourceColumns ?? [],
@@ -205,6 +207,7 @@ type DbtConversionRequestBuilderParams = {
   sourceAttributeGroups: Array<{ qualifiedName: string; columns: Array<{ name?: string }> }>;
   mappings: Array<{
     targetColumn: string;
+    targetSqlName?: string;
     targetType: string;
     sourceColumn: string | null;
     sourceColumns?: string[];

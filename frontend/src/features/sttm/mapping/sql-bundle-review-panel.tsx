@@ -296,24 +296,35 @@ export function SqlBundleReviewPanel({
 
   useEffect(() => {
     setTableReferences(result.import_preview?.table_references ?? []);
-  }, [result.asset_id, result.import_preview?.table_references]);
+  }, [result.asset_id, result.upload_request_id, result.import_preview?.table_references]);
 
   useEffect(() => {
     if (!projectId) return;
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
     let attempts = 0;
+    const deadline = Date.now() + 60000;
+    const deadlineTimer = setTimeout(() => {
+      setReferenceWarning('Reference observation timed out. Existing results are retained; reopen to check again.');
+      controller.abort();
+    },60000);
     const refresh = async () => {
       attempts += 1;
       try {
         if (result.upload_request_id) {
-          await fetch(`${resolveApiBaseUrl()}/v1/upload/sql/requests/${encodeURIComponent(result.upload_request_id)}?project_id=${encodeURIComponent(projectId)}`,
-            {signal:controller.signal, credentials:'include'});
+          const statusResponse = await fetch(`${resolveApiBaseUrl()}/v1/upload/sql/requests/${encodeURIComponent(result.upload_request_id)}?project_id=${encodeURIComponent(projectId)}`,
+            {signal:AbortSignal.any([controller.signal,AbortSignal.timeout(8000)]), credentials:'include'});
+          if (controller.signal.aborted) return;
+          if ([401,403,404,409].includes(statusResponse.status)) {
+            setReferenceWarning('Upload status is unavailable to this session. Existing results are retained; sign in or reopen this upload.');
+            clearTimeout(deadlineTimer); return;
+          }
         }
         const response = await fetch(
           `${resolveApiBaseUrl()}${API_ROUTES.upload.sqlReferences(result.asset_id)}?project_id=${encodeURIComponent(projectId)}${result.upload_request_id ? `&upload_request_id=${encodeURIComponent(result.upload_request_id)}` : ''}`,
-          { signal: controller.signal, credentials: "include" },
+          { signal: AbortSignal.any([controller.signal,AbortSignal.timeout(8000)]), credentials: "include" },
         );
+        if (controller.signal.aborted) return;
         if (!response.ok && response.status < 500) {
           setReferenceWarning(`Reference checks are unavailable (${response.status}). Check that the frontend and backend use the same version. Initial verified results are retained.`);
           return;
@@ -325,17 +336,17 @@ export function SqlBundleReviewPanel({
           setReferenceWarning(null);
           setTableReferences(body.table_references);
           onReferencesChangeRef.current?.(result.asset_id, body.table_references);
-          if (body.status === "ready") return;
+          if (body.status === "ready") { clearTimeout(deadlineTimer); return; }
         }
       } catch {
         if (controller.signal.aborted) return;
       }
-      if (attempts < 20) timer = setTimeout(refresh, 1500);
+      if (attempts < 20 && Date.now() < deadline) timer = setTimeout(refresh, 1500);
       else setReferenceWarning("Background identity and semantic checks have not completed. The initial verified results are retained; no missing-semantics conclusion was made.");
     };
     void refresh();
-    return () => { controller.abort(); if (timer) clearTimeout(timer); };
-  }, [projectId, result.asset_id]);
+    return () => { controller.abort(); clearTimeout(deadlineTimer); if (timer) clearTimeout(timer); };
+  }, [projectId, result.asset_id, result.upload_request_id]);
 
   const coverage = result.import_preview?.coverage ?? {};
   const mappings =

@@ -608,8 +608,16 @@ def _finish_sql_upload_enrichment(
     priority: bool,
     processing_generation: str | None = None,
     learning_document: dict | None = None,
+    publication_owner: dict | None = None,
 ) -> dict:
     """Resolve/create the semantic-view bundle, then release FIR work."""
+    def publish(operation):
+        if not processing_generation:
+            return operation()
+        if not publication_owner:
+            raise RuntimeError('Background publication requires its current worker lease')
+        return SqlUploadJobs(session,settings).publish(publication_owner,operation)
+
     references: list[dict[str, object]] = []
     failures: list[str] = []
     pattern_service: TargetMappingPatternService | None = None
@@ -629,7 +637,7 @@ def _finish_sql_upload_enrichment(
         for item in references:
             item['verification_generation'] = processing_generation
         resolver.store_resolved(asset_id=asset_id, project_id=project_id, items=references,
-            **({'processing_generation': processing_generation} if processing_generation else {}))
+            **({'processing_generation': processing_generation, 'publication_owner': publication_owner} if processing_generation else {}))
         # Fresh bounded passes prioritize unread references and retain successful
         # catalog proofs. Persist every pass, so partial progress remains visible.
         lookup = UploadLookupContext(session)
@@ -644,20 +652,20 @@ def _finish_sql_upload_enrichment(
             lookup.next_pass()
             references = inspect_upload_references(session, settings, references, lookup_context=lookup)
             resolver.store_resolved(asset_id=asset_id, project_id=project_id, items=references,
-            **({'processing_generation': processing_generation} if processing_generation else {}))
+            **({'processing_generation': processing_generation, 'publication_owner': publication_owner} if processing_generation else {}))
         observe(
             "sql_upload.background.reference_resolution.duration_ms",
             (time.perf_counter() - resolution_started) * 1000,
         )
         if bundle_version_id:
             try:
-                curation_service.upsert_document_draft(
+                publish(lambda: curation_service.upsert_document_draft(
                     bundle_version_id=bundle_version_id,
                     asset_id=asset_id,
                     project_id=project_id,
                     workspace_context=enriched_workspace,
                     parsed=parsed,
-                )
+                ))
             except Exception:
                 logger.exception(
                     "Bundle curation draft persistence failed for SQL asset %s",
@@ -669,20 +677,20 @@ def _finish_sql_upload_enrichment(
                 patterns = pattern_service.extract_document_patterns(asset_id=asset_id,
                     project_id=project_id, parsed_document=learning_document or parsed.to_dict(),
                     evidence_class="unvalidated_authored_sql", base_confidence=0.72)
-                deterministic_saved = pattern_service.upsert_patterns(patterns)
-                job = pattern_service.create_learning_job(asset_id=asset_id, project_id=project_id,
-                    patterns=patterns, processing_generation=processing_generation)
+                deterministic_saved = publish(lambda: pattern_service.upsert_patterns(patterns,_in_transaction=True))
+                job = publish(lambda: pattern_service.create_learning_job(asset_id=asset_id, project_id=project_id,
+                    patterns=patterns, processing_generation=processing_generation))
             else:
                 job = pattern_service.get_latest_job_for_asset(asset_id)
             learning_job_id = job.learning_job_id if job else None
         if priority:
-            _record_uploaded_joins(
+            publish(lambda: _record_uploaded_joins(
                 session=session,
                 settings=settings,
                 asset_id=asset_id,
                 parsed=parsed,
                 references=references,
-            )
+            ))
         if not semantic.get("bundle_id"):
             source_refs = [
                 table
@@ -732,11 +740,11 @@ def _finish_sql_upload_enrichment(
                 )
                 enriched_workspace["semantic"] = semantic
         if bundle_version_id and semantic.get("bundle_id"):
-            curation_service.bind_semantic_bundle(
+            publish(lambda: curation_service.bind_semantic_bundle(
                 bundle_version_id=bundle_version_id,
                 semantic_bundle_id=str(semantic["bundle_id"]),
                 base_bundle_hash=str(semantic.get("bundle_hash") or "") or None,
-            )
+            ))
         if semantic.get("bundle_id") and not processing_generation:
             session.sql(
                 f"""
@@ -760,7 +768,7 @@ def _finish_sql_upload_enrichment(
         )
     finally:
         try:
-            enqueue_fir_document_event(
+            publish(lambda: enqueue_fir_document_event(
                 session,
                 asset_id,
                 project_id,
@@ -770,7 +778,7 @@ def _finish_sql_upload_enrichment(
                 workspace_context=enriched_workspace,
                 settings=settings,
                 **({'processing_generation': processing_generation} if processing_generation else {}),
-            )
+            ))
         except Exception:
             failures.append('fir_event_enqueue_failed')
             logger.exception(
@@ -935,7 +943,7 @@ def _resume_sql_upload_job(*, session_lease, settings, request_id, project_id):
                 filename=payload['filename'], background_tasks=pending, client=client,
                 settings=settings, project_service=None, project_id=project_id,
                 session_lease=session_lease, upload_started=started,
-                processing_generation=row['PROCESSING_ID'], **payload['options'])
+                processing_generation=row['PROCESSING_ID'], publication_owner=row, **payload['options'])
             response['upload_request_id'] = request_id
             jobs.save(row, status='preview_ready', stage='verification_and_learning', result=response)
             logger.info('sql_upload.phase request_id=%s stage=preview_persisted duration_ms=%.1f', request_id, (time.perf_counter()-started)*1000)
@@ -978,6 +986,13 @@ def _resume_sql_upload_job(*, session_lease, settings, request_id, project_id):
         observe('sql_upload.durable_worker.duration_ms', (time.perf_counter()-started)*1000)
 
 
+@router.get('/sql/recovery-identity')
+def sql_upload_recovery_identity(client: Annotated[SnowflakeClient, Depends(get_snowflake_client)]):
+    row = client.session.sql('SELECT CURRENT_ACCOUNT() ACCOUNT_ID,CURRENT_USER() USER_ID,CURRENT_ROLE() ROLE_ID').collect()[0]
+    data = row.as_dict() if hasattr(row,'as_dict') else dict(row)
+    return {'scope': hashlib.sha256(json.dumps([data['ACCOUNT_ID'],data['USER_ID'],data['ROLE_ID']]).encode()).hexdigest()}
+
+
 @router.get('/sql/requests/{request_id}')
 def get_sql_upload_request(request_id: str, background_tasks: BackgroundTasks,
     client: Annotated[SnowflakeClient, Depends(get_snowflake_client)],
@@ -1004,6 +1019,7 @@ def _prepare_sql_upload(
     import_behavior, sttm_id, expected_target_table, logical_target_key,
     source_system_key, known_tables, session_lease, upload_started,
     processing_generation: str | None = None,
+    publication_owner: dict | None = None,
 ):
     """Synchronous foreground unit; the upload dependency supplies an exclusive session."""
     sql_text = content.decode("utf-8", errors="replace")
@@ -1206,6 +1222,7 @@ def _prepare_sql_upload(
         priority=mode == "learn_from_it",
         processing_generation=processing_generation,
         learning_document=parsed_document,
+        publication_owner=publication_owner,
     )
 
     selected_source_fqns = {
@@ -1381,9 +1398,15 @@ def get_sql_upload_references(
     upload_request_id: str | None = Query(None),
 ):
     """Return background table resolutions for an uploaded SQL asset."""
-    requests_table = settings.qualify_metadata_object_name('TBL_SQL_UPLOAD_REQUESTS')
-    generation_filter = f" AND COALESCE(ATTRIBUTES:verification_generation::STRING,'') = COALESCE((SELECT PROCESSING_ID FROM {requests_table} WHERE RESULT_PAYLOAD:asset_id::STRING=? AND PROJECT_ID=? AND REQUEST_PAYLOAD:reuse_request_id IS NULL ORDER BY CREATED_AT DESC LIMIT 1),'')"
-    params = [asset_id, project_id, asset_id, project_id]
+    generation_filter = " AND COALESCE(ATTRIBUTES:verification_generation::STRING,'')=''"
+    params = [asset_id, project_id]
+    if not isinstance(upload_request_id,str) or not upload_request_id:
+        requests_table = settings.qualify_metadata_object_name('TBL_SQL_UPLOAD_REQUESTS')
+        durable = client.session.sql(f"SELECT REQUEST_ID FROM {requests_table} WHERE PROJECT_ID=? AND RESULT_PAYLOAD:asset_id::STRING=? AND REQUESTED_BY=CURRENT_USER() AND REQUESTED_ROLE=CURRENT_ROLE() LIMIT 1",
+            [project_id,asset_id]).collect()
+        if durable:
+            return {'asset_id':asset_id,'status':'request_identity_required','table_references':[],
+                'message':'Reopen the saved upload request to read its exact processing snapshot.'}
     if isinstance(upload_request_id, str) and upload_request_id:
         job = SqlUploadJobs(client.session, settings).get(upload_request_id, project_id)
         if not job or (job.get('RESULT_PAYLOAD') or {}).get('asset_id') != asset_id:

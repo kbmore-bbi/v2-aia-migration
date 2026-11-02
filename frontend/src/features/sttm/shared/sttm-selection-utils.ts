@@ -1,3 +1,4 @@
+import { sqlIdentifierKey } from '@/features/sttm/shared/sql-identifiers';
 import type { DatabaseNode, DerivedSource, TableNode } from '@/features/sttm/types/sttm.types';
 
 function flattenSelectedSourceTables(branch: DatabaseNode[]): TableNode[] {
@@ -40,7 +41,7 @@ function mergeSelectedTables(...groups: TableNode[][]): TableNode[] {
   for (const group of groups) {
     for (const table of group) {
       if (!table.isSelected) continue;
-      const key = table.tableId.startsWith("sql-instance:") ? table.tableId : table.qualifiedName.toUpperCase();
+      const key = table.tableId.startsWith("sql-instance:") ? table.tableId : sqlIdentifierKey(table.qualifiedName);
       const current = merged.get(key);
       merged.set(key, {
         ...current,
@@ -65,10 +66,10 @@ export function resolveSelectedSourceTables(state: {
   sources: TableNode[];
 }): TableNode[] {
   const represented = new Set(state.sources.filter(table => table.isSelected && table.tableId.startsWith("sql-instance:"))
-    .map(table => table.qualifiedName.toUpperCase()));
+    .map(table => sqlIdentifierKey(table.qualifiedName)));
   return mergeSelectedTables(
-    state.sources.filter((table) => table.isSelected && (table.tableId.startsWith('sql-instance:') || !represented.has(table.qualifiedName.toUpperCase()))),
-    getSelectedSourceTables(state.sourceDatabases).filter(table => !represented.has(table.qualifiedName.toUpperCase())),
+    state.sources.filter((table) => table.isSelected && (table.tableId.startsWith('sql-instance:') || !represented.has(sqlIdentifierKey(table.qualifiedName)))),
+    getSelectedSourceTables(state.sourceDatabases).filter(table => !represented.has(sqlIdentifierKey(table.qualifiedName))),
   );
 }
 

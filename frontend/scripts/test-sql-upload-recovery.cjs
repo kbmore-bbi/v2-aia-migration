@@ -21,6 +21,8 @@ global.crypto ||= require("node:crypto").webcrypto;
   assert.equal(readSqlUploadHandle(null),null);
   assert.notEqual(uploadRecoveryKey('501','a'),uploadRecoveryKey('502','a'));
   assert.notEqual(uploadRecoveryKey('501','a'),uploadRecoveryKey('501','b'));
+  assert.notEqual(uploadRecoveryKey('501','a','alice-role1'),uploadRecoveryKey('501','a','alice-role2'));
+  assert.notEqual(uploadRecoveryKey('501','a','alice-role1'),uploadRecoveryKey('501','a','bob-role1'));
   const calls=[]; let count=0;
   global.fetch=async(url,options)=>{
    calls.push({url,options});
@@ -38,7 +40,7 @@ global.crypto ||= require("node:crypto").webcrypto;
   const pending=await observeSqlUpload('', '501','saved',signal,{attempts:2,delay});
   assert.equal(pending.status,'running','bounded observation leaves a recoverable state');
   global.fetch=async()=>({ok:false,status:404});
-  assert.equal((await observeSqlUpload('', '501','not-accepted',signal,{attempts:3,delay})).status,'not_accepted');
+  assert.equal((await observeSqlUpload('', '501','not-accepted',signal,{attempts:3,delay})).status,'not_visible');
   global.fetch=async()=>({ok:false,status:403});
   await assert.rejects(observeSqlUpload('', '501','saved',signal,{attempts:2,delay}),/signed-in caller/);
   const aborted=new AbortController(); aborted.abort();

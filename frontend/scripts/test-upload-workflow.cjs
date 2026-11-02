@@ -144,10 +144,11 @@ assert.ok(applyReducer);
 const {computeAuthoredSqlSemanticKey} = load('../src/features/sttm/mapping/authored-sql-key.ts');
 assert.ok(qualifiedTableRef);
 const qualifiedTableRefOrNull = compile(slicePath, `${qualifiedTableRef}\nmodule.exports = qualifiedTableRefOrNull;`);
-const apply = compile(slicePath,`module.exports = (qualifiedTableRefOrNull,authoredSqlKeyFromState,hydrateDerivedColumns) => (${applyReducer});`)(
+const apply = compile(slicePath,`module.exports = (qualifiedTableRefOrNull,authoredSqlKeyFromState,hydrateDerivedColumns,sqlIdentifierKey) => (${applyReducer});`)(
   qualifiedTableRefOrNull,
   computeAuthoredSqlSemanticKey,
   hydrateDerivedColumns,
+  load('../src/features/sttm/shared/sql-identifiers.ts').sqlIdentifierKey,
 );
 function assertSnapshot(nextWorkspace) {
   const state = {sources:[],targets:[],sourceDatabases:[],targetDatabases:[],derivedSources:[]};
@@ -418,7 +419,7 @@ if (process.argv.includes('--upload-json')) {
         ts.forEachChild(node,findCatalog);
       };
       findCatalog(slice);
-      const refresh = compile(slicePath,`module.exports = resolveSelectedSourceTables => (${catalogSource});`)(resolveSelectedSourceTables);
+      const refresh = compile(slicePath,`module.exports = (resolveSelectedSourceTables,sqlIdentifierKey) => (${catalogSource});`)(resolveSelectedSourceTables,load('../src/features/sttm/shared/sql-identifiers.ts').sqlIdentifierKey);
       state.sourceDatabases=[{dbId:'fixture-db',dbName:'REGRESSION_DB',schemas:[{schemaId:'REGRESSION_DB:EVERNEST',schemaName:'EVERNEST',
         tables:actual.sourceTableFqns.map(qualifiedName=>({tableId:qualifiedName,qualifiedName,tableName:qualifiedName.split('.').pop(),isSelected:true,columns:0})),tablesLoaded:true}]}];
       state.loadState={tablesBySchema:{}};

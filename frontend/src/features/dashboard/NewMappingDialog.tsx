@@ -338,12 +338,23 @@ export default function NewMappingDialog({
   const [learningStatus, setLearningStatus] = useState("queued");
   const [selectedProjectValueNames, setSelectedProjectValueNames] = useState<string[]>([]);
 
+  const [recoveryIdentity,setRecoveryIdentity] = useState<string | null>(null);
+  useEffect(() => {
+    if (!open) return;
+    setRecoveryIdentity(null);
+    const controller = new AbortController();
+    fetch(`${resolveApiBaseUrl()}/v1/upload/sql/recovery-identity`, {signal:AbortSignal.any([controller.signal,AbortSignal.timeout(8000)])})
+      .then(async response => { if (!response.ok) throw new Error('identity unavailable'); return response.json(); })
+      .then(body => { if (!controller.signal.aborted && typeof body.scope === 'string') setRecoveryIdentity(body.scope); })
+      .catch(() => {});
+    return () => controller.abort();
+  },[open]);
   const [uploadRecoveryNotice, setUploadRecoveryNotice] = useState("");
   const recoverSqlUpload = async (requestId: string, project: string, signal: AbortSignal) => {
     const receipt = await observeSqlUpload(resolveApiBaseUrl(), project, requestId, signal);
     if (signal.aborted) return;
     const clearHandle = () => {
-      const key = uploadRecoveryKey(project, existingSttmId || '');
+      const key = uploadRecoveryKey(project, existingSttmId || '', recoveryIdentity || '');
       if (readSqlUploadHandle(localStorage.getItem(key))?.requestId === requestId) localStorage.removeItem(key);
     };
     if (receipt.result) {
@@ -353,7 +364,7 @@ export default function NewMappingDialog({
       setSelectedProjectValueNames(bindings.filter(item => item.project_value_candidate).map(item => item.name));
       setUploadRecoveryNotice(receipt.status === 'failed' ? 'The preview is saved; background processing failed. You can review the SQL and retry the upload.' : receipt.status !== 'completed' ? 'The preview is saved. Reference and learning preparation continue; Check upload refreshes their status.' : '');
       // Only a known terminal outcome retires the browser's recovery handle.
-      if (['completed','failed'].includes(receipt.status)) clearHandle();
+      // Keep the handle until successful Apply; reload must recover this preview.
     } else if (receipt.status === 'needs_reupload') {
       clearHandle();
       setUploadRecoveryNotice('The upload processor changed. Select the file again for a new processing run; the earlier run remains in history.');
@@ -370,7 +381,7 @@ export default function NewMappingDialog({
   const checkSavedUpload = async () => {
     abortControllerRef.current?.abort();
     const project = selectedProjectId || projectId || 'default';
-    const saved = readSqlUploadHandle(localStorage.getItem(uploadRecoveryKey(project, existingSttmId || '')));
+    const saved = readSqlUploadHandle(localStorage.getItem(uploadRecoveryKey(project, existingSttmId || '', recoveryIdentity || '')));
     if (!saved) return;
     const controller = new AbortController();
     abortControllerRef.current?.abort(); abortControllerRef.current = controller;
@@ -380,13 +391,13 @@ export default function NewMappingDialog({
     finally { setUploading(false); setUploadingOperation(''); }
   };
   useEffect(() => {
-    if (!open) return;
+    if (!open || !recoveryIdentity) return;
     setUploadRecoveryNotice('');
     void checkSavedUpload();
     return () => abortControllerRef.current?.abort();
     // Recovery is scoped to the same project and mapping across reloads.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, selectedProjectId, projectId, existingSttmId]);
+  }, [open, selectedProjectId, projectId, existingSttmId, recoveryIdentity]);
 
   const handleFileUpload = async (
     e: React.ChangeEvent<HTMLInputElement>,
@@ -428,8 +439,9 @@ export default function NewMappingDialog({
       if (knownTables.length) formData.append("known_tables", JSON.stringify(knownTables));
 
       if (type === 'sql') {
+        if (!recoveryIdentity) throw new Error('Your upload identity is not ready. Reopen this dialog after signing in.');
         const project = selectedProjectId || projectId || 'default';
-        const key = uploadRecoveryKey(project, existingSttmId || '');
+        const key = uploadRecoveryKey(project, existingSttmId || '', recoveryIdentity || '');
         const fingerprint = await sqlUploadFingerprint(file, Array.from(formData.entries())
           .filter(([name])=>name !== 'file').map(([name,value])=>[name,String(value)]));
         if (controller.signal.aborted) return;
@@ -618,6 +630,7 @@ export default function NewMappingDialog({
         projectName: projectOptions?.find((option) => option.value === selectedProject)?.label ?? null,
         snapshotId: saved?.snapshot_id ?? createdSttm?.last_snapshot_id ?? null,
       }));
+      localStorage.removeItem(uploadRecoveryKey(selectedProject, existingSttmId || '', recoveryIdentity || ''));
       sessionStorage.removeItem("upload_parsed_data");
       setUploadResult(null);
       setSelectedMode(null);
@@ -1165,6 +1178,11 @@ export default function NewMappingDialog({
             <AiaBox role="status">
               <AiaText>{uploadRecoveryNotice}</AiaText>
               <AiaButton onClick={() => void checkSavedUpload()} disabled={uploading}>Check upload</AiaButton>
+              <AiaButton disabled={uploading || !recoveryIdentity} onClick={() => {
+                if (!recoveryIdentity) return;
+                localStorage.removeItem(uploadRecoveryKey(selectedProjectId || projectId || 'default',existingSttmId || '',recoveryIdentity));
+                setUploadResult(null); setUploadRecoveryNotice('');
+              }}>Discard pending import</AiaButton>
             </AiaBox>
           )}
           {selectedMode && !uploadResult && (

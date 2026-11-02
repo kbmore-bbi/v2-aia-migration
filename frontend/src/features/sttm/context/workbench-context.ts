@@ -1,3 +1,4 @@
+import { sqlTableReference } from '@/features/sttm/shared/sql-identifiers';
 import type {
   MappingIntent,
   SemanticContextItem,
@@ -96,13 +97,7 @@ export type WorkbenchSnapshotInput = {
 };
 
 export function tableRefFromQualifiedName(qualifiedName?: string | null): TableRef | null {
-  if (!qualifiedName) return null;
-  const parts = qualifiedName
-    .split(".")
-    .map((part) => part.replace(/^"|"$/g, "").trim())
-    .filter(Boolean);
-  if (parts.length < 3) return null;
-  return { database: parts[0], schema: parts[1], table: parts.slice(2).join(".") };
+  return qualifiedName ? sqlTableReference(qualifiedName) : null;
 }
 
 function candidateTableFqn(value: unknown): string | null {
@@ -377,6 +372,7 @@ export function buildWorkbenchContextSnapshot(
     mapping_rows: (input.mappings ?? []).map((mapping, targetOrdinal) => ({
       id: mapping.id,
       target_column: mapping.targetColumn,
+      target_sql_name: mapping.targetSqlName,
       target_type: mapping.targetType,
       source_columns: mapping.sourceColumns ?? (mapping.sourceColumn ? [mapping.sourceColumn] : []),
       source_dependencies: mapping.sourceDependencies ?? [],
