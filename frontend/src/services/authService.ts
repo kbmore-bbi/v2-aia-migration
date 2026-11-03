@@ -1,3 +1,4 @@
+import { onCacheIdentityChange, cacheScope, setCacheIdentity } from '@/services/session-cache-scope';
 import { getApiData } from '@/api/axiosInstance';
 import { API_ROUTES } from '@/api/routes';
 import type { PermissionSet, UserSession } from '@/types/user';
@@ -18,7 +19,7 @@ let sessionGeneration = 0;
 /** Non-secret scope for in-flight reads; never share across logout or identity changes. */
 export function getAuthenticatedReadScope(): string | null {
   const session = cachedUserSession?.value;
-  return session ? `${sessionGeneration}:${session.user_id}:${session.app_persona}` : null;
+  return session ? JSON.stringify([sessionGeneration,session.user_id,session.app_persona,session.snowflake_role ?? null]) : null;
 }
 
 function resolveDisplayName(session: UserSession): string {
@@ -98,6 +99,7 @@ function clearStoredRole() {
 
 export function clearBrowserWorkbenchSession() {
   sessionGeneration += 1;
+  setCacheIdentity(null);
   cachedUserSession = null;
   pendingUserSession = null;
   clearStoredDisplayName();
@@ -107,6 +109,7 @@ export function clearBrowserWorkbenchSession() {
   }
   try {
     window.localStorage.removeItem(STTM_BUILDER_SESSION_STORAGE_KEY);
+    window.localStorage.removeItem("sttm-cache-identity");
     // Also clear the legacy sessionStorage key if it still exists.
     window.sessionStorage.removeItem(STTM_BUILDER_SESSION_STORAGE_KEY_LEGACY);
     window.sessionStorage.removeItem("sttm.activeSemanticContext");
@@ -130,8 +133,8 @@ export type UserRolesResponse = {
 };
 
 export const authService = {
-  getSession: async (): Promise<UserSession> => {
-    if (cachedUserSession && cachedUserSession.expiresAt > Date.now()) {
+  getSession: async (forceRefresh = false): Promise<UserSession> => {
+    if (!forceRefresh && cachedUserSession && cachedUserSession.expiresAt > Date.now()) {
       return cachedUserSession.value;
     }
     if (pendingUserSession) return pendingUserSession;
@@ -141,6 +144,16 @@ export const authService = {
     })
       .then((value) => {
         if (generation !== sessionGeneration) throw new Error('Authenticated session changed.');
+        const nextIdentity = JSON.stringify([value.user_id, value.app_persona, value.snowflake_role ?? null]);
+        const priorIdentity = cacheScope();
+        let persistedIdentity: string | null = null;
+        try { persistedIdentity = window.localStorage.getItem('sttm-cache-identity'); } catch { /* Browser storage is optional. */ }
+        if ((priorIdentity && priorIdentity !== nextIdentity) || (persistedIdentity && persistedIdentity !== nextIdentity))
+          clearBrowserWorkbenchSession();
+        setCacheIdentity(nextIdentity);
+        try { window.localStorage.setItem('sttm-cache-identity', nextIdentity); } catch { /* Browser storage is optional. */ }
+        if (priorIdentity && priorIdentity !== nextIdentity && typeof window !== 'undefined')
+          window.location.reload(); // Redux/page state must also leave the previous identity.
         persistDisplayName(value);
         persistRole(value);
         cachedUserSession = {
@@ -183,3 +196,10 @@ export const authService = {
     window.location.assign(`/api${API_ROUTES.auth.logout}`);
   },
 };
+
+onCacheIdentityChange(() => {
+  if (cacheScope() !== null) return;
+  sessionGeneration++;
+  cachedUserSession = null;
+  pendingUserSession = null;
+});

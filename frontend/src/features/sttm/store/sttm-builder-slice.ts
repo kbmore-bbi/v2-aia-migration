@@ -1698,7 +1698,7 @@ export interface CacheMetadata {
   derivedSourcesFetchedAt: string | null;
 }
 
-const CACHE_FRESHNESS_MS = 5 * 60 * 1000; // 5 minutes
+const CACHE_FRESHNESS_MS = Number.MAX_SAFE_INTEGER; // Retain loaded workspace metadata until explicit invalidation.
 
 function isCacheFresh(fetchedAt: string | null): boolean {
   if (!fetchedAt) return false;
@@ -6565,8 +6565,8 @@ export const sttmBuilderSlice = createSlice({
           .map((ref) => ({ database: ref.database, schema: ref.schema, table: ref.table }));
         const rawSources = (rawSourceCandidates.length ? rawSourceCandidates : derivedInputSources)
           .filter((ref, index, all) => all.findIndex((other) =>
-            `${other.database}.${other.schema}.${other.table}`.toUpperCase()
-              === `${ref.database}.${ref.schema}.${ref.table}`.toUpperCase()) === index);
+            sqlIdentifierKey(`${other.database}.${other.schema}.${other.table}`)
+              === sqlIdentifierKey(`${ref.database}.${ref.schema}.${ref.table}`)) === index);
         state.unresolvedSourceTables = Array.isArray(snapshot?.unresolved_source_tables)
           ? (snapshot.unresolved_source_tables as unknown[]).map(String).filter(Boolean)
           : [];

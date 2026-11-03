@@ -27,6 +27,7 @@ SKILLS_STAGE_NAME = "STTM_AGENT_SKILLS"
 BASE_SQL_FILES = [
     ROOT_DIR / "infra/snowflake/fir_system/tables/tbl_fir_agent_recommendations.sql",
     ROOT_DIR / "infra/snowflake/create-table-ddl.sql",
+    ROOT_DIR / "infra/snowflake/sql_upload_recovery_v1.sql",
     ROOT_DIR
     / "infra/snowflake/migrations/20260723_warehouse_routing_conversation_artifacts.sql",
     ROOT_DIR / "infra/snowflake/migrations/20260731_project_attributes.sql",
@@ -272,6 +273,8 @@ def parse_args() -> argparse.Namespace:
             "do not deploy agents, tasks, streams, stages, skills, or grants."
         ),
     )
+    parser.add_argument("--sql-upload-recovery-only", action="store_true",
+        help="Install and verify SQL upload recovery only; preserve agents, tasks, streams and grants.")
     args = parser.parse_args()
     if args.fir_queue_interval_minutes is not None and not 1 <= args.fir_queue_interval_minutes <= 1440:
         parser.error("--fir-queue-interval-minutes must be between 1 and 1440")
@@ -976,6 +979,14 @@ def restore_fir_task_states(connection, namespace: str, prior: dict[str, str],
     print(f"[bootstrap-sttm-metadata] FIR task policy {policy}: {len(desired)} tasks enabled.")
 
 
+def verify_sql_upload_recovery(connection, namespace):
+    import sys
+    sys.path.insert(0, str(ROOT_DIR / "services/sttm-builder"))
+    from app.core.sql_upload_jobs import verify_upload_schema
+    from snowflake.snowpark import Session
+    verify_upload_schema(Session.builder.config("connection", connection).create(), f"{namespace}.TBL_SQL_UPLOAD_REQUESTS")
+
+
 def main() -> int:
     args = parse_args()
     if args.check_release_parity:
@@ -989,6 +1000,14 @@ def main() -> int:
 
     with connect(args) as connection:
         activate_session(connection, args)
+        if getattr(args, "sql_upload_recovery_only", False):
+            apply_sql_files(connection, [ROOT_DIR / "infra/snowflake/sql_upload_recovery_v1.sql"],
+                namespace=namespace, warehouse=args.warehouse, role=args.role, database=args.database,
+                semantic_namespace=semantic_namespace, semantic_table_object=args.semantic_table_object,
+                semantic_column_object=args.semantic_column_object, semantic_native_object=args.semantic_native_object)
+            verify_sql_upload_recovery(connection, namespace)
+            print("[bootstrap-sttm-metadata] SQL upload recovery installed and verified; no grants modified.")
+            return 0
         if args.performance_r13_only:
             apply_sql_files(
                 connection,
@@ -1049,6 +1068,7 @@ def main() -> int:
             semantic_column_object=args.semantic_column_object,
             semantic_native_object=args.semantic_native_object,
         )
+        verify_sql_upload_recovery(connection, namespace)
         if args.preserve_semantic_registry:
             verify_existing_semantic_registry(connection, semantic_namespace, args)
         else:

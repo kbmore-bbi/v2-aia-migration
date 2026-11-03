@@ -922,28 +922,39 @@ class TargetMappingPatternService:
     def _persisted_job_patterns(self, patterns: list[TargetMappingPatternV2]) -> list[TargetMappingPatternV2]:
         """Resolve the actual MERGE winners before constructing foreign work IDs."""
         resolved: dict[str, TargetMappingPatternV2] = {}
+        normalized = []
         for pattern in patterns:
             if getattr(self._settings, "fir_canonical_history_v1", False):
                 from app.core.fir_canonical import canonical_key
-                pattern = pattern.model_copy(update={"reuse_key": canonical_key(pattern.model_dump(mode="json"))})
-            target = str(pattern.target_contract.get("target_fqn") or pattern.target_contract.get("target_table") or "")
-            column = str(pattern.target_contract.get("target_column") or "")
-            rows = self._session.sql(
-                f"SELECT PATTERN_ID FROM {self._patterns_table} WHERE STATUS = 'active' AND SUPERSEDED_BY IS NULL "
-                "AND TARGET_TABLE = ? AND TARGET_COLUMN = ? "
-                "AND (CONTENT_HASH = ? OR (? <> '' AND PATTERN_PAYLOAD:reuse_key::STRING = ?)) "
-                "AND COALESCE(PATTERN_PAYLOAD:target_contract:contract_version::STRING, '') = ? "
-                "AND SCOPE = ? AND (SCOPE NOT IN ('project','mapping') OR COALESCE(PROJECT_ID,'') = ?) "
-                "AND (SCOPE <> 'mapping' OR COALESCE(STTM_ID,'') = ?) LIMIT 2",
-                params=[target, column, pattern.content_hash, pattern.reuse_key or "", pattern.reuse_key or "",
-                        str(pattern.target_contract.get("contract_version") or ""), pattern.scope,
-                        pattern.project_id or "", pattern.sttm_id or ""],
-            ).collect()
-            identifiers = {str(row.as_dict()["PATTERN_ID"]) for row in rows}
-            if len(identifiers) != 1:
-                raise ValueError("Learning work requires one unambiguous persisted canonical pattern")
-            identifier = next(iter(identifiers))
-            resolved.setdefault(identifier, pattern.model_copy(update={"pattern_id": identifier}))
+                pattern = pattern.model_copy(update={"reuse_key":canonical_key(pattern.model_dump(mode="json"))})
+            normalized.append(pattern)
+        # At most 50 canonical lookups per statement, instead of one round trip per row.
+        for start in range(0,len(normalized),50):
+            chunk = normalized[start:start+50]
+            queries, params = [], []
+            for ordinal, pattern in enumerate(chunk):
+                queries.append(f"SELECT {ordinal} ORDINAL, PATTERN_ID FROM {self._patterns_table} WHERE STATUS = 'active' AND SUPERSEDED_BY IS NULL "
+                    "AND TARGET_TABLE = ? AND TARGET_COLUMN = ? "
+                    "AND (CONTENT_HASH = ? OR (? <> '' AND PATTERN_PAYLOAD:reuse_key::STRING = ?)) "
+                    "AND COALESCE(PATTERN_PAYLOAD:target_contract:contract_version::STRING, '') = ? "
+                    "AND SCOPE = ? AND (SCOPE NOT IN ('project','mapping') OR COALESCE(PROJECT_ID,'') = ?) "
+                    "AND (SCOPE <> 'mapping' OR COALESCE(STTM_ID,'') = ?) QUALIFY ROW_NUMBER() OVER (ORDER BY PATTERN_ID) <= 2")
+                params.extend([str(pattern.target_contract.get('target_fqn') or pattern.target_contract.get('target_table') or ''),
+                    str(pattern.target_contract.get('target_column') or ''),pattern.content_hash,pattern.reuse_key or '',pattern.reuse_key or '',
+                    str(pattern.target_contract.get('contract_version') or ''),pattern.scope,pattern.project_id or '',pattern.sttm_id or ''])
+            if not queries:
+                continue
+            rows = self._session.sql(' UNION ALL '.join(queries),params=params).collect()
+            winners = {index:set() for index in range(len(chunk))}
+            for row in rows:
+                data = row.as_dict() if hasattr(row,'as_dict') else dict(row)
+                winners[int(data['ORDINAL'])].add(str(data['PATTERN_ID']))
+            for ordinal, pattern in enumerate(chunk):
+                identifiers = winners[ordinal]
+                if len(identifiers) != 1:
+                    raise ValueError("Learning work requires one unambiguous persisted canonical pattern")
+                identifier = next(iter(identifiers))
+                resolved.setdefault(identifier,pattern.model_copy(update={'pattern_id':identifier}))
         return list(resolved.values())
 
     def create_learning_job(

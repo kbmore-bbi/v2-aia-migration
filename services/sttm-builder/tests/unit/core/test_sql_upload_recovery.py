@@ -333,3 +333,36 @@ def test_stale_optional_publication_is_rejected_before_callback():
     jobs.publish(current,lambda:invoked.append('current'))
     assert invoked==['current']
     assert jobs.session.statements[-1]=='COMMIT'
+
+
+def test_recovered_receipt_hydrates_current_verified_references(monkeypatch):
+    from app.routers import upload
+    from fastapi import BackgroundTasks
+    jobs=service(); row=accept(jobs); claimed=jobs.claim(row['REQUEST_ID'],'501')
+    old=[{'raw_identifier':'D.S.T','catalog_status':'unknown'}]
+    jobs.save(claimed,status='completed',result={'asset_id':'asset','import_preview':{'table_references':old}})
+    current=[{'raw_identifier':'D.S.T','catalog_status':'available'}]
+    monkeypatch.setattr(upload,'get_sql_upload_references',lambda *args:{'status':'ready','table_references':current})
+    receipt=upload.get_sql_upload_request(row['REQUEST_ID'],BackgroundTasks(),SimpleNamespace(session=jobs.session),Settings(),'501',None)
+    assert receipt['result']['import_preview']['table_references']==current
+    assert jobs.get(row['REQUEST_ID'],'501')['RESULT_PAYLOAD']['import_preview']['table_references']==old
+
+
+def test_admission_configuration_failure_is_confirmed_rejection(monkeypatch):
+    import asyncio
+    from io import BytesIO
+    from unittest.mock import Mock
+    from fastapi import BackgroundTasks,UploadFile,HTTPException
+    from app.routers import upload
+    from app.core.sql_upload_jobs import UploadConfigurationError
+    job=Mock();job.accept.side_effect=UploadConfigurationError('missing dependency')
+    monkeypatch.setattr(upload,'SqlUploadJobs',Mock(return_value=job))
+    tasks=BackgroundTasks()
+    with pytest.raises(HTTPException) as error:
+        asyncio.run(upload.upload_sql(background_tasks=tasks,client=Mock(),settings=Settings(),semantic_service=Mock(),project_service=Mock(),
+            file=UploadFile(filename='simple.sql',file=BytesIO(b'SELECT 1')),project_id='501',upload_request_id='request-rejected12',
+            mode='auto_populate',source_table_hints='',target_table_hint='',workspace_context='',import_behavior='preview',
+            sttm_id='',expected_target_table='',logical_target_key='',source_system_key='',known_tables='',session_lease=Mock()))
+    assert error.value.status_code==503 and error.value.detail['accepted'] is False
+    assert error.value.detail['code']=='sql_upload_dependency_unavailable'
+    assert not tasks.tasks

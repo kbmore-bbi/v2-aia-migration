@@ -34,6 +34,7 @@ class ColumnMapping:
     constant_value: str | None = None
     target_table: str | None = None
     target_sql_name: str | None = None
+    bound_expression: str | None = None
     physical_source_columns: list[str] = field(default_factory=list)
     lineage_path: list[dict[str, Any]] = field(default_factory=list)
     unresolved_references: list[str] = field(default_factory=list)
@@ -45,6 +46,7 @@ class ColumnMapping:
             "target_alias": self.target_alias,
             "target_sql_name": self.target_sql_name,
             "transformation": self.transformation,
+            "bound_expression": self.bound_expression,
             "source_columns": self.source_columns,
             "mapping_mode": self.mapping_mode,
             "constant_value": self.constant_value,
@@ -1332,7 +1334,7 @@ def _derived_candidate_reasons(select: Any) -> list[str]:
     return reasons
 
 
-def _projection_outputs(select: Any) -> list[dict[str, Any]]:
+def _projection_outputs(select: Any, scope=None) -> list[dict[str, Any]]:
     aliases, relations = _scope_relations(select)
     outputs: list[dict[str, Any]] = []
     for index, expression in enumerate(select.expressions):
@@ -1353,16 +1355,60 @@ def _projection_outputs(select: Any) -> list[dict[str, Any]]:
             continue
         references: list[dict[str, str]] = []
         unresolved: list[str] = []
-        for column in inner.find_all(exp.Column):
+        bound = inner.copy()
+        bound_columns = list(bound.find_all(exp.Column))
+        for column_index, column in enumerate(inner.find_all(exp.Column)):
             qualifier = str(column.table or "").strip().upper()
+            binding_alias = str(column.table or "")
+            if binding_alias and scope:
+                identifier = column.args.get('table')
+                key = identifier.name if identifier.args.get('quoted') else identifier.name.upper()
+                matching_aliases = []
+                for name, (node, _) in scope.selected_sources.items():
+                    alias_node = node.args.get('alias')
+                    alias_identifier = alias_node.this if alias_node else node.this
+                    if isinstance(alias_identifier, exp.Identifier):
+                        alias_key = alias_identifier.name if alias_identifier.args.get('quoted') else alias_identifier.name.upper()
+                        if alias_key == key:
+                            matching_aliases.append(name)
+                if len(matching_aliases) == 1:
+                    binding_alias = matching_aliases[0]
             relation = aliases.get(qualifier) if qualifier else None
             if not relation and not qualifier and len(relations) == 1:
                 relation = relations[0]
+                if scope and len(scope.selected_sources) == 1:
+                    binding_alias = next(iter(scope.selected_sources))
+            if not relation and not qualifier and scope is not None:
+                # Scope.selected_sources resolves nested/shadowed CTEs correctly.
+                # Only explicit projected outputs provide positive ownership evidence.
+                key = column.name if column.this.args.get('quoted') else column.name.upper()
+                owners = []
+                from sqlglot.optimizer.scope import Scope
+                for alias, (_, source) in scope.selected_sources.items():
+                    if not isinstance(source, Scope):
+                        continue
+                    identifiers = [item.args.get('alias') if isinstance(item, exp.Alias)
+                        else item.this if isinstance(item, exp.Column) else None
+                        for item in source.expression.selects]
+                    keys = {identifier.name if identifier.args.get('quoted') else identifier.name.upper()
+                            for identifier in identifiers if isinstance(identifier, exp.Identifier)}
+                    if key in keys:
+                        owners.append((alias, aliases.get(alias.upper(), alias)))
+                if len(owners) == 1:
+                    binding_alias, relation = owners[0]
             if not relation:
                 unresolved.append(_render_sql(column))
+            if binding_alias and not qualifier and _nearest_select(column) is select and scope:
+                source_node = scope.selected_sources[binding_alias][0]
+                table_alias = source_node.args.get('alias')
+                identifier = table_alias.this if table_alias else source_node.this
+                if isinstance(identifier, exp.Identifier):
+                    bound_columns[column_index].set('table',identifier.copy())
             references.append(
                 {
                     "relation": relation or qualifier,
+                    "binding_alias": binding_alias,
+                    "column_sql": column.this.sql(dialect="snowflake"),
                     "column": str(column.name or ""),
                     "reference": _render_sql(column),
                 }
@@ -1370,7 +1416,9 @@ def _projection_outputs(select: Any) -> list[dict[str, Any]]:
         outputs.append(
             {
                 "name": output_name or f"_EXPR_{index + 1}",
+                "sql_name": (expression.args.get('alias') if isinstance(expression, exp.Alias) else inner.this if isinstance(inner, exp.Column) else exp.to_identifier(output_name or f"_EXPR_{index + 1}")).sql(dialect="snowflake"),
                 "expression": _render_sql(inner),
+                "bound_expression": _render_sql(bound),
                 "source_references": references,
                 "unresolved_references": unresolved,
                 "ordinal": index,
@@ -1387,6 +1435,8 @@ def _enrich_lineage_v3(
     cte_definitions: list[CTEDefinition],
     result: ParsedSqlDocument,
 ) -> None:
+    from sqlglot.optimizer.scope import traverse_scope
+    scopes = {id(scope.expression):scope for scope in traverse_scope(stmt)}
     cte_nodes = list(stmt.find_all(exp.CTE))
     cte_by_name = {
         str(cte.alias or "").strip().upper(): cte for cte in cte_nodes if cte.alias
@@ -1400,7 +1450,7 @@ def _enrich_lineage_v3(
         cte_select = cte.this.find(exp.Select)
         if cte_select is None:
             continue
-        outputs = _projection_outputs(cte_select)
+        outputs = _projection_outputs(cte_select, scopes.get(id(cte_select)))
         outputs_by_cte[name] = {
             str(item.get("name") or "").upper(): item for item in outputs
         }
@@ -1432,55 +1482,35 @@ def _enrich_lineage_v3(
         ):
             dependency_definition.downstream_consumers.append("FINAL_PROJECTION")
 
-    def resolve_reference(
-        relation: str,
-        column: str,
-        *,
-        stack: tuple[str, ...] = (),
-    ) -> tuple[list[str], list[dict[str, Any]], list[str]]:
-        relation_key = str(relation or "").upper()
-        column_key = str(column or "").upper()
-        identity = f"{relation_key}.{column_key}"
-        if relation_key in outputs_by_cte:
-            if identity in stack:
-                return [], [], [f"cyclic_lineage:{identity}"]
-            output = outputs_by_cte[relation_key].get(column_key)
-            if output is None:
-                return [], [], [f"unresolved_cte_output:{identity}"]
-            leaves: list[str] = []
-            path = [
-                {
-                    "kind": "cte_output",
-                    "relation": relation,
-                    "column": column,
-                    "expression": output.get("expression"),
-                }
-            ]
-            unresolved = list(output.get("unresolved_references") or [])
-            for source in output.get("source_references") or []:
-                child_leaves, child_path, child_unresolved = resolve_reference(
-                    str(source.get("relation") or ""),
-                    str(source.get("column") or ""),
-                    stack=(*stack, identity),
-                )
-                leaves.extend(child_leaves)
-                path.extend(child_path)
-                unresolved.extend(child_unresolved)
-            return (
-                list(dict.fromkeys(leaves)),
-                path,
-                list(dict.fromkeys(unresolved)),
-            )
-        if relation_key:
-            leaf = f"{relation}.{column}"
-            return (
-                [leaf],
-                [{"kind": "physical_column", "column": leaf}],
-                [],
-            )
-        return [], [], [f"unresolved_column:{column}"]
+    def identifier_key(sql):
+        identifier = sqlglot.parse_one(sql, read='snowflake', into=exp.Identifier)
+        return identifier.name if identifier.args.get('quoted') else identifier.name.upper()
 
-    outer_outputs = _projection_outputs(outer_select)
+    def resolve_scoped(scope, source, stack=()):
+        from sqlglot.optimizer.scope import Scope
+        alias = source.get('binding_alias')
+        column = source.get('column_sql') or source['column']
+        if not scope or not alias or alias not in scope.selected_sources:
+            return [], [], [f"unresolved_column:{source.get('reference')}"]
+        _, owner = scope.selected_sources[alias]
+        if not isinstance(owner, Scope):
+            leaf = f"{_qualified_table_name(owner)}.{column}"
+            return [leaf], [{'kind':'physical_column','column':leaf}], []
+        identity = (id(owner), identifier_key(column))
+        if identity in stack:
+            return [], [], [f"cyclic_lineage:{column}"]
+        outputs = _projection_outputs(owner.expression, owner)
+        matches = [output for output in outputs if output.get('sql_name') and identifier_key(output['sql_name']) == identity[1]]
+        if len(matches) != 1:
+            return [], [], [f"unresolved_cte_output:{alias}.{column}"]
+        output = matches[0]
+        leaves, path, unresolved = [], [{'kind':'cte_output','relation':alias,'column':column,'expression':output['expression']}], list(output['unresolved_references'])
+        for child in output['source_references']:
+            child_leaves, child_path, child_unresolved = resolve_scoped(owner,child,(*stack,identity))
+            leaves.extend(child_leaves); path.extend(child_path); unresolved.extend(child_unresolved)
+        return list(dict.fromkeys(leaves)), path, list(dict.fromkeys(unresolved))
+
+    outer_outputs = _projection_outputs(outer_select, scopes.get(id(outer_select)))
     for mapping, output in zip(mappings, outer_outputs):
         leaves: list[str] = []
         lineage_path: list[dict[str, Any]] = [
@@ -1492,13 +1522,11 @@ def _enrich_lineage_v3(
         ]
         unresolved = list(output.get("unresolved_references") or [])
         for source in output.get("source_references") or []:
-            child_leaves, child_path, child_unresolved = resolve_reference(
-                str(source.get("relation") or ""),
-                str(source.get("column") or ""),
-            )
+            child_leaves, child_path, child_unresolved = resolve_scoped(scopes.get(id(outer_select)),source)
             leaves.extend(child_leaves)
             lineage_path.extend(child_path)
             unresolved.extend(child_unresolved)
+        mapping.bound_expression = output.get("bound_expression")
         mapping.physical_source_columns = list(dict.fromkeys(leaves))
         mapping.lineage_path = lineage_path
         mapping.unresolved_references = list(dict.fromkeys(unresolved))

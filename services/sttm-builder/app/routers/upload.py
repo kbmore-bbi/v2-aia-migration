@@ -46,7 +46,7 @@ from app.core.fir_document_ingestion import (
 )
 from app.core.project_service import ProjectService
 from app.core.performance import observe
-from app.core.sql_upload_jobs import SqlUploadJobs, fingerprint as upload_fingerprint
+from app.core.sql_upload_jobs import SqlUploadJobs, fingerprint as upload_fingerprint, verify_upload_schema, is_upload_configuration_error
 from app.core.upload_reference_status import (
     UploadLookupContext, classify_reference, identifier_parts, inspect_upload_references, qualified_identifier,
 )
@@ -609,6 +609,7 @@ def _finish_sql_upload_enrichment(
     processing_generation: str | None = None,
     learning_document: dict | None = None,
     publication_owner: dict | None = None,
+    known_tables: list[str] | None = None,
 ) -> dict:
     """Resolve/create the semantic-view bundle, then release FIR work."""
     def publish(operation):
@@ -633,7 +634,7 @@ def _finish_sql_upload_enrichment(
         compatible = [item for item in stored if item.get('verification_generation') == processing_generation]
         references = compatible or _qualified_upload_references(
             session, settings, project_id=project_id, references=reference_candidates,
-            use_context=parsed.use_context, known_tables=[])
+            use_context=parsed.use_context, known_tables=known_tables or [])
         for item in references:
             item['verification_generation'] = processing_generation
         resolver.store_resolved(asset_id=asset_id, project_id=project_id, items=references,
@@ -901,6 +902,11 @@ async def upload_sql(
                 logger.info('sql_upload.phase request_id=%s stage=accepted duration_ms=%.1f', upload_request_id, (time.perf_counter()-upload_started)*1000)
         except ValueError as exc:
             raise HTTPException(409, str(exc)) from exc
+        except Exception as exc:
+            if is_upload_configuration_error(exc):
+                raise HTTPException(503, {'code':'sql_upload_dependency_unavailable', 'accepted':False,
+                    'message':'SQL upload is unavailable. An administrator must verify the upload recovery migration and role access.'}) from exc
+            raise
         background_tasks.add_task(_resume_sql_upload_job, session_lease=session_lease,
             settings=settings, request_id=upload_request_id, project_id=project_id)
         from fastapi.responses import JSONResponse
@@ -987,7 +993,15 @@ def _resume_sql_upload_job(*, session_lease, settings, request_id, project_id):
 
 
 @router.get('/sql/recovery-identity')
-def sql_upload_recovery_identity(client: Annotated[SnowflakeClient, Depends(get_snowflake_client)]):
+def sql_upload_recovery_identity(client: Annotated[SnowflakeClient, Depends(get_snowflake_client)],
+    settings: Annotated[Settings, Depends(get_settings)]):
+    try:
+        verify_upload_schema(client.session, settings.qualify_metadata_object_name('TBL_SQL_UPLOAD_REQUESTS'))
+    except Exception as exc:
+        if is_upload_configuration_error(exc):
+            raise HTTPException(503, {'code':'sql_upload_dependency_unavailable','accepted':False,
+                'message':'SQL upload is unavailable. Verify the recovery migration and caller role access.'}) from exc
+        raise
     row = client.session.sql('SELECT CURRENT_ACCOUNT() ACCOUNT_ID,CURRENT_USER() USER_ID,CURRENT_ROLE() ROLE_ID').collect()[0]
     data = row.as_dict() if hasattr(row,'as_dict') else dict(row)
     return {'scope': hashlib.sha256(json.dumps([data['ACCOUNT_ID'],data['USER_ID'],data['ROLE_ID']]).encode()).hexdigest()}
@@ -1010,7 +1024,15 @@ def get_sql_upload_request(request_id: str, background_tasks: BackgroundTasks,
     if SqlUploadJobs.is_current(row) and row['STATUS'] in {'queued','running','preview_ready'}:
         background_tasks.add_task(_resume_sql_upload_job, session_lease=session_lease,
             settings=settings, request_id=row['REQUEST_ID'], project_id=project_id)
-    return SqlUploadJobs.public(row)
+    public = SqlUploadJobs.public(row)
+    if public.get('result') and public['result'].get('asset_id'):
+        current = get_sql_upload_references(public['result']['asset_id'], client, settings, project_id, row['REQUEST_ID'])
+        if current.get('table_references'):
+            public['result'] = dict(public['result'])
+            public['result']['table_references'] = current['table_references']
+            public['result']['import_preview'] = {**(public['result'].get('import_preview') or {}),
+                'table_references':current['table_references']}
+    return public
 
 
 def _prepare_sql_upload(
@@ -1156,7 +1178,7 @@ def _prepare_sql_upload(
             project_id=project_id, processing_generation=processing_generation) if processing_generation else []
         resumed_references = [item for item in stored_references
             if item.get('verification_generation') == processing_generation]
-        references = resumed_references or _qualified_upload_references(
+        references = resumed_references or (_provisional_table_references(reference_candidates) if processing_generation else _qualified_upload_references(
             session,
             settings,
             project_id=project_id,
@@ -1176,6 +1198,7 @@ def _prepare_sql_upload(
                     ]
                 )
             ),
+        )
         )
         observe(
             "sql_upload.qualification.duration_ms",
@@ -1223,6 +1246,7 @@ def _prepare_sql_upload(
         processing_generation=processing_generation,
         learning_document=parsed_document,
         publication_owner=publication_owner,
+        known_tables=list(dict.fromkeys([*_parse_known_tables(known_tables),*workspace_sources,*explicit_sources])),
     )
 
     selected_source_fqns = {

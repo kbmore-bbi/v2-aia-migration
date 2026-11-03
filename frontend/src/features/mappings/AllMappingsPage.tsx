@@ -13,6 +13,7 @@ import { AiaSearchbox } from "@/components/ui/aia-searchbox";
 import { useAppDispatch, useAppSelector } from "@/store/hooks";
 import {
   getAllProjectsSummary,
+  subscribeProjectMetadata,
   type ProjectRecord,
   type STTMRecord,
 } from "@/services/projectService";
@@ -210,6 +211,7 @@ export default function AllMappingsPage() {
       setIsLoadingMappings(false);
     }
 
+    const unsubscribe = subscribeProjectMetadata(() => { void loadMappingsFromBackend().catch(() => {}); });
     loadMappingsFromBackend().catch((error) => {
       if (process.env.NODE_ENV === "development") {
         console.warn("Project/STTM metadata is unavailable; showing no saved mappings.", error);
@@ -222,7 +224,7 @@ export default function AllMappingsPage() {
     });
 
     return () => {
-      cancelled = true;
+      cancelled = true; unsubscribe();
     };
   }, []);
 

@@ -277,11 +277,13 @@ export function SqlBundleReviewPanel({
   selectedProjectValueNames = [],
   onProjectValueSelectionChange,
   onReferencesChange,
+  onUploadStatusChange,
 }: {
   result: SqlUploadResult;
   onApplyDraft?: () => void;
   selectedProjectValueNames?: string[];
   onProjectValueSelectionChange?: (names: string[]) => void;
+  onUploadStatusChange?: (result: SqlUploadResult) => void;
   onReferencesChange?: (assetId: string, references: Array<Record<string, unknown>>) => void;
 }) {
   const [section, setSection] = useState<ReviewSection>("Tables");
@@ -293,6 +295,8 @@ export function SqlBundleReviewPanel({
   const projectId = result.project_id ?? result.bundle_context?.project_id;
   const onReferencesChangeRef = useRef(onReferencesChange);
   onReferencesChangeRef.current = onReferencesChange;
+  const onUploadStatusChangeRef = useRef(onUploadStatusChange);
+  onUploadStatusChangeRef.current = onUploadStatusChange;
 
   useEffect(() => {
     setTableReferences(result.import_preview?.table_references ?? []);
@@ -303,40 +307,61 @@ export function SqlBundleReviewPanel({
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
     let attempts = 0;
+    let referencesReady = false;
     const deadline = Date.now() + 60000;
     const deadlineTimer = setTimeout(() => {
-      setReferenceWarning('Reference observation timed out. Existing results are retained; reopen to check again.');
+      setReferenceWarning('Background status observation timed out. Your preview and verified references are retained; reopen to resume.');
       controller.abort();
     },60000);
     const refresh = async () => {
       attempts += 1;
       try {
+        let receiptTerminal = !result.upload_request_id;
         if (result.upload_request_id) {
-          const statusResponse = await fetch(`${resolveApiBaseUrl()}/v1/upload/sql/requests/${encodeURIComponent(result.upload_request_id)}?project_id=${encodeURIComponent(projectId)}`,
-            {signal:AbortSignal.any([controller.signal,AbortSignal.timeout(8000)]), credentials:'include'});
-          if (controller.signal.aborted) return;
-          if ([401,403,404,409].includes(statusResponse.status)) {
-            setReferenceWarning('Upload status is unavailable to this session. Existing results are retained; sign in or reopen this upload.');
-            clearTimeout(deadlineTimer); return;
+          try {
+            const statusResponse = await fetch(`${resolveApiBaseUrl()}/v1/upload/sql/requests/${encodeURIComponent(result.upload_request_id)}?project_id=${encodeURIComponent(projectId)}`,
+              {cache:'no-store', signal:AbortSignal.any([controller.signal,AbortSignal.timeout(Math.max(1,Math.min(8000,deadline-Date.now())))]), credentials:'include'});
+            if (controller.signal.aborted) return;
+            if (statusResponse.ok) {
+              const receipt = await statusResponse.json();
+              receiptTerminal = ["completed","failed","needs_reupload"].includes(receipt.status);
+              if (controller.signal.aborted) return;
+              if (receipt.result?.asset_id === result.asset_id && receipt.result?.upload_request_id === result.upload_request_id)
+                onUploadStatusChangeRef.current?.(receipt.result);
+            }
+            if ([401,403,404,409].includes(statusResponse.status)) {
+              setReferenceWarning('Upload status is unavailable to this session. Existing results are retained; sign in or reopen this upload.');
+              clearTimeout(deadlineTimer); return;
+            }
+          } catch {
+            // Optional receipt observation cannot block independently persisted references.
+            if (controller.signal.aborted) return;
           }
         }
-        const response = await fetch(
-          `${resolveApiBaseUrl()}${API_ROUTES.upload.sqlReferences(result.asset_id)}?project_id=${encodeURIComponent(projectId)}${result.upload_request_id ? `&upload_request_id=${encodeURIComponent(result.upload_request_id)}` : ''}`,
-          { signal: AbortSignal.any([controller.signal,AbortSignal.timeout(8000)]), credentials: "include" },
-        );
-        if (controller.signal.aborted) return;
-        if (!response.ok && response.status < 500) {
-          setReferenceWarning(`Reference checks are unavailable (${response.status}). Check that the frontend and backend use the same version. Initial verified results are retained.`);
-          return;
-        }
-        if (!response.ok) throw new Error(`Reference lookup failed (${response.status})`);
-        const body = await response.json();
-        if (controller.signal.aborted) return;
-        if (Array.isArray(body.table_references) && body.table_references.length) {
-          setReferenceWarning(null);
-          setTableReferences(body.table_references);
-          onReferencesChangeRef.current?.(result.asset_id, body.table_references);
-          if (body.status === "ready") { clearTimeout(deadlineTimer); return; }
+        if (referencesReady && receiptTerminal) { clearTimeout(deadlineTimer); return; }
+        if (!referencesReady) {
+          const response = await fetch(
+            `${resolveApiBaseUrl()}${API_ROUTES.upload.sqlReferences(result.asset_id)}?project_id=${encodeURIComponent(projectId)}${result.upload_request_id ? `&upload_request_id=${encodeURIComponent(result.upload_request_id)}` : ''}`,
+            { cache:'no-store', signal: AbortSignal.any([controller.signal,AbortSignal.timeout(Math.max(1,Math.min(8000,deadline-Date.now())))]), credentials: "include" },
+          );
+          if (controller.signal.aborted) return;
+          if (!response.ok && response.status < 500) {
+            clearTimeout(deadlineTimer);
+            setReferenceWarning(`Reference checks are unavailable (${response.status}). Check that the frontend and backend use the same version. Initial verified results are retained.`);
+            return;
+          }
+          if (!response.ok) throw new Error(`Reference lookup failed (${response.status})`);
+          const body = await response.json();
+          if (controller.signal.aborted) return;
+          if (Array.isArray(body.table_references) && body.table_references.length) {
+            setReferenceWarning(null);
+            setTableReferences(body.table_references);
+            onReferencesChangeRef.current?.(result.asset_id, body.table_references);
+            if (body.status === "ready") {
+              referencesReady = true;
+              if (receiptTerminal) { clearTimeout(deadlineTimer); return; }
+            }
+          }
         }
       } catch {
         if (controller.signal.aborted) return;

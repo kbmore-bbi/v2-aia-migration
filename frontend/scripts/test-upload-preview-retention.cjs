@@ -5,7 +5,7 @@ const moduleFile=path.resolve(__dirname,'../src/features/sttm/mapping/sql-upload
 const {uploadRecoveryKey,readSqlUploadHandle}=helpers.exports;
 async function probe(status,result,identity){const values=new Map(),project='501',key=uploadRecoveryKey(project,'',identity);values.set(key,JSON.stringify({requestId:'saved',fingerprint:'hash'}));let recovered=null;
 const context={observeSqlUpload:async()=>({request_id:'saved',status,result}),resolveApiBaseUrl:()=>'',uploadRecoveryKey,readSqlUploadHandle,recoveryIdentity:identity,existingSttmId:null,
-localStorage:{getItem:k=>values.get(k)??null,removeItem:k=>values.delete(k)},setUploadResult:value=>recovered=value,setSelectedProjectValueNames:()=>{},setUploadRecoveryNotice:()=>{}};
+localStorage:{getItem:k=>values.get(k)??null,removeItem:k=>values.delete(k)},setUploadRecoveryPending:()=>{},setUploadRetryAllowed:()=>{},setUploadingOperation:()=>{},setUploadResult:value=>recovered=typeof value==='function'?value(recovered):value,setSelectedProjectValueNames:()=>{},setUploadRecoveryNotice:()=>{}};
 const compiled=new Module(file,module);compiled._compile(ts.transpileModule(`module.exports = c => {const {${Object.keys(context).join(',')}}=c;return (${source});};`,{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}}).outputText,file);
 await compiled.exports(context)('saved',project,new AbortController().signal);
 assert.ok(values.has(key),'A saved preview or unauthorized lookup must retain the original recovery handle');if(result)assert.equal(recovered,result);return values;}

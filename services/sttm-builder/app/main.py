@@ -152,6 +152,17 @@ async def workbench_timing_headers(request: Request, call_next):
     return response
 
 
+from app.core.sql_upload_jobs import UploadConfigurationError
+
+
+@app.exception_handler(UploadConfigurationError)
+async def upload_dependency_error(request, exc):
+    from fastapi.responses import JSONResponse
+    return JSONResponse(status_code=503, content={"detail":{
+        "code":"sql_upload_dependency_unavailable", "accepted":None,
+        "message":"Upload recovery storage is unavailable. An administrator must verify migration and role access. Existing request identity is retained."}})
+
+
 @app.get("/health")
 def health():
     return {

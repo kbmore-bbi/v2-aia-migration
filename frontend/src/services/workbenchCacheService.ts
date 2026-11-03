@@ -1,3 +1,4 @@
+import { invalidateRecommendationCache } from "@/services/recommendationService";
 import { invalidateDatabaseMetadataCache } from "@/services/dbService";
 import { invalidateProjectMetadataCache } from "@/services/projectService";
 
@@ -5,4 +6,5 @@ import { invalidateProjectMetadataCache } from "@/services/projectService";
 export function refreshAllWorkbenchData() {
   invalidateProjectMetadataCache();
   invalidateDatabaseMetadataCache();
+  invalidateRecommendationCache();
 }

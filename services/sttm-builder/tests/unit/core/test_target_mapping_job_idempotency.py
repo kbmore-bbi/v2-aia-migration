@@ -17,8 +17,8 @@ class _Query:
         self._statement = statement
 
     def collect(self):
-        if "SELECT PATTERN_ID FROM" in self._statement:
-            return [_Row({"PATTERN_ID": "canonical_1"})]
+        if "ORDINAL, PATTERN_ID FROM" in self._statement:
+            return [_Row({"PATTERN_ID": "canonical_1", "ORDINAL":0})]
         if "SELECT LEARNING_JOB_ID, ASSET_ID" in self._statement:
             return [
                 _Row(
@@ -140,3 +140,19 @@ def test_processing_generations_separate_failed_reuploads_but_resume_same_run():
             processing_generation=generation).learning_job_id
     assert job('old-failed-request')!=job('new-explicit-request')
     assert job('new-explicit-request')==job('new-explicit-request')
+
+
+def test_canonical_hydration_batches_48_rows_without_relaxing_scope():
+    from types import SimpleNamespace
+    statements=[]
+    def sql(statement,params=None):
+        statements.append((statement,params))
+        return SimpleNamespace(collect=lambda:[{'ORDINAL':index,'PATTERN_ID':f'canonical_{index}'}for index in range(48)])
+    service=TargetMappingPatternService(SimpleNamespace(sql=sql),Settings())
+    rows=[_pattern().model_copy(update={'pattern_id':f'p{index}','content_hash':f'h{index}'})for index in range(48)]
+    resolved=service._persisted_job_patterns(rows)
+    assert len(resolved)==48 and len(statements)==1
+    query,params=statements[0]
+    assert len(params)==48*9 and query.count("SUPERSEDED_BY IS NULL")==48
+    assert query.count("COALESCE(PROJECT_ID,'') = ?")==48
+    assert query.count('QUALIFY ROW_NUMBER()')==48

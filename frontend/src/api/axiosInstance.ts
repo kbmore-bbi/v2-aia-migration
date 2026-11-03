@@ -1,3 +1,4 @@
+import { setCacheIdentity } from '@/services/session-cache-scope';
 import axios from 'axios';
 import type { AxiosRequestConfig } from 'axios';
 import type { ApiEnvelope } from '@/types/api-contract';
@@ -41,6 +42,7 @@ api.interceptors.response.use(
       console.error('Global API Error:', error.response?.data || error.message);
     }
 
+    if (error.response?.status === 401) setCacheIdentity(null);
     const appError = handleApiClientError(
       error,
       {

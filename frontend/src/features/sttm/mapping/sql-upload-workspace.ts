@@ -304,7 +304,6 @@ export function buildSqlUploadWorkspace(
       bareOwners.set(key,[...(bareOwners.get(key) ?? []),owner]);
     }
   }
-  const bareBindings = new Map<string,string>();
   const toWorkspaceColumn = (column: string) => {
     const rewritten = toWorkspaceSql(column);
     if (sqlIdentifierParts(rewritten).length === 1) {
@@ -314,7 +313,6 @@ export function buildSqlUploadWorkspace(
       if (matches.length > 1) throw new Error(`Ambiguous unqualified SQL column: ${rewritten}`);
       const alias = matches.length === 1 ? workspaceAliasFor(matches[0]) : singleRelationAlias;
       if (alias) {
-        bareBindings.set(sqlIdentifierKey(rewritten),`${alias}.${rewritten}`);
         return `${alias}.${rewritten}`;
       }
     }
@@ -352,13 +350,11 @@ export function buildSqlUploadWorkspace(
     const hasResolvedSqlVariable = resolvedVariableValue !== undefined;
     const isProjectAttribute = hasResolvedSqlVariable
       && (!approvedProjectValueKeys || approvedProjectValueKeys.has(String(variableName).toUpperCase()));
-    const transformation = item.transformation ?? item.expression ?? item.preprocessing_rule;
-    const workspaceTransformation = transformation ? toWorkspaceSql(transformation).replace(
-      /'(?:''|\\[\s\S]|[^'\\])*'|"(?:""|[^"])*"|--[^\r\n]*|\/\*[\s\S]*?\*\/|[A-Za-z_][A-Za-z0-9_$]*/g,
-      (token, offset: number, text: string) => {
-        if (/^'|^--|^\/\*/.test(token) || /\.\s*$/.test(text.slice(0,offset)) || /^\s*\./.test(text.slice(offset+token.length))) return token;
-        return bareBindings.get(sqlIdentifierKey(token)) ?? token;
-      }) : null;
+    const authoredTransformation = item.transformation ?? item.expression ?? item.preprocessing_rule;
+    const transformation = authoredTransformation ? item.bound_expression ?? authoredTransformation : null;
+    // The server binds actual Column AST nodes within their SQL scope. Do not
+    // perform bare-token substitutions: function and nested-scope names differ.
+    const workspaceTransformation = transformation ? toWorkspaceSql(transformation) : null;
 
     return {
       id: `upload:${targetColumn}:${index}`,

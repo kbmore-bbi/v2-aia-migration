@@ -16,6 +16,7 @@ import { PROJECT_COLOR_OPTIONS } from "./project-color-options";
 import {
   createProjectFromTemplate,
   getAllProjectsSummary,
+  subscribeProjectMetadata,
   getCachedProjectsSummary,
   projectRecordToItem,
 } from "@/services/projectService";
@@ -33,10 +34,13 @@ export default function ProjectsPage() {
   const summary = useMemo(() => buildProjectsSummary(projects), [projects]);
 
   useEffect(() => {
-    if (initialSummary) return;
     let cancelled = false;
-    setIsLoadingProjects(true);
+    setIsLoadingProjects(!initialSummary);
 
+    const unsubscribe = subscribeProjectMetadata(() => {
+      const summary = getCachedProjectsSummary();
+      if (!cancelled && summary) setProjects(summary.projects.map(projectRecordToItem));
+    });
     getAllProjectsSummary()
       .then(({ projects: records }) => {
         if (cancelled) {
@@ -57,7 +61,7 @@ export default function ProjectsPage() {
       });
 
     return () => {
-      cancelled = true;
+      cancelled = true; unsubscribe();
     };
   }, [initialSummary]);
 

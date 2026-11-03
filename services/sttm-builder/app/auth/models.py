@@ -34,6 +34,7 @@ class CurrentPrincipal(BaseModel):
 
 
 class SessionResponse(BaseModel):
+    snowflake_role: str | None = None
     user_id: int
     email: str
     display_name: str | None

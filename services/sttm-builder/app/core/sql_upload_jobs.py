@@ -9,7 +9,41 @@ import json
 import re
 import uuid
 
-PROCESSOR_VERSION = 'sql-upload-4-instance-bindings'
+class UploadConfigurationError(RuntimeError):
+    code = 'sql_upload_dependency_unavailable'
+
+
+def is_upload_configuration_error(exc):
+    return isinstance(exc, UploadConfigurationError) or getattr(exc, 'sqlstate', '') in {'42000', '42S02', '42501', '42S22'} or getattr(exc, 'errno', None) in {2003, 904, 3001}
+
+
+def verify_upload_schema(session, table):
+    """Read-only deployment/readiness check; never repairs runtime infrastructure."""
+    required = {'REQUEST_ID','PROJECT_ID','REQUESTED_BY','REQUESTED_ROLE','CONTENT_IDENTITY',
+        'PROCESSOR_VERSION','PROCESSING_ID','REQUEST_PAYLOAD','RESULT_PAYLOAD','STATUS',
+        'STAGE','ERROR_CODE','GENERATION','LEASE_TOKEN','LEASE_EXPIRES_AT','CREATED_AT','UPDATED_AT'}
+    try:
+        rows = session.sql(f'DESCRIBE TABLE {table}').collect()
+        descriptors = [{str(key).lower():value for key,value in (row.as_dict() if hasattr(row,'as_dict') else dict(row)).items()} for row in rows]
+        columns = {str(row.get('name','')).upper() for row in descriptors}
+        for row in descriptors:
+            name, kind = str(row.get('name','')).upper(), str(row.get('type','')).upper().split('(')[0]
+            expected = {'VARIANT'} if name in {'REQUEST_PAYLOAD','RESULT_PAYLOAD'} else {'NUMBER','DECIMAL'} if name == 'GENERATION' else {'TIMESTAMP_LTZ'} if name in {'CREATED_AT','UPDATED_AT','LEASE_EXPIRES_AT'} else {'VARCHAR','TEXT','STRING'}
+            if name in required and kind not in expected:
+                raise UploadConfigurationError('Upload recovery column types do not match the required schema')
+        if required - columns:
+            raise UploadConfigurationError('Upload recovery schema is incomplete; administrator migration required')
+        rows = session.sql(f"SELECT COUNT(*) N FROM {table} WHERE REQUEST_ID='__admission_lock__'").collect()
+        data = rows[0].as_dict() if hasattr(rows[0],'as_dict') else dict(rows[0])
+        if data['N'] != 1:
+            raise UploadConfigurationError('Upload recovery requires exactly one admission lock')
+    except Exception as exc:
+        if is_upload_configuration_error(exc):
+            raise UploadConfigurationError('SQL upload dependencies are unavailable; administrator migration or access review required') from exc
+        raise
+
+
+PROCESSOR_VERSION = 'sql-upload-5-scoped-lineage'
 
 def fingerprint(content: bytes, project_id: str, options: dict) -> str:
     return hashlib.sha256(json.dumps([PROCESSOR_VERSION, str(project_id),
@@ -24,9 +58,14 @@ class SqlUploadJobs:
         self.table = settings.qualify_metadata_object_name('TBL_SQL_UPLOAD_REQUESTS')
 
     def get(self, request_id, project_id):
-        rows = self.session.sql(f'''SELECT * FROM {self.table}
-          WHERE REQUEST_ID=? AND PROJECT_ID=? AND REQUESTED_BY=CURRENT_USER()
-          AND REQUESTED_ROLE=CURRENT_ROLE()''', [request_id, project_id]).collect()
+        try:
+            rows = self.session.sql(f'''SELECT * FROM {self.table}
+              WHERE REQUEST_ID=? AND PROJECT_ID=? AND REQUESTED_BY=CURRENT_USER()
+              AND REQUESTED_ROLE=CURRENT_ROLE()''', [request_id, project_id]).collect()
+        except Exception as exc:
+            if is_upload_configuration_error(exc):
+                raise UploadConfigurationError('SQL upload request storage is unavailable') from exc
+            raise
         if len(rows) > 1:
             raise RuntimeError('Conflicting upload identities; no processing was started')
         if not rows:
@@ -44,7 +83,7 @@ class SqlUploadJobs:
                 []).collect(statement_params={'STATEMENT_TIMEOUT_IN_SECONDS': 10})
             data = lock[0].as_dict() if lock and hasattr(lock[0], 'as_dict') else dict(lock[0]) if lock else {}
             if data.get('number of rows updated', data.get('updated', 0)) != 1 or data.get('number of multi-joined rows updated', 0):
-                raise RuntimeError('SQL upload recovery schema is not initialized')
+                raise UploadConfigurationError('SQL upload recovery schema is not initialized')
             row = self._accept(**kwargs)
             self.session.sql('COMMIT').collect()
             return row
@@ -85,7 +124,7 @@ class SqlUploadJobs:
 
     def claim(self, request_id, project_id):
         token = uuid.uuid4().hex
-        self.session.sql(f'''UPDATE {self.table} SET STATUS='running', LEASE_TOKEN=?,
+        self.session.sql(f'''UPDATE {self.table} SET STATUS='running', STAGE='parsing', LEASE_TOKEN=?,
           GENERATION=GENERATION+1, LEASE_EXPIRES_AT=DATEADD('minute',20,CURRENT_TIMESTAMP()),
           UPDATED_AT=CURRENT_TIMESTAMP()
           WHERE REQUEST_ID=? AND PROJECT_ID=? AND REQUESTED_BY=CURRENT_USER()
@@ -131,7 +170,7 @@ class SqlUploadJobs:
 
     @staticmethod
     def is_current(row):
-        return row.get('PROCESSOR_VERSION') == PROCESSOR_VERSION
+        return row.get('PROCESSOR_VERSION') == PROCESSOR_VERSION and bool(row.get('PROCESSING_ID'))
 
     @staticmethod
     def public(row):

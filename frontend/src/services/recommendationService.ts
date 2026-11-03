@@ -1,3 +1,4 @@
+import { cacheRevision, onCacheIdentityChange } from '@/services/session-cache-scope';
 import api from "@/api/axiosInstance";
 import { API_ROUTES } from "@/api/routes";
 import type {
@@ -6,7 +7,8 @@ import type {
   WorkbenchContextSnapshotV2,
 } from "@/types/api-contract";
 
-const RECOMMENDATION_CACHE_TTL_MS = 60_000;
+const RECOMMENDATION_CACHE_TTL_MS = Number.MAX_SAFE_INTEGER;
+let recommendationRevision = 0;
 const evaluationCache = new Map<
   string,
   { data: FIRRecommendationEvaluationResponse; expiresAt: number }
@@ -170,6 +172,7 @@ export const recommendationService = {
       payload,
       { timeout: 120_000 },
     );
+    invalidateRecommendationCache();
     return response.data as {
       status: "recorded";
       recommendation_id: string;
@@ -188,6 +191,8 @@ export const recommendationService = {
     if (cached && cached.expiresAt > Date.now()) return cached.data;
     const pending = evaluationRequests.get(key);
     if (pending) return pending;
+    const identityRevision = cacheRevision();
+    const revision = recommendationRevision;
     const request = api.post(
       "/v1/recommendations/evaluate",
       {
@@ -207,14 +212,15 @@ export const recommendationService = {
       },
     )
       .then((response) => {
+        if (identityRevision !== cacheRevision() || revision !== recommendationRevision) throw new Error("Recommendation context changed during evaluation.");
         const data = response.data as FIRRecommendationEvaluationResponse;
         evaluationCache.set(key, {
           data,
-          expiresAt: Date.now() + RECOMMENDATION_CACHE_TTL_MS,
+          expiresAt: Math.min(Date.now() + RECOMMENDATION_CACHE_TTL_MS, Number.MAX_SAFE_INTEGER),
         });
         return data;
       })
-      .finally(() => evaluationRequests.delete(key));
+      .finally(() => { if (evaluationRequests.get(key) === request) evaluationRequests.delete(key); });
     evaluationRequests.set(key, request);
     return request;
   },
@@ -241,6 +247,7 @@ export const recommendationService = {
       timeout: 120000,
       skipGlobalError: true,
     });
+    if (payload.outcome_type !== "shown") invalidateRecommendationCache();
   },
 
   recordShownOutcomes: async (
@@ -262,3 +269,9 @@ export const recommendationService = {
     );
   },
 };
+
+export function invalidateRecommendationCache() {
+  recommendationRevision++;
+  evaluationCache.clear(); evaluationRequests.clear();
+}
+onCacheIdentityChange(invalidateRecommendationCache);

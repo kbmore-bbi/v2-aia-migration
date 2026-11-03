@@ -1,3 +1,5 @@
+import { sqlIdentifierKey } from '@/features/sttm/shared/sql-identifiers';
+import { cacheScope, cacheRevision, onCacheIdentityChange, scopedStorageKey } from '@/services/session-cache-scope';
 import api, {
   buildApiEnvelope,
   getApiData,
@@ -296,6 +298,7 @@ type TimedCacheEntry<T> = {
   schemaHash: string;
 };
 
+let databaseCacheEpoch = 0;
 const attributeCache = new Map<string, TimedCacheEntry<TableAttributes[]>>();
 const attributeRequests = new Map<string, Promise<TableAttributes[]>>();
 const relationshipCache = new Map<string, TimedCacheEntry<RelationshipItem[]>>();
@@ -309,10 +312,10 @@ const semanticBundleRequests = new Map<string, Promise<SemanticContextBundleResp
 function readSessionMetadata<T>(key: string): { data: T; expiresAt: number } | null {
   if (typeof window === "undefined") return null;
   try {
-    const raw = window.sessionStorage.getItem(`${TABLE_METADATA_SESSION_PREFIX}${key}`);
+    const raw = window.sessionStorage.getItem(scopedStorageKey(`${TABLE_METADATA_SESSION_PREFIX}${key}`));
     if (!raw) return null;
     const entry = JSON.parse(raw) as { data?: T; expiresAt?: number };
-    if (typeof entry?.expiresAt !== "number" || entry.expiresAt <= Date.now() || !("data" in entry)) {
+    if (typeof entry?.expiresAt !== "number" || !cacheScope() || !("data" in entry)) {
       return null;
     }
     return { data: entry.data as T, expiresAt: entry.expiresAt };
@@ -325,7 +328,7 @@ function writeSessionMetadata<T>(key: string, data: T, expiresAt: number) {
   if (typeof window === "undefined") return;
   try {
     window.sessionStorage.setItem(
-      `${TABLE_METADATA_SESSION_PREFIX}${key}`,
+      scopedStorageKey(`${TABLE_METADATA_SESSION_PREFIX}${key}`),
       JSON.stringify({ data, expiresAt }),
     );
   } catch {
@@ -338,7 +341,7 @@ function invalidateMetadataKey(key: string) {
   metadataCache.delete(key);
   metadataRequests.delete(key);
   if (typeof window !== "undefined") {
-    window.sessionStorage.removeItem(`${TABLE_METADATA_SESSION_PREFIX}${key}`);
+    window.sessionStorage.removeItem(scopedStorageKey(`${TABLE_METADATA_SESSION_PREFIX}${key}`));
   }
 }
 
@@ -349,7 +352,7 @@ function invalidateMetadataPrefix(prefix: string) {
     for (let index = window.sessionStorage.length - 1; index >= 0; index -= 1) {
       const stored = window.sessionStorage.key(index);
       if (stored?.startsWith(TABLE_METADATA_SESSION_PREFIX)) {
-        keys.add(stored.slice(TABLE_METADATA_SESSION_PREFIX.length));
+        keys.add(stored.slice(TABLE_METADATA_SESSION_PREFIX.length).split(":identity:")[0]);
       }
     }
   }
@@ -364,7 +367,12 @@ export function invalidateRelationshipCache() {
 }
 
 export function invalidateDatabaseMetadataCache() {
+  databaseCacheEpoch++;
   attributeCache.clear();
+  attributeRequests.clear();
+  relationshipRequests.clear();
+  metadataRequests.clear();
+  semanticBundleRequests.clear();
   relationshipCache.clear();
   metadataCache.clear();
   semanticBundleCache.clear();
@@ -392,23 +400,31 @@ async function cachedMetadata<T>(
   key: string,
   loader: () => Promise<T>,
   ttlMs: number = TABLE_METADATA_CACHE_TTL_MS,
+  refresh = false,
 ): Promise<T> {
   const cached = metadataCache.get(key);
-  if (cached && cached.expiresAt > Date.now()) return cached.data as T;
+  if (!refresh && cached && cacheScope()) {
+    if (cached.expiresAt <= Date.now()) void cachedMetadata(key,loader,ttlMs,true).catch(() => {});
+    return cached.data as T;
+  }
   const sessionCached = readSessionMetadata<T>(key);
-  if (sessionCached !== null) {
+  if (!refresh && sessionCached !== null) {
     metadataCache.set(key, {
       data: sessionCached.data,
       expiresAt: sessionCached.expiresAt,
       schemaHash: key,
     });
+    if (sessionCached.expiresAt <= Date.now()) void cachedMetadata(key,loader,ttlMs,true).catch(() => {});
     return sessionCached.data;
   }
   const pending = metadataRequests.get(key);
   if (pending) return pending as Promise<T>;
+  const revision = cacheRevision();
+  const epoch = databaseCacheEpoch;
   const generation = metadataGenerations.get(key) ?? 0;
   const request = loader()
     .then((data) => {
+      if (revision !== cacheRevision() || epoch !== databaseCacheEpoch) throw new Error("Session changed during catalog retrieval.");
       if ((metadataGenerations.get(key) ?? 0) === generation) {
         const expiresAt = Math.min(Date.now() + ttlMs, Number.MAX_SAFE_INTEGER);
         metadataCache.set(key, {
@@ -430,7 +446,7 @@ async function cachedMetadata<T>(
 }
 
 function tableSetKey(tables: string[]): string {
-  return [...new Set(tables.map((table) => table.trim().toUpperCase()).filter(Boolean))]
+  return [...new Set(tables.map((table) => sqlIdentifierKey(table)).filter(Boolean))]
     .sort()
     .join("|");
 }
@@ -462,7 +478,7 @@ export const dbService = {
   },
 
   getDatabaseSchemas: async (database: string): Promise<SchemaItem[]> => {
-    return cachedMetadata(`schemas:${database.toUpperCase()}`, () => postEnvelopeData<SchemaItem[]>(
+    return cachedMetadata(`schemas:${sqlIdentifierKey(database)}`, () => postEnvelopeData<SchemaItem[]>(
       API_ROUTES.tableSelection.schemas,
       buildApiEnvelope("table_selection.list_schemas", { database }, { database }),
     ));
@@ -470,7 +486,7 @@ export const dbService = {
 
   getSchemaTables: async (database: string, schema: string): Promise<TableItem[]> => {
     return cachedMetadata(
-      `tables:${database.toUpperCase()}.${schema.toUpperCase()}`,
+      `tables:${sqlIdentifierKey(`${database}.${schema}`)}`,
       () => postEnvelopeData<TableItem[]>(
         API_ROUTES.tableSelection.tables,
         buildApiEnvelope("table_selection.list_tables", { database, schema }, { database, schema }),
@@ -485,12 +501,15 @@ export const dbService = {
     if (cached && cached.expiresAt > Date.now()) return cached.data;
     const pending = attributeRequests.get(key);
     if (pending) return pending;
+    const identityRevision = cacheRevision();
+    const epoch = databaseCacheEpoch;
     const request = postEnvelopeData<TableAttributes[]>(
       API_ROUTES.tableSelection.attributes,
       buildApiEnvelope("table_selection.list_attributes", { tables }, { tables }),
       { timeout: 120000, skipGlobalError: true },
     )
       .then((data) => {
+        if (identityRevision !== cacheRevision() || epoch !== databaseCacheEpoch) throw new Error("Session changed during attribute retrieval.");
         attributeCache.set(key, {
           data,
           expiresAt: Date.now() + TABLE_METADATA_CACHE_TTL_MS,
@@ -498,7 +517,7 @@ export const dbService = {
         });
         return data;
       })
-      .finally(() => attributeRequests.delete(key));
+      .finally(() => { if (attributeRequests.get(key) === request) attributeRequests.delete(key); });
     attributeRequests.set(key, request);
     return request;
   },
@@ -514,12 +533,15 @@ export const dbService = {
     if (cached && cached.expiresAt > Date.now()) return cached.data;
     const pending = relationshipRequests.get(key);
     if (pending) return pending;
+    const identityRevision = cacheRevision();
+    const epoch = databaseCacheEpoch;
     const request = postEnvelopeData<RelationshipItem[]>(
       API_ROUTES.tableSelection.relationships,
       buildApiEnvelope("table_selection.list_relationships", { tables, derived_sources }, { tables }),
       { timeout: 120000, skipGlobalError: true },
     )
       .then((data) => {
+        if (identityRevision !== cacheRevision() || epoch !== databaseCacheEpoch) throw new Error("Session changed during relationship retrieval.");
         relationshipCache.set(key, {
           data,
           expiresAt: Date.now() + TABLE_METADATA_CACHE_TTL_MS,
@@ -527,7 +549,7 @@ export const dbService = {
         });
         return data;
       })
-      .finally(() => relationshipRequests.delete(key));
+      .finally(() => { if (relationshipRequests.get(key) === request) relationshipRequests.delete(key); });
     relationshipRequests.set(key, request);
     return request;
   },
@@ -634,12 +656,15 @@ export const dbService = {
       const pending = semanticBundleRequests.get(key);
       if (pending) return pending;
     }
+    const identityRevision = cacheRevision();
+    const epoch = databaseCacheEpoch;
     const request = postEnvelopeData<SemanticContextBundleResponse>(
       API_ROUTES.semanticContext.refresh,
       buildApiEnvelope("semantic_context.refresh", normalizedPayload),
       { timeout: 120000, skipGlobalError: true },
     )
       .then((data) => {
+        if (identityRevision !== cacheRevision() || epoch !== databaseCacheEpoch) throw new Error("Session changed during semantic retrieval.");
         semanticBundleCache.set(key, {
           data,
           expiresAt: Date.now() + TABLE_METADATA_CACHE_TTL_MS,
@@ -658,7 +683,7 @@ export const dbService = {
         }
         return data;
       })
-      .finally(() => semanticBundleRequests.delete(key));
+      .finally(() => { if (semanticBundleRequests.get(key) === request) semanticBundleRequests.delete(key); });
     semanticBundleRequests.set(key, request);
     return request;
   },
@@ -870,3 +895,5 @@ export const dbService = {
     }
   },
 };
+
+onCacheIdentityChange(invalidateDatabaseMetadataCache);

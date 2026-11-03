@@ -6,9 +6,13 @@ const Module=require('node:module');
 const file=path.resolve(__dirname,'../src/features/sttm/mapping/sql-upload-recovery.ts');
 const mod=new Module(file,module);
 mod._compile(ts.transpileModule(fs.readFileSync(file,'utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}}).outputText,file);
-const {observeSqlUpload,uploadRecoveryKey,readSqlUploadHandle,sqlUploadFingerprint}=mod.exports;
+const {isConfirmedUploadRejection,observeSqlUpload,uploadRecoveryKey,readSqlUploadHandle,sqlUploadFingerprint}=mod.exports;
 global.crypto ||= require("node:crypto").webcrypto;
 (async()=>{
+ for(const status of [408,425,429,500,502,503,504]) assert.equal(isConfirmedUploadRejection(status),false);
+ assert.ok(isConfirmedUploadRejection(503,{detail:{accepted:false,code:'sql_upload_dependency_unavailable'}}));
+ assert.equal(isConfirmedUploadRejection(503,{detail:{accepted:null,code:'sql_upload_dependency_unavailable'}}),false);
+ for(const status of [400,401,403,404,409,413,415,422]) assert.ok(isConfirmedUploadRejection(status));
  const original=global.fetch;
  const signal=new AbortController().signal;
  const delay=async()=>{};

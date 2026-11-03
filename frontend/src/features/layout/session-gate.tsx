@@ -7,10 +7,10 @@ import { textStyleCssVars } from "@/config/typography-tokens";
 import { AppError } from "@/api/errors/app-error";
 import { authService, clearBrowserWorkbenchSession } from "@/services/authService";
 
-type SessionStatus = "checking" | "ready" | "signed-out";
+type SessionStatus = "checking" | "ready" | "signed-out" | "denied" | "unavailable";
 
 // Session answers that mean "not signed in to the workbench yet".
-const NOT_SIGNED_IN_STATUSES = new Set([401, 403, 404]);
+const NOT_SIGNED_IN_STATUSES = new Set([401]);
 
 function isNotSignedIn(error: unknown) {
   return error instanceof AppError && NOT_SIGNED_IN_STATUSES.has(error.payload.statusCode ?? 0);
@@ -19,9 +19,8 @@ function isNotSignedIn(error: unknown) {
 /**
  * Blocks signed-in screens until `/api/v1/auth/session` answers.
  * - While it loads: a spinner (screens would otherwise render with empty data).
- * - 401 / 403 / 404: the user has not signed in to the workbench yet (the in-app "Sign in with
- *   Snowflake" on /home, separate from the platform sign-in), so send them to /home.
- * - Any other failure: the app continues and shows its usual error handling.
+ * - 401 clears the rejected cookie before returning to the public sign-in page.
+ * - Permission denial and temporary failures remain distinct, without redirecting.
  */
 export default function SessionGate({ children }: { children: ReactNode }) {
   const [status, setStatus] = useState<SessionStatus>("checking");
@@ -33,15 +32,20 @@ export default function SessionGate({ children }: { children: ReactNode }) {
       .then(() => {
         if (!cancelled) setStatus("ready");
       })
-      .catch((error) => {
+      .catch(async (error) => {
         if (cancelled) return;
         if (isNotSignedIn(error)) {
           setStatus("signed-out");
           clearBrowserWorkbenchSession();
-          window.location.replace("/home");
+          try {
+            await fetch(`/api/v1/auth/clear-session`, {method: "POST", signal: AbortSignal.timeout(8000)});
+          } catch {
+            // Sign in remains reachable even if cookie clearing is unavailable.
+          }
+          if (!cancelled) window.location.replace("/home");
           return;
         }
-        setStatus("ready");
+        setStatus(error instanceof AppError && error.payload.statusCode === 403 ? "denied" : "unavailable");
       });
     return () => {
       cancelled = true;
@@ -70,7 +74,9 @@ export default function SessionGate({ children }: { children: ReactNode }) {
     >
       <AiaCircularProgress size={32} />
       <AiaText sx={{ ...textStyleCssVars("secondaryText") }}>
-        {status === "signed-out" ? "Redirecting to sign in…" : "Checking your session…"}
+        {status === "denied" ? "Your account does not have permission to access this workspace. Contact your administrator."
+          : status === "unavailable" ? "Session verification is unavailable. Please reload to retry."
+          : status === "signed-out" ? "Redirecting to sign in…" : "Checking your session…"}
       </AiaText>
     </AiaBox>
   );

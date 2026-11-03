@@ -60,6 +60,7 @@ function load(context) {
     const window = {};
     const API_ROUTES = {projects:{attributes:id=>id}};
     const normalizeProjectAttributeRecords = value => value;
+    const projectAttributeCache = new Map();
     const projectAttributeRequests = new Map();
     let projectAttributeRevision = 0;
     ${source.replace(/export /g, '')}
@@ -75,11 +76,15 @@ function load(context) {
   const [first,second] = await Promise.all([one,two]);
   first[0].attribute_name = 'modified';
   assert.equal(second[0].attribute_name,'VALUE');
+  const cached = await projects.listProjectAttributes('P');
+  assert.equal(cached[0].attribute_name,'VALUE'); assert.equal(requests.length,1);
+  projects.invalidateProjectAttributeRequests();
   const old = projects.listProjectAttributes('P');
   scope = 'bob:reader';
   const newer = projects.listProjectAttributes('P');
   requests[1].resolve([]); requests[2].resolve([]);
   await assert.rejects(old,/session changed/); await newer;
+  projects.invalidateProjectAttributeRequests();
   const stale = projects.listProjectAttributes('P');
   projects.invalidateProjectAttributeRequests();
   const fresh = projects.listProjectAttributes('P');
