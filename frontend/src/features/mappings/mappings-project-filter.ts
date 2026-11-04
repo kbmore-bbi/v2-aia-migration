@@ -22,10 +22,15 @@ export function getProjectNameById(projectId: string): string | undefined {
   return undefined;
 }
 
-export function buildMappingsUrl(projectId?: string): string {
-  if (!projectId || projectId === PROJECT_FILTER_ALL) {
-    return "/mappings";
+export function buildMappingsUrl(projectId?: string, status?: string): string {
+  const params = new URLSearchParams();
+  if (projectId && projectId !== PROJECT_FILTER_ALL) {
+    params.set("project", projectId);
+  }
+  if (status && status !== "all") {
+    params.set("status", status);
   }
 
-  return `/mappings?project=${encodeURIComponent(projectId)}`;
+  const query = params.toString();
+  return query ? `/mappings?${query}` : "/mappings";
 }

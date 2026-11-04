@@ -9,6 +9,15 @@ import {
 } from "@/utils/icons";
 
 import type { ProjectRecord, STTMRecord } from "@/services/projectService";
+import { getMappingCounts } from "./mappingStats";
+import { buildMappingsUrl } from "@/features/mappings/mappings-project-filter";
+
+const statHrefs = [
+  "/projects",
+  buildMappingsUrl(),
+  buildMappingsUrl(undefined, "in-progress"),
+  buildMappingsUrl(undefined, "complete"),
+];
 
 const statIcons = [
   <FolderOutlinedIcon key="projects" sx={{ fontSize: 42 }} />,
@@ -25,6 +34,7 @@ const emptyStats = [
 ].map((item, index) => ({
   ...item,
   icon: statIcons[index],
+  href: statHrefs[index],
 }));
 
 type DashboardStatsProps = {
@@ -33,17 +43,14 @@ type DashboardStatsProps = {
 };
 
 export default function DashboardStats({ projects, sttms }: DashboardStatsProps) {
-  const published = sttms.filter((row) =>
-    ["COMPLETE", "COMPLETED", "PUBLISHED"].includes(row.status?.toUpperCase()),
-  ).length;
-  const inProgress = sttms.length - published;
+  const { published, inProgress } = getMappingCounts(sttms);
   const stats = projects.length || sttms.length
     ? [
         { label: "Total Projects", value: projects.length },
         { label: "Total Mappings", value: sttms.length },
         { label: "In-progress Mappings", value: inProgress },
         { label: "Published Mappings", value: published },
-      ].map((item, index) => ({ ...item, icon: statIcons[index] }))
+      ].map((item, index) => ({ ...item, icon: statIcons[index], href: statHrefs[index] }))
     : emptyStats;
 
   return (
@@ -54,6 +61,7 @@ export default function DashboardStats({ projects, sttms }: DashboardStatsProps)
           icon={item.icon}
           label={item.label}
           value={item.value}
+          href={item.href}
         />
       ))}
     </AiaBox>
