@@ -74,13 +74,17 @@ function authoredSqlKey(input: AuthoredSqlKeyInput, legacy = false, keepPlacehol
       text(join.leftTableId),
       text(join.rightTableId),
       upper(join.joinType || "INNER"),
-      (join.conditions ?? [])
-        .map((condition) => [
-          upper(condition.leftColumn),
-          text(condition.operator || "="),
-          upper(condition.rightColumn),
-        ].join(" "))
-        .sort(),
+      (() => {
+        const rendered = (join.conditions ?? []).map((condition, index) => {
+          const textValue = [
+            upper(condition.leftColumn),
+            text(condition.operator || "="),
+            upper(condition.rightColumn),
+          ].join(" ");
+          return index > 0 && String(condition.connector ?? "").toUpperCase() === "OR" ? `${textValue}|OR` : textValue;
+        });
+        return rendered.some((item) => item.endsWith("|OR")) ? rendered : [...rendered].sort();
+      })(),
       ...(join.sqlPredicate ? [join.sqlPredicate] : []),
     ])
     .sort((left, right) => JSON.stringify(left).localeCompare(JSON.stringify(right)));

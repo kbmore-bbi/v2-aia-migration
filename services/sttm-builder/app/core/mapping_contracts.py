@@ -5,6 +5,8 @@ import json
 
 from sqlglot import exp, parse
 
+from app.core.join_connector import join_connector
+
 
 def optional_identifier(value: Any) -> str | None:
     if value is None:
@@ -117,12 +119,17 @@ def relationship_signature(value: Any) -> str:
     left = relation(value.get("left_table") or value.get("left_relation_id"))
     right = relation(value.get("right_table") or value.get("right_relation_id"))
     conditions = []
-    for condition in value.get("conditions") or []:
+    for index, condition in enumerate(value.get("conditions") or []):
         if isinstance(condition, dict):
-            conditions.append((str(condition.get("left_column") or "").upper(),
-                               str(condition.get("operator") or "=").upper(),
-                               str(condition.get("right_column") or "").upper()))
+            triple = (str(condition.get("left_column") or "").upper(),
+                      str(condition.get("operator") or "=").upper(),
+                      str(condition.get("right_column") or "").upper())
+            if join_connector(condition.get("connector"), applies=index > 0) == "OR":
+                triple = (*triple, "OR")
+            conditions.append(triple)
     if left and right and conditions:
+        has_or = any(len(item) == 4 for item in conditions)
+        ordered = conditions if has_or else sorted(conditions)
         return json.dumps([left, right, str(value.get("join_type") or "INNER").upper(),
-                           sorted(conditions), str(value.get("additional_predicate") or "").strip()], separators=(",", ":"))
+                           ordered, str(value.get("additional_predicate") or "").strip()], separators=(",", ":"))
     return " ".join(str(value.get("path") or value.get("condition") or value.get("relationship") or "").upper().split())

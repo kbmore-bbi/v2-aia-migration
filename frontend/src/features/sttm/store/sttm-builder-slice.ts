@@ -15,6 +15,7 @@ import { isDerivedSourceGenerationText } from "@/features/sttm/shared/derived-so
 import { isValuePlaceholder } from "@/features/sttm/mapping/project-attribute-utils";
 import { readValidatedSignature } from "@/features/sttm/shared/mapping-validation";
 import { workspaceDerivedSources } from "@/features/sttm/shared/derived-source-closure";
+import { joinConnectorPayload } from "@/features/sttm/source-target/join-predicate";
 import {
   getSttm,
   listProjectAttributes,
@@ -178,10 +179,12 @@ function normalizeSnapshotRelationships(
           const leftColumn = String(condition.left_column ?? condition.leftColumn ?? "");
           const rightColumn = String(condition.right_column ?? condition.rightColumn ?? "");
           if (!leftColumn || !rightColumn) return [];
+          const connector = String(condition.connector ?? "").trim().toUpperCase();
           return [{
             leftColumn,
             rightColumn,
             operator: String(condition.operator ?? "="),
+            ...(connector === "AND" || connector === "OR" ? { connector: connector as "AND" | "OR" } : {}),
           }];
         })
       : [];
@@ -224,17 +227,20 @@ function normalizedRelationshipSignature(relationship: JoinConfig): string {
         ? "LEFT"
         : rawJoinType
     : rawJoinType;
-  const conditions = (relationship.conditions ?? [])
-    .map((condition) => {
+  const renderedConditions = (relationship.conditions ?? [])
+    .map((condition, index) => {
       const leftColumn = String(condition.leftColumn ?? "").trim().toUpperCase();
       const rightColumn = String(condition.rightColumn ?? "").trim().toUpperCase();
       const firstColumn = reverse ? rightColumn : leftColumn;
       const secondColumn = reverse ? leftColumn : rightColumn;
       const operator = String(condition.operator ?? "=").trim().toUpperCase();
-      return `${firstTable}.${firstColumn}${operator}${secondTable}.${secondColumn}`;
-    })
-    .sort()
-    .join("&");
+      const text = `${firstTable}.${firstColumn}${operator}${secondTable}.${secondColumn}`;
+      return index > 0 && String(condition.connector ?? "").trim().toUpperCase() === "OR" ? `${text}|OR` : text;
+    });
+  const conditions = (renderedConditions.some((item) => item.endsWith("|OR"))
+    ? renderedConditions
+    : [...renderedConditions].sort()
+  ).join("&");
   return `${firstTable}|${secondTable}|${joinType}|${conditions}`;
 }
 
@@ -340,6 +346,7 @@ function buildRelationshipPayload(joins: JoinConfig[]) {
             left_column: condition.leftColumn as string,
             right_column: condition.rightColumn as string,
             operator: condition.operator ?? "=",
+            ...joinConnectorPayload(condition.connector),
           })),
       }];
     })
@@ -418,6 +425,7 @@ function buildRelationGraph(
           left_column: condition.leftColumn as string,
           right_column: condition.rightColumn as string,
           operator: condition.operator ?? "=",
+          ...joinConnectorPayload(condition.connector),
         })),
     }))
     .filter((edge) => edge.conditions.length > 0 || edge.additional_predicate);
@@ -3135,6 +3143,7 @@ export const fetchRelationships = createAsyncThunk(
                   (condition.right_column ??
                     (condition as { pk_column?: string }).pk_column) as string,
                 operator: condition.operator ?? "=",
+                ...joinConnectorPayload((condition as { connector?: unknown }).connector),
               })),
           };
         }
@@ -3203,6 +3212,7 @@ export const fetchDerivedSources = createAsyncThunk(
                 leftColumn: condition.left_column,
                 operator: condition.operator ?? "=",
                 rightColumn: condition.right_column,
+                ...joinConnectorPayload((condition as { connector?: unknown }).connector),
               })),
             })),
             filters: (row.filters as RuleGroup[] | undefined) ?? [],

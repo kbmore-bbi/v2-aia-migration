@@ -1,7 +1,7 @@
 from datetime import datetime
 from typing import Any, Literal, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_serializer
 
 from app.schema.common import TableRef
 
@@ -42,6 +42,14 @@ class RelationshipColumnMapping(BaseModel):
     left_column: str
     right_column: str
     operator: str = "="
+    connector: Literal["AND", "OR"] | None = None
+
+    @model_serializer(mode="wrap")
+    def _omit_empty_connector(self, serializer, _info):
+        payload = serializer(self)
+        if isinstance(payload, dict) and payload.get("connector") is None:
+            payload.pop("connector", None)
+        return payload
 
 
 class RelationshipItem(BaseModel):

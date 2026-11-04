@@ -42,6 +42,36 @@ def test_join_identity_retains_type_and_asymmetric_operator():
     assert forward["edge_key"] != canonical_edge("D.S.Z", "D.S.A", conditions, "INNER")["edge_key"]
 
 
+def test_and_connector_keeps_learned_identity_and_or_does_not() -> None:
+    plain = canonical_edge(
+        "DB.SRC.CLIENT", "DB.SRC.ADDRESS",
+        [{"left_column": "ID", "right_column": "CLIENT_ID"}, {"left_column": "CODE", "right_column": "CODE"}],
+        "INNER",
+    )
+    explicit_and = canonical_edge(
+        "DB.SRC.CLIENT", "DB.SRC.ADDRESS",
+        [
+            {"left_column": "ID", "right_column": "CLIENT_ID", "connector": "AND"},
+            {"left_column": "CODE", "right_column": "CODE", "connector": "AND"},
+        ],
+        "INNER",
+    )
+    mixed = canonical_edge(
+        "DB.SRC.CLIENT", "DB.SRC.ADDRESS",
+        [
+            {"left_column": "ID", "right_column": "CLIENT_ID", "connector": "AND"},
+            {"left_column": "CODE", "right_column": "CODE", "connector": "OR"},
+        ],
+        "INNER",
+    )
+
+    assert plain and explicit_and and mixed
+    assert plain["edge_key"] == explicit_and["edge_key"]
+    assert "connector" not in plain["conditions"][0]
+    assert mixed["edge_key"] != plain["edge_key"]
+    assert mixed["conditions"][1]["connector"] == "OR"
+
+
 class _Session:
     def __init__(self, rows: list[dict] | None = None) -> None:
         self.rows = rows or []

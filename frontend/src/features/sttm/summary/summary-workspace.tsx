@@ -16,6 +16,7 @@ import { AiaResizeHandle } from "@/components/ui/aia-resize-handle";
 import { MappingSqlPreview } from "@/components/sql";
 import { SttmLineageWorkspacePanel } from "@/features/sttm/lineage/sttm-lineage-workspace-panel";
 import { useSttmBuilderContext } from "@/features/sttm/context/sttm-builder-context";
+import { joinConnectorPayload } from "@/features/sttm/source-target/join-predicate";
 import { useProjectAttributes } from "@/features/sttm/mapping/use-project-attributes";
 import { TOUR_TARGETS } from "@/features/tour/constants/tour-targets";
 import { useTour } from "@/features/tour/engine/tour-context";
@@ -165,7 +166,7 @@ export function SummaryWorkspace() {
   const relationshipPayload = useMemo(
     () =>
       relationships
-        .filter((join) => join.leftTableId && join.rightTableId && join.conditions?.length)
+        .filter((join) => join.leftTableId && join.rightTableId && (join.conditions?.length || join.sqlPredicate))
         .map((join) => {
           const leftTable = qualifiedNameToTableRef(String(join.leftTableId));
           const rightTable = qualifiedNameToTableRef(String(join.rightTableId));
@@ -177,12 +178,14 @@ export function SummaryWorkspace() {
                 constraint_name: join.constraintName ?? null,
                 source: join.source ?? "USER_DEFINED",
                 locked: join.locked ?? false,
-                conditions: (join.conditions ?? [])
+                sql_predicate: join.sqlPredicate || null,
+                conditions: join.sqlPredicate ? [] : (join.conditions ?? [])
                   .filter((condition) => condition.leftColumn && condition.rightColumn)
                   .map((condition) => ({
                     left_column: String(condition.leftColumn),
                     right_column: String(condition.rightColumn),
                     operator: condition.operator ?? "=",
+                    ...joinConnectorPayload(condition.connector),
                   })),
               }
             : null;

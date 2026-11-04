@@ -18,6 +18,7 @@ from typing import Any, Iterable
 from snowflake.snowpark import Session
 
 from app.core.config import Settings
+from app.core.join_connector import join_connector
 from app.schema.common import TableRef
 from app.schema.table_selection import RelationshipColumnMapping, RelationshipItem
 
@@ -70,32 +71,55 @@ def canonical_edge(
 ) -> dict[str, Any] | None:
     """One orientation-independent identity for a join between two tables."""
     left, right = _fqn(left_table), _fqn(right_table)
-    pairs = [
-        (_column(item.get("left_column")), _column(item.get("right_column")), str(item.get("operator") or "="))
+    sequenced = [
+        (
+            _column(item.get("left_column")),
+            _column(item.get("right_column")),
+            str(item.get("operator") or "="),
+            join_connector(item.get("connector"), applies=True),
+        )
         for item in conditions
         if isinstance(item, dict)
     ]
-    if any(pair[2] not in _FLIP_OPERATOR for pair in pairs):
+    if any(item[2] not in _FLIP_OPERATOR for item in sequenced):
         return None
-    pairs = [pair for pair in pairs if pair[0] and pair[1]]
-    if left.count(".") != 2 or right.count(".") != 2 or left == right or not pairs:
+    sequenced = [item for item in sequenced if item[0] and item[1]]
+    if left.count(".") != 2 or right.count(".") != 2 or left == right or not sequenced:
         return None
     kind = normalize_join_type(join_type)
     if right < left:
         left, right = right, left
-        pairs = [(right_column, left_column, _FLIP_OPERATOR[operator]) for left_column, right_column, operator in pairs]
+        sequenced = [
+            (right_column, left_column, _FLIP_OPERATOR[operator], connector)
+            for left_column, right_column, operator, connector in sequenced
+        ]
         kind = _FLIP_JOIN.get(kind, kind)
-    pairs = sorted(set(pairs))
-    key = hashlib.sha256(
-        json.dumps({"left": left, "right": right, "pairs": pairs, "join_type": kind}).encode("utf-8")
-    ).hexdigest()[:40]
+    has_or = any(item[3] == "OR" for index, item in enumerate(sequenced) if index > 0)
+    if not has_or:
+        pairs = sorted({(left_column, right_column, operator) for left_column, right_column, operator, _connector in sequenced})
+        key_payload = {"left": left, "right": right, "pairs": pairs, "join_type": kind}
+        stored = [
+            {"left_column": left_column, "right_column": right_column, "operator": operator}
+            for left_column, right_column, operator in pairs
+        ]
+    else:
+        stored = [
+            {
+                "left_column": left_column,
+                "right_column": right_column,
+                "operator": operator,
+                "connector": "OR" if index > 0 and connector == "OR" else "AND",
+            }
+            for index, (left_column, right_column, operator, connector) in enumerate(sequenced)
+        ]
+        key_payload = {"left": left, "right": right, "pairs": stored, "join_type": kind}
+    key = hashlib.sha256(json.dumps(key_payload).encode("utf-8")).hexdigest()[:40]
     return {
         "edge_key": f"edge_{key}",
         "left_table": left,
         "right_table": right,
         "join_type": kind,
-        "conditions": [{"left_column": left_column, "right_column": right_column, "operator": operator}
-                       for left_column, right_column, operator in pairs],
+        "conditions": stored,
     }
 
 

@@ -15,6 +15,7 @@ from typing import Any, Callable
 from snowflake.snowpark import Session
 
 from app.core.config import Settings
+from app.core.join_connector import join_connector
 from app.core.conversation_memory import ConversationMemoryService
 from app.core.exceptions import AppValidationError, SnowflakeQueryError
 from app.core.agent_learning_service import AgentLearningService
@@ -245,6 +246,22 @@ class ProjectService:
                 return ""
             return ProjectService._table_ref_to_fqn(value).replace('"', "").upper()
 
+        def edge_condition_identity(conditions: Any) -> list[list[str]]:
+            rows = [item for item in conditions or [] if isinstance(item, dict)]
+            rendered = []
+            has_or = False
+            for index, condition in enumerate(rows):
+                triple = [
+                    text(condition.get("left_column")).upper(),
+                    text(condition.get("operator") or "="),
+                    text(condition.get("right_column")).upper(),
+                ]
+                if join_connector(condition.get("connector"), applies=index > 0) == "OR":
+                    has_or = True
+                    triple.append("OR")
+                rendered.append(triple)
+            return rendered if has_or else sorted(rendered)
+
         graph = payload.get("relation_graph") if isinstance(payload.get("relation_graph"), dict) else {}
         nodes = [node for node in graph.get("nodes") or [] if isinstance(node, dict)]
         edges = [edge for edge in graph.get("edges") or [] if isinstance(edge, dict)]
@@ -273,15 +290,7 @@ class ProjectService:
                         text(edge.get("right_relation_id")),
                         text(edge.get("join_type") or "INNER").upper(),
                         sql_identity(edge.get("additional_predicate") or edge.get("sql_predicate")),
-                        sorted(
-                            [
-                                text(condition.get("left_column")).upper(),
-                                text(condition.get("operator") or "="),
-                                text(condition.get("right_column")).upper(),
-                            ]
-                            for condition in edge.get("conditions") or []
-                            if isinstance(condition, dict)
-                        ),
+                        edge_condition_identity(edge.get("conditions")),
                     ],
                     sort_keys=True,
                 )

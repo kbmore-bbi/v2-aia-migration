@@ -29,6 +29,7 @@ import { SqlEditor, SQL_EDITOR_DERIVED_HEIGHT } from "@/components/sql";
 import { FilterConditions, type RuleGroup } from "./filter-conditions";
 import { JoinDefinitionsModal } from "./join-definitions-modal";
 import { JoinModal } from "./join-modal";
+import { joinConnectorPayload, joinOnPredicate } from "./join-predicate";
 import {
   hydrateBuilderFromSql,
   suggestBusinessName,
@@ -323,6 +324,7 @@ function toRelationshipPayload(join: JoinConfig) {
         left_column: condition.leftColumn as string,
         right_column: condition.rightColumn as string,
         operator: condition.operator ?? "=",
+        ...joinConnectorPayload(condition.connector),
       })),
   };
 }
@@ -347,18 +349,17 @@ function orientJoinAroundDrivingTable(
       leftColumn: condition.rightColumn,
       operator: ({ ">": "<", "<": ">", ">=": "<=", "<=": ">=" } as Record<string, string>)[condition.operator ?? "="] ?? condition.operator ?? "=",
       rightColumn: condition.leftColumn,
+      ...joinConnectorPayload(condition.connector),
     })),
   };
 }
 
 function joinSignature(join: JoinConfig) {
-  const conditions = (join.conditions ?? [])
-    .map(
-      (condition) =>
-        `${condition.leftColumn ?? ""}:${condition.operator ?? "="}:${condition.rightColumn ?? ""}`
-    )
-    .sort()
-    .join("|");
+  const rendered = (join.conditions ?? []).map((condition, index) => {
+    const text = `${condition.leftColumn ?? ""}:${condition.operator ?? "="}:${condition.rightColumn ?? ""}`;
+    return index > 0 && String(condition.connector ?? "").toUpperCase() === "OR" ? `${text}|OR` : text;
+  });
+  const conditions = (rendered.some((item) => item.endsWith("|OR")) ? rendered : [...rendered].sort()).join("|");
   return `${join.leftTableId ?? ""}->${join.rightTableId ?? ""}:${join.joinType ?? "INNER"}:${conditions}`;
 }
 
@@ -890,6 +891,7 @@ export function AddDerivedModal({
                 leftColumn: (condition.left_column ?? condition.fk_column) as string,
                 rightColumn: (condition.right_column ?? condition.pk_column) as string,
                 operator: condition.operator ?? "=",
+                ...joinConnectorPayload((condition as { connector?: unknown }).connector),
               })),
           })
         ).map((join: JoinConfig) => orientJoinAroundDrivingTable(join, drivingTable));
@@ -1004,7 +1006,7 @@ export function AddDerivedModal({
           type: "tableEdge",
           data: {
             joinType: join.joinType ?? "INNER",
-            conditionCount: join.conditions?.length ?? 0,
+            conditionCount: join.sqlPredicate && !join.conditions?.length ? 1 : (join.conditions?.length ?? 0),
             onDelete: (id: string) => setJoins((prev) => prev.filter((item) => item.id !== id)),
             onEdit: (id: string) => {
               const joinToEdit = joins.find((item) => item.id === id);
@@ -1238,7 +1240,10 @@ export function AddDerivedModal({
         .filter((condition) => condition.leftColumn && condition.rightColumn)
         .map((condition) => {
           const leftAlias = tableAliasById[leftTable.id as string];
-          return `${leftAlias}.${condition.leftColumn} ${condition.operator ?? "="} ${rightAlias}.${condition.rightColumn}`;
+          return {
+            sql: `${leftAlias}.${condition.leftColumn} ${condition.operator ?? "="} ${rightAlias}.${condition.rightColumn}`,
+            connector: condition.connector,
+          };
         });
 
       if (!conditions.length && !join.sqlPredicate) continue;
@@ -1246,7 +1251,7 @@ export function AddDerivedModal({
       lines.push(
         `${join.joinType ?? "INNER"} JOIN ${renderSqlSourceReference(rightTable, rightAlias)}`
       );
-      lines.push(`  ON ${join.sqlPredicate || conditions.join("\n  AND ")}`);
+      lines.push(`  ON ${join.sqlPredicate || joinOnPredicate(conditions, "\n  ")}`);
     }
 
     if (filterSql.trim()) {
@@ -1487,6 +1492,7 @@ export function AddDerivedModal({
             leftColumn: condition.leftColumn as string,
             operator: condition.operator as string,
             rightColumn: condition.rightColumn as string,
+            ...joinConnectorPayload(condition.connector),
           })),
       }))
       .filter((join) => join.conditions.length > 0 || join.sqlPredicate);

@@ -13,6 +13,7 @@ import type {
   RuleGroup,
   RuleNode,
 } from "@/features/sttm/types/sttm.types";
+import { joinConnectorPayload } from "@/features/sttm/source-target/join-predicate";
 import { AiaButton } from "@/components/ui/aia-button";
 import { AiaChip } from "@/components/ui/aia-chip";
 import { textStyleCssVars } from "@/config/typography-tokens";
@@ -1207,6 +1208,7 @@ export function FilterConditions({
                 left_column: condition.leftColumn as string,
                 right_column: condition.rightColumn as string,
                 operator: condition.operator ?? "=",
+                ...joinConnectorPayload(condition.connector),
               })),
           }))
           .filter(
