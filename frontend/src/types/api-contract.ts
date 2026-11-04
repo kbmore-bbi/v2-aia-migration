@@ -57,6 +57,7 @@ export type RelationshipContextItem = {
     left_column: string;
     right_column: string;
     operator?: string;
+    connector?: "AND" | "OR";
   }>;
 };
 

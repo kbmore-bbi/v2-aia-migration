@@ -13,6 +13,7 @@ from snowflake.snowpark import Session
 import yaml
 
 from app.core.config import Settings
+from app.core.join_connector import join_connector
 from app.core.exceptions import SemanticAssetNotFoundError, SemanticRelationshipInvalidError
 from app.core.datahub import DataHubAdapter
 from app.core.derived_source import DerivedSourceService
@@ -3678,6 +3679,35 @@ class SemanticContextService:
         return f"bundle {bundle_id}"
 
 
+def _relationship_conditions(conditions: Any) -> list[dict[str, str]]:
+    rows = [
+        item for item in conditions or []
+        if isinstance(item, dict) and item.get("left_column") and item.get("right_column")
+    ]
+    rendered: list[dict[str, str]] = []
+    has_or = False
+    for index, item in enumerate(rows):
+        entry = {
+            "left_column": str(item.get("left_column") or ""),
+            "right_column": str(item.get("right_column") or ""),
+            "operator": str(item.get("operator") or "="),
+        }
+        if join_connector(item.get("connector"), applies=index > 0) == "OR":
+            has_or = True
+            entry["connector"] = "OR"
+        rendered.append(entry)
+    if has_or:
+        return rendered
+    return sorted(
+        rendered,
+        key=lambda item: (
+            item.get("left_column", ""),
+            item.get("right_column", ""),
+            item.get("operator", "="),
+        ),
+    )
+
+
 def _normalize_relationships(relationships: list[dict[str, Any]]) -> list[dict[str, Any]]:
     normalized = []
     for relationship in relationships:
@@ -3693,22 +3723,7 @@ def _normalize_relationships(relationships: list[dict[str, Any]]) -> list[dict[s
                 "join_type": _normalize_join_type(relationship.get("join_type")),
                 "source": relationship.get("source"),
                 "locked": relationship.get("locked", False),
-                "conditions": sorted(
-                    [
-                        {
-                            "left_column": str(item.get("left_column") or ""),
-                            "right_column": str(item.get("right_column") or ""),
-                            "operator": str(item.get("operator") or "="),
-                        }
-                        for item in (relationship.get("conditions") or [])
-                        if item.get("left_column") and item.get("right_column")
-                    ],
-                    key=lambda item: (
-                        item.get("left_column", ""),
-                        item.get("right_column", ""),
-                        item.get("operator", "="),
-                    ),
-                ),
+                "conditions": _relationship_conditions(relationship.get("conditions")),
             }
         )
     return sorted(
@@ -3731,15 +3746,7 @@ def _canonical_relationships_for_hash(relationships: list[dict[str, Any]]) -> li
 
         left_name = left_ref.qualified_name
         right_name = right_ref.qualified_name
-        conditions = [
-            {
-                "left_column": str(item.get("left_column") or ""),
-                "right_column": str(item.get("right_column") or ""),
-                "operator": str(item.get("operator") or "="),
-            }
-            for item in (relationship.get("conditions") or [])
-            if item.get("left_column") and item.get("right_column")
-        ]
+        conditions = _relationship_conditions(relationship.get("conditions"))
         if not conditions:
             continue
 
@@ -3750,16 +3757,18 @@ def _canonical_relationships_for_hash(relationships: list[dict[str, Any]]) -> li
                     "left_column": item["right_column"],
                     "right_column": item["left_column"],
                     "operator": item["operator"],
+                    **({"connector": item["connector"]} if "connector" in item else {}),
                 }
                 for item in conditions
             ]
 
+        has_or = any("connector" in item for item in conditions)
         canonical.append(
             {
                 "left_table": left_name,
                 "right_table": right_name,
                 "join_type": _normalize_join_type(relationship.get("join_type")),
-                "conditions": sorted(
+                "conditions": conditions if has_or else sorted(
                     conditions,
                     key=lambda item: (
                         item["left_column"],

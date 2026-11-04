@@ -71,8 +71,8 @@ export default function DashboardPage(_props: DashboardPageProps) {
         <DashboardStats projects={projects} sttms={sttms} />
       </AiaBox>
 
-      <AiaBox className="mt-8 grid grid-cols-1 gap-6 xl:grid-cols-[1.35fr_1fr]">
-        <QuickStatsPanel />
+      <AiaBox className="mt-8 grid grid-cols-1 gap-6 xl:grid-cols-2">
+        <QuickStatsPanel sttms={sttms} />
         <RecentMappingsPanel projects={projects} sttms={sttms} />
       </AiaBox>
       <AiaLoadingOverlay open={isLoading} label="Loading dashboard data…" />

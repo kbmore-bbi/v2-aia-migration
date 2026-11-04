@@ -326,6 +326,32 @@ def test_compiler_keeps_prepared_joins_even_for_value_only_projection():
     assert "LEFT JOIN DB.SRC.FAMILIES" in response.preview_sql
 
 
+def test_join_connectors_default_to_and_and_emit_or_between_later_rows():
+    def compiled(conditions):
+        graph = RelationGraphContext(nodes=[RelationNode(relation_id=name, alias=name,
+            kind=RelationNodeKind.PHYSICAL_TABLE, table=TableRef(database="DB", schema="SRC", table=name.upper()))
+            for name in ("contacts", "members")], edges=[RelationEdge(
+                edge_id="member", left_relation_id="contacts", right_relation_id="members", join_type="LEFT",
+                conditions=conditions,
+            )])
+        return MappingSqlService(session=None, analyst_client=None).compile(MappingSqlCompileRequest(
+            relation_graph=graph, driving_relation_id="contacts", validate_with_explain=False,
+            mappings=[MappingSqlMappingItem(target_column="FLAG", mapping_mode="constant", constant_value="Yes")],
+        )).preview_sql
+
+    and_sql = compiled([
+        RelationshipConditionItem(left_column="ID", right_column="CONTACT_ID"),
+        RelationshipConditionItem(left_column="REGION", right_column="REGION", connector="AND"),
+    ])
+    or_sql = compiled([
+        RelationshipConditionItem(left_column="ID", right_column="CONTACT_ID", connector="OR"),
+        RelationshipConditionItem(left_column="REGION", right_column="REGION", connector="OR"),
+    ])
+    assert "ON contacts.ID = members.CONTACT_ID\n  AND contacts.REGION = members.REGION" in and_sql
+    assert "ON contacts.ID = members.CONTACT_ID\n  OR contacts.REGION = members.REGION" in or_sql
+    assert RelationshipConditionItem(left_column="ID", right_column="CONTACT_ID").model_dump().get("connector") is None
+
+
 def test_compiler_preserves_complete_or_join_predicate_without_equality_pairs():
     graph = RelationGraphContext(nodes=[RelationNode(relation_id=name, alias=name,
         kind=RelationNodeKind.PHYSICAL_TABLE, table=TableRef(database="DB", schema="SRC", table=name.upper()))

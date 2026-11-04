@@ -26,6 +26,7 @@ import {
 
 
 import { useSttmBuilderContext } from "@/features/sttm/context/sttm-builder-context";
+import { joinOnPredicate } from "@/features/sttm/source-target/join-predicate";
 import {
   getTableCardTheme,
   LINEAGE_SOURCE_ACCENTS,
@@ -115,9 +116,10 @@ function buildRelationshipQuery(
       : join.joinType === "LEFT" ? "RIGHT" : join.joinType === "RIGHT" ? "LEFT" : join.joinType ?? "INNER";
     lines.push(`${joinType} JOIN ${renderFrom(attachingTable)}`);
     lines.push(
-      `  ON ${join.sqlPredicate || validConditions.map((condition) =>
-        `${columnReference(leftTable, condition.leftColumn as string)} ${condition.operator ?? "="} ${columnReference(rightTable, condition.rightColumn as string)}`,
-      ).join("\n  AND ")}`,
+      `  ON ${join.sqlPredicate || joinOnPredicate(validConditions.map((condition) => ({
+        sql: `${columnReference(leftTable, condition.leftColumn as string)} ${condition.operator ?? "="} ${columnReference(rightTable, condition.rightColumn as string)}`,
+        connector: condition.connector,
+      })), "\n  ")}`,
     );
     visited.add(attachingTable.id as string);
   }
@@ -802,7 +804,7 @@ export default function SttmTableRelationshipFlow({
             joinType,
             joinCount,
             conditionCount: group.joins.reduce(
-              (total, join) => total + (join.conditions?.length ?? 0),
+              (total, join) => total + (join.sqlPredicate && !join.conditions?.length ? 1 : (join.conditions?.length ?? 0)),
               0,
             ),
             muted: !touchesInspected(group.leftTableId, group.rightTableId),

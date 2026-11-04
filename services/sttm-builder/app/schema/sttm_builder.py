@@ -3,7 +3,7 @@ from enum import Enum
 import math
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, PrivateAttr, field_validator, model_validator
+from pydantic import BaseModel, Field, PrivateAttr, field_validator, model_serializer, model_validator
 
 from app.schema.common import AttributeRef, TableRef
 from app.schema.contracts import CONTRACT_VERSION, ApiActor, ApiError, ApiWarning, OperationContext
@@ -112,6 +112,17 @@ class RelationshipConditionItem(BaseModel):
     left_column: str = Field(description="Column from the left/source table.")
     right_column: str = Field(description="Column from the right/referenced table.")
     operator: str = Field(default="=", description="Join operator.")
+    connector: Literal["AND", "OR"] | None = Field(
+        default=None,
+        description="How this condition attaches to the previous one. Ignored on the first condition.",
+    )
+
+    @model_serializer(mode="wrap")
+    def _omit_empty_connector(self, serializer, _info):
+        payload = serializer(self)
+        if isinstance(payload, dict) and payload.get("connector") is None:
+            payload.pop("connector", None)
+        return payload
 
 
 class RelationshipContextItem(BaseModel):

@@ -65,6 +65,8 @@ export interface JoinConfig {
     leftColumn?: string;
     operator?: string;
     rightColumn?: string;
+    /** How this condition attaches to the previous one. Ignored on the first condition. */
+    connector?: "AND" | "OR";
   }[];
 }
 
@@ -136,6 +138,7 @@ export interface DerivedSource {
       leftColumn: string;
       operator: string;
       rightColumn: string;
+      connector?: "AND" | "OR";
     }[];
   }[];
   filters: RuleGroup[];

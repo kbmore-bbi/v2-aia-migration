@@ -26,6 +26,7 @@ import {
   STATUS_FILTERS,
   buildMappingStatusSummary,
   filterMappings,
+  resolveStatusFilterFromParam,
   sortMappings,
   type AllMappingListItem,
   type MappingSortOption,
@@ -153,7 +154,9 @@ export default function AllMappingsPage() {
     item: AllMappingListItem;
     mode: "sql" | "excel";
   } | null>(null);
-  const [statusFilter, setStatusFilter] = useState<MappingStatusFilter>("all");
+  const [statusFilter, setStatusFilter] = useState<MappingStatusFilter>(() =>
+    resolveStatusFilterFromParam(searchParams.get("status")),
+  );
   const [projectFilter, setProjectFilter] = useState(() => {
     const projectParam = searchParams.get("project");
     return projectParam && projectParam !== PROJECT_FILTER_ALL
@@ -278,7 +281,13 @@ export default function AllMappingsPage() {
     setProjectFilter(nextProjectFilter);
     setPage(0);
     setProjectAnchor(null);
-    router.replace(buildMappingsUrl(nextProjectFilter), { scroll: false });
+    router.replace(buildMappingsUrl(nextProjectFilter, statusFilter), { scroll: false });
+  };
+
+  const handleStatusFilterChange = (nextStatusFilter: MappingStatusFilter) => {
+    setStatusFilter(nextStatusFilter);
+    setPage(0);
+    router.replace(buildMappingsUrl(projectFilter, nextStatusFilter), { scroll: false });
   };
 
   const handleOpenMapping = (item: AllMappingListItem) => {
@@ -351,10 +360,7 @@ export default function AllMappingsPage() {
               {STATUS_FILTERS.map((filter) => (
                 <AiaButton
                   key={filter.value}
-                  onClick={() => {
-                    setStatusFilter(filter.value);
-                    setPage(0);
-                  }}
+                  onClick={() => handleStatusFilterChange(filter.value)}
                   sx={mappingsFilterButtonSx(statusFilter === filter.value)}
                 >
                   {filter.label}

@@ -19,6 +19,7 @@ import type {
 import { relationAliasFor } from "@/features/sttm/mapping/relation-alias";
 import { MAPPING_SQL_VALIDATION_KIND } from "@/features/sttm/shared/mapping-validation";
 import { selectedDerivedClosure } from "@/features/sttm/shared/derived-source-closure";
+import { joinConnectorPayload } from "@/features/sttm/source-target/join-predicate";
 
 export type WorkbenchCheckpoint =
   | "project.created"
@@ -174,6 +175,7 @@ function relationshipItems(relationships: JoinConfig[] = []): RelationshipContex
         left_column: condition.leftColumn ?? "",
         operator: condition.operator,
         right_column: condition.rightColumn ?? "",
+        ...joinConnectorPayload(condition.connector),
       })),
     }];
   });
@@ -242,6 +244,7 @@ function relationGraph(
           left_column: condition.leftColumn ?? "",
           operator: condition.operator ?? "=",
           right_column: condition.rightColumn ?? "",
+          ...joinConnectorPayload(condition.connector),
         })),
       }];
     }),

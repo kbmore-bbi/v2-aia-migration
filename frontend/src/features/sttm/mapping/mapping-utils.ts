@@ -2,6 +2,7 @@ import type { ColumnGroup, DerivedSource, MappingMode, MappingState } from '@/fe
 import type { RelationGraphContext, RelationshipContextItem, SemanticContextItem, TableRef } from '@/types/api-contract';
 import type { JoinConfig } from '@/features/sttm/types/sttm.types';
 import { relationAliasFor } from '@/features/sttm/mapping/relation-alias';
+import { joinConnectorPayload, joinOnPredicate } from '@/features/sttm/source-target/join-predicate';
 import { isValuePlaceholder, resolveProjectValuePlaceholders } from '@/features/sttm/mapping/project-attribute-utils';
 import { sqlIdentifierParts, sqlIdentifierKey } from '@/features/sttm/shared/sql-identifiers';
 import type { ProjectAttributeRecord } from '@/services/projectService';
@@ -155,6 +156,7 @@ export function buildCompilerRelationGraph(params: {
           left_column: String(condition.leftColumn),
           right_column: String(condition.rightColumn),
           operator: condition.operator ?? '=',
+          ...joinConnectorPayload(condition.connector),
         })),
     }))
     .filter((edge) => edge.conditions.length > 0 || edge.additional_predicate);
@@ -843,12 +845,10 @@ export function buildFallbackSourceQuerySql(params: {
         `${joinType} JOIN ${qualifiedTableName(attachingTable)} AS ${sourceAlias(attachingTable)}`,
       );
       lines.push(
-        `  ON ${relationship.sql_predicate || validConditions
-          .map(
-            (condition) =>
-              `${sourceAlias(relationship.left_table)}.${condition.left_column} ${condition.operator ?? '='} ${sourceAlias(relationship.right_table)}.${condition.right_column}`,
-          )
-          .join('\n  AND ')}`,
+        `  ON ${relationship.sql_predicate || joinOnPredicate(validConditions.map((condition) => ({
+          sql: `${sourceAlias(relationship.left_table)}.${condition.left_column} ${condition.operator ?? '='} ${sourceAlias(relationship.right_table)}.${condition.right_column}`,
+          connector: condition.connector,
+        })), '\n  ')}`,
       );
       visited.add(attachingName);
       progressed = true;
@@ -1042,8 +1042,10 @@ export function buildCteDraft(params: CteDraftParams): CteDraftResult | null {
     const joinType = String(edge.join_type || 'INNER').toUpperCase().replace(/\s+OUTER$/, '');
     if (!['INNER','LEFT','RIGHT','FULL'].includes(joinType)) { issues.push('This join type needs compiler review.'); break; }
     const type = reverse ? ({LEFT:'RIGHT',RIGHT:'LEFT'}[joinType as 'LEFT' | 'RIGHT'] ?? joinType) : joinType;
-    const predicate = edge.additional_predicate || (edge.conditions ?? []).map(condition =>
-      `${left.alias}.${condition.left_column} ${condition.operator || '='} ${right.alias}.${condition.right_column}`).join(' AND ');
+    const predicate = edge.additional_predicate || joinOnPredicate((edge.conditions ?? []).map(condition => ({
+      sql: `${left.alias}.${condition.left_column} ${condition.operator || '='} ${right.alias}.${condition.right_column}`,
+      connector: condition.connector,
+    })), ' ');
     if (!predicate) { issues.push('A prepared join has no complete predicate.'); break; }
     joins.push(`${type} JOIN ${render(next)} ON ${predicate}`);
     connected.add(nextId);

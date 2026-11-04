@@ -21,7 +21,7 @@ export type AllMappingListItem = {
 
 export type MappingSortOption = "latest-first" | "name-asc" | "status";
 
-export type MappingStatusFilter = "all" | "complete" | "partial" | "draft";
+export type MappingStatusFilter = "all" | "complete" | "in-progress" | "partial" | "draft";
 
 export const MAPPING_STATUS_SUMMARY = {
   total: 0,
@@ -39,9 +39,14 @@ export const SORT_OPTIONS: { value: MappingSortOption; label: string }[] = [
 export const STATUS_FILTERS: { value: MappingStatusFilter; label: string }[] = [
   { value: "all", label: "All" },
   { value: "complete", label: "Complete" },
+  { value: "in-progress", label: "In Progress" },
   { value: "partial", label: "Partial" },
   { value: "draft", label: "Draft" },
 ];
+
+export function resolveStatusFilterFromParam(statusParam: string | null): MappingStatusFilter {
+  return STATUS_FILTERS.find((filter) => filter.value === statusParam)?.value ?? "all";
+}
 
 const STATUS_ORDER: Record<MappingListStatus, number> = {
   Complete: 0,
@@ -74,8 +79,13 @@ export function filterMappings(
       return false;
     }
 
+    // "in-progress" covers everything not yet complete (partial + draft),
+    // matching the dashboard's In-progress Mappings count.
     const matchesStatus =
-      statusFilter === "all" || item.status.toLowerCase() === statusFilter;
+      statusFilter === "all" ||
+      (statusFilter === "in-progress"
+        ? item.status !== "Complete"
+        : item.status.toLowerCase() === statusFilter);
 
     if (!matchesStatus) {
       return false;

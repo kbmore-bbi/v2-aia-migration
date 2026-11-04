@@ -12,6 +12,7 @@ from sqlglot import exp, parse, parse_one
 from sqlglot.errors import ParseError, TokenError
 
 from app.core.exceptions import SnowflakeAgentError
+from app.core.join_connector import join_connector
 from app.core.config import Settings
 from app.core.mapping_contracts import valid_attribute_expression
 from app.core.snowflake_analyst import SnowflakeAnalystClient
@@ -629,8 +630,8 @@ class MappingSqlService:
             join_type = self._normalize_join_type(edge.join_type)
             if not left_joined:
                 join_type = self._reverse_join_type(join_type)
-            predicates: list[str] = []
-            for condition in edge.conditions:
+            predicates: list[tuple[str, str]] = []
+            for index, condition in enumerate(edge.conditions):
                 left_alias = aliases[edge.left_relation_id]
                 right_alias = aliases[edge.right_relation_id]
                 left_column = self._safe_sql_identifier(condition.left_column, label="join column")
@@ -638,7 +639,10 @@ class MappingSqlService:
                 operator = condition.operator.strip().upper()
                 if operator not in {"=", "!=", "<>", "<", "<=", ">", ">="}:
                     raise ValueError(f"Unsupported join operator: {condition.operator}")
-                predicates.append(f"{left_alias}.{left_column} {operator} {right_alias}.{right_column}")
+                predicates.append((
+                    join_connector(condition.connector, applies=index > 0),
+                    f"{left_alias}.{left_column} {operator} {right_alias}.{right_column}",
+                ))
             if edge.additional_predicate:
                 self._reject_query_level_expression(edge.additional_predicate, target="join predicate")
                 self._validate_expression_aliases(edge.additional_predicate, alias_to_id, nodes)
@@ -646,12 +650,15 @@ class MappingSqlService:
                 unavailable = predicate_relations - joined - {attach_id}
                 if unavailable:
                     raise ValueError(f"Join edge {edge.edge_id} references relations not yet joined: {', '.join(sorted(unavailable))}")
-                predicates.append(f"({edge.additional_predicate.strip()})")
+                predicates.append(("AND", f"({edge.additional_predicate.strip()})"))
             if not predicates:
                 raise ValueError(f"Join edge {edge.edge_id} has no conditions.")
+            on_predicate = predicates[0][1]
+            for connector, predicate in predicates[1:]:
+                on_predicate = f"{on_predicate}\n  {connector} {predicate}"
             from_lines.append(
                 f"{join_type} JOIN {self._relation_sql(nodes[attach_id], aliases, body.self_contained_derived)}\n"
-                f"  ON " + "\n  AND ".join(predicates)
+                f"  ON {on_predicate}"
             )
             joined.add(attach_id)
 
@@ -1911,6 +1918,7 @@ class MappingSqlService:
                                     if base_on_left
                                     else derived_column
                                 ),
+                                connector=condition.connector,
                             )
                         )
                     if not rewritten:

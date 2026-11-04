@@ -363,7 +363,7 @@ export default function AppHeader({
     resolvedSourceTables.length +
     derivedSources.filter((source) => source.isSelected).length;
   const joinCount = relationships.filter(
-    (join) => join.leftTableId && join.rightTableId && join.conditions?.length,
+    (join) => join.leftTableId && join.rightTableId && (join.conditions?.length || join.sqlPredicate),
   ).length;
   const tableCount = sourceTableCount + (selectedTargetTable ? 1 : 0);
   const mappedCount = mappings.filter((mapping) => mapping.status === "MAPPED").length;

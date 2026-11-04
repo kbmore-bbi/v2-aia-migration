@@ -5,6 +5,7 @@ import type {
   TableNode,
 } from '@/features/sttm/types/sttm.types';
 import { tableAlias } from './mapping-utils';
+import { joinConnectorPayload, joinOnPredicate } from '@/features/sttm/source-target/join-predicate';
 
 type BuildPreProcessSqlParams = {
   expression: string;
@@ -89,12 +90,10 @@ export function buildPreProcessSql({
       `  ${joinType} JOIN ${renderFromTable(rightTable, rightAlias, derivedSources)}`,
     );
     lines.push(
-      `    ON ${conditions
-        .map(
-          (condition) =>
-            `${leftAlias}.${condition.leftColumn} ${condition.operator ?? '='} ${rightAlias}.${condition.rightColumn}`,
-        )
-        .join('\n    AND ')}`,
+      `    ON ${joinOnPredicate(conditions.map((condition) => ({
+        sql: `${leftAlias}.${condition.leftColumn} ${condition.operator ?? '='} ${rightAlias}.${condition.rightColumn}`,
+        connector: condition.connector,
+      })), '\n    ')}`,
     );
   }
 
@@ -140,7 +139,7 @@ export function buildPreProcessValidatePayload(
   }
 
   const relationshipPayload = relationships
-    .filter((join) => join.leftTableId && join.rightTableId && join.conditions?.length)
+    .filter((join) => join.leftTableId && join.rightTableId && (join.conditions?.length || join.sqlPredicate))
     .map((join) => {
       const left = selectedSources.find((source) => source.tableId === join.leftTableId);
       const right = selectedSources.find((source) => source.tableId === join.rightTableId);
@@ -153,8 +152,9 @@ export function buildPreProcessValidatePayload(
           left_column: String(condition.leftColumn),
           right_column: String(condition.rightColumn),
           operator: condition.operator ?? '=',
+          ...joinConnectorPayload(condition.connector),
         }));
-      if (!conditions.length) {
+      if (!conditions.length && !join.sqlPredicate) {
         return null;
       }
       return {
@@ -164,7 +164,8 @@ export function buildPreProcessValidatePayload(
         constraint_name: join.constraintName ?? null,
         source: join.source ?? 'USER_DEFINED',
         locked: join.locked ?? false,
-        conditions,
+        sql_predicate: join.sqlPredicate || null,
+        conditions: join.sqlPredicate ? [] : conditions,
       };
     })
     .filter((join): join is NonNullable<typeof join> => join !== null);

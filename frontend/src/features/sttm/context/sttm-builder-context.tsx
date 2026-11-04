@@ -11,6 +11,7 @@ import { authService } from "@/services/authService";
 import { isEmptyTargetPlaceholder } from "@/features/sttm/mapping/authored-sql-key";
 import { durableDerivedColumns } from "@/features/sttm/shared/derived-source-columns";
 import { workspaceDerivedSources } from "@/features/sttm/shared/derived-source-closure";
+import { joinConnectorPayload } from "@/features/sttm/source-target/join-predicate";
 import { getSttmBuilderAssistantPage } from "@/features/sttm/shared/sttm-builder-routes";
 import { useAppDispatch, useAppSelector } from "@/store/hooks";
 import {
@@ -1347,7 +1348,10 @@ export function SttmBuilderProvider({
           join.rightTableId ?? "",
           join.joinType ?? "INNER",
           (join.conditions ?? [])
-            .map((condition) => `${condition.leftColumn ?? ""}${condition.operator ?? "="}${condition.rightColumn ?? ""}`)
+            .map((condition, index) => {
+              const text = `${condition.leftColumn ?? ""}${condition.operator ?? "="}${condition.rightColumn ?? ""}`;
+              return index > 0 && String(condition.connector ?? "").toUpperCase() === "OR" ? `${text}|OR` : text;
+            })
             .join("&"),
         ].join("|"),
       )
@@ -1649,6 +1653,7 @@ export function SttmBuilderProvider({
             left_column: condition.leftColumn,
             right_column: condition.rightColumn,
             operator: condition.operator,
+            ...joinConnectorPayload(condition.connector),
           })),
         },
         outcome,
@@ -1911,7 +1916,7 @@ export function SttmBuilderProvider({
             ? { database: selectedTargetTable.qualifiedName.split(".", 3)[0], schema: selectedTargetTable.qualifiedName.split(".", 3)[1], table: selectedTargetTable.qualifiedName.split(".", 3)[2] }
             : null,
           relationships: state.relationships
-            .filter((join) => join.leftTableId && join.rightTableId && join.conditions?.length)
+            .filter((join) => join.leftTableId && join.rightTableId && (join.conditions?.length || join.sqlPredicate))
             .flatMap((join) => {
               const leftParts = String(join.leftTableId).split(".", 3);
               const rightParts = String(join.rightTableId).split(".", 3);
@@ -1923,10 +1928,12 @@ export function SttmBuilderProvider({
                 join_type: join.joinType ?? "INNER",
                 source: join.source ?? "USER_DEFINED",
                 locked: join.locked ?? false,
-                conditions: (join.conditions ?? []).map((condition) => ({
+                sql_predicate: join.sqlPredicate || null,
+                conditions: (join.sqlPredicate ? [] : join.conditions ?? []).map((condition) => ({
                   left_column: condition.leftColumn,
                   right_column: condition.rightColumn,
                   operator: condition.operator ?? "=",
+                  ...joinConnectorPayload(condition.connector),
                 })),
               }];
           }),

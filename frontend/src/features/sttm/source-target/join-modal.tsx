@@ -13,6 +13,166 @@ import { AiaChip } from "@/components/ui/aia-chip";
 import { AiaSelect } from "@/components/ui/aia-select";
 import { AiaAutocomplete } from "@/components/ui/aia-auto-complete";
 import { buildRelationDisplayAliases, formatRelationDisplayText, rewriteLegacyAliasReference } from "@/features/sttm/mapping/relation-alias";
+import {
+  blankJoinGroup,
+  blankJoinTerm,
+  buildJoinPredicateContext,
+  clearJoinTermColumn,
+  formatJoinTerms,
+  joinTermsHaveComparison,
+  joinTermsHaveGroup,
+  parseJoinPredicate,
+  type JoinTerm,
+} from "@/features/sttm/source-target/join-predicate";
+
+function ConnectorToggle({
+  value,
+  label,
+  onChange,
+}: {
+  value: "AND" | "OR";
+  label: string;
+  onChange: (connector: "AND" | "OR") => void;
+}) {
+  return (
+    <AiaBox sx={{ gridColumn: "1 / -1", display: "flex", justifyContent: "center", py: 0.75 }} role="group" aria-label={label}>
+      {(["AND", "OR"] as const).map((connector) => {
+        const active = value === connector;
+        return (
+          <AiaButton
+            key={connector}
+            size="small"
+            variant={active ? "contained" : "outlined"}
+            color="primary"
+            onClick={() => onChange(connector)}
+            aria-pressed={active}
+            sx={{ minWidth: 40, height: 22, px: 0.75, fontSize: 10, fontWeight: 700, lineHeight: 1, ml: connector === "OR" ? 0.5 : 0 }}
+            {...(active
+              ? {
+                  customBackgroundColor: "var(--aia-primary-bg-color)",
+                  customColor: "var(--aia-primary-bg-text-color)",
+                  customBorderColor: "var(--aia-primary-bg-color)",
+                  customHoverBackgroundColor: "var(--aia-primary-bg-hover-color)",
+                }
+              : { customBorderColor: "var(--aia-primary-bg-color)", customColor: "var(--aia-primary-bg-color)" })}
+          >
+            {connector}
+          </AiaButton>
+        );
+      })}
+    </AiaBox>
+  );
+}
+
+function JoinConditionEditor({
+  rows,
+  onChange,
+  depth,
+  allowEmpty,
+  leftColumnOptions,
+  rightColumnOptions,
+  operatorOptions,
+  leftTableId,
+  rightTableId,
+  gridColumns,
+  rowSx,
+  operatorSx,
+  actionSx,
+}: {
+  rows: JoinTerm[];
+  onChange: (rows: JoinTerm[]) => void;
+  depth: number;
+  allowEmpty: boolean;
+  leftColumnOptions: Array<{ label: string; value: string }>;
+  rightColumnOptions: Array<{ label: string; value: string }>;
+  operatorOptions: Array<{ label: string; value: string }>;
+  leftTableId: string;
+  rightTableId: string;
+  gridColumns: string;
+  rowSx: Record<string, unknown>;
+  operatorSx: Record<string, unknown>;
+  actionSx: Record<string, unknown>;
+}) {
+  const replace = (index: number, patch: Partial<JoinTerm>) => {
+    onChange(rows.map((row, rowIndex) => rowIndex === index ? { ...row, ...patch } : row));
+  };
+  const remove = (index: number) => {
+    const next = rows.filter((_, rowIndex) => rowIndex !== index);
+    onChange(next.length || allowEmpty ? next : [blankJoinTerm()]);
+  };
+  const append = (term: JoinTerm) => onChange([...rows, term]);
+  const addGroup = (index: number) => {
+    const current = rows[index];
+    if (!current.children && !current.leftColumn && !current.rightColumn) {
+      onChange(rows.map((row, rowIndex) => rowIndex === index ? { ...blankJoinGroup(), connector: row.connector } : row));
+      return;
+    }
+    const next = [...rows];
+    next.splice(index + 1, 0, blankJoinGroup());
+    onChange(next);
+  };
+  return (
+    <>
+      {rows.map((row, index) => (
+        <React.Fragment key={row.id}>
+          {index > 0 && (
+            <ConnectorToggle value={row.connector} label={`Combine condition ${index + 1}`} onChange={(connector) => replace(index, { connector })} />
+          )}
+          {row.children ? (
+            <AiaBox sx={{ gridColumn: "1 / -1", border: "1px solid #e5e7eb", borderRadius: 1, p: 1.25, backgroundColor: "#f8fafc" }}>
+              <AiaBox sx={{ display: "flex", justifyContent: "space-between", alignItems: "center", mb: 1 }}>
+                <AiaText sx={{ fontSize: 11, fontWeight: 700, letterSpacing: "0.06em", color: "#64748b" }}>GROUP</AiaText>
+                <AiaBox sx={{ display: "flex", gap: 0.75 }}>
+                  <AiaButton variant="outlined" size="small" color="primary" onClick={() => remove(index)} sx={actionSx} customBorderColor="var(--aia-button-color)" customColor="var(--aia-button-color)" aria-label="Remove group">✕</AiaButton>
+                  <AiaButton variant="outlined" size="small" color="primary" onClick={() => { const next = [...rows]; next.splice(index + 1, 0, blankJoinTerm()); onChange(next); }} sx={{ ...actionSx, fontSize: 20, fontWeight: 600 }} customBorderColor="var(--aia-button-color)" customColor="var(--aia-button-color)" aria-label="Add condition after group">+</AiaButton>
+                  {depth < 3 && (
+                    <AiaButton variant="outlined" size="small" color="primary" onClick={() => { const next = [...rows]; next.splice(index + 1, 0, blankJoinGroup()); onChange(next); }} sx={{ ...actionSx, fontSize: 11, fontWeight: 700, width: "auto", minWidth: 28, px: 0.5 }} customBorderColor="var(--aia-button-color)" customColor="var(--aia-button-color)" aria-label="Add group after this group">()</AiaButton>
+                  )}
+                </AiaBox>
+              </AiaBox>
+              <AiaBox sx={{ display: "grid", gridTemplateColumns: gridColumns, columnGap: 1.5 }}>
+                <JoinConditionEditor
+                  rows={row.children}
+                  depth={depth + 1}
+                  allowEmpty
+                  onChange={(children) => children.length ? replace(index, { children }) : remove(index)}
+                  leftColumnOptions={leftColumnOptions}
+                  rightColumnOptions={rightColumnOptions}
+                  operatorOptions={operatorOptions}
+                  leftTableId={leftTableId}
+                  rightTableId={rightTableId}
+                  gridColumns={gridColumns}
+                  rowSx={rowSx}
+                  operatorSx={operatorSx}
+                  actionSx={actionSx}
+                />
+              </AiaBox>
+            </AiaBox>
+          ) : (
+            <AiaBox sx={rowSx}>
+              <AiaBox sx={{ minWidth: 0 }}>
+                <AiaAutocomplete hideLabel options={leftColumnOptions} value={row.leftColumn} placeholder="Search column…" disabled={!leftTableId} fullWidth onChange={(val) => replace(index, { leftColumn: Array.isArray(val) ? val[0] ?? "" : String(val) })} />
+              </AiaBox>
+              <AiaBox sx={{ width: 108, minWidth: 108, maxWidth: 108 }}>
+                <AiaSelect options={operatorOptions} value={row.operator} placeholder="Condition" fullWidth sx={operatorSx} onChange={(val) => replace(index, { operator: String(val) })} />
+              </AiaBox>
+              <AiaBox sx={{ minWidth: 0 }}>
+                <AiaAutocomplete hideLabel options={rightColumnOptions} value={row.rightColumn} placeholder="Search column…" disabled={!rightTableId} fullWidth onChange={(val) => replace(index, { rightColumn: Array.isArray(val) ? val[0] ?? "" : String(val) })} />
+              </AiaBox>
+              <AiaBox sx={{ display: "flex", justifyContent: "center", alignItems: "center", gap: 0.75 }}>
+                <AiaButton variant="outlined" size="small" color="primary" onClick={() => remove(index)} disabled={!allowEmpty && rows.length <= 1} sx={actionSx} customBorderColor="var(--aia-button-color)" customColor="var(--aia-button-color)" aria-label="Remove condition">✕</AiaButton>
+                <AiaButton variant="outlined" size="small" color="primary" onClick={() => append(blankJoinTerm())} sx={{ ...actionSx, fontSize: 20, fontWeight: 600 }} customBorderColor="var(--aia-button-color)" customColor="var(--aia-button-color)" aria-label="Add condition">+</AiaButton>
+                {depth < 3 && (
+                  <AiaButton variant="outlined" size="small" color="primary" onClick={() => addGroup(index)} sx={{ ...actionSx, fontSize: 11, fontWeight: 700, width: "auto", minWidth: 28, px: 0.5 }} customBorderColor="var(--aia-button-color)" customColor="var(--aia-button-color)" aria-label="Add grouped conditions">()</AiaButton>
+                )}
+              </AiaBox>
+            </AiaBox>
+          )}
+        </React.Fragment>
+      ))}
+    </>
+  );
+}
 
 function DrivingChip() {
   return (
@@ -59,7 +219,6 @@ export function JoinModal(props: JoinModalProps) {
 }
 
 function JoinModalContent({
-  isOpen,
   onClose,
   onBack,
   tables,
@@ -77,33 +236,45 @@ function JoinModalContent({
     editingJoin?.joinType ?? "LEFT"
   );
 
-  type PairRow = {
-    id: string;
-    leftColumn: string;
-    operator: string;
-    rightColumn: string;
-  };
   // New joins start from the driving table on the left (unless it is already the right table).
-  const [leftTableId, setLeftTableId] = useState(
-    editingJoin?.leftTableId
-      ?? initialLeftTableId
-      ?? (drivingTableIdOverride && drivingTableIdOverride !== initialRightTableId ? drivingTableIdOverride : ""),
-  );
-  const [rightTableId, setRightTableId] = useState(editingJoin?.rightTableId ?? initialRightTableId ?? "");
-  const [rows, setRows] = useState<PairRow[]>(() => editingJoin?.conditions?.length
-    ? editingJoin.conditions.map((condition, index) => ({ id: `row-${index + 1}`,
-      leftColumn: condition.leftColumn ?? "", operator: condition.operator ?? "=", rightColumn: condition.rightColumn ?? "" }))
-    : [{ id: "row-1", leftColumn: "", operator: "=", rightColumn: "" }]);
+  const initialLeftTableIdValue = editingJoin?.leftTableId
+    ?? initialLeftTableId
+    ?? (drivingTableIdOverride && drivingTableIdOverride !== initialRightTableId ? drivingTableIdOverride : "");
+  const initialRightTableIdValue = editingJoin?.rightTableId ?? initialRightTableId ?? "";
+  const [leftTableId, setLeftTableId] = useState(initialLeftTableIdValue);
+  const [rightTableId, setRightTableId] = useState(initialRightTableIdValue);
+  const initialPredicateContext = () => buildJoinPredicateContext({
+    leftTableId: initialLeftTableIdValue,
+    rightTableId: initialRightTableIdValue,
+    tables,
+    previewRelations,
+    displayAliases: buildRelationDisplayAliases(previewRelations),
+  });
+  const [rows, setRows] = useState<JoinTerm[]>(() => {
+    if (editingJoin?.conditions?.length) {
+      return editingJoin.conditions.map((condition, index) => ({
+        ...blankJoinTerm(),
+        leftColumn: condition.leftColumn ?? "",
+        operator: condition.operator ?? "=",
+        rightColumn: condition.rightColumn ?? "",
+        connector: index > 0 && String(condition.connector ?? "").toUpperCase() === "OR" ? "OR" : "AND",
+      }));
+    }
+    return parseJoinPredicate(editingJoin?.sqlPredicate ?? "", initialPredicateContext()) ?? [blankJoinTerm()];
+  });
   const [sqlPredicate, setSqlPredicate] = useState(editingJoin?.sqlPredicate ?? "");
-  const [predicateMode, setPredicateMode] = useState(Boolean(editingJoin?.sqlPredicate));
+  const [predicateMode, setPredicateMode] = useState(() => {
+    if (editingJoin?.conditions?.length) return false;
+    if (parseJoinPredicate(editingJoin?.sqlPredicate ?? "", initialPredicateContext())) return false;
+    return Boolean(editingJoin?.sqlPredicate?.trim());
+  });
+  const [columnSyncMessage, setColumnSyncMessage] = useState("");
   const displayAliases = buildRelationDisplayAliases(previewRelations);
   const runtimeAliases = new Map<string, string>();
   for (const relation of previewRelations) {
     const display = displayAliases.get(relation.alias.toUpperCase());
     if (display) runtimeAliases.set(display.toUpperCase(), relation.alias);
   }
-
-  if (!isOpen) return null;
 
   useEffect(() => {
     const previous = document.body.style.overflow;
@@ -134,23 +305,48 @@ function JoinModalContent({
       };
     });
 
+  const predicateContext = buildJoinPredicateContext({
+    leftTableId,
+    rightTableId,
+    tables,
+    previewRelations,
+    displayAliases,
+  });
+  const loadedRowsFromSql = !editingJoin?.conditions?.length
+    && Boolean(parseJoinPredicate(editingJoin?.sqlPredicate ?? "", predicateContext));
+
   const openPredicateEditor = () => {
-    if (!predicateMode && !sqlPredicate.trim()) {
-      const aliasFor = (tableId: string) => {
-        const index = tables.findIndex((table) => table.id === tableId);
-        return previewRelations[index]?.alias ?? tables[index]?.name ?? "";
-      };
-      setSqlPredicate(rows.filter((row) => row.leftColumn && row.rightColumn)
-        .map((row) => `${aliasFor(leftTableId)}.${row.leftColumn} ${row.operator || "="} ${aliasFor(rightTableId)}.${row.rightColumn}`)
-        .join(" AND "));
+    if (predicateMode) {
+      if (!sqlPredicate.trim()) {
+        setRows([blankJoinTerm()]);
+        setColumnSyncMessage("");
+        setPredicateMode(false);
+        return;
+      }
+      const parsed = parseJoinPredicate(sqlPredicate, predicateContext);
+      if (!parsed) {
+        setColumnSyncMessage("This ON clause stays in the editor. Column rows can show table.column comparisons combined with AND, OR, and parentheses.");
+        return;
+      }
+      setRows(parsed);
+      setColumnSyncMessage("");
+      setPredicateMode(false);
+      return;
     }
-    setPredicateMode(!predicateMode);
+    setSqlPredicate(formatJoinTerms(rows, predicateContext));
+    setColumnSyncMessage("");
+    setPredicateMode(true);
   };
 
+  const storedPredicate = sqlPredicate.trim().replace(/;\s*$/, "").trim();
+  const parsedPredicate = predicateMode ? parseJoinPredicate(storedPredicate, predicateContext) : null;
+  const activeRows = predicateMode ? parsedPredicate : rows;
+  const grouped = activeRows ? joinTermsHaveGroup(activeRows) : false;
+
   const handleConfirm = () => {
-    const validRows = rows.filter((r) => r.leftColumn && r.operator && r.rightColumn);
-    if (predicateMode ? !sqlPredicate.trim() : validRows.length === 0) return;
     if (!leftTableId || !rightTableId) return;
+    if (predicateMode ? !storedPredicate : !joinTermsHaveComparison(rows)) return;
+    const flatRows = (activeRows ?? []).filter((row) => !row.children && row.leftColumn && row.operator && row.rightColumn);
 
     const out: JoinConfig = {
       id:
@@ -162,12 +358,15 @@ function JoinModalContent({
       constraintName: editingJoin?.constraintName,
       source: editingJoin?.source ?? "USER_DEFINED",
       locked: false,
-      sqlPredicate: predicateMode ? sqlPredicate.trim() : undefined,
-      conditions: predicateMode ? [] : validRows.map((r) => ({
-        leftColumn: r.leftColumn,
-        operator: r.operator,
-        rightColumn: r.rightColumn,
-      })),
+      sqlPredicate: activeRows
+        ? (grouped ? formatJoinTerms(activeRows, predicateContext) : undefined)
+        : storedPredicate,
+      conditions: activeRows && !grouped ? flatRows.map((row) => ({
+        leftColumn: row.leftColumn,
+        operator: row.operator,
+        rightColumn: row.rightColumn,
+        connector: row.connector === "OR" ? "OR" : "AND" as const,
+      })) : [],
     };
 
     onConfirm(out);
@@ -177,22 +376,7 @@ function JoinModalContent({
   const isFormValid =
     !!leftTableId &&
     !!rightTableId &&
-    (predicateMode ? Boolean(sqlPredicate.trim()) : rows.some((r) => r.leftColumn && r.operator && r.rightColumn));
-
-  const updateRow = (idx: number, patch: Partial<PairRow>) => {
-    setRows((prev) => prev.map((r, i) => (i === idx ? { ...r, ...patch } : r)));
-  };
-
-  const addRow = () => {
-    setRows((prev) => [
-      ...prev,
-      { id: `row-${prev.length + 1}`, leftColumn: "", operator: "=", rightColumn: "" },
-    ]);
-  };
-
-  const removeRow = (idx: number) => {
-    setRows((prev) => (prev.length <= 1 ? prev : prev.filter((_, i) => i !== idx)));
-  };
+    (predicateMode ? Boolean(storedPredicate) : joinTermsHaveComparison(rows));
 
   const leftTable = tables.find((t) => t.id === leftTableId);
   const rightTable = tables.find((t) => t.id === rightTableId);
@@ -383,7 +567,7 @@ function JoinModalContent({
                   placeholder="Search table…"
                   onChange={(val) => {
                     setLeftTableId(Array.isArray(val) ? val[0] ?? "" : String(val));
-                    setRows((prev) => prev.map((r) => ({ ...r, leftColumn: "" })));
+                    setRows((prev) => clearJoinTermColumn(prev, "leftColumn"));
                   }}
                 />
                 <AiaText sx={{ mt: 0.65, fontSize: 11, color: "#64748b", overflowWrap: "anywhere" }}>
@@ -408,7 +592,7 @@ function JoinModalContent({
                   placeholder="Search table…"
                   onChange={(val) => {
                     setRightTableId(Array.isArray(val) ? val[0] ?? "" : String(val));
-                    setRows((prev) => prev.map((r) => ({ ...r, rightColumn: "" })));
+                    setRows((prev) => clearJoinTermColumn(prev, "rightColumn"));
                   }}
                 />
                 <AiaText sx={{ mt: 0.65, fontSize: 11, color: "#64748b", overflowWrap: "anywhere" }}>
@@ -436,14 +620,18 @@ function JoinModalContent({
               <AiaButton size="small" variant="outlined" onClick={openPredicateEditor}>
                 {predicateMode ? 'Use column conditions' : 'Edit complete ON predicate'}
               </AiaButton>
-              {!predicateMode && editingJoin?.sqlPredicate && <AiaText sx={{ fontSize: 12, mt: 1 }}>Saving will replace the original ON expression with the column conditions below.</AiaText>}
+              {!predicateMode && editingJoin?.sqlPredicate && !loadedRowsFromSql && <AiaText sx={{ fontSize: 12, mt: 1 }}>Saving will replace the original ON expression with the column conditions below.</AiaText>}
+              {columnSyncMessage && <AiaText sx={{ fontSize: 12, mt: 1 }}>{columnSyncMessage}</AiaText>}
             </AiaBox>
           )}
           {(allowSqlPredicate || editingJoin?.sqlPredicate) && predicateMode ? (
             <AiaBox>
               <AiaText sx={{ ...sectionLabelSx, mb: 1 }}>Complete ON predicate</AiaText>
               <SqlEditor value={formatRelationDisplayText(sqlPredicate, displayAliases)}
-                onChange={(value) => setSqlPredicate(rewriteLegacyAliasReference(value, runtimeAliases))}
+                onChange={(value) => {
+                  setColumnSyncMessage("");
+                  setSqlPredicate(rewriteLegacyAliasReference(value, runtimeAliases));
+                }}
                 title="ON predicate" minHeight={160} maxHeight={240} showCopy />
               <AiaText sx={{ fontSize: 12, color: "#64748b", mt: 1 }}>
                 Use the relation names shown in Query Preview. Saving updates the join and its SQL preview.
@@ -473,94 +661,25 @@ function JoinModalContent({
                 <AiaBox />
               </AiaBox>
 
-              {rows.map((row, idx) => (
-                <AiaBox
-                  key={row.id}
-                  sx={{
-                    ...joinColumnRowSubgridSx,
-                    ...(idx > 0 ? { mt: joinFieldGap } : {}),
-                  }}
-                >
-                  <AiaBox sx={{ minWidth: 0 }}>
-                    <AiaAutocomplete
-                      hideLabel
-                      options={leftColumnOptions}
-                      value={row.leftColumn}
-                      placeholder="Search column…"
-                      onChange={(val) =>
-                        updateRow(idx, { leftColumn: Array.isArray(val) ? val[0] ?? "" : String(val) })
-                      }
-                      disabled={!leftTableId}
-                      fullWidth
-                    />
-                  </AiaBox>
-
-                  <AiaBox sx={{ width: joinConditionColumnWidth, minWidth: joinConditionColumnWidth, maxWidth: joinConditionColumnWidth }}>
-                    <AiaSelect
-                      options={operatorOptions}
-                      value={row.operator}
-                      placeholder="Condition"
-                      onChange={(val) => updateRow(idx, { operator: String(val) })}
-                      fullWidth
-                      sx={joinConditionSelectSx}
-                    />
-                  </AiaBox>
-
-                  <AiaBox sx={{ minWidth: 0 }}>
-                    <AiaAutocomplete
-                      hideLabel
-                      options={rightColumnOptions}
-                      value={row.rightColumn}
-                      placeholder="Search column…"
-                      onChange={(val) =>
-                        updateRow(idx, { rightColumn: Array.isArray(val) ? val[0] ?? "" : String(val) })
-                      }
-                      disabled={!rightTableId}
-                      fullWidth
-                    />
-                  </AiaBox>
-
-                  <AiaBox
-                    sx={{
-                      display: "flex",
-                      justifyContent: "center",
-                      alignItems: "center",
-                      gap: 0.75,
-                    }}
-                  >
-                    <AiaButton
-                      variant="outlined"
-                      size="small"
-                      color="primary"
-                      onClick={() => removeRow(idx)}
-                      disabled={rows.length <= 1}
-                      sx={joinRowActionButtonSxBase}
-                      customBorderColor="var(--aia-button-color)"
-                      customColor="var(--aia-button-color)"
-                      aria-label="Remove condition"
-                    >
-                      ✕
-                    </AiaButton>
-                    <AiaButton
-                      variant="outlined"
-                      size="small"
-                      color="primary"
-                      onClick={addRow}
-                      sx={{
-                        ...joinRowActionButtonSxBase,
-                        fontSize: 20,
-                        fontWeight: 600,
-                      }}
-                      customBorderColor="var(--aia-button-color)"
-                      customColor="var(--aia-button-color)"
-                      aria-label="Add condition"
-                    >
-                      +
-                    </AiaButton>
-                  </AiaBox>
-                </AiaBox>
-              ))}
+              <JoinConditionEditor
+                rows={rows}
+                onChange={setRows}
+                depth={0}
+                allowEmpty={false}
+                leftColumnOptions={leftColumnOptions}
+                rightColumnOptions={rightColumnOptions}
+                operatorOptions={operatorOptions}
+                leftTableId={leftTableId}
+                rightTableId={rightTableId}
+                gridColumns={joinColumnGridColumns}
+                rowSx={joinColumnRowSubgridSx}
+                operatorSx={joinConditionSelectSx}
+                actionSx={joinRowActionButtonSxBase}
+              />
             </AiaBox>
+            <AiaText sx={{ fontSize: 12, color: "#64748b", mt: 1.25 }}>
+              Click () to add a group. Comparisons inside that group keep their own AND and OR, as in ID = FAMILY_ID AND (DELETED = DELETED OR HOH = HOH).
+            </AiaText>
           </AiaBox>}
         </AiaBox>
 
