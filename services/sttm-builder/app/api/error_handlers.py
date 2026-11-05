@@ -65,6 +65,7 @@ async def http_exception_handler(request: Request, exc: HTTPException) -> JSONRe
         401: ErrorCode.UNAUTHENTICATED.value,
         403: ErrorCode.FORBIDDEN.value,
         404: ErrorCode.NOT_FOUND.value,
+        409: ErrorCode.CONFLICT.value,
     }.get(exc.status_code, ErrorCode.INTERNAL_ERROR.value)
     return JSONResponse(
         status_code=exc.status_code,

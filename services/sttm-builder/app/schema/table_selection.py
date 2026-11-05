@@ -1,7 +1,7 @@
 from datetime import datetime
 from typing import Any, Literal, Optional
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, model_serializer
 
 from app.schema.common import TableRef
 
@@ -42,12 +42,22 @@ class RelationshipColumnMapping(BaseModel):
     left_column: str
     right_column: str
     operator: str = "="
+    connector: Literal["AND", "OR"] | None = None
+
+    @model_serializer(mode="wrap")
+    def _omit_empty_connector(self, serializer, _info):
+        payload = serializer(self)
+        if isinstance(payload, dict) and payload.get("connector") is None:
+            payload.pop("connector", None)
+        return payload
 
 
 class RelationshipItem(BaseModel):
     id: str
     left_table: TableRef
     right_table: TableRef
+    left_relation_id: str | None = None
+    right_relation_id: str | None = None
     constraint_name: str | None = None
     join_type: str = "INNER"
     conditions: list[RelationshipColumnMapping]
@@ -66,8 +76,14 @@ class RelationshipDiscoveryResponse(BaseModel):
     recommendations: list[RelationshipItem] = []
 
 
+class DerivedRelationshipSource(BaseModel):
+    id: str = Field(min_length=1, max_length=256)
+    sql: str = Field(min_length=1, max_length=100000)
+
+
 class RelationshipRequest(BaseModel):
     tables: list[TableRef]
+    derived_sources: list[DerivedRelationshipSource] = Field(default_factory=list, max_length=20)
 
 
 class RelationshipReviewRequest(BaseModel):

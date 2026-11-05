@@ -39,6 +39,69 @@ class _Session:
         return _Query(self)
 
 
+def test_semantic_selection_reuse_is_access_revision_and_force_scoped():
+    from app.schema.semantic_context import SemanticContextRefreshRequest
+    from pydantic import BaseModel
+    class Bundle(BaseModel):
+        bundle_id: str
+    invalidate_prepared_workspace_context_cache()
+    service = PreparedWorkspaceContextService.__new__(PreparedWorkspaceContextService)
+    service._access_fingerprint = 'user1'
+    service._settings = SimpleNamespace(prepared_context_l1_idle_seconds=3600)
+    calls = []
+    def refresh(request):
+        calls.append(request)
+        return Bundle(bundle_id=str(len(calls)))
+    request = SemanticContextRefreshRequest(project_id='p')
+    assert service._reuse_semantic_selection(request, 'v1', refresh).bundle_id == '1'
+    assert service._reuse_semantic_selection(request, 'v1', refresh).bundle_id == '1'
+    assert len(calls) == 1
+    service._access_fingerprint = 'user2'
+    service._reuse_semantic_selection(request, 'v1', refresh)
+    service._reuse_semantic_selection(request, 'v2', refresh)
+    service._reuse_semantic_selection(request.model_copy(update={'force': True}), 'v2', refresh)
+    service._reuse_semantic_selection(request.model_copy(update={'relationships': [{'join_type': 'LEFT'}]}), 'v2', refresh)
+    assert len(calls) == 5
+
+
+def test_semantic_selection_invalidation_does_not_resurrect_inflight_result():
+    from app.schema.semantic_context import SemanticContextRefreshRequest
+    from app.core.semantic_context import invalidate_semantic_bundle_cache
+    from pydantic import BaseModel
+    class Bundle(BaseModel):
+        bundle_id: str
+    invalidate_prepared_workspace_context_cache()
+    service = PreparedWorkspaceContextService.__new__(PreparedWorkspaceContextService)
+    service._access_fingerprint='race'
+    service._settings=SimpleNamespace(prepared_context_l1_idle_seconds=3600)
+    request=SemanticContextRefreshRequest()
+    calls=[]
+    def refresh(request):
+        calls.append(request)
+        if len(calls)==1:
+            invalidate_prepared_workspace_context_cache()
+            invalidate_semantic_bundle_cache()
+        return Bundle(bundle_id=str(len(calls)))
+    assert service._reuse_semantic_selection(request,None,refresh).bundle_id=='1'
+    assert service._reuse_semantic_selection(request,None,refresh).bundle_id=='2'
+    invalidate_semantic_bundle_cache()
+    assert service._reuse_semantic_selection(request,None,refresh).bundle_id=='3'
+def test_dependency_only_cte_metadata_invalidates_prepared_context_identity():
+    service = PreparedWorkspaceContextService.__new__(PreparedWorkspaceContextService)
+    service._access_fingerprint = "access"
+    request = PreparedWorkspaceContextRequest(workspace={"derived_sources": [
+        {"id": "base", "is_selected": False, "sql_text": "SELECT ID FROM DB.S.A", "column_semantics": [{"name": "ID", "business_meaning": "Legacy contact key"}]},
+        {"id": "final", "is_selected": True, "sql_text": "SELECT ID FROM base", "parent_derived_source_ids": ["base"]},
+    ]})
+    original = service._identity(request)
+    changed = request.model_copy(deep=True)
+    changed.workspace.derived_sources[0].sql_text = "SELECT ID FROM DB.S.A WHERE ACTIVE"
+    assert service._identity(changed) != original
+    changed = request.model_copy(deep=True)
+    changed.workspace.derived_sources[0].column_semantics = [{"name": "ID", "business_meaning": "Legacy account key"}]
+    assert service._identity(changed) != original
+
+
 def test_fir_epoch_manifest_is_reused_until_learning_invalidation() -> None:
     invalidate_prepared_workspace_context_cache()
     session = _Session()
@@ -159,6 +222,8 @@ def test_build_runs_semantic_and_learning_in_parallel_when_enabled() -> None:
         PreparedWorkspaceContextService
     )
     service._settings = SimpleNamespace(prepare_parallel_v1=True)
+    service._settings.prepared_context_l1_idle_seconds = 3600
+    service._access_fingerprint = 'parallel_test'
     service._semantic_service = _Semantic()
     service._learning_service = _Learning()
 

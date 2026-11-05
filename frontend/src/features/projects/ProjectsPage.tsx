@@ -16,6 +16,7 @@ import { PROJECT_COLOR_OPTIONS } from "./project-color-options";
 import {
   createProjectFromTemplate,
   getAllProjectsSummary,
+  subscribeProjectMetadata,
   getCachedProjectsSummary,
   projectRecordToItem,
 } from "@/services/projectService";
@@ -33,10 +34,13 @@ export default function ProjectsPage() {
   const summary = useMemo(() => buildProjectsSummary(projects), [projects]);
 
   useEffect(() => {
-    if (initialSummary) return;
     let cancelled = false;
-    setIsLoadingProjects(true);
+    setIsLoadingProjects(!initialSummary);
 
+    const unsubscribe = subscribeProjectMetadata(() => {
+      const summary = getCachedProjectsSummary();
+      if (!cancelled && summary) setProjects(summary.projects.map(projectRecordToItem));
+    });
     getAllProjectsSummary()
       .then(({ projects: records }) => {
         if (cancelled) {
@@ -57,7 +61,7 @@ export default function ProjectsPage() {
       });
 
     return () => {
-      cancelled = true;
+      cancelled = true; unsubscribe();
     };
   }, [initialSummary]);
 
@@ -77,6 +81,7 @@ export default function ProjectsPage() {
         template_id: project.projectTemplateId || "CRM_MIGRATION",
         source_system_key: project.sourceSystemKey || "OTHER",
         bootstrap_mode: project.bootstrapMode || "AUTO",
+        selected_target_tables: project.selectedTargetTables,
         idempotency_key: project.bootstrapIdempotencyKey || `project-${Date.now()}`,
       });
       setProjects((current) => [projectRecordToItem(result.project), ...current]);
@@ -85,6 +90,7 @@ export default function ProjectsPage() {
       if (process.env.NODE_ENV === "development") {
         console.warn("Project creation failed; backend did not persist the project.", error);
       }
+      throw error;
     }
   };
 

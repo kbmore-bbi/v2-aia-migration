@@ -6,7 +6,8 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field
 
 
-PatternScope = Literal["client", "project", "mapping"]
+# source_system and target_standard are written by the FIR pipeline on the shared table.
+PatternScope = Literal["client", "project", "mapping", "source_system", "target_standard"]
 PatternValidationStatus = Literal[
     "extracted", "enriched", "accepted", "validated", "published", "rejected"
 ]
@@ -35,6 +36,11 @@ class TargetMappingPatternV2(BaseModel):
     evidence_ids: list[str] = Field(default_factory=list)
     superseded_by: str | None = None
     content_hash: str
+    # Reuse identity: the same target column fed the same way from the same
+    # source shape. Independent mappings that agree share one reuse key and
+    # raise its support; exact-content variants keep their own CONTENT_HASH.
+    reuse_key: str | None = None
+    source_recipe_contract: str | None = None
     created_at: datetime | None = None
     updated_at: datetime | None = None
 

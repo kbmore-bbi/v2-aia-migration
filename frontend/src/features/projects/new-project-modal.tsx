@@ -24,7 +24,7 @@ type NewProjectModalProps = {
   open: boolean;
   onClose: () => void;
   onCreate: (project: ProjectItem) => void | Promise<void>;
-  availableProjects?: ProjectItem[];
+  availableProjects?: Array<Pick<ProjectItem, "id" | "name">>;
 };
 
 const fieldLabelSx = {
@@ -79,6 +79,8 @@ export default function NewProjectModal({ open, onClose, onCreate, availableProj
   const [templateId, setTemplateId] = useState("CRM_MIGRATION");
   const [sourceSystemKey, setSourceSystemKey] = useState("");
   const [bootstrapMode, setBootstrapMode] = useState<"AUTO" | "EMPTY">("AUTO");
+  const [selectedTargetTables, setSelectedTargetTables] = useState<string[]>([]);
+  const [createError, setCreateError] = useState<string | null>(null);
   const [bootstrapIdempotencyKey, setBootstrapIdempotencyKey] = useState(newBootstrapKey);
 
   useEffect(() => {
@@ -97,7 +99,10 @@ export default function NewProjectModal({ open, onClose, onCreate, availableProj
       .then((items) => {
         if (!cancelled) {
           setTemplates(items);
-          if (items[0]) setTemplateId(items[0].template_id);
+          if (items[0]) {
+            setTemplateId(items[0].template_id);
+            setSelectedTargetTables(items[0].available_targets.map(target => target.table_name));
+          }
         }
       })
       .catch(() => {
@@ -120,6 +125,8 @@ export default function NewProjectModal({ open, onClose, onCreate, availableProj
     setTemplateId("CRM_MIGRATION");
     setSourceSystemKey("");
     setBootstrapMode("AUTO");
+    setSelectedTargetTables([]);
+    setCreateError(null);
     setBootstrapIdempotencyKey(newBootstrapKey());
   };
 
@@ -131,11 +138,8 @@ export default function NewProjectModal({ open, onClose, onCreate, availableProj
   const canCreate = Boolean(
     projectName.trim()
     && description.trim()
-    && domain.trim()
-    && intendedOutcome.trim()
-    && businessProcess.trim()
     && sourceSystemKey.trim()
-    && (bootstrapMode === "EMPTY" || Boolean(selectedTemplate?.available_targets.length))
+    && (bootstrapMode === "EMPTY" || Boolean(selectedTemplate?.available_targets.length && selectedTargetTables.length))
   );
   const previewName = projectName.trim() || "Project Name";
   const previewDescription = description.trim() || "No description yet";
@@ -165,11 +169,14 @@ export default function NewProjectModal({ open, onClose, onCreate, availableProj
           projectTemplateId: templateId,
           sourceSystemKey,
           bootstrapMode,
+          selectedTargetTables: bootstrapMode === 'AUTO' ? selectedTargetTables : undefined,
           bootstrapIdempotencyKey,
         }),
       );
       onClose();
       resetForm();
+    } catch (error) {
+      setCreateError(error instanceof Error ? error.message : 'Project creation failed. Your selections were retained for retry.');
     } finally {
       setIsCreating(false);
     }
@@ -281,20 +288,20 @@ export default function NewProjectModal({ open, onClose, onCreate, availableProj
             >
               Tour Guide
             </AiaButton>
-            <AiaIconButton
-              onClick={handleClose}
-              aria-label="Close"
-              sx={{
-                width: 32,
-                height: 32,
-                border: "1px solid #E2E8F0",
-                color: "#64748B",
-                bgcolor: "#FFFFFF",
-                "&:hover": { bgcolor: "#F8FAFC" },
-              }}
-            >
-              <CloseOutlinedIcon sx={{ fontSize: 18 }} />
-            </AiaIconButton>
+          <AiaIconButton
+            onClick={handleClose}
+            aria-label="Close"
+            sx={{
+              width: 32,
+              height: 32,
+              border: "1px solid #E2E8F0",
+              color: "#64748B",
+              bgcolor: "#FFFFFF",
+              "&:hover": { bgcolor: "#F8FAFC" },
+            }}
+          >
+            <CloseOutlinedIcon sx={{ fontSize: 18 }} />
+          </AiaIconButton>
           </AiaStack>
         </AiaBox>
 
@@ -369,6 +376,19 @@ export default function NewProjectModal({ open, onClose, onCreate, availableProj
             ) : null}
           </AiaBox>
 
+          {bootstrapMode === 'AUTO' && selectedTemplate?.available_targets.length ? (
+            <AiaBox sx={{ mb: 2 }}>
+              <AiaText sx={fieldLabelSx}>TARGET TABLES *</AiaText>
+              <AiaSelect multiple value={selectedTargetTables}
+                options={selectedTemplate.available_targets.map(target => ({value: target.table_name, label: target.table_name}))}
+                onChange={value => setSelectedTargetTables(Array.isArray(value) ? value.map(String) : [])}
+              />
+              <AiaText sx={{ mt: 0.75, fontSize: 11, color: '#64748B' }}>
+                {selectedTargetTables.length} mapping(s) will be created, one per selected target table.
+              </AiaText>
+            </AiaBox>
+          ) : null}
+          {createError ? <AiaText role="alert" sx={{ color: '#B91C1C', mb: 2 }}>{createError}</AiaText> : null}
           <AiaBox sx={{ mb: 2 }}>
             <AiaText sx={fieldLabelSx}>DESCRIPTION *</AiaText>
             <AiaInput
@@ -384,7 +404,7 @@ export default function NewProjectModal({ open, onClose, onCreate, availableProj
 
           <AiaBox sx={{ display: "grid", gridTemplateColumns: { xs: "1fr", sm: "1fr 1fr" }, gap: 1.5, mb: 2 }}>
             <AiaBox data-tour={TOUR_TARGETS.newProjectBusinessDomain}>
-              <AiaText sx={fieldLabelSx}>BUSINESS DOMAIN *</AiaText>
+              <AiaText sx={fieldLabelSx}>BUSINESS DOMAIN (optional)</AiaText>
               <AiaInput
                 fullWidth
                 value={domain}
@@ -406,7 +426,7 @@ export default function NewProjectModal({ open, onClose, onCreate, availableProj
           </AiaBox>
 
           <AiaBox data-tour={TOUR_TARGETS.newProjectIntendedOutcome} sx={{ mb: 2 }}>
-            <AiaText sx={fieldLabelSx}>INTENDED OUTCOME *</AiaText>
+            <AiaText sx={fieldLabelSx}>INTENDED OUTCOME (optional)</AiaText>
             <AiaInput
               fullWidth
               value={intendedOutcome}
@@ -417,7 +437,7 @@ export default function NewProjectModal({ open, onClose, onCreate, availableProj
           </AiaBox>
 
           <AiaBox data-tour={TOUR_TARGETS.newProjectBusinessProcess} sx={{ mb: 2 }}>
-            <AiaText sx={fieldLabelSx}>IMPORTANT BUSINESS PROCESS *</AiaText>
+            <AiaText sx={fieldLabelSx}>IMPORTANT BUSINESS PROCESS (optional)</AiaText>
             <AiaInput
               fullWidth
               value={businessProcess}
@@ -425,6 +445,9 @@ export default function NewProjectModal({ open, onClose, onCreate, availableProj
               placeholder="e.g. Customer onboarding and account servicing"
               sx={inputSx}
             />
+            <AiaText sx={{ mt: 0.75, fontSize: 11, color: '#94A3B8', lineHeight: 1.45 }}>
+              Domain, outcome and process are shared with the mapping agents as business context and stored with what they learn from this project.
+            </AiaText>
           </AiaBox>
 
           {availableProjects.length ? (

@@ -12,9 +12,13 @@ from types import SimpleNamespace
 from typing import Any
 
 from pydantic import ValidationError
+import sqlglot
+from sqlglot import exp
 from snowflake.snowpark import Session
 
 from app.core.config import Settings
+from app.core.mapping_contracts import column_identity, optional_identifier, semantic_column_profiles, valid_attribute_expression
+from app.core.context_audit import attach_citations, payload_audit
 from app.core.agent_payload_budget import (
     AgentPayloadBudgetError,
     budget_agent_payload,
@@ -38,6 +42,7 @@ from app.guardrails.contracts.decisions import GovernanceDecision
 from app.guardrails.runtime.model_boundary import ModelBoundaryGuard
 from app.guardrails.runtime.postflight import PostflightGuard
 from app.core.semantic_context import SemanticContextService
+from app.core.derived_source import derived_sql_hash
 from app.core.semantic_model import SemanticModelService
 from app.core.snowflake_agent import SnowflakeAgentClient
 from app.core.snowflake_analyst import SnowflakeAnalystClient, SnowflakeAnalystResponse
@@ -50,7 +55,7 @@ _ANALYST_RESPONSE_CACHE: dict[str, tuple[float, "STTMBuilderResponse"]] = {}
 from app.schema.contracts import ApiError, ApiWarning
 from app.schema.common import AttributeRef, TableRef
 from app.schema.semantic_context import SemanticContextRefreshRequest, SemanticLevel, SemanticSurface
-from app.schema.semantic_context import SemanticBundleStatus
+from app.schema.semantic_context import SemanticBundleStatus, SemanticRefreshStatus
 from app.schema.sttm_builder import (
     AttributeMapping,
     Interface,
@@ -139,11 +144,46 @@ def classify_sttm_intent_route(req: STTMBuilderEnvelopeRequest) -> str:
         "why", "explain", "prior", "history", "recommend", "relationship", "semantic", "meaning",
     )):
         return _INTENT_ROUTE_RAG
-    if any(token in text for token in ("derived source", "cte", "join the", "generate sql", "write sql", "validate sql")):
+    if re.search(r"\b(?:derived sources?|ctes?|join the|generate sql|write sql|validate sql)\b", text):
         return _INTENT_ROUTE_ANALYST
     if "query" in text and not any(token in text for token in ("tell", "about", "see", "know", "explain")):
         return _INTENT_ROUTE_ANALYST
     return _INTENT_ROUTE_DIRECT
+
+
+# Conversations whose previous turn is still writing after response.completed.
+# The next turn's continuity read waits for those writes so it sees the bound
+# thread and stored turns; normally the user's typing time covers them.
+_PENDING_TURN_WRITES: dict[str, threading.Event] = {}
+_PENDING_TURN_WRITES_LOCK = threading.Lock()
+_PENDING_TURN_WRITE_WAIT_SECONDS = 8.0
+
+
+def _begin_turn_writes(conversation_id: str | None) -> threading.Event | None:
+    if not conversation_id:
+        return None
+    done = threading.Event()
+    with _PENDING_TURN_WRITES_LOCK:
+        _PENDING_TURN_WRITES[conversation_id] = done
+    return done
+
+
+def _end_turn_writes(conversation_id: str | None, done: threading.Event | None) -> None:
+    if done is None:
+        return
+    done.set()
+    with _PENDING_TURN_WRITES_LOCK:
+        if _PENDING_TURN_WRITES.get(conversation_id or "") is done:
+            _PENDING_TURN_WRITES.pop(conversation_id or "", None)
+
+
+def _wait_for_turn_writes(conversation_id: str | None) -> None:
+    if not conversation_id:
+        return
+    with _PENDING_TURN_WRITES_LOCK:
+        pending = _PENDING_TURN_WRITES.get(conversation_id)
+    if pending is not None and not pending.wait(_PENDING_TURN_WRITE_WAIT_SECONDS):
+        logger.warning("Previous turn writes still pending for conversation %s", conversation_id)
 
 
 def _iter_agent_events_with_heartbeat(
@@ -203,7 +243,18 @@ class STTMBuilderService:
         semantic_context_service: SemanticContextService,
         access_scope: str = "default",
         query_session: Session | None = None,
+        parallel_caller=None,
+        parallel_session_factory=None,
+        fast_model_runtime_factory=None,
     ) -> None:
+        # Server-only injection for auth modes without retained caller OAuth.
+        # The provider must yield independent exclusive Snowpark Sessions.
+        self._parallel_caller = parallel_caller
+        self._parallel_session_factory = parallel_session_factory
+        if fast_model_runtime_factory is not None:
+            if not callable(fast_model_runtime_factory):
+                raise TypeError("Fast runtime factory must be callable")
+            self._fast_model_runtime_factory = fast_model_runtime_factory
         self._agent = agent_client
         self._analyst = analyst_client
         self._settings = settings
@@ -254,9 +305,30 @@ class STTMBuilderService:
             )
         self._transformation_agent_name = transformation_agent_name
 
+    def _build_auto_map_parallel_runtime(self, *, req, decision, store, deadline):
+        from app.core.automap_runtime import build_parallel_runtime
+
+        return build_parallel_runtime(self, req=req, decision=decision, store=store, deadline=deadline)
+
     @staticmethod
     def _with_intent_route(req: STTMBuilderEnvelopeRequest) -> STTMBuilderEnvelopeRequest:
         route = classify_sttm_intent_route(req)
+        if req.data.intent == Interface.AUTO_MAP:
+            guidance = (
+                "Select the strongest semantically supported source that is valid in the prepared driving graph, "
+                "even when confidence is uncertain. Put the selected binding in source_attributes and the other "
+                "plausible choices in candidate_source_attributes, strongest first. Preserve honest confidence_score "
+                "and explain the ranking and uncertainty in confidence_reason. Do not suppress a useful shortlist "
+                "merely because confidence is low. Use unmatched_reason to explain remaining review questions. "
+                "Candidates needing missing joins or unavailable outputs may remain review suggestions, but must "
+                "not be selected as executable bindings. If no supported valid choice exists, keep the target "
+                "unresolved and return the plausible shortlist. Never invent sources or joins."
+            )
+            message = req.data.message or ""
+            if guidance not in message:
+                req = req.model_copy(update={"data": req.data.model_copy(update={
+                    "message": f"{message}\n\n{guidance}".strip(),
+                })})
         return req.model_copy(
             update={
                 "context": req.context.model_copy(update={"routing_hint": route}),
@@ -264,27 +336,76 @@ class STTMBuilderService:
             }
         )
 
+    def restore_auto_map_outcome(self, req: STTMBuilderEnvelopeRequest, *, owner: str) -> STTMBuilderEnvelopeRequest:
+        """Recover legacy clients' missing run outcome, scoped to its owner/workspace."""
+        workspace = req.context.workspace_context
+        if (req.data.intent != Interface.CHAT or not workspace or workspace.auto_map_outcome
+                or not owner or not req.context.project_id or not req.context.sttm_id):
+            return req
+        table = self._settings.qualify_metadata_object_name("TBL_AUTO_MAP_JOBS")
+        try:
+            rows = self._session.sql(
+                f"""SELECT JOB_ID, REQUEST_ID, CONTEXT_HASH, CREATED_AT, STATUS,
+                           JOB_STATE:response:result:mappings AS MAPPINGS,
+                           JOB_STATE:response:meta:auto_mapping_review AS REVIEW
+                    FROM {table}
+                    WHERE OWNER_ID = ? AND STATUS IN ('completed', 'partial_failure')
+                      AND JOB_STATE:request_envelope:context:project_id::STRING = ?
+                      AND JOB_STATE:request_envelope:context:sttm_id::STRING = ?
+                    ORDER BY CREATED_AT DESC LIMIT 1""",
+                params=[owner, str(req.context.project_id), str(req.context.sttm_id)],
+            ).collect()
+        except Exception:
+            logger.warning("Could not restore Auto-Map outcome: request_id=%s", req.request_id, exc_info=True)
+            return req
+        if not rows:
+            return req
+        record = rows[0].as_dict()
+        def decode(value):
+            return json.loads(value) if isinstance(value, str) else value
+        outcome = {
+            "job_id": record["JOB_ID"], "request_id": record["REQUEST_ID"],
+            "project_id": req.context.project_id, "sttm_id": req.context.sttm_id,
+            "prepared_context_hash": record["CONTEXT_HASH"], "created_at": str(record["CREATED_AT"]),
+            "status": record.get("STATUS", "completed"), "provenance": "owner_scoped_durable_job",
+            "mappings": decode(record["MAPPINGS"]), "review": decode(record["REVIEW"]),
+            "current_workspace_may_have_changed": True,
+        }
+        return req.model_copy(update={"context": req.context.model_copy(update={
+            "workspace_context": workspace.model_copy(update={"auto_map_outcome": outcome}),
+        })})
+
     def invoke(
         self,
         req: STTMBuilderEnvelopeRequest,
         *,
         governance_decision: GovernanceDecision | None = None,
     ) -> STTMBuilderResponse:
+        fast = req.meta.get("auto_map_fast_path") == "v1"
+        if fast:
+            from app.core.automap_batch import canonical_model_wire_request, validate_fast_request
+            req = canonical_model_wire_request(req)
+            validate_fast_request(req, self._settings)
         req = self._with_intent_route(req)
-        req = self._sanitize_request_semantic_context(req)
+        if not fast:
+            req = self._sanitize_request_semantic_context(req)
         decision = governance_decision or self._build_governance_decision(req)
         started_at = time.perf_counter()
         semantic_started = time.perf_counter()
-        req, semantic_refresh = self._with_semantic_context(req)
+        if fast:
+            semantic_refresh = None
+        else:
+            req, semantic_refresh = self._with_semantic_context(req)
         semantic_retrieval_ms = (time.perf_counter() - semantic_started) * 1000
         prepared_execution = bool(
             req.context.prepared_context_hash
             and req.context.execution_context is not None
-        )
+        ) or req.meta.get("auto_map_stage") == "complex_transformation"
         if not prepared_execution:
             req = attach_agent_execution_context(req, self._conversation_memory)
         learning_started = time.perf_counter()
-        req = self._with_learning_context(req)
+        if not fast:
+            req = self._with_learning_context(req)
         learning_retrieval_ms = (time.perf_counter() - learning_started) * 1000
         if not prepared_execution:
             req = attach_agent_execution_context(req, self._conversation_memory)
@@ -338,9 +459,43 @@ class STTMBuilderService:
             )
             return response
 
+        if self._auto_map_retrieval_enabled(req):
+            if fast:
+                validate_fast_request(req, self._settings)
+            raw_text, thread_id, raw_payload = self._invoke_retrieval_auto_map(req, decision)
+            parsed = self._parse_envelope(raw_text)
+            result = parsed[1]
+            warnings = self._auto_map_response_warnings(parsed[3], raw_payload.get("warnings", []))
+            parallel = (raw_payload.get("auto_map_retrieval") or {}).get("parallel_preparation")
+            unresolved_count = sum(mapping.transformation_classification == "unresolved" for mapping in result.mappings.values())
+            response = STTMBuilderResponse.from_invocation(
+                req, thread_id=thread_id, parent_message_id=_extract_assistant_message_id(raw_payload),
+                agent=SubAgent.SOURCE_MAPPING_AGENT, result=result,
+                message=f"Scoped Auto-map returned {len(result.mappings)} targets; {unresolved_count} remain unresolved.",
+                status=STTMStatus.NEEDS_INPUT if unresolved_count or any(
+                    warning.code in {"parallel_stage_failed", "parallel_read_budget_exceeded",
+                                     "parallel_message_budget_exceeded"} for warning in warnings
+                ) else STTMStatus.COMPLETED,
+                artifact_type=STTMArtifactType.SOURCE_MAPPING,
+                warnings=warnings,
+                meta={"auto_map_retrieval": raw_payload.get("auto_map_retrieval", {}),
+                      "automap_evidence_review_only_targets": raw_payload.get("automap_evidence_review_only_targets", [])},
+            )
+            response.warnings = self._auto_map_response_warnings(response.warnings)
+            if parallel or req.meta.get("auto_map_fast_path") == "v1":
+                response.meta["assistant_context"] = self._auto_map_assistant_context(response.warnings)
+            finalized = self._postflight_guard.finalize_sttm_response(response, decision)
+            self._persist_response_artifact(req, finalized)
+            finalized._auto_map_admitted_evidence = raw_payload.get("auto_map_admitted_evidence", {})
+            finalized._auto_map_execution = getattr(raw_payload, "execution", None)
+            return finalized
+
         user_text = self._build_agent_payload(req)
         continuity = self._prepare_conversation_continuity(req, user_text)
         messages = self._messages_with_continuity(user_text, continuity)
+        prepared_payload = req.model_dump(mode="json", exclude_none=True)
+        payload_attempts = [payload_audit(prepared_payload, user_text, messages=messages)]
+        self._capture_prompt_artifact(req, messages, payload_attempts[-1])
         local_thread_id = None
         self._model_guard.assert_model_target_allowed(
             operation=req.operation.value,
@@ -371,12 +526,18 @@ class STTMBuilderService:
 
         agent_started_at = time.perf_counter()
         resolved_agent_name = self._resolved_agent_name(req)
+        run_config = self._request_scoped_analyst_config(req, semantic_refresh, decision)
+        run_options = {"run_config": run_config} if run_config is not None else {}
+        if run_config is not None:
+            thread_id_to_use = None
+            parent_message_id_to_use = None
         try:
             raw_text, thread_id, raw_payload = self._agent.run_detailed(
                 messages,
-                agent=resolved_agent_name,
+                agent=None if run_config is not None else resolved_agent_name,
                 thread_id=thread_id_to_use,
                 parent_message_id=parent_message_id_to_use,
+                **run_options,
             )
             observe(
                 "agent.invoke",
@@ -415,11 +576,17 @@ class STTMBuilderService:
                     force_rollover_reason="remote_payload_limit",
                 )
                 messages = self._messages_with_continuity(emergency_text, continuity)
+                user_text = emergency_text
+                payload_attempts.append(payload_audit(
+                    prepared_payload, user_text, stage="emergency", messages=messages,
+                ))
+                self._capture_prompt_artifact(req, messages, payload_attempts[-1])
                 raw_text, thread_id, raw_payload = self._agent.run_detailed(
                     messages,
-                    agent=self._resolved_agent_name(req),
+                    agent=None if run_config is not None else self._resolved_agent_name(req),
                     thread_id=None,
                     parent_message_id=None,
+                    **run_options,
                 )
             elif not self._should_retry_without_thread(exc, thread_id_to_use):
                 raise
@@ -436,11 +603,16 @@ class STTMBuilderService:
                     force_rollover_reason="expired_cortex_thread",
                 )
                 messages = self._messages_with_continuity(user_text, continuity)
+                payload_attempts.append(payload_audit(
+                    prepared_payload, user_text, stage="thread_retry", messages=messages,
+                ))
+                self._capture_prompt_artifact(req, messages, payload_attempts[-1])
                 raw_text, thread_id, raw_payload = self._agent.run_detailed(
                     messages,
-                    agent=self._resolved_agent_name(req),
+                    agent=None if run_config is not None else self._resolved_agent_name(req),
                     thread_id=None,
                     parent_message_id=None,
+                    **run_options,
                 )
         agent_ms = (time.perf_counter() - agent_started_at) * 1000
         parent_message_id = _extract_assistant_message_id(raw_payload)
@@ -457,14 +629,14 @@ class STTMBuilderService:
                 "agent": round(agent_ms, 1),
                 "total": round((time.perf_counter() - started_at) * 1000, 1),
             },
-            "agent_payload": {
-                "characters": len(user_text),
-                "sha256": hashlib.sha256(user_text.encode("utf-8")).hexdigest(),
-                "semantic_item_count": len(req.context.semantic_context or []),
-                "target_attribute_count": len(req.data.attributes or []),
-            },
+            "agent_payload": payload_attempts[-1],
+            "agent_payload_attempts": payload_attempts,
         }
 
+        if self._uses_exact_context_retrieval(req):
+            raw_text, thread_id, raw_payload = self._continue_context_retrieval(req, raw_text, raw_payload, thread_id, seed_messages=messages, run_config=run_config)
+            response_thread_id = thread_id or response_thread_id
+            parent_message_id = _extract_assistant_message_id(raw_payload) or parent_message_id
         if req.data.intent == Interface.CHAT:
             (
                 sub_agent,
@@ -491,6 +663,7 @@ class STTMBuilderService:
                 req,
                 artifact_type=artifact_type,
                 artifact=artifact,
+                message=final_chat_message,
             )
             response = STTMBuilderResponse.from_invocation(
                 req,
@@ -593,6 +766,7 @@ class STTMBuilderService:
             semantic_level_achieved,
             semantic_refresh_status,
         ) = self._parse_envelope(raw_text)
+        attach_citations(response_meta["agent_payload"], result)
         warnings = self._normalize_response_warnings(warnings)
         if (
             req.data.intent == Interface.TRANSFORM
@@ -668,12 +842,39 @@ class STTMBuilderService:
         )
         return finalized
 
+    def _capture_prompt_artifact(self, req, messages, audit) -> None:
+        if not getattr(self._settings, "agent_prompt_artifact_capture", False):
+            return
+        if not req.actor or not req.actor.user_id:
+            audit["capture_status"] = "excluded_missing_owner"
+            return
+        try:
+            audit["prompt_artifact_id"] = self._conversation_memory.record_agent_artifact(
+                request_id=req.request_id,
+                session_id=req.context.session_id,
+                thread_id=None,
+                agent_name=self._resolved_agent_name(req),
+                artifact_type="agent_prompt_diagnostic",
+                artifact_status="draft",
+                payload={"messages": messages, "audit": dict(audit)},
+                created_by=req.actor.user_id,
+                project_id=req.context.project_id,
+                mapping_id=req.context.sttm_id,
+                semantic_bundle_id=req.context.semantic_bundle_id,
+                access_fingerprint=hashlib.sha256(req.actor.user_id.encode("utf-8")).hexdigest(),
+            )
+            audit["capture_status"] = "stored"
+        except Exception:
+            audit["capture_status"] = "error"
+            logger.warning("Prompt diagnostic persistence failed for request_id=%s", req.request_id)
+
     def _persist_response_artifact(
         self,
         req: STTMBuilderEnvelopeRequest,
         response: STTMBuilderResponse,
         *,
         continuity: ConversationPreparation | None = None,
+        artifact_id: str | None = None,
     ) -> str | None:
         """Persist attributable runtime output without adding request-path retrieval."""
         try:
@@ -694,31 +895,6 @@ class STTMBuilderService:
                 used_inference_ids.update(str(value) for value in item.get("used_inference_ids") or [] if value)
                 used_recommendation_ids.update(str(value) for value in item.get("used_recommendation_ids") or [] if value)
             workspace = req.context.workspace_context
-            selected_columns = req.context.selected_columns_by_table or {}
-            source_columns = [
-                str(column)
-                for table_name, columns in selected_columns.items()
-                if str(table_name).upper() not in {
-                    target_table.upper(),
-                    target_table.split(".")[-1].upper() if target_table else "",
-                }
-                for column in columns
-            ]
-            relationships = workspace.relationships if workspace else []
-            derived_sources = workspace.derived_sources if workspace else []
-            source_column_profiles = [
-                {
-                    "physical_name": source_column,
-                    "type": row.source_type,
-                    "grain": (
-                        (req.context.mapping_intent or {}).get("source_grain")
-                        if isinstance(req.context.mapping_intent, dict)
-                        else None
-                    ),
-                }
-                for row in (workspace.mapping_rows if workspace else [])
-                for source_column in row.source_columns
-            ]
             execution = req.context.execution_context
             context_key = (execution.context_key if execution else None) or (workspace.context_key if workspace else "")
             snapshot_id = (execution.snapshot_id if execution else None) or (workspace.snapshot_id if workspace else None)
@@ -776,6 +952,7 @@ class STTMBuilderService:
                 ),
                 used_inference_ids=sorted(used_inference_ids),
                 used_recommendation_ids=sorted(used_recommendation_ids),
+                artifact_id=artifact_id,
             )
             for recommendation_id in used_recommendation_ids:
                 self._conversation_memory.record_fir_recommendation_outcome(
@@ -827,6 +1004,9 @@ class STTMBuilderService:
         if req.data.intent != Interface.AUTO_MAP:
             return self.invoke(req, governance_decision=governance_decision)
 
+        if req.meta.get("auto_map_fast_path") == "v1":
+            from app.core.automap_batch import validate_fast_request
+            validate_fast_request(req, self._settings)
         attributes = list(req.data.attributes or [])
         logger.info(
             "Auto-map worker invoking source-mapping agent once for request_id=%s "
@@ -839,6 +1019,53 @@ class STTMBuilderService:
             req,
             governance_decision=governance_decision,
         )
+        if req.meta.get("auto_map_fast_path") == "v1":
+            # The source decision may select a grounded binding that still needs
+            # an expression. Run the existing specialist within the same request
+            # deadline and retain other valid targets if its rule fails.
+            admitted = response._auto_map_admitted_evidence
+            response._auto_map_admitted_evidence = {}
+            if admitted:
+                from app.schema.sttm_builder import LearningContext
+                from app.core.automap_policy import POLICY_VERSION
+                categories = {}
+                for evidence in admitted.values():
+                    for category, records in evidence.items():
+                        categories.setdefault(category, []).extend(records)
+                learning = req.context.learning_context or LearningContext()
+                req = req.model_copy(update={"context": req.context.model_copy(update={
+                    "learning_context": learning.model_copy(update={
+                        "automap_policy_version": POLICY_VERSION,
+                        "target_mapping_patterns": categories.get("canonical_target_mapping_patterns", []),
+                        "search_evidence": categories.get("search_hydrated_evidence", []),
+                        "mandatory_negative_evidence": categories.get("mandatory_negative_evidence", []),
+                    }),
+                })})
+            started = time.perf_counter()
+            response = await self._apply_complex_transformation_stage(
+                req, response, governance_decision=governance_decision)
+            final_result = response.data.result if response.data else response.result
+            retrieval = (response.meta or {}).get("auto_map_retrieval") or {}
+            if isinstance(final_result, SourceMappingResult):
+                for audit in retrieval.get("targets") or []:
+                    mapping = final_result.mappings.get(audit.get("target"))
+                    if mapping and isinstance(audit.get("coverage"), dict):
+                        audit["coverage"]["transformation_validated"] = (
+                            mapping.transformation_classification != "unresolved"
+                            and (mapping.transformation_classification not in {"complex", "simple_multi_source"}
+                                 or bool(mapping.preprocessing_rule)))
+                        audit["status"] = ("unresolved" if mapping.transformation_classification == "unresolved"
+                                           else "grounded")
+            response.meta = {**(response.meta or {}), "auto_mapping_worker": {
+                "batch_strategy": "deterministic_context_final_mapping_v1",
+                "complex_transformation_deferred": False,
+                "selective_transformation_stage_ms": round((time.perf_counter() - started) * 1000, 1),
+            }}
+            response._auto_map_execution = None
+            return response
+        response = await self._repair_direct_source_bindings(
+            req, response, governance_decision=governance_decision,
+        )
         if req.meta.get("auto_map_defer_complex_transformation"):
             response.meta = {
                 **(response.meta or {}),
@@ -849,6 +1076,24 @@ class STTMBuilderService:
             }
             return response
         transformation_started = time.perf_counter()
+        admitted = response._auto_map_admitted_evidence
+        response._auto_map_admitted_evidence = {}
+        if admitted:
+            from app.schema.sttm_builder import LearningContext
+            from app.core.automap_policy import POLICY_VERSION
+            categories = {}
+            for evidence in admitted.values():
+                for category, records in evidence.items():
+                    categories.setdefault(category, []).extend(records)
+            learning = req.context.learning_context or LearningContext()
+            req = req.model_copy(update={"context": req.context.model_copy(update={
+                "learning_context": learning.model_copy(update={
+                    "automap_policy_version": POLICY_VERSION,
+                    "target_mapping_patterns": categories.get("canonical_target_mapping_patterns", []),
+                    "search_evidence": categories.get("search_hydrated_evidence", []),
+                    "mandatory_negative_evidence": categories.get("mandatory_negative_evidence", []),
+                }),
+            })})
         response = await self._apply_complex_transformation_stage(
             req,
             response,
@@ -868,7 +1113,430 @@ class STTMBuilderService:
                 "selective_transformation_stage_ms": round(transformation_ms, 1),
             },
         }
+        response._auto_map_execution = None
         return response
+
+    def _auto_map_retrieval_enabled(self, req) -> bool:
+        from app.core.automap_batch import fast_project_enabled
+        return req.data.intent == Interface.AUTO_MAP and bool(
+            getattr(getattr(self, "_settings", None), "automap_context_retrieval_v1", False)
+            or (req.meta.get("auto_map_fast_path") == "v1"
+                and fast_project_enabled(self._settings, req.context.project_id))
+        )
+
+    def _discover_auto_map_evidence(self, req, target):
+        return self._discover_auto_map_batch_evidence(req, [target])[target]
+
+    def _discover_auto_map_batch_evidence(self, req, targets, *, query_refinement="", excluded_ids=None, followup=False):
+        from app.core.mapping_search import MappingSearchService
+        from app.core.target_mapping_patterns import TargetMappingPatternService
+        from app.core.mapping_context import _targets
+        source_tables = [table.qualified_name for table in req.context.source_tables or []]
+        target_table = req.context.target_table.qualified_name
+        settings = self._settings
+        learning = req.context.learning_context
+        linked_projects = list(learning.linked_project_ids) if learning else []
+        linked_mappings = list(learning.linked_mapping_ids) if learning else []
+        if linked_mappings:
+            loaded = {item.precedent_sttm_id for item in learning.mapping_precedents}
+            if set(linked_mappings) - loaded:
+                raise ContextPrecedentUnavailableError("Selected precedent is unavailable; Search cannot replace it")
+            covered = {str(row.get("target_column") or "").upper()
+                       for item in learning.mapping_precedents
+                       if str(item.compatibility or "").lower() not in {"incompatible", "rejected", "different_target"}
+                       for row in item.mappings}
+            pending = list(targets) if followup else [target for target in targets if target.upper() not in covered]
+            result = {target: {"evidence": {}, "source_candidates": {},
+                              "diagnostics": {"status": "available", "route": "selected_precedent"}}
+                      for target in targets if not followup and target.upper() in covered}
+            if not pending:
+                return result
+            targets = pending
+        else:
+            result = {}
+        columns, profiles, relationships, derived = self._learning_retrieval_inputs(req, target_table)
+        from app.core.automap_learning_pack import AutoMapLearningPack
+        learning_packs = AutoMapLearningPack(self._session, settings).retrieve(
+            targets=targets, target_table=target_table,
+            logical_target_key=(req.context.mapping_intent or {}).get("logical_target_key"),
+            project_id=req.context.project_id, linked_projects=linked_projects,
+            crm=(req.context.mapping_intent or {}).get("source_system_key"), source_columns=columns)
+        fallback_targets = [target for target in targets if not any(
+            item["tier"] in {"T1", "T2", "T3"} for item in learning_packs.get(target.upper(), []))]
+        discovery = {"evidence": [], "source_candidates": {},
+                     "diagnostics": {"status": "available", "canonical_read_count": 1, "route": "deterministic_sql"}}
+        if fallback_targets:
+            from app.core.automap_search_fallback import discover_fallback
+            discovery = discover_fallback(self,
+                project_id=str(req.context.project_id or ""), sttm_id=req.context.sttm_id,
+                target_table=target_table, target_columns=fallback_targets, source_tables=source_tables,
+                linked_project_ids=linked_projects,
+                target_profiles={item.target_attribute: " ".join(filter(None, [item.target_description, item.target_data_type,
+                    (req.context.mapping_intent or {}).get("source_system_key")])) for item in req.data.attributes or []},
+                query_refinement=query_refinement, excluded_ids=excluded_ids)
+        # Exact hydration uses the existing lifecycle and source/type/grain checks.
+        # Do not turn on the unrelated global hybrid projection flag.
+        trusted_settings = settings.model_copy(update={"automap_hybrid_context_v1": True})
+        admission_diagnostics = {}
+        patterns = TargetMappingPatternService(self._session, trusted_settings).retrieve_candidates(
+            target_table=target_table, target_columns=targets, source_tables=source_tables,
+            source_columns=columns, source_column_profiles=profiles,
+            relationship_paths=[json.dumps(item.model_dump(mode="json") if hasattr(item, "model_dump") else item,
+                                          sort_keys=True, default=str) for item in relationships],
+            derived_outputs=[str(item.name) for item in derived if getattr(item, "name", None)],
+            workspace_context_id=req.context.sttm_id, project_id=req.context.project_id,
+            linked_project_ids=req.context.learning_context.linked_project_ids if req.context.learning_context else [],
+            crm_family=(req.context.mapping_intent or {}).get("source_system_key"),
+            logical_target_key=(req.context.mapping_intent or {}).get("logical_target_key"),
+            additional_pattern_ids=[item["pattern_id"] for item in discovery["evidence"] if item.get("pattern_id")],
+            limit=4 * len(targets), per_column_limit=4,
+            discovered_only=False,
+            eligible_pattern_ids=list({item["pattern_id"] for pack in learning_packs.values() for item in pack}
+                | {item["pattern_id"] for item in discovery["evidence"] if item.get("pattern_id")}),
+            hard_positive_limit=True,
+            diagnostics=admission_diagnostics,
+        )
+        latest_ids = {item["pattern_id"] for pack in learning_packs.values() for item in pack}
+        fallback_ids = {item["pattern_id"] for item in discovery["evidence"] if item.get("pattern_id")}
+        patterns = [item for item in patterns if item.pattern.pattern_id in latest_ids | fallback_ids
+                    or item.pattern.provenance.get("evidence_class") == "explicit_user_correction"]
+        if any(item.get("pattern_id") for item in discovery["evidence"]):
+            discovery["diagnostics"]["canonical_read_count"] += 1
+        for target in targets:
+            evidence = {}
+            relevant = [item.model_dump(mode="json") for item in patterns
+                        if target.upper() in _targets(item.model_dump(mode="json")) and item.decision != "unresolved"]
+            pack = {item["pattern_id"]: item for item in learning_packs.get(target.upper(), [])}
+            for item in relevant:
+                pattern = item.get("pattern") or item
+                metadata = pack.get(pattern.get("pattern_id"))
+                if metadata:
+                    item.update({key: metadata[key] for key in ("tier", "applicable", "matching_columns", "guidance_only", "published_at", "mandatory")})
+                else:
+                    item.update(tier="T4", applicable=False, guidance_only=True)
+            present = {(item.get("pattern") or item).get("pattern_id") for item in relevant}
+            # Shape-only recipes remain useful without offering historical source names.
+            for identifier, metadata in pack.items():
+                if identifier not in present and metadata.get("guidance_only"):
+                    relevant.append({"pattern": metadata, "tier": metadata["tier"],
+                        "applicable": False, "guidance_only": True, "decision": "unresolved"})
+            if relevant:
+                evidence["canonical_target_mapping_patterns"] = relevant
+            records = [item for item in discovery["evidence"] if item.get("knowledge_type") != "recipe"
+                       and target in item.get("target_columns", [])]
+            if records:
+                evidence["search_hydrated_evidence"] = records
+            from app.core.automap_policy import select_positive_evidence
+            selected = select_positive_evidence(evidence, limit=settings.automap_learning_initial_limit)
+            diagnostics = {**discovery["diagnostics"], "route": "deterministic_sql" if pack else "search_fallback_guidance",
+                "reason": "agent_requested_followup" if followup else
+                          "uncovered_or_incompatible_precedent_target" if linked_mappings else
+                          "selected_project_has_no_applicable_published_mapping" if linked_projects else
+                          "no_selected_mapping_precedent"}
+            diagnostics["inapplicable_pattern_count"] = sum(item.decision == "unresolved" for item in patterns
+                if target.upper() in _targets(item.model_dump(mode="json")))
+            diagnostics["recipe_admission"] = {"exclusions": [item for item in admission_diagnostics.get("exclusions", [])
+                if not item.get("target_column") or str(item["target_column"]).upper() == target.upper()]}
+            if diagnostics["status"] == "available" and not selected and not discovery["source_candidates"]:
+                diagnostics["status"] = "no_applicable_match"
+            result[target] = {"evidence": selected,
+                             "available_evidence": evidence,
+                             "source_candidates": {target: discovery["source_candidates"].get(target.upper(), [])},
+                             "diagnostics": diagnostics}
+        return result
+
+    def _invoke_retrieval_auto_map(self, req, decision=None):
+        from app.core.automap_batch import invoke_batch
+        return invoke_batch(self, req, decision)
+
+    def _validate_auto_map_candidate(self, req, store, attribute, candidate):
+        from app.core.automap_retrieval import target_name
+        target = target_name(attribute.target_attribute)
+        missing = store.missing_reads(target, candidate.model_dump(mode="json"))
+        supplied_ids = store.evidence_ids(target)
+        used_ids = set(candidate.used_learning_ids + candidate.used_inference_ids
+                       + candidate.used_recommendation_ids + candidate.override_evidence)
+        if used_ids - supplied_ids:
+            missing.append("cited evidence was not retrieved for this target")
+        if candidate.pattern_decision in {"accept_exact_precedent", "adapt_pattern"} and not (
+            set(candidate.used_learning_ids) & store.recipe_ids(target)
+        ):
+            missing.append("unsupported pattern decision: cite a retrieved recipe or remove the precedent claim")
+        if candidate.precedent_decision == "accept_precedent" and not (
+            candidate.precedent_mapping_id and candidate.precedent_mapping_id in store.precedent_ids(target)
+        ):
+            missing.append("unsupported linked precedent decision: cite the retrieved linked mapping or remove the precedent claim")
+        expression = candidate.preprocessing_rule
+        rule_type = str(candidate.preprocessing_rule_type or "DIRECT").upper()
+        awaiting_expression = not expression and candidate.transformation_classification in {"complex", "simple_multi_source"}
+        if req.meta.get("auto_map_fast_path") == "v1":
+            if not req.context.relation_graph or not req.context.relation_graph.nodes:
+                missing.append("Fast mapping requires a complete prepared relation graph for compilation")
+            # The separate rule stage will produce and compile an expression.
+            # The source bindings themselves must already validate here.
+            from app.core.mapping_sql import MappingSqlService
+            placeholders = MappingSqlService._placeholders_in_sql(expression or "")
+            if candidate.mapping_mode == "attribute":
+                placeholders.add("$" + str(candidate.attribute_name or "").lstrip("$"))
+            resolved = MappingSqlService._resolved_placeholder_sql(req.context.relation_graph)
+            if any(value.upper() not in resolved for value in placeholders):
+                missing.append("Fast mapping requires authoritative current-project Values; unresolved placeholders are not executable")
+        if candidate.mapping_mode == "attribute":
+            placeholder = "$" + str(candidate.attribute_name or "").lstrip("$")
+            bindings = [binding for binding in (req.context.relation_graph.value_bindings if req.context.relation_graph else [])
+                        if binding.value.upper() == placeholder.upper()]
+            if (not bindings or candidate.constant_value != placeholder
+                    or not candidate.value_binding_ids
+                    or any(not any(value in {binding.binding_id, binding.value} for binding in bindings)
+                           for value in candidate.value_binding_ids)):
+                missing.append("Project Value name, placeholder and approved binding must agree")
+                missing.append(f"Project Value requested placeholder={placeholder}; matching binding IDs="
+                               + ",".join(binding.binding_id for binding in bindings))
+        if expression and rule_type in {"DIRECT", "IDENTITY"} and expression.strip().upper() not in {"DIRECT", "IDENTITY"}:
+            missing.append("Direct mapping cannot contain an unvalidated expression")
+        if expression and rule_type not in {"DIRECT", "IDENTITY", "VALUE"}:
+            try:
+                expression_tree = sqlglot.parse_one(expression, read="snowflake")
+                references = [column.sql(dialect="snowflake") for column in expression_tree.find_all(exp.Column)]
+                missing.extend(store.missing_reads(target, {"source_attributes": references}))
+            except Exception as error:
+                from app.core.automap_feedback import CompilerFeedbackError, compiler_feedback
+                if req.meta.get("auto_map_fast_path") == "v1":
+                    raise CompilerFeedbackError(compiler_feedback(error)) from None
+                missing.append("unparseable attribute expression")
+        if req.context.relation_graph and req.context.relation_graph.nodes and not missing:
+            from app.core.mapping_sql import MappingSqlService
+            from app.schema.mapping_sql import MappingSqlCompileRequest, MappingSqlMappingItem
+            graph = req.context.relation_graph
+            workspace = req.context.workspace_context
+            driving = (workspace.driving_relation_id if workspace else None) or (
+                req.context.driving_table.qualified_name if req.context.driving_table else graph.nodes[0].relation_id
+            )
+            scope_error = self._outer_source_binding_error(graph, driving,
+                [*candidate.source_attributes, *candidate.source_dependencies,
+                 expression if rule_type not in {'DIRECT','IDENTITY','VALUE'} else None])
+            if scope_error:
+                missing.append(scope_error)
+                return sorted(set(missing))
+            try:
+                compiled = MappingSqlService(session=None, analyst_client=None).compile(MappingSqlCompileRequest(
+                    relation_graph=graph, driving_relation_id=driving,
+                    validate_with_explain=False, allow_unresolved_placeholders=True,
+                    mappings=[MappingSqlMappingItem(
+                        target_column=target, target_type=attribute.target_data_type,
+                        source_columns=candidate.source_attributes, source_dependencies=candidate.source_dependencies,
+                        mapping_mode=candidate.mapping_mode, constant_value=candidate.constant_value,
+                        attribute_name=candidate.attribute_name, value_binding_ids=candidate.value_binding_ids,
+                        # Validate the selected namespace/connectivity now; the
+                        # specialist must still supply and compile the final rule.
+                        expression=(candidate.source_attributes[0] if awaiting_expression and candidate.source_attributes else
+                                    expression if rule_type not in {"DIRECT", "IDENTITY", "VALUE"} else None),
+                        rule="Direct" if awaiting_expression else rule_type,
+                    )],
+                ))
+                if not compiled.ready:
+                    from app.core.automap_feedback import CompilerFeedbackError, compiler_feedback
+                    if req.meta.get("auto_map_fast_path") == "v1":
+                        raise CompilerFeedbackError(compiler_feedback(code="mapping_not_ready", stage="mapping_compile",
+                            issues=compiled.warnings))
+                    missing.append("compiler binding validation: mapping has no ready executable binding")
+            except ValueError as exc:
+                from app.core.automap_feedback import CompilerFeedbackError, compiler_feedback
+                if req.meta.get("auto_map_fast_path") == "v1":
+                    if isinstance(exc, CompilerFeedbackError):
+                        raise
+                    raise CompilerFeedbackError(compiler_feedback(exc, stage="mapping_compile")) from None
+                missing.append("compiler binding validation:" + json.dumps(compiler_feedback(exc, stage="mapping_compile")))
+        return sorted(set(missing))
+
+    def _auto_map_analyst_evidence(self, req, delegation, decision, snapshot_hash):
+        """Use only an already prepared bundle; never alter a shared native tool."""
+        allowed = {"tool", "snapshot_hash", "question", "requires_actual_rows", "reason"}
+        if set(delegation) - allowed or delegation.get("snapshot_hash") != snapshot_hash:
+            raise ValueError("Invalid Analyst snapshot delegation")
+        if delegation.get("requires_actual_rows") is not True or not isinstance(delegation.get("question"), str):
+            raise ValueError("Analyst requires an explicit actual-data question")
+        # This specialist must not refresh or create a bundle during a tool read.
+        semantic = self._prefetched_semantic_refresh(req)
+        if semantic is not None and not (semantic.semantic_view_name or getattr(semantic, "semantic_model_yaml", None)):
+            record = self._semantic_context_service.get_bundle(bundle_id=req.context.semantic_bundle_id)
+            if record and record.get("semantic_model_yaml"):
+                from types import SimpleNamespace
+                semantic = SimpleNamespace(bundle_id=record["bundle_id"],
+                                           semantic_view_name=record.get("semantic_view_name"),
+                                           semantic_model_yaml=record["semantic_model_yaml"])
+        if semantic is None or not (semantic.semantic_view_name or getattr(semantic, "semantic_model_yaml", None)):
+            raise ValueError("Prepared Analyst semantics are unavailable")
+        question = delegation["question"].strip()
+        if not question or len(question) > 4000:
+            raise ValueError("Invalid Analyst question")
+        self._model_guard.assert_model_target_allowed(operation=req.operation.value, target="analyst", decision=decision)
+        generated = self._analyst.ask(question=question, semantic_view=semantic.semantic_view_name,
+                                     semantic_model_yaml=None if semantic.semantic_view_name else semantic.semantic_model_yaml)
+        self._model_guard.guard_sql(generated.sql, decision)
+        # Validate structure and selected physical scope before any execution.
+        # guard_sql records approval requirements; it is not an execution gate.
+        if any(warning.code == "UNSAFE_SQL_ARTIFACT" for warning in decision.warnings):
+            raise ValueError("Analyst SQL requires approval and was not executed")
+        statements = [statement for statement in sqlglot.parse(generated.sql or "", read="snowflake") if statement]
+        if len(statements) != 1 or not isinstance(statements[0], exp.Query):
+            raise ValueError("Analyst must return one read-only query")
+        if any(isinstance(node, (exp.DML, exp.DDL)) for node in statements[0].walk()):
+            raise ValueError("Analyst query contains a nested mutation")
+        from sqlglot.optimizer.scope import traverse_scope
+        allowed_tables = {table.qualified_name.upper() for table in req.context.source_tables or []}
+        if req.context.target_table:
+            allowed_tables.add(req.context.target_table.qualified_name.upper())
+        for scope in traverse_scope(statements[0]):
+            for _, (_, source) in scope.selected_sources.items():
+                if isinstance(source, exp.Table):
+                    physical = ".".join(part.name for part in source.parts).upper()
+                    if physical not in allowed_tables:
+                        raise ValueError("Analyst query references a table outside the selected workspace")
+            if any(isinstance(node, exp.Anonymous) for node in scope.expression.walk()):
+                raise ValueError("Unrecognized Analyst function requires explicit review")
+        rows = self._preview_sql_rows(generated.sql)
+        return {"tool": "CORTEX_ANALYST", "request_id": generated.request_id,
+                "semantic_bundle_id": semantic.bundle_id, "sql": generated.sql,
+                "rows": rows, "data_result_obtained": bool(rows), "warnings": generated.warnings}
+
+    @staticmethod
+    def _outer_source_binding_error(graph, driving_id, references):
+        """Fresh proposals must select outer bindings, never internal lineage."""
+        from app.core.mapping_sql import MappingSqlService
+        from sqlglot import exp, parse_one
+        nodes = {node.relation_id: node for node in graph.nodes}
+        driver = next((key for key in nodes if key.upper() == str(driving_id).upper()), None)
+        if driver is None or str(nodes[driver].kind) not in {'DERIVED_SOURCE', 'RelationNodeKind.DERIVED_SOURCE'}:
+            return None
+        connected, _ = MappingSqlService._connected_join_plan(driver, set(nodes), graph.edges)
+        aliases = {key: node.alias for key, node in nodes.items()}
+        alias_to_id = {value.upper(): key for key, value in aliases.items()}
+        for reference in references:
+            if not reference:
+                continue
+            try:
+                text = MappingSqlService._normalize_expression_namespace(reference, nodes, aliases)
+                tree = parse_one(text, read='snowflake')
+                for column in tree.find_all(exp.Column):
+                    relation = MappingSqlService._resolve_dependency_relation(
+                        column.sql(dialect='snowflake'), nodes, alias_to_id,
+                        nodes_by_upper_id={key.upper(): key for key in nodes})
+                    if relation is None:
+                        return f'Unknown or ambiguous outer source binding: {reference}.'
+                    if relation not in connected:
+                        return f'{reference} refers to CTE-internal or disconnected lineage. Select an exposed output of {nodes[driver].alias} or an explicitly connected outer relation.'
+            except Exception:
+                return f'Cannot verify source binding {reference} against the outer CTE graph.'
+        return None
+
+    async def _repair_direct_source_bindings(
+        self, req: STTMBuilderEnvelopeRequest, response: STTMBuilderResponse,
+        *, governance_decision: GovernanceDecision | None,
+    ) -> STTMBuilderResponse:
+        """One mapping-agent retry for Direct picks outside the prepared graph."""
+        from app.core.mapping_sql import MappingSqlService
+        from app.schema.mapping_sql import MappingSqlCompileRequest, MappingSqlMappingItem
+
+        graph = req.context.relation_graph
+        result = response.data.result if response.data else response.result
+        if not graph or not graph.nodes or not isinstance(result, SourceMappingResult):
+            return response
+        workspace = req.context.workspace_context
+        driving_id = (workspace.driving_relation_id if workspace else None) or (
+            req.context.driving_table.qualified_name if req.context.driving_table else None
+        )
+
+        def binding_error(target, mapping):
+            if mapping.mapping_mode != "source" or not mapping.source_attributes:
+                return None
+            scope_error = self._outer_source_binding_error(graph, driving_id,
+                [*mapping.source_attributes, *mapping.source_dependencies])
+            if scope_error:
+                return scope_error
+            if str(mapping.preprocessing_rule_type or "DIRECT").upper() not in {"", "DIRECT", "IDENTITY"}:
+                return None  # The expression stage validates non-Direct rules.
+            try:
+                MappingSqlService(session=None, analyst_client=None).compile(MappingSqlCompileRequest(
+                    relation_graph=graph, driving_relation_id=driving_id,
+                    validate_with_explain=False, allow_unresolved_placeholders=True,
+                    mappings=[MappingSqlMappingItem(target_column=target.rsplit(".", 1)[-1],
+                        source_columns=mapping.source_attributes, source_dependencies=mapping.source_dependencies,
+                        rule="Direct")],
+                ))
+            except ValueError as exc:
+                return str(exc)
+            return None
+
+        failures = {}
+        for target, mapping in result.mappings.items():
+            error = binding_error(target, mapping)
+            if error:
+                failures[target] = error
+            elif mapping.mapping_mode == "source" and mapping.candidate_source_attributes and (
+                not mapping.source_attributes or mapping.transformation_classification == "unresolved"
+            ):
+                failures[target] = mapping.unmatched_reason or (
+                    "A candidate shortlist exists but no executable selection was returned. "
+                    "Select the strongest supported valid binding; retain uncertainty for review."
+                )
+        if not failures:
+            return response
+        by_leaf = {target.rsplit(".", 1)[-1].upper(): target for target in failures}
+        attributes = []
+        for attribute in req.data.attributes or []:
+            target = by_leaf.get(attribute.target_attribute.rsplit(".", 1)[-1].upper())
+            if target:
+                attributes.append(attribute.model_copy(update={"selected_mapping": {
+                    **result.mappings[target].model_dump(mode="json"), "compiler_error": failures[target],
+                }}))
+        repaired_mappings = {}
+        if attributes:
+            repair_req = req.model_copy(update={"data": req.data.model_copy(update={
+                "attributes": attributes,
+                "message": "Repair only these source bindings. Each selected_mapping includes its compiler_error. "
+                "Choose the strongest semantically supported output from the connected prepared relations, "
+                "even if uncertain, with honest confidence and reasoning. Keep other plausible choices in "
+                "candidate_source_attributes for user review. Do not add joins, bypass prepared CTE "
+                "filters/deduplication, or invent columns. If no valid binding exists, return the target "
+                "unresolved while retaining its candidate shortlist and validation blocker.",
+            })})
+            try:
+                repaired = await asyncio.to_thread(self.invoke, repair_req, governance_decision=governance_decision)
+                repaired_result = repaired.data.result if repaired.data else repaired.result
+                if isinstance(repaired_result, SourceMappingResult):
+                    repaired_mappings = {target.rsplit(".", 1)[-1].upper(): mapping
+                                         for target, mapping in repaired_result.mappings.items()}
+            except Exception as exc:
+                logger.warning("Direct source repair failed request_id=%s error_type=%s", req.request_id, type(exc).__name__)
+        merged = dict(result.mappings)
+        for target, error in failures.items():
+            candidate = repaired_mappings.get(target.rsplit(".", 1)[-1].upper())
+            original = result.mappings[target]
+            alternatives = list(dict.fromkeys([
+                *(candidate.candidate_source_attributes if candidate else []),
+                *original.candidate_source_attributes,
+                *original.source_attributes,
+                *(candidate.source_attributes if candidate else []),
+            ]))
+            if (candidate and candidate.mapping_mode == "source" and candidate.source_attributes
+                    and candidate.transformation_classification != "unresolved"
+                    and str(candidate.preprocessing_rule_type or "DIRECT").upper() in {"", "DIRECT", "IDENTITY"}
+                    and not binding_error(target, candidate)):
+                merged[target] = candidate.model_copy(update={
+                    "candidate_source_attributes": [source for source in alternatives
+                                                    if source not in candidate.source_attributes],
+                })
+            else:
+                merged[target] = original.model_copy(update={
+                    "candidate_source_attributes": alternatives,
+                    "transformation_classification": "unresolved",
+                    "unmatched_reason": f"Source binding does not fit the prepared graph: {error}",
+                })
+        validated = SourceMappingResult(mappings=merged)
+        return response.model_copy(update={"result": validated,
+            "data": response.data.model_copy(update={"result": validated}) if response.data else None,
+            "meta": {**response.meta, "direct_source_repair": {"target_count": len(failures), "max_attempts": 1}}})
 
     async def _apply_complex_transformation_stage(
         self,
@@ -880,27 +1548,129 @@ class STTMBuilderService:
         result = response.data.result if response.data else response.result
         if not isinstance(result, SourceMappingResult):
             return response
-        attributes_by_target: dict[str, TargetAttributeItem] = {}
-        for attribute in req.data.attributes or []:
-            attributes_by_target[attribute.target_attribute.upper()] = attribute
-            attributes_by_target[
-                f"{attribute.target_table.qualified_name}.{attribute.target_attribute}".upper()
-            ] = attribute
+
+        workspace = req.context.workspace_context
+        driving_id = (workspace.driving_relation_id if workspace else None) or (
+            req.context.driving_table.qualified_name if req.context.driving_table else None
+        )
+        from app.core.automap_batch import fast_target_identity as identity
+        from app.core.automap_retrieval import target_name
+        mappings_by_leaf = {
+            identity(target): mapping
+            for target, mapping in result.mappings.items()
+        }
+
+        execution = response._auto_map_execution
+        runtime, evidence_store = execution if execution is not None else (None, None)
+        fast = req.meta.get("auto_map_fast_path") == "v1"
+        admitted_ids = {identity(str(item.get("target", ""))): set(item.get("evidence_ids") or [])
+                        for item in (response.meta.get("auto_map_retrieval") or {}).get("targets", []) if item.get("target")}
+
+        def apply_rule(selected, rule):
+            return selected.model_copy(update={
+                "preprocessing_rule": rule.rule, "preprocessing_rule_type": "Custom",
+                "preprocessing_nl_rule": rule.description, "transformation_classification": "complex",
+                "source_dependencies": sorted(set(rule.source_dependencies)),
+                "source_attributes": sorted(set(rule.source_dependencies)),
+                "value_binding_ids": sorted(set(rule.value_binding_ids)),
+                "used_learning_ids": sorted({*selected.used_learning_ids, *rule.learning_evidence}),
+                "used_inference_ids": sorted({*selected.used_inference_ids, *rule.used_inference_ids}),
+                "used_recommendation_ids": sorted({*selected.used_recommendation_ids, *rule.used_recommendation_ids}),
+                "override_evidence": sorted({*selected.override_evidence, *rule.override_evidence}),
+            })
+
+        rule_feedback = {}
+        specialist_reviews = []
+        review_targets = set(response.meta.get("automap_evidence_review_only_targets") or [])
+
+        def usable_rule(rule, *, specialist=False) -> bool:
+            key = identity(rule.target_attribute)
+            selected = mappings_by_leaf.get(key)
+            from app.core.automap_feedback import compiler_feedback
+            def reject(code, stage, *, error=None, issues=()):
+                rule_feedback[key] = compiler_feedback(error, code=code, stage=stage, issues=issues)
+                return False
+            if selected is None:
+                return False
+            if specialist:
+                allowed = (evidence_store.evidence_ids(target_name(rule.target_attribute)) if evidence_store else
+                           admitted_ids.get(key, set()) | set(selected.used_learning_ids)
+                           | set(selected.used_inference_ids) | set(selected.used_recommendation_ids)
+                           | set(selected.override_evidence))
+                cited = set(rule.learning_evidence + rule.used_inference_ids + rule.used_recommendation_ids + rule.override_evidence)
+                if not cited <= allowed:
+                    return reject("invalid_evidence_citation", "rule_evidence")
+            if not valid_attribute_expression(rule.rule):
+                try:
+                    if rule.rule:
+                        sqlglot.parse_one(rule.rule, read="snowflake")
+                except Exception as error:
+                    return reject("invalid_expression", "rule_parse", error=error)
+                return reject("invalid_expression", "rule_parse", issues=["Provide one executable scalar SQL expression, not a label or query."])
+            if not req.context.relation_graph:
+                return True
+            from app.core.mapping_sql import MappingSqlService
+            from app.schema.mapping_sql import MappingSqlCompileRequest, MappingSqlMappingItem
+            try:
+                selected = mappings_by_leaf.get(identity(rule.target_attribute))
+                from app.core.mapping_sql import MappingSqlService
+                if specialist and fast:
+                    references = sorted({column.sql(dialect="snowflake") for column in
+                        sqlglot.parse_one(rule.rule, read="snowflake").find_all(exp.Column)})
+                    rule.source_dependencies = references
+                    rule.value_binding_ids = [binding.binding_id for binding in req.context.relation_graph.value_bindings
+                        if binding.value.upper() in {value.upper() for value in MappingSqlService._placeholders_in_sql(rule.rule)}]
+                if self._outer_source_binding_error(req.context.relation_graph, driving_id,
+                    [rule.rule, *rule.source_dependencies, *(selected.source_attributes if selected else [])]):
+                    return reject("out_of_scope_binding", "rule_binding", issues=["Use only exposed selected source bindings and dependencies."])
+                if (getattr(getattr(self, "_settings", None), "automap_context_retrieval_v1", False)
+                        or req.meta.get("auto_map_fast_path") == "v1") and selected:
+                    from app.core.automap_transform import expression_within_selection
+                    payload = STTMAgentRequestEnvelope.from_builder_request(req).model_dump(mode="json", exclude_none=True)
+                    if not expression_within_selection(payload, selected, rule):
+                        return reject("selection_mismatch", "rule_binding", issues=["Rule references must remain within the selected sources, dependencies and approved Values."])
+                compiled = MappingSqlService(session=None, analyst_client=None).compile(MappingSqlCompileRequest(
+                    relation_graph=req.context.relation_graph,
+                    driving_relation_id=driving_id,
+                    mappings=[MappingSqlMappingItem(target_column=target_name(rule.target_attribute),
+                        source_columns=selected.source_attributes if selected else [],
+                        expression=rule.rule, source_dependencies=rule.source_dependencies,
+                        value_binding_ids=rule.value_binding_ids)],
+                    validate_with_explain=False, allow_unresolved_placeholders=True,
+                ))
+                if compiled is not None and not compiled.ready:
+                    return reject("mapping_not_ready", "rule_compile", issues=compiled.warnings)
+                if specialist and evidence_store is not None:
+                    attribute = next((item for item in req.data.attributes or []
+                                      if identity(item.target_attribute) == key), None)
+                    missing = self._validate_auto_map_candidate(req, evidence_store, attribute, apply_rule(selected, rule)) if attribute else ["Target is outside this batch"]
+                    if missing:
+                        return reject("missing_required_evidence", "rule_validation", issues=missing)
+                return True
+            except Exception as error:
+                rule_feedback[key] = getattr(error, "feedback", None) or compiler_feedback(error, stage="rule_compile")
+                return False
+        attributes_by_target = {identity(attribute.target_attribute): attribute for attribute in req.data.attributes or []}
         complex_targets: list[str] = []
         for target, mapping in result.mappings.items():
             classification = mapping.transformation_classification
             rule_type = str(mapping.preprocessing_rule_type or "").upper()
-            novel = mapping.precedent_decision in {"override_precedent", "unresolved", None}
-            if novel and (classification == "complex" or rule_type == "CUSTOM"):
-                complex_targets.append(target)
+            needs_expression = (classification in {"complex", "simple_multi_source"}
+                                or rule_type not in {"", "DIRECT", "IDENTITY", "VALUE"}
+                                or len(mapping.source_attributes) > 1)
+            if needs_expression and mapping.source_attributes:
+                from types import SimpleNamespace
+                supplied = SimpleNamespace(rule=mapping.preprocessing_rule,
+                    target_attribute=target, source_dependencies=mapping.source_dependencies,
+                    value_binding_ids=mapping.value_binding_ids)
+                if not usable_rule(supplied):
+                    complex_targets.append(target)
         if not complex_targets:
             return response
 
         transform_attributes = []
         for target in complex_targets:
-            original = attributes_by_target.get(target.upper()) or attributes_by_target.get(
-                target.rsplit(".", 1)[-1].upper()
-            )
+            original = attributes_by_target.get(identity(target))
             mapping = result.mappings[target]
             if original is None:
                 continue
@@ -916,7 +1686,8 @@ class STTMBuilderService:
                         )
                     )
             transform_attributes.append(
-                original.model_copy(update={"source_mappings": source_mappings or None})
+                original.model_copy(update={"source_mappings": source_mappings or None,
+                    "selected_mapping": mapping.model_dump(mode="json")})
             )
         if not transform_attributes:
             return response
@@ -927,7 +1698,7 @@ class STTMBuilderService:
                 "context": req.context.model_copy(
                     update={
                         "routing_hint": _INTENT_ROUTE_TRANSFORMATION,
-                        "prepared_context_hash": None,
+                        "prepared_context_hash": req.context.prepared_context_hash,
                     }
                 ),
                 "data": req.data.model_copy(
@@ -936,72 +1707,139 @@ class STTMBuilderService:
                         "intent_route": _INTENT_ROUTE_TRANSFORMATION,
                         "attributes": transform_attributes,
                         "message": (
-                            "Generate only attribute-level expressions for the novel complex "
-                            "mappings selected by AGT_SOURCE_MAPPING. Preserve compiler-owned joins."
+                            "Generate one executable attribute-level expression for every requested target. "
+                            "data.attributes.selected_mapping contains exact selected sources, intent, "
+                            "source/value dependencies and evidence. Preserve those selections and "
+                            "prepared CTEs, joins, grain and current-project placeholders. "
+                            "Return SQL, never labels such as CAST or Concatenate."
                         ),
                     }
                 ),
-                "meta": {**req.meta, "auto_map_stage": "complex_transformation"},
+                "meta": {**req.meta, "auto_map_stage": "complex_transformation",
+                         "_automap_fast_specialist": fast},
             }
         )
-        transform_response = await asyncio.to_thread(
-            self.invoke,
-            transform_req,
-            governance_decision=governance_decision,
-        )
-        transform_result = (
-            transform_response.data.result
-            if transform_response.data
-            else transform_response.result
-        )
-        if not isinstance(transform_result, TransformationResult):
-            return response.model_copy(
-                update={
-                    "warnings": [
-                        *response.warnings,
-                        ApiWarning(
-                            code="AUTO_MAP_TRANSFORMATION_STAGE_SKIPPED",
-                            message="The complex transformation stage returned no validated rules.",
-                        ),
-                    ]
-                }
-            )
-        rule_by_target = {
-            rule.target_attribute.rsplit(".", 1)[-1].upper(): rule
-            for rule in transform_result.rules
-        }
+        valid_rules = {}
+        stage_warnings = []
+        failure = None
+        failure_detail = None
+        target_outcomes = {}
+
+        def check_deadline():
+            if fast:
+                if runtime is None:
+                    raise ValueError("Owning Auto-map runtime is unavailable; legacy fallback is forbidden")
+                runtime.check_active()
+            if req.meta.get("_automap_deadline") and time.time() >= req.meta["_automap_deadline"] - 5:
+                raise TimeoutError("Auto-map transformation deadline reached")
+
+        async def invoke_rules(request):
+            check_deadline()
+            if fast:
+                from app.core.automap_specialist import invoke_specialist
+                answer = await asyncio.to_thread(invoke_specialist, self, request, runtime)
+            else:
+                answer = await asyncio.to_thread(self.invoke, request, governance_decision=governance_decision)
+            check_deadline()
+            review_targets.update(answer.meta.get("automap_evidence_review_only_targets") or [])
+            if answer.meta.get("specialist_evidence_review"):
+                specialist_reviews.append(answer.meta["specialist_evidence_review"])
+            return answer
+
+        def keep_valid(answer, requested):
+            rules = answer.data.result if answer.data else answer.result
+            if not isinstance(rules, TransformationResult):
+                return
+            # Reject ambiguous duplicate rules rather than selecting by order.
+            counts = {}
+            for rule in rules.rules:
+                key = identity(rule.target_attribute)
+                counts[key] = counts.get(key, 0) + 1
+            for rule in rules.rules:
+                key = identity(rule.target_attribute)
+                check_deadline()
+                valid = (key in requested and counts[key] == 1 and key not in valid_rules
+                         and usable_rule(rule, specialist=True))
+                check_deadline()
+                if valid:
+                    valid_rules[key] = rule
+
+        try:
+            initial = await invoke_rules(transform_req)
+            stage_warnings.extend(initial.warnings)
+            keep_valid(initial, {identity(item.target_attribute) for item in transform_attributes})
+            missing = [item for item in transform_attributes
+                       if identity(item.target_attribute) not in valid_rules]
+            if missing:
+                repair_req = transform_req.model_copy(update={"data": transform_req.data.model_copy(update={
+                    "attributes": missing,
+                    "message": (transform_req.data.message or "") + " Repair these missing or invalid expressions only. Compiler feedback: "
+                        + json.dumps({item.target_attribute: rule_feedback.get(identity(item.target_attribute), {}) for item in missing}, separators=(",", ":")),
+                })})
+                repaired = await invoke_rules(repair_req)
+                stage_warnings.extend(repaired.warnings)
+                keep_valid(repaired, {identity(item.target_attribute) for item in missing})
+        except Exception as exc:
+            failure = type(exc).__name__
+            from app.core.automap_evidence_blocks import EvidenceBlockError
+            if isinstance(exc, EvidenceBlockError):
+                failure_detail = "Transformation evidence incomplete: " + str(exc)
+            elif isinstance(exc, AgentPayloadBudgetError):
+                failure_detail = "Transformation context framing exceeded the configured message allowance."
+            else:
+                failure_detail = "Transformation execution stopped (" + failure + "); no uncertain model call was replayed."
+            logger.warning("Complex transformation stage failed request_id=%s targets=%s error_type=%s",
+                           req.request_id, len(transform_attributes), failure)
+            stage_warnings.append(ApiWarning(code="AUTO_MAP_TRANSFORMATION_STAGE_SKIPPED",
+                message="Some transformation expressions could not be completed; validated results were retained."))
+        # Each initial rule was validated before any repair. A failed or late
+        # repair cannot erase it or promote a late response into this collection.
+        rule_by_target = valid_rules
         merged = dict(result.mappings)
         for target in complex_targets:
-            rule = rule_by_target.get(target.rsplit(".", 1)[-1].upper())
+            rule = rule_by_target.get(identity(target))
             if rule is None:
+                feedback = rule_feedback.get(identity(target))
+                detail = failure_detail or ("Compiler feedback: " + json.dumps(feedback, separators=(",", ":")) if feedback else
+                    "The specialist did not supply a valid expression after bounded repair.")
+                target_outcomes[target] = "evidence_block_incomplete" if failure else "invalid_expression"
+                merged[target] = merged[target].model_copy(update={
+                    "transformation_classification": "unresolved",
+                    "unmatched_reason": "A valid transformation expression is still required for this target. " + detail,
+                })
                 continue
             current = merged[target]
-            merged[target] = current.model_copy(
-                update={
-                    "preprocessing_rule": rule.rule,
-                    "preprocessing_rule_type": "Custom",
-                    "preprocessing_nl_rule": rule.description,
-                    "transformation_classification": "complex",
-                    "used_inference_ids": sorted(
-                        {*current.used_inference_ids, *rule.used_inference_ids}
-                    ),
-                    "used_recommendation_ids": sorted(
-                        {*current.used_recommendation_ids, *rule.used_recommendation_ids}
-                    ),
-                }
-            )
+            merged[target] = apply_rule(current, rule)
         merged_result = SourceMappingResult(mappings=merged)
-        merged_data = response.data.model_copy(update={"result": merged_result}) if response.data else None
+        unresolved = any(mapping.transformation_classification == "unresolved" for mapping in merged.values())
+        merged_data = response.data.model_copy(update={"result": merged_result,
+            "status": STTMStatus.NEEDS_INPUT if unresolved else response.data.status}) if response.data else None
+        retrieval_meta = dict(response.meta.get("auto_map_retrieval") or {})
+        diagnostics = None
+        if fast and runtime is not None:
+            from app.core.automap_batch import _fast_failure_diagnostics
+            diagnostics = _fast_failure_diagnostics(runtime, runtime.next_call_index - 1) if failure else None
+            retrieval_meta.update(source_model_call_count=retrieval_meta.get("model_call_count", 0),
+                                  model_call_count=runtime.next_call_index - 1)
         return response.model_copy(
             update={
                 "data": merged_data,
                 "result": merged_result,
-                "warnings": [*response.warnings, *transform_response.warnings],
+                "warnings": [*response.warnings, *stage_warnings],
                 "meta": {
                     **response.meta,
+                    "automap_evidence_review_only_targets": sorted(review_targets),
+                    **({"auto_map_retrieval": retrieval_meta} if retrieval_meta else {}),
                     "transformation_stage": {
                         "target_count": len(transform_attributes),
                         "agent": "AGT_TRANSFORMATION_RULE",
+                        "validated_rules": len(valid_rules),
+                        "failure_type": failure,
+                        "compiler_feedback": {target: rule_feedback[identity(target)] for target in complex_targets if identity(target) in rule_feedback},
+                        "specialist_evidence_reviews": specialist_reviews,
+                        "target_outcomes": target_outcomes,
+                        "total_model_calls": runtime.next_call_index - 1 if fast and runtime is not None else None,
+                        **({"fast_diagnostics": diagnostics} if diagnostics else {}),
                     },
                 },
             }
@@ -1019,6 +1857,8 @@ class STTMBuilderService:
         if req.data.intent != Interface.AUTO_MAP:
             return req
         sanitized = self._sanitize_request_semantic_context(req)
+        from app.core.automap_fast_context import hydrate_authored_cte_graph
+        sanitized = hydrate_authored_cte_graph(sanitized)
         semantic_started = time.perf_counter()
         selected_relationships = list(sanitized.context.relationships or [])
         try:
@@ -1112,6 +1952,27 @@ class STTMBuilderService:
         req: STTMBuilderEnvelopeRequest,
     ) -> STTMBuilderEnvelopeRequest:
         """Enrich request with comprehensive learning context from FIR."""
+        if req.meta.get("auto_map_stage") == "complex_transformation":
+            return req
+        if self._auto_map_retrieval_enabled(req):
+            from app.core.automap_policy import POLICY_VERSION, preparation_hash
+            learning = req.context.learning_context
+            if (learning and learning.automap_policy_version == POLICY_VERSION
+                    and req.context.prepared_context_hash == preparation_hash(req.context)):
+                return req
+            if learning is None or learning.automap_policy_version != POLICY_VERSION:
+                learning = self._learning_service.get_auto_map_context(
+                    project_id=str(req.context.project_id or ""), sttm_id=req.context.sttm_id,
+                    target_columns=[item.target_attribute for item in req.data.attributes or []],
+                    target_table=req.context.target_table.qualified_name if req.context.target_table else "",
+                )
+            graph = self._with_project_firm_values(req.context.relation_graph, str(req.context.project_id or ""))
+            context = req.context.model_copy(update={
+                "learning_context": learning, "relation_graph": graph,
+            })
+            prepared_hash = preparation_hash(context)
+            return req.model_copy(update={"context": context.model_copy(update={"prepared_context_hash": prepared_hash}),
+                "meta": {**req.meta, "prepared_context_hash": prepared_hash, "learning_context_prepared": True}})
         if req.context.prepared_context_hash and req.context.learning_context is not None:
             return req
         try:
@@ -1134,6 +1995,12 @@ class STTMBuilderService:
                 Interface.TRANSFORM: "AGT_TRANSFORMATION_RULE",
                 Interface.CHAT: "AGT_STTM_BUILDER",
             }[req.data.intent]
+            (
+                source_columns,
+                source_column_profiles,
+                relationships,
+                derived_sources,
+            ) = self._learning_retrieval_inputs(req, target_table)
 
             learning_context = self._learning_service.get_comprehensive_learning_context(
                 project_id=project_id,
@@ -1141,6 +2008,13 @@ class STTMBuilderService:
                 target_table=target_table,
                 target_columns=target_columns,
                 mapping_intent=req.context.mapping_intent,
+                target_profiles={
+                    str(column.get("name")): str(column.get("business_meaning") or column.get("summary") or column.get("description") or "")
+                    for item in req.context.semantic_context or []
+                    if self._table_qualified_name(item.table.model_dump(mode="json")) == target_table
+                    and isinstance(item.semantic_model, dict)
+                    for column in item.semantic_model.get("attributes") or [] if isinstance(column, dict)
+                },
                 sttm_id=req.context.sttm_id,
                 context_key=workspace.context_key if workspace else None,
                 source_set_hash=workspace.source_set_hash if workspace else None,
@@ -1150,7 +2024,11 @@ class STTMBuilderService:
                 source_columns=source_columns,
                 source_column_profiles=source_column_profiles,
                 relationship_paths=[
-                    json.dumps(item, sort_keys=True, default=str)
+                    json.dumps(
+                        item.model_dump(mode="json") if hasattr(item, "model_dump") else item,
+                        sort_keys=True,
+                        default=str,
+                    )
                     for item in relationships
                 ],
                 derived_outputs=[
@@ -1158,16 +2036,16 @@ class STTMBuilderService:
                     for item in derived_sources
                     if getattr(item, "name", None)
                 ],
-                logical_target_key=str(
+                logical_target_key=optional_identifier(
                     (req.context.mapping_intent or {}).get("logical_target_key")
                     if isinstance(req.context.mapping_intent, dict)
                     else ""
-                ) or None,
-                crm_family=str(
+                ),
+                crm_family=optional_identifier(
                     (req.context.mapping_intent or {}).get("source_system_key")
                     if isinstance(req.context.mapping_intent, dict)
                     else ""
-                ) or None,
+                ),
             )
 
             if req.context.omit_linked_precedent:
@@ -1198,8 +2076,14 @@ class STTMBuilderService:
                     }
                 )
 
-            relation_graph = self._add_precedent_value_bindings(
+            # The project's own firm values first, so a precedent's $Name that the
+            # project defines resolves instead of becoming a bare contract.
+            relation_graph = self._with_project_firm_values(
                 req.context.relation_graph,
+                project_id,
+            )
+            relation_graph = self._add_precedent_value_bindings(
+                relation_graph,
                 learning_context,
             )
 
@@ -1244,8 +2128,127 @@ class STTMBuilderService:
         except ContextPrecedentUnavailableError:
             raise
         except Exception as exc:
-            logger.warning("Failed to enrich request with learning context: %s", exc)
+            # Without learning context automap silently degrades to semantic-only
+            # inference, so this must be loud and countable rather than a warning.
+            increment("learning_context.enrich.failed")
+            logger.error("Failed to enrich request with learning context: %s", exc, exc_info=True)
             return req
+
+    @staticmethod
+    def _learning_retrieval_inputs(
+        req: STTMBuilderEnvelopeRequest,
+        target_table: str,
+    ) -> tuple[list[str], list[dict[str, Any]], list[Any], list[Any]]:
+        """Return source columns, column profiles, relationships and derived sources."""
+        workspace = req.context.workspace_context
+        target_names = {target_table.upper(), target_table.split(".")[-1].upper()} if target_table else set()
+        # Qualified as RELATION.COLUMN so learned patterns can be matched on the
+        # columns they actually read, not on bare names shared across tables.
+        source_columns = [
+            f"{table_name}.{column}"
+            for table_name, columns in (req.context.selected_columns_by_table or {}).items()
+            if str(table_name).upper() not in target_names
+            for column in columns
+        ]
+        for derived in (workspace.derived_sources if workspace else []):
+            if not derived.name:
+                continue
+            for item in derived.output_columns:
+                column = str(item.get("name") or item.get("column_name") or "").strip()
+                if column:
+                    source_columns.append(f"{derived.name}.{column}")
+        source_columns = list(dict.fromkeys(source_columns))
+        source_grain = (
+            (req.context.mapping_intent or {}).get("source_grain")
+            if isinstance(req.context.mapping_intent, dict)
+            else None
+        )
+        source_column_profiles = [
+            {
+                "physical_name": source_column,
+                "type": row.source_type,
+                "grain": source_grain,
+            }
+            for row in (workspace.mapping_rows if workspace else [])
+            for source_column in row.source_columns
+        ]
+        def append_profiles(relation, model):
+            profiles = semantic_column_profiles(relation, model)
+            source_columns.extend(profile["physical_name"] for profile in profiles)
+            source_column_profiles.extend(profiles)
+
+        for item in req.context.semantic_context or []:
+            semantic = item.model_dump(mode="json") if hasattr(item, "model_dump") else item
+            if not isinstance(semantic, dict):
+                continue
+            table_name = STTMBuilderService._table_qualified_name(semantic.get("table")) or ""
+            if not table_name or table_name.upper() in target_names:
+                continue
+            append_profiles(table_name, semantic.get("semantic_model") or {})
+        # Selected derived outputs are legal execution bindings. Preserve only
+        # explicit grain/type/role evidence; a PK or description is not grain.
+        for node in req.context.relation_graph.nodes if req.context.relation_graph else []:
+            raw = node.model_dump(mode="json", exclude_none=True)
+            physical = STTMBuilderService._table_qualified_name(raw.get("table")) or ""
+            if physical.upper() in target_names:
+                continue
+            relation = raw.get("alias")
+            if relation:
+                append_profiles(relation, raw)
+        merged_profiles = {}
+        for profile in source_column_profiles:
+            identity = column_identity(profile["physical_name"])
+            current = merged_profiles.setdefault(identity, dict(profile))
+            for key, value in profile.items():
+                if value is not None and value != [] and value != "":
+                    current[key] = value
+        source_column_profiles = list(merged_profiles.values())
+        source_columns = list(dict.fromkeys(source_columns))
+        relationships = list(workspace.relationships) if workspace and workspace.relationships else list(req.context.relationships or [])
+        derived_sources = list(workspace.derived_sources) if workspace else []
+        return source_columns, source_column_profiles, relationships, derived_sources
+
+    def _with_project_firm_values(self, relation_graph: Any, project_id: str) -> Any:
+        """Resolve the project's stored firm values into the graph's Value bindings.
+
+        The UI usually sends them, but the stored project attributes are
+        authoritative, so Auto-map validation never depends on what the page loaded.
+        """
+        if relation_graph is None or not str(project_id or "").strip():
+            return relation_graph
+        from app.core.mapping_sql import MappingSqlService
+
+        try:
+            attributes = self._load_project_firm_values(project_id)
+        except Exception as exc:
+            logger.warning("Project firm values unavailable project_id=%s: %s", project_id, exc)
+            if getattr(self._settings, "automap_context_retrieval_v1", False):
+                raise ContextPrecedentUnavailableError("Authoritative project Values could not be loaded") from exc
+            return relation_graph
+        return MappingSqlService.with_project_values(relation_graph, attributes)
+
+    def _load_project_firm_values(self, project_id):
+        """Read existing project-scoped Values without creating or scanning storage."""
+        from types import SimpleNamespace
+        table = self._settings.qualify_metadata_object_name(self._settings.snowflake_project_attributes_table)
+        rows = self._session.sql(
+            f"""
+            SELECT ATTRIBUTE_NAME, ATTRIBUTE_TYPE, ATTRIBUTE_VALUE
+            FROM {table}
+            WHERE TO_VARCHAR(PROJECT_ID) = ?
+              AND COALESCE(STATUS, 'ACTIVE') = 'ACTIVE'
+            ORDER BY UPPER(ATTRIBUTE_NAME), CREATED_AT
+            """,
+            params=[str(project_id)],
+        ).collect()
+        return [
+            SimpleNamespace(
+                attribute_name=str(row["ATTRIBUTE_NAME"] or ""),
+                attribute_type=str(row["ATTRIBUTE_TYPE"] or "VARCHAR"),
+                attribute_value=row["ATTRIBUTE_VALUE"],
+            )
+            for row in rows
+        ]
 
     @staticmethod
     def _add_precedent_value_bindings(
@@ -1262,7 +2265,9 @@ class STTMBuilderService:
         if relation_graph is None or learning_context is None:
             return relation_graph
         existing = list(relation_graph.value_bindings)
-        seen_values = {str(item.value).strip() for item in existing if item.value}
+        # Project value names are unique ignoring case; a precedent's
+        # $TRANSACTIONFIRMID is the project's $TransactionFirmID, not a new contract.
+        seen_values = {str(item.value).strip().upper() for item in existing if item.value}
         additions: list[ValueBinding] = []
         placeholder_pattern = re.compile(r"\$[A-Za-z_][A-Za-z0-9_]*")
         for precedent in learning_context.mapping_precedents:
@@ -1273,9 +2278,9 @@ class STTMBuilderService:
                 )
                 for expression in expressions:
                     for placeholder in placeholder_pattern.findall(str(expression or "")):
-                        if placeholder in seen_values:
+                        if placeholder.upper() in seen_values:
                             continue
-                        seen_values.add(placeholder)
+                        seen_values.add(placeholder.upper())
                         additions.append(
                             ValueBinding(
                                 binding_id=(
@@ -1306,9 +2311,28 @@ class STTMBuilderService:
         *,
         governance_decision: GovernanceDecision | None = None,
     ) -> Iterator[str]:
+        stream_started = time.perf_counter()
+        # Per-stage latency for this request, returned in response.meta.timings_ms
+        # and recorded as chat.stream.* metrics.
+        stage_ms: dict[str, float] = {}
+        stream_phase = "preparing"
+        terminal_emitted = False
+
+        def since(started: float) -> float:
+            return round((time.perf_counter() - started) * 1000, 1)
+
         req = self._with_intent_route(req)
         req = self._sanitize_request_semantic_context(req)
+        if self._auto_map_retrieval_enabled(req):
+            response = self.invoke(req, governance_decision=governance_decision)
+            event = "response.completed" if getattr(self._settings, "assistant_streaming_v2", False) else "final"
+            return iter([f"event: {event}\ndata: {json.dumps(response.model_dump(mode='json'), default=str)}\n\n"])
+        stage_ms["sanitize_ms"] = since(stream_started)
         def emit(event: str, data: dict[str, Any]) -> str:
+            nonlocal stream_phase, terminal_emitted
+            stream_phase = str(data.get("phase") or stream_phase)
+            if event in {"final", "response.completed", "error", "response.failed"}:
+                terminal_emitted = True
             return f"event: {event}\ndata: {json.dumps(data, default=str)}\n\n"
 
         def out_event(legacy: str, v2: str) -> str:
@@ -1316,6 +2340,7 @@ class STTMBuilderService:
             return v2 if bool(getattr(settings, "assistant_streaming_v2", False)) else legacy
 
         def iterator() -> Iterator[str]:
+            nonlocal stream_phase
             decision = governance_decision or self._build_governance_decision(req)
             reusing_prefetched_context = self._should_reuse_prefetched_semantic_context(req)
             bypassing_semantic_refresh = self._should_bypass_semantic_refresh(req)
@@ -1323,6 +2348,7 @@ class STTMBuilderService:
             # Phase 1: Initial preparation status. Do not imply that semantic
             # and FIR context are being rebuilt when the caller supplied the
             # reusable handles and payload.
+            stage_ms["first_event_ms"] = since(stream_started)
             yield emit(
                 out_event("status", "context.resolved"),
                 self._status_event(
@@ -1345,6 +2371,7 @@ class STTMBuilderService:
                     ),
                 )
 
+            semantic_started = time.perf_counter()
             try:
                 req_with_context, semantic_refresh = self._with_semantic_context(req)
             except AppError as exc:
@@ -1374,6 +2401,7 @@ class STTMBuilderService:
                     ),
                 )
                 return
+            stage_ms["semantic_ms"] = since(semantic_started)
             try:
                 req_with_context = self._govern_request_for_model(req_with_context, decision)
             except Exception:
@@ -1610,11 +2638,21 @@ class STTMBuilderService:
                 )
                 return
 
+            payload_started = time.perf_counter()
+            stream_phase = "payload"
             user_text = self._build_agent_payload(req_with_context)
+            stage_ms["payload_ms"] = since(payload_started)
+            continuity_started = time.perf_counter()
+            stream_phase = "continuity"
             continuity = self._prepare_conversation_continuity(
                 req_with_context,
                 user_text,
             )
+            stage_ms["continuity_ms"] = since(continuity_started)
+            if continuity is None and req_with_context.data.intent == Interface.CHAT:
+                yield emit(out_event("status", "activity.progress"), {
+                    "phase": "memory", "message": "Durable conversation memory is unavailable; using current workspace and supplied recent history.",
+                })
             messages = self._messages_with_continuity(user_text, continuity)
             local_thread_id = None
             if continuity is not None and continuity.checkpoint_artifact_id:
@@ -1677,19 +2715,26 @@ class STTMBuilderService:
                 ),
             )
 
+            run_config = self._request_scoped_analyst_config(req_with_context, semantic_refresh, decision)
+            run_options = {"run_config": run_config} if run_config is not None else {}
+            if run_config is not None:
+                thread_id_to_use = None
+                parent_message_id_to_use = None
             final_payload: dict[str, Any] | None = None
             resolved_thread_id = thread_id_to_use
             resolved_parent_message_id = parent_message_id_to_use
             text_parts: list[str] = []
             visible_text = _StructuredAnswerDeltaFilter()
+            agent_started = time.perf_counter()
 
             try:
                 def consume_stream(active_thread_id: str | None) -> Iterator[tuple[str, Any]]:
                     return self._agent.stream_events(
                         messages,
-                        agent=self._resolved_agent_name(req_with_context),
+                        agent=None if run_config is not None else self._resolved_agent_name(req_with_context),
                         thread_id=active_thread_id,
                         parent_message_id=resolved_parent_message_id if active_thread_id else None,
+                        **run_options,
                     )
 
                 try:
@@ -1715,6 +2760,10 @@ class STTMBuilderService:
                                 ),
                             )
                             continue
+                        if "agent_first_event_ms" not in stage_ms:
+                            stage_ms["agent_first_event_ms"] = since(agent_started)
+                        if "tool" in event_name:
+                            stage_ms["tool_events"] = stage_ms.get("tool_events", 0) + 1
                         potential_thread = _find_nested_string(payload, "thread_id")
                         if potential_thread:
                             resolved_thread_id = potential_thread
@@ -1727,6 +2776,7 @@ class STTMBuilderService:
                             text_parts.append(delta)
                             visible_delta = visible_text.push(delta)
                             if visible_delta:
+                                stage_ms.setdefault("first_text_ms", since(stream_started))
                                 yield emit(
                                     out_event("delta", "response.text.delta"),
                                     {"text": visible_delta},
@@ -1821,6 +2871,10 @@ class STTMBuilderService:
                                 ),
                             )
                             continue
+                        if "agent_first_event_ms" not in stage_ms:
+                            stage_ms["agent_first_event_ms"] = since(agent_started)
+                        if "tool" in event_name:
+                            stage_ms["tool_events"] = stage_ms.get("tool_events", 0) + 1
                         potential_thread = _find_nested_string(payload, "thread_id")
                         if potential_thread:
                             resolved_thread_id = potential_thread
@@ -1833,6 +2887,7 @@ class STTMBuilderService:
                             text_parts.append(delta)
                             visible_delta = visible_text.push(delta)
                             if visible_delta:
+                                stage_ms.setdefault("first_text_ms", since(stream_started))
                                 yield emit(
                                     out_event("delta", "response.text.delta"),
                                     {"text": visible_delta},
@@ -1869,6 +2924,8 @@ class STTMBuilderService:
                 return
 
             # Phase 5: Finalizing response
+            stage_ms["agent_ms"] = since(agent_started)
+            post_started = time.perf_counter()
             yield emit(
                 out_event("status", "activity.completed"),
                 self._status_event(
@@ -1883,7 +2940,8 @@ class STTMBuilderService:
 
             raw_payload = final_payload
             raw_text = _extract_stream_message_text(final_payload) or "".join(text_parts).strip()
-            resolved_parent_message_id = _extract_assistant_message_id(final_payload) or resolved_parent_message_id
+            raw_text, resolved_thread_id, raw_payload = self._continue_context_retrieval(req_with_context, raw_text, raw_payload, resolved_thread_id, seed_messages=messages, run_config=run_config)
+            resolved_parent_message_id = _extract_assistant_message_id(raw_payload) or resolved_parent_message_id
             response_thread_id = local_thread_id or resolved_thread_id or str(uuid.uuid4())
             if local_thread_id and req_with_context.data.intent == Interface.CHAT:
                 self._store_local_chat_history(
@@ -1945,32 +3003,50 @@ class STTMBuilderService:
                     "rollover_reason": continuity.rollover_reason if continuity else None,
                 },
             )
-            response_artifact_id = self._persist_response_artifact(
-                req_with_context,
-                response,
-                continuity=continuity,
+            defer_writes = bool(
+                getattr(getattr(self, "_settings", None), "chat_deferred_writes_v1", False)
             )
             response_artifact_type = str(
                 response.data.artifact_type.value
                 if response.data is not None
                 else req_with_context.data.intent.value.lower()
             )
+            final_visible_text = self._visible_response_text(response)
+
+            def persist_turn() -> str | None:
+                artifact_id = self._persist_response_artifact(
+                    req_with_context,
+                    response,
+                    continuity=continuity,
+                    artifact_id=planned_artifact_id,
+                )
+                self._complete_conversation_continuity(
+                    continuity,
+                    physical_thread_id=response_thread_id,
+                    user_text=user_text,
+                    assistant_text=final_visible_text,
+                )
+                self._persist_continuity_turns(
+                    req_with_context,
+                    continuity,
+                    assistant_text=final_visible_text,
+                )
+                return artifact_id
+
+            if defer_writes:
+                # The id is handed out now and the row is written after the client
+                # already has the answer.
+                planned_artifact_id: str | None = f"artifact_{uuid.uuid4().hex[:20]}"
+                response_artifact_id = planned_artifact_id
+            else:
+                planned_artifact_id = None
+                writes_started = time.perf_counter()
+                response_artifact_id = persist_turn()
+                stage_ms["writes_ms"] = since(writes_started)
             self._attach_response_artifact_descriptor(
                 response,
                 artifact_id=response_artifact_id,
                 artifact_type=response_artifact_type,
-            )
-            final_visible_text = self._visible_response_text(response)
-            self._complete_conversation_continuity(
-                continuity,
-                physical_thread_id=response_thread_id,
-                user_text=user_text,
-                assistant_text=final_visible_text,
-            )
-            self._persist_continuity_turns(
-                req_with_context,
-                continuity,
-                assistant_text=final_visible_text,
             )
             if local_thread_id and final_visible_text != raw_text:
                 self._store_local_chat_history(
@@ -1994,10 +3070,41 @@ class STTMBuilderService:
                         "artifact_type": response_artifact_type,
                     },
                 )
-            yield emit(
-                out_event("final", "response.completed"),
-                response.model_dump(mode="json"),
+            stage_ms["postprocess_ms"] = since(post_started)
+            stage_ms["total_ms"] = since(stream_started)
+            response.meta = {**response.meta, "timings_ms": dict(stage_ms)}
+            if req_with_context.context.workspace_context:
+                response.meta["auto_map_outcome"] = req_with_context.context.workspace_context.auto_map_outcome
+            writes_pending = (
+                _begin_turn_writes(continuity.logical_conversation_id if continuity else None)
+                if defer_writes
+                else None
             )
+            try:
+                yield emit(
+                    out_event("final", "response.completed"),
+                    response.model_dump(mode="json"),
+                )
+            finally:
+                # Runs even when the client disconnects right after the answer.
+                if defer_writes:
+                    writes_started = time.perf_counter()
+                    try:
+                        persist_turn()
+                    finally:
+                        _end_turn_writes(
+                            continuity.logical_conversation_id if continuity else None,
+                            writes_pending,
+                        )
+                    stage_ms["writes_ms"] = since(writes_started)
+                for name, value in stage_ms.items():
+                    if name.endswith("_ms"):
+                        observe(f"chat.stream.{name}", value)
+                logger.info(
+                    "Chat stream timings request_id=%s %s",
+                    req_with_context.request_id,
+                    " ".join(f"{key}={value}" for key, value in stage_ms.items()),
+                )
 
         def guarded_iterator() -> Iterator[str]:
             """Keep an application failure from looking like a successful empty SSE response.
@@ -2008,20 +3115,45 @@ class STTMBuilderService:
             """
             try:
                 yield from iterator()
+            except AgentPayloadBudgetError:
+                logger.exception("Assistant payload exceeds budget: request_id=%s", req.request_id)
+                if not terminal_emitted:
+                    error = self._stream_error_envelope(
+                        req,
+                        title="The required assistant context exceeds the request budget",
+                        detail="The assistant could not fit the required workspace context into this request, even with on-demand retrieval. No model answer was generated and your workspace was not changed.",
+                        status=413,
+                        code="ASSISTANT_CONTEXT_TOO_LARGE",
+                    )
+                    error["meta"] = {"failed_phase": stream_phase}
+                    yield emit(out_event("error", "response.failed"), error)
+            except SnowflakeAgentError:
+                logger.exception("Assistant model integration failed: request_id=%s", req.request_id)
+                if not terminal_emitted:
+                    yield emit(out_event("error", "response.failed"), {
+                        **self._stream_error_envelope(req,
+                            title="The assistant could not prepare or invoke its model tools",
+                            detail="Refresh the workspace context and retry. If this persists, inspect the backend trace using this request ID. No mapping changes were applied.",
+                            status=502, code="ASSISTANT_MODEL_INTEGRATION_FAILED"),
+                        "meta": {"failed_phase": stream_phase},
+                    })
             except Exception:
                 logger.exception(
                     "Unhandled STTM stream failure: request_id=%s operation=%s",
                     req.request_id,
                     req.operation.value,
                 )
+                if terminal_emitted:
+                    # Persistence after completion must not invalidate an answer.
+                    return
                 yield emit(
                     out_event("error", "response.failed"),
-                    self._stream_error_envelope(
+                    {**self._stream_error_envelope(
                         req,
                         title="The assistant stream ended unexpectedly",
                         status=502,
                         code="STTM_STREAM_INCOMPLETE",
-                    ),
+                    ), "meta": {"failed_phase": stream_phase}},
                 )
 
         return guarded_iterator()
@@ -2070,28 +3202,30 @@ class STTMBuilderService:
         decision: GovernanceDecision,
     ) -> STTMBuilderEnvelopeRequest:
         guardrails_meta = dict(req.meta.get("guardrails") or {})
-        policy = dict(guardrails_meta.get("policy") or {})
-        if policy.get("allow_sample_rows", False):
-            return req
-
-        payload = req.model_dump(mode="python")
-        context = dict(payload.get("context") or {})
-        for key in ("semantic_context", "datahub_context", "derived_source_lineage"):
-            if key in context:
-                from app.guardrails.adapters.snowflake import strip_sample_data
-
-                context[key] = strip_sample_data(context[key])
-        payload["context"] = context
-        decision.add_warning(
-            "MODEL_CONTEXT_SANITIZED",
-            "Sample data was removed from model-facing context after semantic enrichment.",
-        )
-        return STTMBuilderEnvelopeRequest.model_validate(payload)
+        policy = dict((getattr(decision, "meta", None) or {}).get("policy") or guardrails_meta.get("policy") or {})
+        allow_samples = policy.get("allow_sample_rows") is True
+        from app.core.automap_batch import canonical_model_wire_request
+        governed = canonical_model_wire_request(req, allow_sample_rows=allow_samples,
+            wire=req.meta.get("auto_map_fast_path") == "v1")
+        if not allow_samples:
+            decision.add_warning(
+                "MODEL_CONTEXT_SANITIZED",
+                "Sample data was removed from model-facing context after semantic enrichment.",
+            )
+        return governed
 
     def _with_semantic_context(
         self,
         req: STTMBuilderEnvelopeRequest,
     ) -> tuple[STTMBuilderEnvelopeRequest, Any | None]:
+        from app.core.assistant_context import explains_recorded_outcome
+        workspace = req.context.workspace_context
+        if explains_recorded_outcome(req.data.intent, req.data.message or "", workspace.auto_map_outcome if workspace else None):
+            return req, None
+        if self._settings.agent_request_scoped_analyst_v1 and req.data.intent == Interface.CHAT:
+            # Resolve the live selection before both prompt construction and tool
+            # binding. Legacy prepared handles may point to an older bundle.
+            return self._refresh_semantic_context_for_explicit_resolve(req)
         if self._should_bypass_semantic_refresh(req):
             return req, self._prefetched_semantic_refresh(req)
         if self._should_reuse_prefetched_semantic_context(req):
@@ -2132,6 +3266,8 @@ class STTMBuilderService:
         requested_level = self._determine_semantic_level(req)
         semantic_refresh = self._semantic_context_service.refresh_bundle(
             SemanticContextRefreshRequest(
+                project_id=req.context.workspace_context.project_id if req.context.workspace_context else None,
+                workspace_derived_sources=req.context.workspace_context.derived_sources if req.context.workspace_context else [],
                 selected_source_tables=source_tables,
                 selected_derived_sources=selected_derived_sources,
                 target_table=req.context.target_table,
@@ -2351,7 +3487,9 @@ class STTMBuilderService:
                             normalized_view["bundle_id"] = semantic_bundle_id
                         normalized_model["semantic_view"] = normalized_view
                     else:
-                        normalized_model.pop("semantic_view", None)
+                        knowledge = normalized_model.pop("semantic_view", None)
+                        if knowledge:
+                            normalized_model["semantic_knowledge"] = {key: value for key, value in knowledge.items() if key != "name"}
                 elif not semantic_view_name:
                     normalized_model.pop("semantic_view", None)
                 item_dict["semantic_model"] = normalized_model
@@ -2422,6 +3560,7 @@ class STTMBuilderService:
             req,
             artifact_type=artifact_type,
             artifact=artifact,
+            message=message or raw_text,
         )
         return STTMBuilderResponse.from_invocation(
             req,
@@ -2520,6 +3659,20 @@ class STTMBuilderService:
             return str(artifact["answer_text"]).strip()
         return ""
 
+    @classmethod
+    def _auto_map_response_warnings(cls, *groups) -> list[ApiWarning]:
+        warnings = {}
+        for group in groups:
+            for warning in cls._normalize_response_warnings(group):
+                warnings[(warning.code, warning.message, warning.field)] = warning.model_copy(deep=True)
+        return list(warnings.values())
+
+    @staticmethod
+    def _auto_map_assistant_context(warnings: list[ApiWarning]) -> dict[str, Any]:
+        return {"warnings": [warning.model_dump(mode="json") for warning in warnings],
+                "non_exhaustive": True,
+                "instruction": "These mappings are proposals from non-exhaustive evidence. Explain coverage warnings; do not infer no-match from omitted tables."}
+
     @staticmethod
     def _normalize_response_warnings(warnings: list[Any] | None) -> list[ApiWarning]:
         normalized: list[ApiWarning] = []
@@ -2587,6 +3740,8 @@ class STTMBuilderService:
     ) -> ConversationPreparation | None:
         if req.data.intent != Interface.CHAT:
             return None
+        # The previous turn may still be writing its thread binding and turns.
+        _wait_for_turn_writes(req.context.logical_conversation_id)
         try:
             return self._conversation_continuity.prepare(
                 context=req.context,
@@ -2609,8 +3764,8 @@ class STTMBuilderService:
                 self._continuity_warning_emitted = True
             return None
 
-    @staticmethod
     def _messages_with_continuity(
+        self,
         user_text: str,
         continuity: ConversationPreparation | None,
     ) -> list[dict[str, Any]]:
@@ -2639,7 +3794,9 @@ class STTMBuilderService:
         messages.append(
             {"role": "user", "content": [{"type": "text", "text": user_text}]}
         )
-        return messages
+        from app.core.assistant_retrieval import budget_messages
+        return budget_messages(messages, max_chars=getattr(self._settings, 'agent_outbound_message_max_chars', 60000),
+            max_bytes=getattr(self._settings, 'agent_outbound_message_max_bytes', 65536))
 
     def _complete_conversation_continuity(
         self,
@@ -2783,6 +3940,13 @@ class STTMBuilderService:
         self,
         req: STTMBuilderEnvelopeRequest,
     ) -> dict[str, Any]:
+        if self._auto_map_retrieval_enabled(req):
+            raw_text, _, raw_payload = self._invoke_retrieval_auto_map(req)
+            result = self._parse_envelope(raw_text)[1]
+            return {"result": result, "message": "Scoped evidence mapping", "warnings": [],
+                    "meta": {"auto_map_retrieval": raw_payload.get("auto_map_retrieval", {}),
+                             "automap_evidence_review_only_targets": raw_payload.get("automap_evidence_review_only_targets", [])},
+                    "semantic_level_achieved": None, "semantic_refresh_status": None}
         user_text = self._build_agent_payload(req)
         messages, _ = self._prepare_agent_messages(req, user_text)
         started_at = time.perf_counter()
@@ -2906,54 +4070,46 @@ class STTMBuilderService:
             )
         )
 
-    @staticmethod
-    def _is_derived_source_generation_text(text: str) -> bool:
-        text = text.lower()
-        subject_tokens = ("derived source", "derived sources", "derived table", "cte", "ctes")
-        migration_source_tokens = (
-            "reusable household-level source",
-            "reusable household level source",
-            "reusable source for",
-            "migration source",
-        )
-        recommendation_tokens = ("advice", "advise", "recommend", "best", "which", "what should")
-        explicit_generation_tokens = (
-            "generate sql", "generate query", "generate those", "generate all",
-            "build query", "build those", "write sql", "write query",
-            "create it", "create this", "create those", "create now",
-        )
-        if any(token in text for token in recommendation_tokens) and not any(
-            token in text for token in explicit_generation_tokens
-        ):
+    # Word-boundary patterns shared with the frontend
+    # (frontend/src/features/sttm/shared/derived-source-intent.ts); both are tested
+    # against derived-source-intent.fixture.json. Substring checks matched "cte"
+    # inside words such as "selected".
+    _DERIVED_SUBJECT = re.compile(
+        r"\b(?:derived (?:source|table)s?|ctes?|common table expressions?|reusable (?:source|relation)s?)\b"
+    )
+    _DERIVED_GENERATION = re.compile(
+        r"\b(?:create|build|generate|write|save|make|implement|prepare|draft|compose)\b"
+    )
+    _DERIVED_DIRECT = re.compile(
+        r"\b(?:write|generate|build|create|draft|compose)\s+"
+        r"(?:(?:a|an|the|me|us|some|that|this|my|new)\s+)*(?:sql|query|queries|select)\b"
+    )
+    _DERIVED_EXPLICIT = re.compile(
+        r"\b(?:generate|build|create|write)\s+(?:it|this|those|them|all|now)\b"
+    )
+    # "which" only signals a request for advice when it opens a question; in
+    # "a CTE which joins notes" it is a relative pronoun.
+    _DERIVED_RECOMMEND = re.compile(
+        r"\b(?:advice|advise|recommend\w*|best|what should)\b|(?:^|[.?!]\s*)which\b"
+    )
+    _DERIVED_MIGRATION = re.compile(
+        r"\b(?:reusable household[- ]level source|reusable source for|migration source)\b"
+    )
+    _DERIVED_MIGRATION_VERB = re.compile(r"\b(?:prepare|create|build|generate|make)\b")
+
+    @classmethod
+    def _is_derived_source_generation_text(cls, text: str) -> bool:
+        text = " ".join(str(text or "").lower().split())
+        direct = bool(cls._DERIVED_DIRECT.search(text))
+        if cls._DERIVED_RECOMMEND.search(text) and not (direct or cls._DERIVED_EXPLICIT.search(text)):
             return False
-        generation_tokens = (
-            "create",
-            "build",
-            "generate",
-            "write",
-            "save",
-            "make",
-            "implement",
-        )
-        direct_tokens = (
-            "generate sql",
-            "generate query",
-            "write sql",
-            "write query",
-            "build query",
-            "create query",
-        )
-        if any(token in text for token in direct_tokens):
+        if direct:
             return True
-        if any(token in text for token in migration_source_tokens) and any(
-            token in text for token in ("prepare", "create", "build", "generate", "make")
-        ):
+        if cls._DERIVED_MIGRATION.search(text) and cls._DERIVED_MIGRATION_VERB.search(text):
             return True
-        if any(subject in text for subject in subject_tokens) and any(
-            token in text for token in generation_tokens
-        ):
+        if cls._DERIVED_SUBJECT.search(text) and cls._DERIVED_GENERATION.search(text):
             return True
-        return any(token in text for token in ("generate those", "build those", "create those"))
+        return bool(re.search(r"\b(?:generate|build|create)\s+those\b", text))
 
     @classmethod
     def _is_derived_source_request(cls, req: STTMBuilderEnvelopeRequest) -> bool:
@@ -2964,6 +4120,136 @@ class STTMBuilderService:
             return True
         return cls._is_derived_source_generation_text(text)
 
+    _FENCED_SQL = re.compile(r"```(?:sql|snowflake)?[ \t]*\n(.*?)```", re.IGNORECASE | re.DOTALL)
+    _DATA_QUESTION = re.compile(
+        r"\b(?:how many|count|total|sum|average|avg|trend|revenue|top \d+|show (?:me )?(?:rows|records))\b"
+    )
+
+    @classmethod
+    def _single_select_sql(cls, sql_text: str) -> str | None:
+        """Return the SQL when it is exactly one read-only SELECT/WITH statement."""
+        candidate = str(sql_text or "").strip().rstrip(";").strip()
+        if not re.match(r"^(?:select|with)\b", candidate, re.IGNORECASE):
+            return None
+        try:
+            statements = [item for item in sqlglot.parse(candidate, read="snowflake") if item is not None]
+        except Exception:
+            return None
+        if len(statements) != 1 or not isinstance(statements[0], exp.Query):
+            return None
+        return candidate
+
+    @staticmethod
+    def _single_sql_expression(sql_text: str) -> str | None:
+        """Return the text when it is exactly one scalar SQL expression.
+
+        Deliberately rejects full SELECT/WITH statements (those are claimed by
+        `_single_select_sql` for the derived-source/CTE path) so the two
+        content-based promotions never compete for the same fenced block.
+        """
+        candidate = str(sql_text or "").strip().rstrip(";").strip()
+        if not candidate or re.match(r"^(?:select|with)\b", candidate, re.IGNORECASE):
+            return None
+        try:
+            parsed = sqlglot.parse_one(candidate, read="snowflake")
+        except Exception:
+            return None
+        if parsed is None or isinstance(parsed, exp.Query):
+            return None
+        return candidate
+
+    @staticmethod
+    def _resolve_single_checked_target_column(req: STTMBuilderEnvelopeRequest) -> str | None:
+        """Resolve the one target column the user has in context, from the
+        workspace snapshot (checked/active mapping row) rather than from the
+        wording of the message. Returns None unless exactly one row resolves,
+        so this stays a conservative, unambiguous signal.
+        """
+        workspace = req.context.workspace_context
+        if workspace is None:
+            return None
+        candidate_ids = [str(item) for item in (workspace.checked_mapping_row_ids or []) if item]
+        if not candidate_ids and workspace.active_mapping_row_id:
+            candidate_ids = [str(workspace.active_mapping_row_id)]
+        if len(candidate_ids) != 1:
+            return None
+        for row in workspace.mapping_rows or []:
+            if str(row.id) == candidate_ids[0]:
+                return row.target_column or None
+        return None
+
+    @classmethod
+    def _single_target_transformation_artifact(
+        cls, req: STTMBuilderEnvelopeRequest, message: str
+    ) -> dict[str, Any] | None:
+        """Content-based fallback for transformation rules, mirroring the
+        derived-source fenced-SQL promotion above: when a plain CHAT turn's
+        own answer contains a scalar SQL expression (not a full SELECT, which
+        the derived-source path already claims) and exactly one target
+        mapping row is in context (from the workspace snapshot, not the
+        user's wording), treat it as a transformation-rule proposal so the
+        Apply option is driven by what the agent actually produced rather
+        than by keywords in the prompt.
+        """
+        target_column = cls._resolve_single_checked_target_column(req)
+        if not target_column:
+            return None
+        blocks = [block.strip() for block in cls._FENCED_SQL.findall(message) if block.strip()]
+        expressions = [
+            expr for expr in (cls._single_sql_expression(block) for block in blocks) if expr
+        ]
+        if len(expressions) != 1:
+            return None
+        return {"sql_text": expressions[0], "draft_kind": "fenced_expression"}
+
+    @staticmethod
+    def _lift_derived_contract(artifact: dict[str, Any]) -> dict[str, Any]:
+        """Copy the agent's nested derived_source_contract into the fields the editor saves."""
+        contract = artifact.get("derived_source_contract")
+        if not isinstance(contract, dict):
+            return artifact
+        lifted = dict(artifact)
+        for source_key, target_key in (
+            ("purpose", "purpose"),
+            ("business_description", "business_description"),
+            ("row_grain", "grain"),
+            ("grain", "grain"),
+            ("keys", "keys"),
+            ("output_columns", "output_columns"),
+        ):
+            value = contract.get(source_key)
+            if value not in (None, "", [], {}) and lifted.get(target_key) in (None, "", [], {}):
+                lifted[target_key] = value
+        semantics = contract.get("column_semantics")
+        if isinstance(semantics, dict) and semantics and not lifted.get("column_semantics"):
+            lifted["column_semantics"] = [
+                {"name": str(name), "business_meaning": str(meaning), "semantic_source": "agent_declared"}
+                if not isinstance(meaning, dict)
+                else {"name": str(name), **meaning}
+                for name, meaning in semantics.items()
+            ]
+        elif isinstance(semantics, list) and semantics and not lifted.get("column_semantics"):
+            lifted["column_semantics"] = semantics
+        if contract.get("name") and not lifted.get("source_name_suggestion"):
+            lifted["source_name_suggestion"] = str(contract["name"])
+        return lifted
+
+    @staticmethod
+    def _existing_derived_source(req: STTMBuilderEnvelopeRequest, sql_text: str) -> dict[str, Any] | None:
+        learning = req.context.learning_context
+        catalog = learning.project_derived_sources if learning is not None else []
+        if not catalog or not sql_text:
+            return None
+        sql_hash = derived_sql_hash(sql_text)
+        for item in catalog:
+            if item.get("sql_hash") == sql_hash:
+                return {
+                    "derived_source_id": item.get("derived_source_id"),
+                    "name": item.get("name"),
+                    "version": item.get("version"),
+                }
+        return None
+
     @classmethod
     def _coerce_chat_artifact(
         cls,
@@ -2971,8 +4257,33 @@ class STTMBuilderService:
         *,
         artifact_type: STTMArtifactType | None,
         artifact: dict[str, Any] | None,
+        message: str | None = None,
     ) -> tuple[STTMArtifactType | None, dict[str, Any] | None]:
-        if artifact is None or not cls._is_derived_source_request(req):
+        if req.data.intent != Interface.CHAT:
+            return artifact_type, artifact
+        derived_request = cls._is_derived_source_request(req)
+        request_text = " ".join(str(req.data.message or "").lower().split())
+        # Whether to offer the editor is decided by the SQL the agent produced, not by
+        # the user's wording; plain data questions (counts, totals) stay answers.
+        offer_sql = derived_request or not cls._DATA_QUESTION.search(request_text)
+        if artifact is None and offer_sql and message:
+            blocks = [block.strip() for block in cls._FENCED_SQL.findall(message) if block.strip()]
+            selects = [sql for sql in (cls._single_select_sql(block) for block in blocks) if sql]
+            if len(selects) == 1:
+                artifact_type = STTMArtifactType.DERIVED_SOURCE_DRAFT
+                artifact = {"sql_text": selects[0], "draft_kind": "fenced_sql"}
+        if artifact is None and message:
+            transformation_artifact = cls._single_target_transformation_artifact(req, message)
+            if transformation_artifact is not None:
+                return STTMArtifactType.TRANSFORMATION_RULES, transformation_artifact
+        if artifact is None:
+            return artifact_type, artifact
+        artifact = cls._lift_derived_contract(artifact)
+        if not derived_request and not (
+            offer_sql
+            and artifact_type in (STTMArtifactType.ANALYST_ANSWER, STTMArtifactType.DERIVED_SOURCE_DRAFT)
+            and cls._single_select_sql(str(artifact.get("sql_text") or ""))
+        ):
             return artifact_type, artifact
         def enrich_derived_contract(value: dict[str, Any]) -> dict[str, Any]:
             enriched = dict(value)
@@ -3029,6 +4340,9 @@ class STTMBuilderService:
                 )
             else:
                 enriched.setdefault("scope_status", "validated")
+            if existing := cls._existing_derived_source(req, sql_text):
+                # Same SQL is already saved in this project: offer it instead of a duplicate.
+                enriched["existing_derived_source"] = existing
             return enriched
 
         if artifact_type == STTMArtifactType.ANALYST_ANSWER and artifact.get("sql_text"):
@@ -3239,8 +4553,8 @@ class STTMBuilderService:
     ) -> bool:
         """Return whether transport may intentionally bypass the orchestrator.
 
-        Normal sidebar chat must always reach AGT_STTM_BUILDER.  Analyst is one
-        of that agent's tools, not a frontend/backend keyword route.  The old
+        Normal sidebar chat must always reach AGT_STTM_BUILDER. Analyst is a
+        request-scoped backend delegation, not a keyword-based chat route.  The old
         keyword path bypassed the orchestrator for derived-source and broad SQL
         words, which made relationship/readiness/recommendation questions look
         like underspecified data questions.
@@ -3261,12 +4575,95 @@ class STTMBuilderService:
         # route: compose/verify the registry bundle, then call Analyst directly.
         if req.operation == STTMOperation.DERIVED_SQL_GENERATE:
             return True
-        if req.context.surface in {
-            SemanticSurface.SOURCE_SELECTION,
-            SemanticSurface.DERIVED_SOURCE,
-        } and STTMBuilderService._is_derived_source_request(req):
-            return True
         return bool(req.meta.get("allow_direct_analyst_bypass"))
+
+    def _request_scoped_analyst_config(self, req, semantic_refresh, decision):
+        if not self._settings.agent_request_scoped_analyst_v1 or req.data.intent != Interface.CHAT:
+            return None
+        self._model_guard.assert_model_target_allowed(
+            operation=req.operation.value, target="analyst", decision=decision,
+        )
+        if semantic_refresh is None or not req.context.semantic_bundle_id:
+            return None
+        bundle_hash = getattr(semantic_refresh, "bundle_hash", None)
+        if not bundle_hash:
+            # Older prepared handles omitted the hash. Recompose from the live
+            # selection rather than accepting an arbitrary client view or hash.
+            resolved_req, resolved = self._refresh_semantic_context_for_explicit_resolve(req)
+            if resolved_req.context.semantic_bundle_id != req.context.semantic_bundle_id:
+                raise SnowflakeAgentError("Prepared selection changed; prepare the workspace again.")
+            bundle_hash = resolved.bundle_hash
+            if not bundle_hash:
+                raise SnowflakeAgentError("Request-scoped Analyst requires the prepared bundle hash.")
+        # Fetch under the same caller before any materialization; access failures
+        # are terminal, never a reason to switch roles or silently change routes.
+        spec = self._agent.get_specification(self._resolved_agent_name(req))
+        try:
+            view = self._semantic_context_service.materialize_analyst_bundle_view(
+                bundle_id=req.context.semantic_bundle_id, bundle_hash=bundle_hash,
+                schema_fqn=self._settings.agent_bundle_view_schema,
+            )
+        except Exception as exc:
+            logger.exception("Request-scoped semantic view validation failed: bundle=%s", req.context.semantic_bundle_id)
+            raise SnowflakeAgentError(
+                "The current semantic bundle could not be validated as a native semantic view. "
+                "No Analyst query was executed; review the bundle validation trace."
+            ) from exc
+        return SnowflakeAgentClient.with_bundle_analyst(
+            spec, semantic_view=view, warehouse=self._settings.snowflake_warehouse,
+        )
+
+    @staticmethod
+    def _uses_exact_context_retrieval(req) -> bool:
+        return req.data.intent == Interface.CHAT or (
+            req.data.intent == Interface.TRANSFORM
+            and req.meta.get("auto_map_stage") != "complex_transformation"
+        )
+
+    def _continue_context_retrieval(self, req, raw_text, raw_payload, thread_id, *, seed_messages=None, run_config=None):
+        """Execute only an agent-requested bounded read of this request."""
+        if not self._uses_exact_context_retrieval(req):
+            return raw_text, thread_id, raw_payload
+        from app.core.assistant_context import project_assistant_context
+        from app.core.assistant_retrieval import scoped_context, retrieve_context, budget_messages
+        base, store = scoped_context(project_assistant_context(STTMAgentRequestEnvelope.from_builder_request(self._with_intent_route(req)).model_dump(mode="json", exclude_none=True)))
+        results = []
+        for _ in range(9):
+            parsed = self._parse_chat_response(raw_text, raw_payload)
+            meta = parsed[5] or {}
+            delegation = meta.get('delegation') if isinstance(meta, dict) else None
+            if not isinstance(delegation, dict) or delegation.get('tool') != 'WORKSPACE_CONTEXT':
+                return raw_text, thread_id, raw_payload
+            if len(results) >= 8:
+                raise AgentPayloadBudgetError('Workspace context retrieval exceeded the per-turn limit')
+            try:
+                result = retrieve_context(store, delegation, min(32768, self._settings.agent_outbound_message_max_bytes // 4))
+            except AgentPayloadBudgetError:
+                result = {'section': delegation.get('section'), 'error': 'RANGE_TOO_LARGE', 'instruction': 'Request a narrower nested path or smaller string/json_text range.'}
+            except ValueError:
+                result = {
+                    'section': delegation.get('section'), 'error': 'INVALID_CONTEXT_REQUEST',
+                    'instruction': 'No content was returned. Use the exact current snapshot and section hashes from the manifest. For raw strings, end must not exceed items; for encoding json_text, end must not exceed json_characters. Paths and ranges must exist exactly; do not guess.',
+                }
+            results.append(result)
+            packet = {**base, 'retrieved_workspace_context': results,
+                'continuation_instruction': 'Continue the original user request using these exact backend results. Return the normal final response or a bounded additional WORKSPACE_CONTEXT delegation. Do not re-request supplied ranges.'}
+            continuation = {'role': 'user', 'content': [{'type': 'text', 'text': json.dumps(packet, ensure_ascii=False)}]}
+            history = list((seed_messages or [])[:-1])
+            try:
+                messages = budget_messages([*history, continuation], max_chars=self._settings.agent_outbound_message_max_chars, max_bytes=self._settings.agent_outbound_message_max_bytes)
+            except AgentPayloadBudgetError:
+                results.pop()
+                results.append({'section': delegation.get('section'), 'error': 'CONTINUATION_BUDGET_EXCEEDED', 'instruction': 'Previously retrieved data remains authoritative. Request only a narrower required range; if the task requires all omitted content, report this limit explicitly.'})
+                packet['retrieved_workspace_context'] = results
+                continuation['content'][0]['text'] = json.dumps(packet, ensure_ascii=False)
+                messages = budget_messages([*history, continuation], max_chars=self._settings.agent_outbound_message_max_chars, max_bytes=self._settings.agent_outbound_message_max_bytes)
+            raw_text, thread_id, raw_payload = self._agent.run_detailed(
+                messages, agent=None if run_config is not None else self._resolved_agent_name(req),
+                thread_id=None, parent_message_id=None,
+                **({"run_config": run_config} if run_config is not None else {}),
+            )
+        return raw_text, thread_id, raw_payload
 
     @staticmethod
     def _analyst_delegation(
@@ -3286,14 +4683,15 @@ class STTMBuilderService:
             return None
         if str(delegation.get("tool") or "").strip().upper() != "CORTEX_ANALYST":
             return None
-        if delegation.get("requires_actual_rows") is not True:
+        if delegation.get("requires_actual_rows") is not True and delegation.get("purpose") != "sql_generation":
             return None
         question = str(delegation.get("question") or "").strip()
         if not question:
             return None
         return {
             "tool": "CORTEX_ANALYST",
-            "requires_actual_rows": True,
+            "requires_actual_rows": delegation.get("requires_actual_rows") is True and delegation.get("purpose") != "sql_generation",
+            **({"purpose": "sql_generation"} if delegation.get("purpose") == "sql_generation" else {}),
             "question": question,
             "reason": str(delegation.get("reason") or "").strip() or None,
         }
@@ -3306,6 +4704,10 @@ class STTMBuilderService:
         semantic_refresh: Any | None,
         decision: GovernanceDecision,
     ) -> STTMBuilderResponse:
+        if self._settings.agent_request_scoped_analyst_v1:
+            # Native tool results have already returned through the orchestrator.
+            # Never duplicate execution through the legacy backend fallback.
+            return response
         delegation = self._analyst_delegation(response)
         if delegation is None and self._needs_analyst_derived_fallback(req, response):
             delegation = {
@@ -3320,6 +4722,22 @@ class STTMBuilderService:
             }
         if delegation is None:
             return response
+
+        if (
+            semantic_refresh is not None
+            and not getattr(semantic_refresh, "semantic_view_name", None)
+            and not getattr(semantic_refresh, "semantic_model_yaml", None)
+            and req.context.semantic_bundle_id
+        ):
+            # Prepared chat intentionally omits YAML until Analyst is requested.
+            # Resolve only this request's authorized bundle; never rebind a shared tool.
+            bundle = self._semantic_context_service.get_bundle(bundle_id=req.context.semantic_bundle_id)
+            if bundle and bundle.get("semantic_model_yaml"):
+                semantic_refresh = SimpleNamespace(**{
+                    **vars(semantic_refresh),
+                    "semantic_model_yaml": bundle["semantic_model_yaml"],
+                    "bundle_hash": bundle.get("bundle_hash") or getattr(semantic_refresh, "bundle_hash", ""),
+                })
 
         if semantic_refresh is None or not (
             getattr(semantic_refresh, "semantic_view_name", None)
@@ -3342,6 +4760,7 @@ class STTMBuilderService:
 
         delegated_req = req.model_copy(
             update={
+                "meta": {**req.meta, "analyst_generation_only": delegation.get("purpose") == "sql_generation"},
                 "data": req.data.model_copy(
                     update={"message": delegation["question"]}
                 )
@@ -3489,6 +4908,12 @@ class STTMBuilderService:
                 )
             if cached:
                 _ANALYST_RESPONSE_CACHE.pop(cache_key, None)
+        from app.core.local_model_audit import capture
+        analyst_audit_id = capture("request", {
+            "agent": "CORTEX_ANALYST", "request_id": req.request_id,
+            "question": analyst_question, "bundle_id": getattr(semantic_refresh, "bundle_id", None),
+            "semantic_view": getattr(semantic_refresh, "semantic_view_name", None),
+        })
         analyst_started = time.perf_counter()
         analyst_response = analyst_response_override or self._analyst.ask(
             question=analyst_question,
@@ -3500,6 +4925,10 @@ class STTMBuilderService:
             ),
         )
         analyst_ms = (time.perf_counter() - analyst_started) * 1000
+        if analyst_audit_id:
+            capture("response", {"agent": "CORTEX_ANALYST", "request_id": analyst_response.request_id,
+                "text": analyst_response.text, "sql": analyst_response.sql,
+                "metadata": analyst_response.response_metadata}, correlation_id=analyst_audit_id)
         observe(
             "analyst.invoke",
             analyst_ms,
@@ -3515,6 +4944,7 @@ class STTMBuilderService:
         preview_rows = (
             []
             if self._is_derived_source_request(req)
+            or req.meta.get("analyst_generation_only")
             or any(warning.code == "UNSAFE_SQL_ARTIFACT" for warning in effective_decision.warnings)
             else self._preview_sql_rows(analyst_response.sql)
         )
@@ -3911,6 +5341,19 @@ class STTMBuilderService:
                 context,
                 requested_target_columns,
             )
+            aliases = {}
+            for node in (context.get("relation_graph") or {}).get("nodes") or []:
+                table = cls._table_qualified_name(node.get("table")) or node.get("relation_id")
+                if table:
+                    aliases[str(node.get("alias") or "").upper()] = table
+            for attribute in (payload_dict.get("data") or {}).get("attributes") or []:
+                selected_mapping = attribute.get("selected_mapping") or {}
+                for reference in [*(selected_mapping.get("source_attributes") or []),
+                                  *(selected_mapping.get("source_dependencies") or [])]:
+                    relation, _, column = str(reference).rpartition(".")
+                    relation = aliases.get(relation.upper(), relation)
+                    if relation and column:
+                        selected_columns.setdefault(relation, []).append(column)
             context["semantic_context"] = cls._compact_semantic_context(
                 context.get("semantic_context"),
                 selected_columns,
@@ -3930,16 +5373,32 @@ class STTMBuilderService:
         *,
         emergency: bool = False,
     ) -> str:
-        raw_text = self._build_agent_payload_unbounded(req)
-        raw_payload = json.loads(raw_text)
         started = time.perf_counter()
-        result = budget_agent_payload(
-            raw_payload,
-            max_chars=self._settings.agent_outbound_message_max_chars,
-            max_bytes=self._settings.agent_outbound_message_max_bytes,
-            enabled=self._settings.agent_payload_budget_v1,
-            emergency=emergency,
-        )
+        try:
+            result = self.project_agent_payload(req, self._settings, emergency=emergency)
+            if self._uses_exact_context_retrieval(req):
+                from app.core.assistant_retrieval import budget_messages
+                budget_messages([{'role': 'user', 'content': [{'type':'text', 'text':result.text}]}],
+                    max_chars=self._settings.agent_outbound_message_max_chars, max_bytes=self._settings.agent_outbound_message_max_bytes)
+        except AgentPayloadBudgetError:
+            if not self._uses_exact_context_retrieval(req):
+                raise
+            from app.core.assistant_context import project_assistant_context
+            from app.core.assistant_retrieval import scoped_context
+            raw = STTMAgentRequestEnvelope.from_builder_request(self._with_intent_route(req)).model_dump(mode="json", exclude_none=True)
+            projected, store = scoped_context(project_assistant_context(raw))
+            logger.warning(
+                "Assistant scoped context request_id=%s inline_chars=%s section_chars=%s workspace_chars=%s",
+                req.request_id, len(json.dumps(projected, separators=(",", ":"))),
+                {key: len(json.dumps(value)) for key, value in projected.get("context", {}).items()},
+                {key: len(json.dumps(value)) for key, value in
+                 (projected.get("context", {}).get("workspace_context") or {}).items()},
+            )
+            result = budget_agent_payload(projected, max_chars=self._settings.agent_outbound_message_max_chars - 512,
+                max_bytes=self._settings.agent_outbound_message_max_bytes - 512, enabled=False)
+            from app.core.assistant_retrieval import budget_messages
+            budget_messages([{'role':'user', 'content':[{'type':'text', 'text':result.text}]}],
+                max_chars=self._settings.agent_outbound_message_max_chars, max_bytes=self._settings.agent_outbound_message_max_bytes)
         diagnostics = result.diagnostics
         observe("agent.payload.original_chars", diagnostics["original_chars"])
         observe("agent.payload.final_chars", diagnostics["final_chars"])
@@ -3966,6 +5425,188 @@ class STTMBuilderService:
             diagnostics["largest_context_sections"],
         )
         return result.text
+
+    @classmethod
+    def project_agent_payload(cls, req, settings, *, emergency=False):
+        """Pure projection shared by batch planning and worker dispatch."""
+        from app.core.automap_batch import fast_project_enabled
+        fast = req.meta.get("auto_map_fast_path") == "v1" and fast_project_enabled(settings, req.context.project_id)
+        req = cls._with_intent_route(req)
+        if (req.data.intent == Interface.TRANSFORM and req.meta.get("auto_map_stage") == "complex_transformation"
+                and (getattr(settings, "automap_context_retrieval_v1", False)
+                     or req.meta.get("_automap_fast_specialist") is True)):
+            from app.core.automap_transform import transformation_packet
+            raw = STTMAgentRequestEnvelope.from_builder_request(req).model_dump(mode="json", exclude_none=True)
+            projected = transformation_packet(raw)
+            from app.core.assistant_retrieval import budget_messages
+            text = json.dumps(projected, ensure_ascii=False, separators=(",", ":"))
+            from app.core.automap_input_budget import input_limits, wire_messages
+            chars, size = input_limits(settings)
+            budget_messages(wire_messages([{"role": "user", "content": [{"type": "text", "text": text}]}]), max_chars=chars, max_bytes=size)
+            return budget_agent_payload(projected, max_chars=chars, max_bytes=size, enabled=False)
+        if req.data.intent == Interface.AUTO_MAP and (getattr(settings, "automap_context_retrieval_v1", False)
+                                                     or fast):
+            from app.core.automap_retrieval import AutoMapContext, batch_packet, encoded, digest
+            from app.core.assistant_retrieval import budget_messages
+            raw = STTMAgentRequestEnvelope.from_builder_request(req).model_dump(mode="json", exclude_none=True)
+            from app.core.automap_policy import focused_learning
+            raw["context"]["learning_context"] = focused_learning(raw["context"].get("learning_context") or {})
+            from app.core.automap_batch import _FastAutoMapContext
+            store = _FastAutoMapContext(raw) if fast else AutoMapContext(raw)
+            if fast:
+                from app.core.automap_fast_context import FastContextPlan, validate_derived_output_contracts
+                store.manifest()
+                handoff = req.meta.get("_automap_fast_handoff") or {}
+                discovered = isinstance(handoff.get("discovery"), dict)
+                if discovered:
+                    store.replay_parent_discovery(handoff)
+                else:
+                    store.discover_batch(lambda targets: {target: {"diagnostics": {"status": "not_prepared"}} for target in targets})
+                proofs = validate_derived_output_contracts(req, None)
+                plan = FastContextPlan(store, max_chars=settings.agent_outbound_message_max_chars,
+                                       max_bytes=settings.agent_outbound_message_max_bytes,
+                                       validated_derived=proofs, retry_outcomes=req.meta.get("auto_map_retry_outcomes"))
+                from app.core.automap_exact_reads import initial_operations, read_operations
+                from app.core.automap_policy import source_preparation_issues
+                results, events = [], []
+                from app.core.automap_exact_reads import ExactReadBudgetError
+                from app.core.automap_fast_context import FINAL_RESERVE_SECONDS, FastContextDeadlineError
+                cutoff = plan.deadline - FINAL_RESERVE_SECONDS if plan.deadline else None
+                try:
+                    read_operations(store, initial_operations(store, plan), settings=settings, results=results,
+                        events=events, remaining=lambda: (cutoff - time.monotonic()) if cutoff else float("inf"))
+                except ExactReadBudgetError as exc:
+                    if cutoff is not None and time.monotonic() >= cutoff:
+                        raise FastContextDeadlineError("Auto-map deadline reached during complete input preflight") from None
+                    raise AgentPayloadBudgetError("Required exact-read preparation exceeds the operation budget") from exc
+                messages = plan.messages(results, issues=source_preparation_issues(raw.get("context") or {}))
+                block_manifest = plan.evidence_read_manifest()
+                messages = plan.messages(results, issues=source_preparation_issues(raw.get("context") or {}))
+                result = budget_agent_payload(json.loads(messages[0]["content"][0]["text"]),
+                    max_chars=plan.max_chars, max_bytes=plan.max_bytes, enabled=False)
+                result.diagnostics["fast_preflight"] = {"baseline_only": not discovered, "runtime_ready": False, "input_sizing_ready": True,
+                    "exact_reads_included": True, "discovery_complete": discovered, "exact_read_count": len(results),
+                    "model_calls": 0, "complete_message_chars": len(encoded(messages)),
+                    "complete_message_bytes": len(encoded(messages).encode("utf-8")), "complete_message_digest": digest(messages),
+                    "evidence_review_required": bool(plan.blocks.active), "pending_evidence_blocks": len(plan.blocks.pending),
+                    "evidence_read_sizing": block_manifest}
+                return result
+            if getattr(settings, "automap_parallel_context_v1", False) is True:
+                from app.core.automap_scan_context import prepare_scan_context
+                from app.core.automap_shards import MessageBudget, MessageBudgetError
+                settings.validate_parallel_automap()
+                budget = MessageBudget(min(120000, settings.agent_outbound_message_max_chars),
+                                       min(120000, settings.agent_outbound_message_max_bytes))
+                try:
+                    # Local sizing identity only, never an authenticated runtime scope.
+                    prepared = prepare_scan_context(store, owner_id="host-preflight-placeholder", budget=budget)
+                    directory = prepared.registry.directory(scope=prepared.scope, max_entries=1).payload
+                    scan_sizes = [prepared.registry.read_shard(scope=prepared.scope, shard_id=shard.shard_id)
+                                  for shard in prepared.registry._shards]
+                except MessageBudgetError as exc:
+                    largest = (getattr(exc, "components", ()) or ())[:3]
+                    part = ("; largest components=" + ", ".join(
+                        f"{item['part']} ({item['bytes']} bytes)" for item in largest)
+                        if largest else "")
+                    raise AgentPayloadBudgetError(
+                        f"Parallel mandatory preparation cannot fit: {exc}{part}") from exc
+                baseline = {
+                    "stage": "parallel_preparation_budget_baseline",
+                    "baseline_only": True, "runtime_ready": False,
+                    "learning_discovery": "not_discovered", "model_calls": 0,
+                    "owner_scope": "placeholder_not_authorization",
+                    "target_count": len(prepared.target_ids),
+                    "planned_shard_count": directory["total_shards"],
+                    "max_scan_message_chars": max((message.char_count for message in scan_sizes), default=0),
+                    "max_scan_message_bytes": max((message.byte_count for message in scan_sizes), default=0),
+                    "plan_complete_coverage": prepared.complete_coverage,
+                    "blocked_table_count": len(prepared.blocked_table_ids),
+                    "excluded_group_count": directory["excluded_group_count"],
+                    "excluded_record_count": directory["excluded_record_count"],
+                    "scan_complete": False, "reduction_complete": False,
+                    "warnings": ([{"code": "table_context_oversized", "message":
+                        "Some whole-table context is blocked by the baseline budget; worker coverage may be partial."}]
+                        if prepared.warnings else []),
+                }
+                result = budget_agent_payload({"parallel_preflight": baseline},
+                    max_chars=budget.max_chars, max_bytes=budget.max_bytes, enabled=False)
+                budget_messages([{"role": "user", "content": [{"type": "text", "text": result.text}]}],
+                                max_chars=budget.max_chars, max_bytes=budget.max_bytes)
+                result.diagnostics["parallel_preflight"] = baseline
+                return result
+            store.manifest()
+            results = store.mandatory_results(max_bytes=min(32768, settings.agent_outbound_message_max_bytes // 4),
+                                             max_operations=settings.automap_context_max_operations)
+            packet = batch_packet(store, results)
+            budget_messages([{"role": "user", "content": [{"type": "text", "text": encoded(packet)}]}],
+                            max_chars=settings.agent_outbound_message_max_chars, max_bytes=settings.agent_outbound_message_max_bytes)
+            return budget_agent_payload(packet, max_chars=settings.agent_outbound_message_max_chars,
+                                        max_bytes=settings.agent_outbound_message_max_bytes, enabled=False)
+        legacy_auto_map_transform = (
+            req.data.intent == Interface.TRANSFORM
+            and req.meta.get("auto_map_stage") == "complex_transformation"
+        )
+        if req.data.intent in {Interface.CHAT, Interface.TRANSFORM} and not legacy_auto_map_transform:
+            from app.core.assistant_context import project_assistant_context
+            raw = STTMAgentRequestEnvelope.from_builder_request(req).model_dump(mode="json", exclude_none=True)
+            projected = project_assistant_context(raw)
+            if cls._uses_exact_context_retrieval(req):
+                from app.core.assistant_retrieval import scoped_context, budget_messages
+                projected, _ = scoped_context(projected)
+                text = json.dumps(projected, ensure_ascii=False, separators=(",", ":"))
+                budget_messages([{"role": "user", "content": [{"type": "text", "text": text}]}],
+                                max_chars=settings.agent_outbound_message_max_chars,
+                                max_bytes=settings.agent_outbound_message_max_bytes)
+            try:
+                return budget_agent_payload(
+                    projected,
+                    max_chars=settings.agent_outbound_message_max_chars,
+                    max_bytes=settings.agent_outbound_message_max_bytes,
+                    enabled=False,
+                )
+            except AgentPayloadBudgetError:
+                sections = projected.get("context") or {}
+                logger.warning("Assistant context budget exceeded: request_id=%s section_chars=%s",
+                               req.request_id, {key: len(json.dumps(value, default=str)) for key, value in sections.items()})
+                raise
+        if getattr(settings, "automap_hybrid_context_v1", False) is True and req.data.intent in {Interface.AUTO_MAP, Interface.TRANSFORM}:
+            from app.core.mapping_context import project_mapping_context
+            raw = STTMAgentRequestEnvelope.from_builder_request(req).model_dump(mode="json", exclude_none=True)
+            projected = project_mapping_context(raw)
+            # This path selects dependencies before budgeting. Never shorten a
+            # required rule or silently discard evidence to make a batch fit.
+            return budget_agent_payload(
+                projected, max_chars=settings.agent_outbound_message_max_chars,
+                max_bytes=settings.agent_outbound_message_max_bytes, enabled=False,
+            )
+        raw = json.loads(cls._build_agent_payload_unbounded(req))
+        if legacy_auto_map_transform:
+            # Preserve explicit nulls/empty dependencies in the selected decision.
+            raw["data"]["attributes"] = [item.model_dump(mode="json") for item in req.data.attributes or []]
+        max_chars = settings.agent_outbound_message_max_chars
+        max_bytes = settings.agent_outbound_message_max_bytes
+        from app.core.assistant_retrieval import budget_messages
+        for _ in range(4):
+            result = budget_agent_payload(
+                raw, max_chars=max_chars, max_bytes=max_bytes,
+                enabled=settings.agent_payload_budget_v1, emergency=emergency,
+                # Auto-map packets contain repeated graph/semantic contracts.
+                # Use the existing reversible encoding, not semantic truncation.
+                compact_encoding=(req.data.intent == Interface.AUTO_MAP or legacy_auto_map_transform
+                                  or getattr(settings, "agent_payload_compact_encoding", False)),
+            )
+            messages = [{"role": "user", "content": [{"type": "text", "text": result.text}]}]
+            wire = json.dumps(messages, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+            extra_chars = max(0, len(wire) - settings.agent_outbound_message_max_chars)
+            extra_bytes = max(0, len(wire.encode("utf-8")) - settings.agent_outbound_message_max_bytes)
+            if not extra_chars and not extra_bytes:
+                return result
+            # Account for escaped JSON inside the message, not just a fixed header.
+            max_chars = max(1, max_chars - extra_chars - 64)
+            max_bytes = max(1, max_bytes - extra_bytes - 64)
+        budget_messages(messages, max_chars=settings.agent_outbound_message_max_chars,
+                        max_bytes=settings.agent_outbound_message_max_bytes)
+        return result
 
     @classmethod
     def _precedent_selected_columns(
@@ -4048,6 +5689,51 @@ class STTMBuilderService:
                         dependency_values.append(value)
 
         known_upper = {name.upper(): name for name in source_tables}
+        # Learned patterns come from other projects' schemas
+        # (SCH_EVERNEST_HH_SOURCE.CONTACTS.company_name), so their source columns
+        # resolve to this project's tables by table name.
+        by_leaf: dict[str, str] = {}
+        ambiguous_leaves: set[str] = set()
+        for name in source_tables:
+            leaf = name.rsplit(".", 1)[-1].upper()
+            if leaf in by_leaf:
+                ambiguous_leaves.add(leaf)
+            by_leaf.setdefault(leaf, name)
+        for leaf in ambiguous_leaves:
+            by_leaf.pop(leaf, None)
+        patterns = learning.get("target_mapping_patterns") if isinstance(learning, dict) else []
+        for candidate in patterns or []:
+            pattern = candidate.get("pattern") if isinstance(candidate, dict) else None
+            if not isinstance(pattern, dict):
+                continue
+            contract = pattern.get("target_contract") if isinstance(pattern.get("target_contract"), dict) else {}
+            if str(contract.get("target_column") or "").rsplit(".", 1)[-1].upper() not in target_names:
+                continue
+            recipe = pattern.get("mapping_recipe") if isinstance(pattern.get("mapping_recipe"), dict) else {}
+            # A profile inventories the precedent's whole source system. It is
+            # not this target recipe's dependency list; promoting every profile
+            # column defeated batch-specific semantic selection.
+            references = [
+                *(recipe.get("source_dependencies") or []),
+                *(recipe.get("logical_source_dependencies") or []),
+                *(recipe.get("source_columns") or []),
+            ]
+            expression = recipe.get("expression")
+            if isinstance(expression, str):
+                try:
+                    from sqlglot import exp, parse_one
+                    references.extend(column.sql(dialect="snowflake") for column in parse_one(expression, read="snowflake").find_all(exp.Column))
+                except Exception:
+                    # Unknown expressions retain conservative profile coverage.
+                    profile = pattern.get("source_system_profile") or {}
+                    references.extend(item.get("physical_name") for item in profile.get("source_columns") or [] if isinstance(item, dict))
+            for reference in references:
+                parts = str(reference or "").replace('"', "").split(".")
+                if len(parts) < 2:
+                    continue
+                relation = by_leaf.get(parts[-2].upper())
+                if relation:
+                    selected.setdefault(relation, set()).add(parts[-1].upper())
         for value in dependency_values:
             for qualifier, column in re.findall(
                 r"([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*){0,2})\.([A-Za-z_$][\w$]*)",
@@ -4085,7 +5771,7 @@ class STTMBuilderService:
             else {}
         )
         target_names = {str(name).upper() for name in target_map}
-        driving_name = cls._table_qualified_name(driving_table).upper()
+        driving_name = (cls._table_qualified_name(driving_table) or "").upper()
         related_names: set[str] = set()
         if isinstance(relationships, list):
             for relationship in relationships:
@@ -4099,7 +5785,7 @@ class STTMBuilderService:
         def priority(item: Any) -> tuple[int, str]:
             if not isinstance(item, dict):
                 return (9, "")
-            name = cls._table_qualified_name(item.get("table")).upper()
+            name = (cls._table_qualified_name(item.get("table")) or "").upper()
             scope = str(item.get("scope") or "").upper()
             if name in target_names:
                 return (0, name)
@@ -4113,9 +5799,10 @@ class STTMBuilderService:
                 return (4, name)
             return (5, name)
 
-        # Keep all relevant relation semantics for realistic migrations. The former
-        # positional [:8] cap routinely removed the target and every derived source.
-        ordered_items = sorted(items, key=priority)[:32]
+        # Keep every relation's semantics, ordered target, CTEs, driving, joined,
+        # selected. The payload budget reduces per-table detail instead of dropping
+        # tables (the former positional caps removed the target, CTEs and sources).
+        ordered_items = sorted(items, key=priority)
         compact_items: list[dict[str, Any]] = []
         for item in ordered_items:
             if not isinstance(item, dict):
@@ -4170,15 +5857,16 @@ class STTMBuilderService:
         compact_attributes: list[dict[str, Any]] = []
         if isinstance(raw_attributes, list):
             chosen_attributes = raw_attributes
+            exact = [
+                attr
+                for attr in raw_attributes
+                if isinstance(attr, dict)
+                and str(attr.get("name", "")).upper() in attribute_names
+            ]
             if preserve_all_attributes:
                 chosen_attributes = raw_attributes
-            elif attribute_names:
-                chosen_attributes = [
-                    attr
-                    for attr in raw_attributes
-                    if isinstance(attr, dict)
-                    and str(attr.get("name", "")).upper() in attribute_names
-                ]
+            elif requested_target_columns:
+                chosen_attributes = exact
             elif requested_target_columns_by_table:
                 target_tokens = {
                     token
@@ -4199,28 +5887,47 @@ class STTMBuilderService:
                             & set(
                                 token
                                 for token in re.split(
-                                    r"[^A-Z0-9]+", str(attr.get("name") or "").upper()
+                                    r"[^A-Z0-9]+", " ".join(str(attr.get(key) or "") for key in (
+                                        "name", "business_meaning", "semantic_role", "synonyms",
+                                    )).upper()
                                 )
                                 if len(token) > 2
                             )
                         )
                     )
                 ]
-                chosen_attributes = relevant[:24] or raw_attributes[:8]
+                # Join keys and learned-pattern columns are additive to lexical
+                # relevance: a join-key selection must not hide business columns.
+                exact_ids = {id(attr) for attr in exact}
+                chosen_attributes = [
+                    *exact,
+                    *(attr for attr in relevant[:24] if id(attr) not in exact_ids),
+                ] or raw_attributes[:8]
+            elif attribute_names:
+                chosen_attributes = exact
             # Mapping still belongs entirely to AGT_SOURCE_MAPPING. Keep every
             # selected source attribute, while restricting target semantics to the
             # current batch, so the Agent has complete evidence without duplicated
             # full-workspace payloads.
-            for attr in chosen_attributes[:80]:
+            for attr in chosen_attributes:
                 if not isinstance(attr, dict):
                     continue
                 compact_attributes.append(
                     _prune_empty(
                         {
+                            **{key: attr.get(key) for key in (
+                                "business_meaning", "semantic_role", "synonyms", "value_profile",
+                                "default_aggregation", "max_length", "nullable", "null_behavior",
+                            ) if attr.get(key) is not None},
+                            # Registry versions often store meaning only in summary.
+                            # Preserve that meaning before any display-prose limits.
+                            "business_meaning": attr.get("business_meaning") or attr.get("summary") or attr.get("description"),
                             "name": attr.get("name"),
                             "data_type": attr.get("data_type"),
-                            "summary": cls._trim_string(
-                                attr.get("summary") or attr.get("description"), 140
+                            "summary": (
+                                attr.get("summary") or attr.get("description")
+                                if attr.get("business_meaning")
+                                else None
                             ),
                             "constraints": attr.get("constraints"),
                             "is_primary_key": attr.get("is_primary_key"),
@@ -4298,7 +6005,13 @@ class STTMBuilderService:
                 "source_dependency_hash": semantic_model.get("source_dependency_hash"),
                 "semantic_quality": semantic_model.get("semantic_quality"),
                 "semantic_coverage_issues": semantic_model.get("semantic_coverage_issues"),
-                "sql_text": cls._trim_string(semantic_model.get("sql_text"), 8000),
+                "sql_text": semantic_model.get("sql_text"),
+                **{key: semantic_model.get(key) for key in (
+                    "semantic_registry", "semantic_view", "custom_instructions", "verified_queries", "metrics",
+                ) if semantic_model.get(key) is not None},
+                "column_catalog": [{"name": attr.get("name"), "data_type": attr.get("data_type"),
+                                    "semantic_role": attr.get("semantic_role")}
+                                   for attr in raw_attributes or [] if isinstance(attr, dict)],
                 "attributes": compact_attributes or None,
                 "output_columns": output_columns or None,
                 "relationships": compact_relationships,
@@ -4366,6 +6079,7 @@ class STTMBuilderService:
                 "context_hash": workspace_context.get("context_hash"),
                 "page": workspace_context.get("page"),
                 "surface": workspace_context.get("surface"),
+                "driving_relation_id": workspace_context.get("driving_relation_id"),
                 "mapping_intent": workspace_context.get("mapping_intent"),
                 "mapping_rows": accepted_rows or None,
                 "checked_mapping_row_ids": workspace_context.get("checked_mapping_row_ids"),
@@ -4430,6 +6144,24 @@ class STTMBuilderService:
             raise SnowflakeAgentError(
                 f"Orchestration agent response is not valid JSON: {exc} — raw: {raw[:400]}"
             ) from exc
+
+        data = envelope.get("data") if isinstance(envelope.get("data"), dict) else envelope
+        refresh_status = data.get("semantic_refresh_status")
+        if refresh_status is not None:
+            try:
+                data["semantic_refresh_status"] = SemanticRefreshStatus.model_validate(
+                    refresh_status
+                ).model_dump(mode="json")
+            except ValidationError:
+                # Optional agent metadata is not evidence of a resolved bundle.
+                # Keep the answer, but never invent a missing bundle identity.
+                data["semantic_refresh_status"] = None
+                warnings = envelope.get("warnings")
+                envelope["warnings"] = [
+                    *(warnings if isinstance(warnings, list) else []),
+                    {"code": "INVALID_AGENT_SEMANTIC_STATUS",
+                     "message": "The agent returned invalid semantic-refresh metadata; no bundle refresh was confirmed."},
+                ]
 
         try:
             normalized_envelope = dict(envelope)
@@ -4930,6 +6662,32 @@ def _normalize_sub_agent(agent_name: str) -> SubAgent:
 
 def _normalize_source_mappings(raw_result: dict[str, Any]) -> dict[str, AttributeMapping]:
     raw_mappings = raw_result.get("mappings", raw_result)
+    if not isinstance(raw_mappings, (dict, list)):
+        raise ValueError("source mapping result must contain an object or list of mappings")
+    result: dict[str, AttributeMapping] = {}
+    entries = raw_mappings.items() if isinstance(raw_mappings, dict) else (
+        (item.get("target") or item.get("target_attribute"), item)
+        for item in raw_mappings if isinstance(item, dict)
+    )
+    for target, row in entries:
+        if not isinstance(target, str) or not target:
+            continue
+        try:
+            single = {target: row} if isinstance(raw_mappings, dict) else [row]
+            result.update(_normalize_source_mapping_rows({"mappings": single}))
+        except (ValidationError, TypeError, ValueError) as exc:
+            fields = sorted({".".join(str(part) for part in error["loc"])
+                             for error in exc.errors()}) if isinstance(exc, ValidationError) else ["mapping record"]
+            result[target] = AttributeMapping(
+                source_attributes=[], confidence_score=0,
+                transformation_classification="unresolved",
+                unmatched_reason="Agent mapping failed schema validation for: " + ", ".join(fields),
+            )
+    return result
+
+
+def _normalize_source_mapping_rows(raw_result: dict[str, Any]) -> dict[str, AttributeMapping]:
+    raw_mappings = raw_result.get("mappings", raw_result)
 
     if isinstance(raw_mappings, dict):
         return {
@@ -5011,7 +6769,7 @@ def _normalize_source_mappings(raw_result: dict[str, Any]) -> dict[str, Attribut
         mappings[target] = AttributeMapping(
             source_attributes=source_attributes,
             mapping_mode=mapping_mode,
-            constant_value=item.get("constant_value") or item.get("value"),
+            constant_value=item.get("constant_value", item.get("value")),
             attribute_name=item.get("attribute_name") or item.get("project_attribute_name"),
             source_dependencies=item.get("source_dependencies") or source_attributes,
             value_binding_ids=item.get("value_binding_ids") or [],
@@ -5297,18 +7055,133 @@ def _extract_stream_message_text(payload: dict[str, Any] | None) -> str | None:
     return "".join(text_parts).strip() or None
 
 
+class _EnvelopeMessageExtractor:
+    """Stream ``data.message`` out of the agent's JSON envelope while it is generated.
+
+    The agent answers with one JSON object, so its text deltas are JSON. Rather than
+    hiding everything until the final event, this incremental tokenizer tracks the
+    object path and emits the decoded characters of the first string value at
+    ``data.message``. Escapes, including ``\\uXXXX`` and surrogate pairs, may be
+    split across chunks.
+    """
+
+    _ESCAPES = {"n": "\n", "t": "\t", "r": "\r", "b": "\b", "f": "\f", "/": "/", '"': '"', "\\": "\\"}
+
+    def __init__(self) -> None:
+        self._started = False
+        self._done = False
+        # One entry per open container: [kind, parent_key, current_key, expecting_key]
+        self._stack: list[list[Any]] = []
+        self._in_string = False
+        self._string_is_key = False
+        self._streaming = False
+        self._key_buffer: list[str] = []
+        self._escape = False
+        self._unicode: str | None = None
+        self._high_surrogate: int | None = None
+
+    def _at_message(self) -> bool:
+        return (
+            len(self._stack) == 2
+            and self._stack[0][0] == "obj"
+            and self._stack[1][0] == "obj"
+            and self._stack[1][1] == "data"
+            and self._stack[1][2] == "message"
+        )
+
+    def _emit_char(self, char: str, out: list[str]) -> None:
+        if self._streaming:
+            out.append(char)
+        elif self._string_is_key:
+            self._key_buffer.append(char)
+
+    def _emit_code_point(self, code: int, out: list[str]) -> None:
+        if 0xD800 <= code <= 0xDBFF:
+            self._high_surrogate = code
+            return
+        if 0xDC00 <= code <= 0xDFFF and self._high_surrogate is not None:
+            code = 0x10000 + ((self._high_surrogate - 0xD800) << 10) + (code - 0xDC00)
+        self._high_surrogate = None
+        self._emit_char(chr(code), out)
+
+    def push(self, chunk: str) -> str:
+        if self._done or not chunk:
+            return ""
+        out: list[str] = []
+        for char in chunk:
+            if self._done:
+                break
+            if not self._started:
+                if char == "{":
+                    self._started = True
+                    self._stack.append(["obj", None, None, True])
+                continue
+            if self._in_string:
+                if self._unicode is not None:
+                    self._unicode += char
+                    if len(self._unicode) == 4:
+                        try:
+                            self._emit_code_point(int(self._unicode, 16), out)
+                        except ValueError:
+                            pass
+                        self._unicode = None
+                    continue
+                if self._escape:
+                    self._escape = False
+                    if char == "u":
+                        self._unicode = ""
+                    else:
+                        self._emit_char(self._ESCAPES.get(char, char), out)
+                    continue
+                if char == "\\":
+                    self._escape = True
+                    continue
+                if char == '"':
+                    self._in_string = False
+                    if self._string_is_key:
+                        self._stack[-1][2] = "".join(self._key_buffer)
+                        self._stack[-1][3] = False
+                    elif self._streaming:
+                        self._streaming = False
+                        self._done = True
+                    continue
+                self._emit_char(char, out)
+                continue
+            if char == '"':
+                self._in_string = True
+                top = self._stack[-1] if self._stack else None
+                self._string_is_key = bool(top and top[0] == "obj" and top[3])
+                self._key_buffer = []
+                self._streaming = not self._string_is_key and self._at_message()
+            elif char in "{[":
+                top = self._stack[-1] if self._stack else None
+                parent_key = top[2] if top and top[0] == "obj" else None
+                self._stack.append(["obj" if char == "{" else "arr", parent_key, None, char == "{"])
+            elif char in "}]":
+                if self._stack:
+                    self._stack.pop()
+                if not self._stack:
+                    self._done = True
+            elif char == ",":
+                if self._stack and self._stack[-1][0] == "obj":
+                    self._stack[-1][3] = True
+                    self._stack[-1][2] = None
+        return "".join(out)
+
+
 class _StructuredAnswerDeltaFilter:
-    """Prevent the agent's JSON response contract from appearing in chat."""
+    """Show plain answers as-is and only ``data.message`` of a JSON envelope."""
 
     def __init__(self) -> None:
         self._pending = ""
         self._mode = "undecided"
+        self._envelope = _EnvelopeMessageExtractor()
 
     def push(self, delta: str) -> str | None:
         if not delta:
             return None
         if self._mode == "structured":
-            return None
+            return self._envelope.push(delta) or None
         if self._mode == "plain":
             return delta
 
@@ -5320,8 +7193,8 @@ class _StructuredAnswerDeltaFilter:
         structured_prefixes = ("{", "```json", "```JSON")
         if any(candidate.startswith(prefix) for prefix in structured_prefixes):
             self._mode = "structured"
-            self._pending = ""
-            return None
+            pending, self._pending = self._pending, ""
+            return self._envelope.push(pending) or None
         if any(prefix.startswith(candidate) for prefix in structured_prefixes):
             return None
 

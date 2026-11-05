@@ -1,3 +1,5 @@
+import { sqlIdentifierKey } from '@/features/sttm/shared/sql-identifiers';
+import { cacheScope, cacheRevision, onCacheIdentityChange, scopedStorageKey } from '@/services/session-cache-scope';
 import api, {
   buildApiEnvelope,
   getApiData,
@@ -109,9 +111,11 @@ type RelationshipItem = {
   id: string;
   left_table: TableRef;
   right_table: TableRef;
+  left_relation_id?: string | null;
+  right_relation_id?: string | null;
   constraint_name?: string | null;
   join_type?: "INNER" | "LEFT" | "RIGHT" | "FULL";
-  source?: "FOREIGN_KEY" | "USER_DEFINED" | "SEMANTIC_VIEW" | null;
+  source?: "FOREIGN_KEY" | "USER_DEFINED" | "SEMANTIC_VIEW" | "LEARNED" | null;
   locked?: boolean;
   review_required?: boolean;
   confidence?: number | null;
@@ -135,6 +139,8 @@ type DerivedSourcePayload = {
   derived_source_id?: string | null;
   derived_source_name: string;
   sql_text: string;
+  definition_sql?: string | null;
+  query_scope?: Record<string, unknown>;
   source_tables: TableRef[];
   parent_derived_source_ids?: string[];
   driving_table?: TableRef | null;
@@ -144,12 +150,13 @@ type DerivedSourcePayload = {
     right_table: TableRef;
     join_type?: "INNER" | "LEFT" | "RIGHT" | "FULL";
     constraint_name?: string | null;
-    source?: "FOREIGN_KEY" | "USER_DEFINED" | "SEMANTIC_VIEW" | null;
+    source?: "FOREIGN_KEY" | "USER_DEFINED" | "SEMANTIC_VIEW" | "LEARNED" | null;
     locked?: boolean;
     conditions?: Array<{
       left_column: string;
       right_column: string;
       operator?: string;
+      connector?: "AND" | "OR";
     }>;
   }>;
   filters?: unknown[];
@@ -161,6 +168,10 @@ type DerivedSourcePayload = {
   grain?: string | null;
   keys?: string[];
   generated_by_request_id?: string | null;
+  project_id?: string | null;
+  sttm_id?: string | null;
+  /** ask -> 409 on a duplicate name; overwrite keeps the id; new_version saves NAME_vN. */
+  on_conflict?: "ask" | "overwrite" | "new_version";
 };
 
 type DerivedSourcePreviewColumn = {
@@ -194,6 +205,13 @@ type DerivedSourceRecord = DerivedSourcePayload & {
   created_at?: string | null;
   updated_at?: string | null;
   is_active?: boolean;
+  version?: number;
+  is_latest?: boolean;
+  family_key?: string | null;
+  sql_hash?: string | null;
+  origin_sttm_id?: string | null;
+  /** True when identical SQL already existed and that record was returned. */
+  reused?: boolean;
 };
 
 type DbtStreamTelemetryEvent =
@@ -229,6 +247,8 @@ type SemanticLevel =
   | "L3_MAPPING_ENRICHED";
 
 type SemanticContextRefreshPayload = {
+  project_id?: string | null;
+  workspace_derived_sources?: Array<Record<string, unknown>>;
   selected_source_tables: TableRef[];
   selected_derived_sources?: string[];
   target_table?: TableRef | null;
@@ -268,7 +288,10 @@ type SemanticContextBundleResponse = {
 };
 
 const TABLE_METADATA_CACHE_TTL_MS = Number.MAX_SAFE_INTEGER;
-const TABLE_METADATA_SESSION_PREFIX = "aia-workbench:catalog:v1:";
+// v2 stores { data, expiresAt }; v1 entries stored raw data with no expiry.
+const TABLE_METADATA_SESSION_PREFIX = "aia-workbench:catalog:v2:";
+// Derived sources are created by other users and agents, so they go stale quickly.
+const DERIVED_SOURCES_CACHE_TTL_MS = 60_000;
 
 type TimedCacheEntry<T> = {
   data: T;
@@ -276,36 +299,81 @@ type TimedCacheEntry<T> = {
   schemaHash: string;
 };
 
+let databaseCacheEpoch = 0;
 const attributeCache = new Map<string, TimedCacheEntry<TableAttributes[]>>();
 const attributeRequests = new Map<string, Promise<TableAttributes[]>>();
 const relationshipCache = new Map<string, TimedCacheEntry<RelationshipItem[]>>();
 const relationshipRequests = new Map<string, Promise<RelationshipItem[]>>();
 const metadataCache = new Map<string, TimedCacheEntry<unknown>>();
 const metadataRequests = new Map<string, Promise<unknown>>();
+const metadataGenerations = new Map<string, number>();
 const semanticBundleCache = new Map<string, TimedCacheEntry<SemanticContextBundleResponse>>();
 const semanticBundleRequests = new Map<string, Promise<SemanticContextBundleResponse>>();
 
-function readSessionMetadata<T>(key: string): T | null {
+function readSessionMetadata<T>(key: string): { data: T; expiresAt: number } | null {
   if (typeof window === "undefined") return null;
   try {
-    const raw = window.sessionStorage.getItem(`${TABLE_METADATA_SESSION_PREFIX}${key}`);
-    return raw ? (JSON.parse(raw) as T) : null;
+    const raw = window.sessionStorage.getItem(scopedStorageKey(`${TABLE_METADATA_SESSION_PREFIX}${key}`));
+    if (!raw) return null;
+    const entry = JSON.parse(raw) as { data?: T; expiresAt?: number };
+    if (typeof entry?.expiresAt !== "number" || !cacheScope() || !("data" in entry)) {
+      return null;
+    }
+    return { data: entry.data as T, expiresAt: entry.expiresAt };
   } catch {
     return null;
   }
 }
 
-function writeSessionMetadata<T>(key: string, data: T) {
+function writeSessionMetadata<T>(key: string, data: T, expiresAt: number) {
   if (typeof window === "undefined") return;
   try {
-    window.sessionStorage.setItem(`${TABLE_METADATA_SESSION_PREFIX}${key}`, JSON.stringify(data));
+    window.sessionStorage.setItem(
+      scopedStorageKey(`${TABLE_METADATA_SESSION_PREFIX}${key}`),
+      JSON.stringify({ data, expiresAt }),
+    );
   } catch {
     // Session storage is a best-effort optimization; large catalogs may exceed quota.
   }
 }
 
+function invalidateMetadataKey(key: string) {
+  metadataGenerations.set(key, (metadataGenerations.get(key) ?? 0) + 1);
+  metadataCache.delete(key);
+  metadataRequests.delete(key);
+  if (typeof window !== "undefined") {
+    window.sessionStorage.removeItem(scopedStorageKey(`${TABLE_METADATA_SESSION_PREFIX}${key}`));
+  }
+}
+
+/** Invalidate every key in a family, e.g. the per-project derived-source lists. */
+function invalidateMetadataPrefix(prefix: string) {
+  const keys = new Set([...metadataCache.keys(), ...metadataRequests.keys()]);
+  if (typeof window !== "undefined") {
+    for (let index = window.sessionStorage.length - 1; index >= 0; index -= 1) {
+      const stored = window.sessionStorage.key(index);
+      if (stored?.startsWith(TABLE_METADATA_SESSION_PREFIX)) {
+        keys.add(stored.slice(TABLE_METADATA_SESSION_PREFIX.length).split(":identity:")[0]);
+      }
+    }
+  }
+  keys.forEach((key) => {
+    if (key === prefix || key.startsWith(`${prefix}:`)) invalidateMetadataKey(key);
+  });
+}
+
+/** Learned joins change when a join is accepted, rejected or published. */
+export function invalidateRelationshipCache() {
+  relationshipCache.clear();
+}
+
 export function invalidateDatabaseMetadataCache() {
+  databaseCacheEpoch++;
   attributeCache.clear();
+  attributeRequests.clear();
+  relationshipRequests.clear();
+  metadataRequests.clear();
+  semanticBundleRequests.clear();
   relationshipCache.clear();
   metadataCache.clear();
   semanticBundleCache.clear();
@@ -329,37 +397,57 @@ function stableKey(value: unknown): string {
   return JSON.stringify(value);
 }
 
-async function cachedMetadata<T>(key: string, loader: () => Promise<T>): Promise<T> {
+async function cachedMetadata<T>(
+  key: string,
+  loader: () => Promise<T>,
+  ttlMs: number = TABLE_METADATA_CACHE_TTL_MS,
+  refresh = false,
+): Promise<T> {
   const cached = metadataCache.get(key);
-  if (cached && cached.expiresAt > Date.now()) return cached.data as T;
+  if (!refresh && cached && cacheScope()) {
+    if (cached.expiresAt <= Date.now()) void cachedMetadata(key,loader,ttlMs,true).catch(() => {});
+    return cached.data as T;
+  }
   const sessionCached = readSessionMetadata<T>(key);
-  if (sessionCached !== null) {
+  if (!refresh && sessionCached !== null) {
     metadataCache.set(key, {
-      data: sessionCached,
-      expiresAt: TABLE_METADATA_CACHE_TTL_MS,
+      data: sessionCached.data,
+      expiresAt: sessionCached.expiresAt,
       schemaHash: key,
     });
-    return sessionCached;
+    if (sessionCached.expiresAt <= Date.now()) void cachedMetadata(key,loader,ttlMs,true).catch(() => {});
+    return sessionCached.data;
   }
   const pending = metadataRequests.get(key);
   if (pending) return pending as Promise<T>;
+  const revision = cacheRevision();
+  const epoch = databaseCacheEpoch;
+  const generation = metadataGenerations.get(key) ?? 0;
   const request = loader()
     .then((data) => {
-      metadataCache.set(key, {
-        data,
-        expiresAt: Date.now() + TABLE_METADATA_CACHE_TTL_MS,
-        schemaHash: key,
-      });
-      writeSessionMetadata(key, data);
+      if (revision !== cacheRevision() || epoch !== databaseCacheEpoch) throw new Error("Session changed during catalog retrieval.");
+      if ((metadataGenerations.get(key) ?? 0) === generation) {
+        const expiresAt = Math.min(Date.now() + ttlMs, Number.MAX_SAFE_INTEGER);
+        metadataCache.set(key, {
+          data,
+          expiresAt,
+          schemaHash: key,
+        });
+        writeSessionMetadata(key, data, expiresAt);
+      }
       return data;
     })
-    .finally(() => metadataRequests.delete(key));
+    .finally(() => {
+      if (metadataRequests.get(key) === request) {
+        metadataRequests.delete(key);
+      }
+    });
   metadataRequests.set(key, request);
   return request;
 }
 
 function tableSetKey(tables: string[]): string {
-  return [...new Set(tables.map((table) => table.trim().toUpperCase()).filter(Boolean))]
+  return [...new Set(tables.map((table) => sqlIdentifierKey(table)).filter(Boolean))]
     .sort()
     .join("|");
 }
@@ -391,7 +479,7 @@ export const dbService = {
   },
 
   getDatabaseSchemas: async (database: string): Promise<SchemaItem[]> => {
-    return cachedMetadata(`schemas:${database.toUpperCase()}`, () => postEnvelopeData<SchemaItem[]>(
+    return cachedMetadata(`schemas:${sqlIdentifierKey(database)}`, () => postEnvelopeData<SchemaItem[]>(
       API_ROUTES.tableSelection.schemas,
       buildApiEnvelope("table_selection.list_schemas", { database }, { database }),
     ));
@@ -399,7 +487,7 @@ export const dbService = {
 
   getSchemaTables: async (database: string, schema: string): Promise<TableItem[]> => {
     return cachedMetadata(
-      `tables:${database.toUpperCase()}.${schema.toUpperCase()}`,
+      `tables:${sqlIdentifierKey(`${database}.${schema}`)}`,
       () => postEnvelopeData<TableItem[]>(
         API_ROUTES.tableSelection.tables,
         buildApiEnvelope("table_selection.list_tables", { database, schema }, { database, schema }),
@@ -414,12 +502,15 @@ export const dbService = {
     if (cached && cached.expiresAt > Date.now()) return cached.data;
     const pending = attributeRequests.get(key);
     if (pending) return pending;
+    const identityRevision = cacheRevision();
+    const epoch = databaseCacheEpoch;
     const request = postEnvelopeData<TableAttributes[]>(
       API_ROUTES.tableSelection.attributes,
       buildApiEnvelope("table_selection.list_attributes", { tables }, { tables }),
       { timeout: 120000, skipGlobalError: true },
     )
       .then((data) => {
+        if (identityRevision !== cacheRevision() || epoch !== databaseCacheEpoch) throw new Error("Session changed during attribute retrieval.");
         attributeCache.set(key, {
           data,
           expiresAt: Date.now() + TABLE_METADATA_CACHE_TTL_MS,
@@ -427,25 +518,31 @@ export const dbService = {
         });
         return data;
       })
-      .finally(() => attributeRequests.delete(key));
+      .finally(() => { if (attributeRequests.get(key) === request) attributeRequests.delete(key); });
     attributeRequests.set(key, request);
     return request;
   },
 
   getTableRelationships: async (
-    tables: Array<{ database: string; schema: string; table: string }>
+    tables: Array<{ database: string; schema: string; table: string }>,
+    forceRefresh = false,
+    derived_sources: Array<{ id: string; sql: string }> = [],
   ): Promise<RelationshipItem[]> => {
-    const key = relationshipTableSetKey(tables);
+    const key = relationshipTableSetKey(tables) + JSON.stringify(derived_sources);
+    if (forceRefresh) relationshipCache.delete(key);
     const cached = relationshipCache.get(key);
     if (cached && cached.expiresAt > Date.now()) return cached.data;
     const pending = relationshipRequests.get(key);
     if (pending) return pending;
+    const identityRevision = cacheRevision();
+    const epoch = databaseCacheEpoch;
     const request = postEnvelopeData<RelationshipItem[]>(
       API_ROUTES.tableSelection.relationships,
-      buildApiEnvelope("table_selection.list_relationships", { tables }, { tables }),
+      buildApiEnvelope("table_selection.list_relationships", { tables, derived_sources }, { tables }),
       { timeout: 120000, skipGlobalError: true },
     )
       .then((data) => {
+        if (identityRevision !== cacheRevision() || epoch !== databaseCacheEpoch) throw new Error("Session changed during relationship retrieval.");
         relationshipCache.set(key, {
           data,
           expiresAt: Date.now() + TABLE_METADATA_CACHE_TTL_MS,
@@ -453,7 +550,7 @@ export const dbService = {
         });
         return data;
       })
-      .finally(() => relationshipRequests.delete(key));
+      .finally(() => { if (relationshipRequests.get(key) === request) relationshipRequests.delete(key); });
     relationshipRequests.set(key, request);
     return request;
   },
@@ -496,11 +593,20 @@ export const dbService = {
       ),
       { timeout: 30000, skipGlobalError: true },
     );
+    invalidateRelationshipCache();
   },
 
-  listDerivedSources: async (): Promise<DerivedSourceRecord[]> => {
-    return cachedMetadata("derived-sources", () =>
-      getApiData<DerivedSourceRecord[]>(API_ROUTES.derivedSources.list),
+  listDerivedSources: async (projectId?: string | null): Promise<DerivedSourceRecord[]> => {
+    const key = projectId ? `derived-sources:${projectId}` : "derived-sources";
+    return cachedMetadata(
+      key,
+      () =>
+        getApiData<DerivedSourceRecord[]>(
+          projectId
+            ? `${API_ROUTES.derivedSources.list}?project_id=${encodeURIComponent(projectId)}`
+            : API_ROUTES.derivedSources.list,
+        ),
+      DERIVED_SOURCES_CACHE_TTL_MS,
     );
   },
 
@@ -534,8 +640,9 @@ export const dbService = {
       }),
       { timeout: 180000, skipGlobalError: true },
     );
-    metadataCache.delete("derived-sources");
+    invalidateMetadataPrefix("derived-sources");
     semanticBundleCache.clear();
+    semanticBundleRequests.clear();
     return result;
   },
 
@@ -550,12 +657,15 @@ export const dbService = {
       const pending = semanticBundleRequests.get(key);
       if (pending) return pending;
     }
+    const identityRevision = cacheRevision();
+    const epoch = databaseCacheEpoch;
     const request = postEnvelopeData<SemanticContextBundleResponse>(
       API_ROUTES.semanticContext.refresh,
       buildApiEnvelope("semantic_context.refresh", normalizedPayload),
       { timeout: 120000, skipGlobalError: true },
     )
       .then((data) => {
+        if (identityRevision !== cacheRevision() || epoch !== databaseCacheEpoch) throw new Error("Session changed during semantic retrieval.");
         semanticBundleCache.set(key, {
           data,
           expiresAt: Date.now() + TABLE_METADATA_CACHE_TTL_MS,
@@ -574,7 +684,7 @@ export const dbService = {
         }
         return data;
       })
-      .finally(() => semanticBundleRequests.delete(key));
+      .finally(() => { if (semanticBundleRequests.get(key) === request) semanticBundleRequests.delete(key); });
     semanticBundleRequests.set(key, request);
     return request;
   },
@@ -786,3 +896,5 @@ export const dbService = {
     }
   },
 };
+
+onCacheIdentityChange(invalidateDatabaseMetadataCache);

@@ -83,7 +83,8 @@ def reconcile_recommendation_identities(session):
         FROM __STTM_METADATA_NAMESPACE__.TBL_FIR_AGENT_RECOMMENDATIONS r
         JOIN __STTM_METADATA_NAMESPACE__.TBL_FIR_ASSET_TABLE_REFERENCES ref
           ON ref.SQL_ASSET_ID = r.FIR_RECORD_ID
-        WHERE ref.RESOLUTION_STATUS = 'resolved'
+        WHERE COALESCE(ref.ATTRIBUTES:verification_generation::STRING,'') = ''
+          AND ref.RESOLUTION_STATUS = 'resolved'
           AND ref.RESOLVED_FQN IS NOT NULL
         ORDER BY r.AGENT_RECOMMENDATION_ID, ref.REFERENCE_ROLE, ref.RESOLVED_FQN
     """).collect()

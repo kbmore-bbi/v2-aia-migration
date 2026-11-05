@@ -125,6 +125,17 @@ def oauth_logout(
     return build_logout_redirect(request, settings)
 
 
+@auth_router.post("/clear-session")
+def clear_rejected_session(settings: Settings = Depends(get_settings)):
+    from fastapi.responses import JSONResponse
+    response = JSONResponse({"cleared": True}, headers={"Cache-Control": "no-store"})
+    domains = {None, settings.auth_session_cookie_domain.strip() or None}
+    for domain in domains:
+        response.delete_cookie(settings.auth_session_cookie_name, path="/", domain=domain)
+        response.delete_cookie(settings.auth_state_cookie_name, path="/", domain=domain)
+    return response
+
+
 @auth_router.get("/session", response_model=ApiResponseEnvelope[SessionResponse])
 def get_session(
     request: Request,
@@ -138,6 +149,7 @@ def get_session(
             role=current_principal.app_persona.value,
         ),
         data=SessionResponse(
+            snowflake_role=current_principal.snowflake_role,
             user_id=current_principal.user_id,
             email=current_principal.email,
             display_name=current_principal.display_name,

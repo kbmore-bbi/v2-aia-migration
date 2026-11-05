@@ -82,8 +82,13 @@ def test_table_browsing_does_not_scan_all_schema_columns() -> None:
     assert result[0].column_count == 0
 
 
-def test_relationships_use_one_semantic_query_for_large_selection() -> None:
+def test_relationships_use_one_semantic_query_for_large_selection(monkeypatch) -> None:
     service, session = _service()
+    # Learned joins are a separate lookup with their own tests.
+    monkeypatch.setattr(
+        "app.core.relationship_learning.RelationshipLearningService.learned_edges",
+        lambda self, tables: [],
+    )
     semantic_query = MagicMock()
     semantic_query.collect.return_value = [
         {
@@ -179,6 +184,20 @@ def test_relationship_lookup_returns_active_and_review_semantic_confidences() ->
     assert len(result) == 2
     assert {item.review_required for item in result} == {False, True}
     assert next(item for item in result if item.review_required).review_reason == "Needs human review."
+
+
+def test_cross_database_relationship_preserves_endpoint_identity() -> None:
+    service, _ = _service()
+    left = TableRef(database="DB", schema="SRC", table="NOTE")
+    right = TableRef(database="OTHER", schema="SRC", table="CUSTOMER")
+    service._semantic_knowledge.relationship_payloads = MagicMock(return_value={
+        left.qualified_name: {"outgoing": [{"database": "OTHER", "schema": "SRC", "table": "CUSTOMER",
+            "confidence": "HIGH", "column_mappings": [{"fk_column": "CUSTOMER_ID", "pk_column": "ID"}]}]},
+        right.qualified_name: {"outgoing": []},
+    })
+    result = service._list_relationships_for_tables_uncached([left, right])
+    assert len(result) == 1
+    assert result[0].right_table == right
 
 
 def test_single_table_column_lookup_used_by_derived_validation() -> None:

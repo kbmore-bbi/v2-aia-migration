@@ -9,8 +9,10 @@ import {
   buildSelectedSourceHierarchy,
   type SourceHierarchyDatabase,
 } from '@/features/sttm/shared/source-hierarchy-utils';
+import { sqlIdentifierParts } from '@/features/sttm/shared/sql-identifiers';
+import { relationAliasFor } from './relation-alias';
 import { CloseRoundedIcon } from '@/utils/icons';
-import { formatSqlType, getDerivedDisplayColumns, tableAlias } from './mapping-utils';
+import { formatSqlType, getDerivedDisplayColumns, derivedColumnReference, manualSourceScopeWarning } from './mapping-utils';
 
 type DirectSourcePickerModalProps = {
   open: boolean;
@@ -25,6 +27,8 @@ type DirectSourcePickerModalProps = {
   sourceDatabases: DatabaseNode[];
   sourceAttributeGroups: ColumnGroup[];
   derivedSources?: DerivedSource[];
+  drivingId?: string | null;
+  relationships?: import('@/features/sttm/types/sttm.types').JoinConfig[];
 };
 
 const modalPrimaryButtonColors = {
@@ -51,10 +55,7 @@ function parseSourceColumnParts(value: string | null | undefined): {
   table: string;
   column: string;
 } {
-  const parts = String(value ?? '')
-    .split('.')
-    .map((part) => part.trim())
-    .filter(Boolean);
+  const parts = sqlIdentifierParts(value);
   if (parts.length >= 4) {
     return {
       database: parts[0],
@@ -94,8 +95,7 @@ function buildDerivedHierarchy(derivedSources: DerivedSource[]): SourceHierarchy
         schemaId: 'derived',
         schemaName: 'cte',
         tables: selected.map((source) => {
-          const aliasSeed = source.alias || source.sourceName || source.id;
-          const alias = tableAlias(String(aliasSeed).replace(/\s+/g, '_'));
+          const alias = relationAliasFor(source.id, source.sourceName);
           return {
             tableId: source.id,
             tableName: source.sourceName || alias,
@@ -128,6 +128,8 @@ export default function DirectSourcePickerModal({
   sourceDatabases,
   sourceAttributeGroups,
   derivedSources = [],
+  drivingId = null,
+  relationships = [],
 }: DirectSourcePickerModalProps) {
   const hierarchy = useMemo(() => {
     const physical = buildSelectedSourceHierarchy(sourceDatabases, sourceAttributeGroups);
@@ -178,9 +180,11 @@ export default function DirectSourcePickerModal({
       ?? null;
 
     const nextColumn =
-      nextTable?.columns.find(
-        (column) => column.name?.toLowerCase() === parsed.column.toLowerCase(),
-      )?.name
+      nextTable?.columns.find((column) => {
+        const source = derivedSources.find(item => item.id === nextTable.tableId);
+        return source ? sqlIdentifierParts(derivedColumnReference(source, column.name ?? '')).at(-1) === parsed.column
+          : column.name === parsed.column;
+      })?.name
       ?? '';
 
     // eslint-disable-next-line react-hooks/set-state-in-effect
@@ -188,7 +192,7 @@ export default function DirectSourcePickerModal({
     setSchemaId(nextSchema?.schemaId ?? '');
     setTableId(nextTable?.tableId ?? '');
     setColumnName(nextColumn);
-  }, [hierarchy, initialSourceColumn, open]);
+  }, [hierarchy, initialSourceColumn, open, derivedSources]);
 
   const selectedDatabase = hierarchy.find((db) => db.dbId === databaseId) ?? null;
   const selectedSchema =
@@ -217,11 +221,17 @@ export default function DirectSourcePickerModal({
       value: column.name!,
     }));
 
+  const selectedDerived = derivedSources.find(source => source.id === selectedTable?.tableId);
+  const selectedReference = selectedTable && columnName ? selectedDerived
+    ? derivedColumnReference(selectedDerived, columnName) : `${selectedTable.qualifiedName}.${columnName}` : '';
+  const scopeWarning = selectedReference ? manualSourceScopeWarning(selectedReference, drivingId, derivedSources, relationships) : null;
   const canApply = Boolean(selectedTable && columnName.trim());
 
   const handleApply = () => {
     if (!selectedTable || !columnName.trim()) return;
-    const sourceColumn = `${selectedTable.qualifiedName}.${columnName.trim()}`;
+    const derived = derivedSources.find(source => source.id === selectedTable.tableId);
+    const sourceColumn = derived ? derivedColumnReference(derived, columnName.trim())
+      : `${selectedTable.qualifiedName}.${columnName.trim()}`;
     onApply({
       sourceColumn,
       sourceType: findColumnType(selectedTable.columns, columnName.trim()),
@@ -280,6 +290,7 @@ export default function DirectSourcePickerModal({
       </AiaBox>
 
       <AiaBox sx={{ px: 2.5, py: 2, display: 'grid', gap: 2 }}>
+        {scopeWarning ? <AiaText role="status" sx={{overflowWrap:'anywhere'}}>{scopeWarning}</AiaText> : null}
         <AiaBox
           sx={{
             p: 1.5,

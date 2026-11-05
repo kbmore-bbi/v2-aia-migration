@@ -3,8 +3,16 @@ FROM ${NODE_BASE_IMAGE} AS deps
 
 WORKDIR /app
 
+COPY zscaler_ca.pem /usr/local/share/ca-certificates/zscaler_ca.crt
+ENV NODE_EXTRA_CA_CERTS=/usr/local/share/ca-certificates/zscaler_ca.crt
+
 COPY package.json package-lock.json ./
-RUN npm ci
+RUN npm install -g npm@11 \
+    && npm config set maxsockets 3 \
+    && npm config set fetch-retries 5 \
+    && npm config set fetch-retry-mintimeout 20000 \
+    && npm config set fetch-retry-maxtimeout 120000 \
+    && npm ci
 
 FROM deps AS builder
 

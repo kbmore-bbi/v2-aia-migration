@@ -24,7 +24,7 @@ type WorkbenchStreamEvent =
   | { event: "suggestions" | "suggestions.delta"; data: { items?: string[]; index?: number; text?: string } }
   | { event: "thread_checkpointed" | "thread_rolled_over" | "thread.checkpointed" | "thread.rolled_over" | "artifact_created" | "artifact.created"; data: Record<string, unknown> }
   | { event: "final" | "response.completed"; data: STTMBuilderEnvelopeResponse }
-  | { event: "error" | "response.failed"; data: { message?: string; code?: string } };
+  | { event: "error" | "response.failed"; data: { message?: string; code?: string; request_id?: string; error?: { detail?: string; title?: string; code?: string }; meta?: { failed_phase?: string } } };
 
 /**
  * Request payload for direct AGT_SOURCE_MAPPING invocation.
@@ -117,6 +117,14 @@ export type WorkbenchRequest = {
   workspace_context?: Record<string, unknown> | null;
   relation_graph?: RelationGraphContext | null;
   operation?: STTMOperation;
+  meta?: {
+    auto_map_resolution_mode?: "preserve_and_complete" | "reeval_selected" | "reeval_all";
+    auto_map_target_scope?: string[];
+    auto_map_target_bindings?: Record<string,string>;
+    auto_map_reevaluate_targets?: string[];
+    auto_map_shared_input_revision?: string;
+    auto_map_retry_outcomes?: Record<string, {outcome_code: string; action: string}>;
+  };
 };
 
 export type AutoMapJobPartial = {
@@ -130,7 +138,7 @@ export type AutoMapJobPartial = {
 export type AutoMapJob = {
   job_id: string;
   request_id?: string | null;
-  status: "queued" | "running" | "completed" | "failed";
+  status: "queued" | "running" | "completed" | "partial_failure" | "failed";
   stage?: string | null;
   attribute_count: number;
   batch_count: number;
@@ -155,7 +163,7 @@ function nullableNonEmptyArray<T>(items?: T[] | null): T[] | null {
 }
 
 function toEnvelope(payload: WorkbenchRequest): STTMBuilderEnvelopeRequest {
-  return buildApiEnvelope(
+  const envelope = buildApiEnvelope(
     payload.operation ?? operationByIntent[payload.interface],
     {
       intent: payload.interface,
@@ -194,19 +202,49 @@ function toEnvelope(payload: WorkbenchRequest): STTMBuilderEnvelopeRequest {
       relation_graph: payload.relation_graph ?? null,
     },
   ) as STTMBuilderEnvelopeRequest;
+  envelope.meta = { ...envelope.meta, ...payload.meta };
+  return envelope;
 }
 
 export const workbenchService = {
-  startAutoMapJob: async (payload: WorkbenchRequest): Promise<AutoMapJob> =>
-    postEnvelopeData<AutoMapJob>(
-      API_ROUTES.workbench.autoMapJobs,
-      toEnvelope(payload),
-      { timeout: 300000 },
-    ),
+  getAutoMapCapabilities: async (projectId: string): Promise<{selected_scope: boolean; reevaluation: boolean}> =>
+    getApiData(`${API_ROUTES.workbench.autoMapJobs.replace(/auto-map-jobs$/, "auto-map-capabilities")}?project_id=${encodeURIComponent(projectId)}`, {
+      timeout: 15000, skipGlobalError: true,
+    }),
+  startAutoMapJob: async (payload: WorkbenchRequest): Promise<AutoMapJob> => {
+    const envelope = toEnvelope(payload);
+    const requestId = envelope.request_id;
+    if (!requestId) throw new Error("Auto-map request identity is missing.");
+    try {
+      return await postEnvelopeData<AutoMapJob>(
+        API_ROUTES.workbench.autoMapJobs, envelope,
+        { timeout: 300000, skipGlobalError: true },
+      );
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (!/network|timeout|timed out|fetch|connection|502|503|504/i.test(message)) throw error;
+      // Never POST again after an ambiguous timeout: the first request can
+      // still accept/run. Recover only its exact, caller-scoped request ID.
+      for (let attempt = 0; attempt < 12; attempt += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 2500));
+        try {
+          return await getApiData<AutoMapJob>(
+            `${API_ROUTES.workbench.autoMapJobs}/by-request/${encodeURIComponent(requestId)}`,
+            { timeout: 15000, skipGlobalError: true },
+          );
+        } catch (lookupError) {
+          const status = (lookupError as { payload?: { statusCode?: number } }).payload?.statusCode;
+          if (status === 401 || status === 403) throw lookupError;
+        }
+      }
+      throw new Error(`Auto-map acceptance is unconfirmed. Request ${envelope.request_id} may still be running; do not start a duplicate. ${message}`);
+    }
+  },
 
   getAutoMapJob: async (jobId: string): Promise<AutoMapJob> =>
     getApiData<AutoMapJob>(`${API_ROUTES.workbench.autoMapJobs}/${encodeURIComponent(jobId)}`, {
       timeout: 30000,
+      skipGlobalError: true,
     }),
 
   invoke: async (payload: WorkbenchRequest) => {

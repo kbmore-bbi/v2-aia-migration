@@ -23,9 +23,13 @@ _SERVICE_TOKEN_PATH = "/snowflake/session/token"
 _LOCAL_CLIENT_CACHE: dict[str, "SnowflakeClient"] = {}
 _LOCAL_CLIENT_LAST_VALIDATED: dict[str, float] = {}
 _LOCAL_CLIENT_LOCK = Lock()
+_LOCAL_CLIENT_KEY_LOCKS: dict[str, Any] = {}
+_LOCAL_SESSION_WAIT_SECONDS = 20.0
+_LOCAL_TRANSACTION_POOLS: dict[str, "SnowflakeSessionLeasePool"] = {}
 _LOCAL_CONNECTOR_CACHE: dict[str, snowflake.connector.SnowflakeConnection] = {}
 _LOCAL_CONNECTOR_LAST_VALIDATED: dict[str, float] = {}
 _LOCAL_CONNECTOR_LOCK = Lock()
+_LOCAL_CONNECTOR_KEY_LOCKS: dict[str, Any] = {}
 _USER_CLIENT_CACHE: dict[str, tuple["SnowflakeClient", float]] = {}
 _USER_CLIENT_LOCK = Lock()
 
@@ -222,7 +226,11 @@ def _direct_connection_kwargs(
         "account": settings.snowflake_account,
         "user": settings.snowflake_user,
     }
-    if settings.local_dev_uses_externalbrowser:
+    if settings.normalized_snowflake_authenticator == "programmatic_access_token":
+        if not settings.snowflake_password:
+            raise SnowflakeConnectionError("Explicit PAT authentication requires the configured local credential.")
+        kwargs.update(authenticator="PROGRAMMATIC_ACCESS_TOKEN", token=settings.snowflake_password)
+    elif settings.local_dev_uses_externalbrowser:
         kwargs["authenticator"] = "externalbrowser"
     else:
         if not settings.snowflake_password:
@@ -284,13 +292,32 @@ def _local_cache_key(
     )
 
 
+@contextmanager
+def _local_session_singleflight(key: str, locks: dict, registry_lock: Any):
+    # Authentication/health I/O must not hold the registry lock: an AUTOMAP
+    # browser login must never block an already authenticated CONTROL request.
+    with registry_lock:
+        key_lock = locks.setdefault(key, Lock())
+    started = time.monotonic()
+    if not key_lock.acquire(timeout=_LOCAL_SESSION_WAIT_SECONDS):
+        raise SnowflakeConnectionError(
+            "Snowflake session initialization is still in progress for this workload. "
+            "Complete any pending sign-in, then retry."
+        )
+    try:
+        yield
+    finally:
+        key_lock.release()
+        logger.info("Local Snowflake session acquisition finished elapsed_ms=%.1f", (time.monotonic() - started) * 1000)
+
+
 def get_local_cached_client(
     settings: Settings,
     role: Optional[str] = None,
     workload: WarehouseWorkload = WarehouseWorkload.CONTROL,
 ) -> "SnowflakeClient":
     key = _local_cache_key(settings, role, workload)
-    with _LOCAL_CLIENT_LOCK:
+    with _local_session_singleflight(key, _LOCAL_CLIENT_KEY_LOCKS, _LOCAL_CLIENT_LOCK):
         client = _LOCAL_CLIENT_CACHE.get(key)
         if client is not None:
             health_interval = max(
@@ -428,7 +455,7 @@ def get_local_cached_connector(
     workload: WarehouseWorkload = WarehouseWorkload.CONTROL,
 ) -> snowflake.connector.SnowflakeConnection:
     key = _local_connector_cache_key(settings, role, workload)
-    with _LOCAL_CONNECTOR_LOCK:
+    with _local_session_singleflight(key, _LOCAL_CONNECTOR_KEY_LOCKS, _LOCAL_CONNECTOR_LOCK):
         connection = _LOCAL_CONNECTOR_CACHE.get(key)
         if connection is not None:
             health_interval = max(
@@ -562,6 +589,15 @@ class SnowflakeClient:
             for attempt in range(1, retry_attempts + 1):
                 try:
                     self._session = _create_session_with_attempts(attempts)
+                    if settings.uses_custom_oauth:
+                        # Search uses the same user OAuth/public-host contract
+                        # as Agent/Analyst. Keep credentials only on this caller
+                        # session; never persist or fall back to an owner token.
+                        self._session._workbench_search_context = {
+                            "host": settings.rest_snowflake_host,
+                            "token": user_token,
+                            "role": role,
+                        }
                     return
                 except Exception as exc:
                     last_error = exc
@@ -619,6 +655,84 @@ class SnowflakeClient:
         self._session.close()
 
 
+def get_local_transaction_pool(settings: Settings, role: str | None,
+                               workload: WarehouseWorkload = WarehouseWorkload.CONTROL,
+                               *, purpose: str = "request", maximum: int = 2) -> "SnowflakeSessionLeasePool":
+    if type(maximum)is not int or not 1<=maximum<=32:
+        raise SnowflakeConnectionError("Local caller pool capacity must be in 1..32")
+    key = f"{_local_cache_key(settings, role, workload)}:{purpose}:{maximum}"
+    with _LOCAL_CLIENT_LOCK:
+        pool = _LOCAL_TRANSACTION_POOLS.get(key)
+        if pool is None:
+            pool = SnowflakeSessionLeasePool(settings=settings, user_token="", role=role,
+                                            workload=workload, maximum=maximum)
+            _LOCAL_TRANSACTION_POOLS[key] = pool
+        return pool
+
+
+_WRITE_POOLS: dict[str, tuple["SnowflakeSessionLeasePool", float]] = {}
+_WRITE_POOLS_LOCK = Lock()
+# Separate foreground capacity from slow enrichment and arbitrary execution.
+_WRITE_CAPACITY = BoundedSemaphore(16)
+
+
+def close_write_pools() -> None:
+    with _WRITE_POOLS_LOCK:
+        pools = [pool for pool, _ in _WRITE_POOLS.values()]
+        _WRITE_POOLS.clear()
+    for pool in pools:
+        pool.close()
+
+
+@contextmanager
+def caller_write_lease(settings: Settings, user_token: str, role: str | None,
+                       workload: WarehouseWorkload = WarehouseWorkload.CONTROL,
+                       *, reusable: bool = False):
+    """Only audited, session-state-neutral operations opt into cross-request reuse."""
+    if not user_token.strip() and not settings.local_dev_auth_enabled:
+        raise AuthenticationError("A caller token is required for a write lease")
+    if not getattr(settings, "snowflake_write_lease_pool_v1", False):
+        client = SnowflakeClient(settings=settings, user_token=user_token, role=role, workload=workload)
+        try:
+            yield client
+        finally:
+            client.close()
+        return
+    if not _WRITE_CAPACITY.acquire(timeout=5):
+        raise SnowflakeConnectionError("Write connection capacity is exhausted; retry later")
+    try:
+        if not reusable:
+            client = SnowflakeClient(settings=settings, user_token=user_token, role=role, workload=workload)
+            try:
+                yield client
+            finally:
+                client.close()
+            return
+        # Authentication is performed by the caller before entering this function.
+        # Fingerprints isolate refreshed credentials without retaining them in logs.
+        key = (_oauth_user_cache_key(settings, user_token, role, workload) if user_token
+               else _local_cache_key(settings, role, workload))
+        now = time.monotonic()
+        with _WRITE_POOLS_LOCK:
+            expired = [key for key, (_, created) in _WRITE_POOLS.items() if now - created >= 120]
+            for old_key in expired:
+                old_pool, _ = _WRITE_POOLS.pop(old_key)
+                old_pool.close()
+            if key not in _WRITE_POOLS:
+                if len(_WRITE_POOLS) >= 16:
+                    oldest = min(_WRITE_POOLS, key=lambda item: _WRITE_POOLS[item][1])
+                    old_pool, _ = _WRITE_POOLS.pop(oldest)
+                    old_pool.close()
+                _WRITE_POOLS[key] = (SnowflakeSessionLeasePool(
+                    settings=settings, user_token=user_token, role=role,
+                    workload=workload, maximum=2), now)
+            pool = _WRITE_POOLS[key][0]
+        with pool.lease() as client:
+            yield client
+    finally:
+        _WRITE_CAPACITY.release()
+
+
 class SnowflakeSessionLeasePool:
     """Bound independent Snowpark sessions; a session is never shared concurrently."""
 
@@ -636,19 +750,48 @@ class SnowflakeSessionLeasePool:
         self._role = role
         self._workload = workload
         self._limit = BoundedSemaphore(max(1, maximum))
-        self._idle: list[SnowflakeClient] = []
+        self._idle: list[tuple[SnowflakeClient, float, float, tuple]] = []
         self._lock = Lock()
+        self._closed = False
+
+    @staticmethod
+    def _context(client):
+        row = client.session.sql(
+            "SELECT CURRENT_ROLE(), CURRENT_WAREHOUSE(), CURRENT_DATABASE(), CURRENT_SCHEMA()"
+        ).collect()[0]
+        return tuple(row)
 
     @contextmanager
     def lease(self):
+        started = time.monotonic()
         acquired = self._limit.acquire(timeout=5)
         if not acquired:
+            logger.warning("Session lease saturated workload=%s wait_ms=%.1f", self._workload, (time.monotonic() - started) * 1000)
             raise SnowflakeConnectionError("Snowflake session lease capacity is exhausted")
+        acquired_at = time.monotonic()
+        logger.info("Session lease acquired workload=%s wait_ms=%.1f", self._workload, (acquired_at - started) * 1000)
         client: SnowflakeClient | None = None
+        born = time.monotonic()
+        baseline = None
+        work_succeeded = False
         try:
             with self._lock:
-                if self._idle:
-                    client = self._idle.pop()
+                if self._closed:
+                    raise SnowflakeConnectionError("Session pool has been retired")
+                entry = self._idle.pop() if self._idle else None
+            if entry is not None:
+                client, born, returned, baseline = entry
+                if time.monotonic() - born >= 120 or time.monotonic() - returned >= 30:
+                    client.close()
+                    client = None
+                else:
+                    try:
+                        if self._context(client) != baseline:
+                            raise SnowflakeConnectionError("Session context changed")
+                    except Exception:
+                        client.close()
+                        client = None
+            reused = client is not None
             if client is None:
                 client = SnowflakeClient(
                     settings=self._settings,
@@ -656,20 +799,46 @@ class SnowflakeSessionLeasePool:
                     role=self._role,
                     workload=self._workload,
                 )
+                born = time.monotonic()
+                baseline = self._context(client)
+            logger.info("Session lease ready workload=%s reused=%s setup_ms=%.1f",
+                        self._workload, reused, (time.monotonic() - acquired_at) * 1000)
             yield client
+            work_succeeded = True
+            # Never commit on return. Only audited state-neutral work may reuse
+            # this pool; arbitrary SQL/DDL uses a disposable connection instead.
+            try:
+                client.session.sql("ROLLBACK").collect()
+                clean = self._context(client) == baseline
+            except Exception:
+                clean = False
             with self._lock:
-                self._idle.append(client)
-            client = None
+                if clean and not self._closed and time.monotonic() - born < 120:
+                    self._idle.append((client, born, time.monotonic(), baseline))
+                    client = None
         finally:
-            if client is not None:
-                client.close()
-            self._limit.release()
+            try:
+                if client is not None:
+                    try:
+                        client.close()
+                    except Exception:
+                        if not work_succeeded:
+                            raise
+                        logger.warning("Discarded session failed to close after successful work", exc_info=True)
+            finally:
+                self._limit.release()
+                logger.info("Session lease released workload=%s hold_ms=%.1f", self._workload, (time.monotonic() - acquired_at) * 1000)
 
     def close(self) -> None:
         with self._lock:
+            self._closed = True
             clients, self._idle = self._idle, []
-        for client in clients:
-            client.close()
+        # Active leases close themselves on return; never interrupt their work.
+        for client, *_ in clients:
+            try:
+                client.close()
+            except Exception:
+                logger.warning("Failed to close retired idle session", exc_info=True)
 
 
 def _oauth_connection_kwargs(

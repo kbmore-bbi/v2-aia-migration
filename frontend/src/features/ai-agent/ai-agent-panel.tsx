@@ -1,7 +1,8 @@
 "use client";
 import { AiaAvatar, AiaBox, AiaButton, AiaCircularProgress, AiaIconButton, AiaInput, AiaPaper, AiaStack, AiaTooltip } from '@/components/ui';
 import { AiaText } from '@/components/ui/aia-text';
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { formatSqlForDisplay } from '@/components/sql/format-sql';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   AutoAwesomeRoundedIcon,
   BoltIcon,
@@ -25,6 +26,8 @@ import {
 import { CocoSessionClient, type CocoServerMessage, type CocoPermissionRequest, fetchCocoDiagnostics, getDiagnosticsErrorMessage } from '@/services/cocoService';
 import { recommendationService } from "@/services/recommendationService";
 import { AiChatComposer } from "@/features/ai-agent/ai-chat-composer";
+import { AssistantMarkdown } from "@/features/ai-agent/assistant-markdown";
+import { updateAssistantScroll, type AssistantScrollEvent, type AssistantScrollState } from "@/features/ai-agent/assistant-scroll";
 import { useAiChatLayout } from "@/features/ai-agent/ai-chat-layout-context";
 import {
   useAiAgentSendController,
@@ -104,20 +107,6 @@ const initialCocoState: CocoModeState = {
   error: null,
 };
 
-function renderInline(text: string) {
-  const parts = text.split(/(\*\*[^*]+\*\*)/g);
-  return parts.map((part, index) => {
-    if (part.startsWith("**") && part.endsWith("**")) {
-      return (
-        <AiaBox key={index} component="strong" sx={{ fontWeight: 800 }}>
-          {part.slice(2, -2)}
-        </AiaBox>
-      );
-    }
-    return <React.Fragment key={index}>{part}</React.Fragment>;
-  });
-}
-
 function formatInterpretationMessage(content: string) {
   const normalized = content.replace(/\r\n/g, "\n").trim();
   const prefix = "This is our interpretation of your question:";
@@ -152,8 +141,10 @@ function formatPlainAssistantMessage(content: string) {
   const normalized = formatInterpretationMessage(content).replace(/\r\n/g, "\n").trim();
   if (
     normalized.length < 220 ||
-    /(^|\n)\s*(#{1,3}\s|[-*]\s|\d+\.\s|```)/m.test(normalized) ||
-    normalized.includes("**")
+    /(^|\n)\s*(#{1,4}\s|[-*+]\s|\d+[.)]\s|```|~~~|>|\|)/m.test(normalized) ||
+    normalized.includes("**") ||
+    normalized.includes("`") ||
+    /\[[^\]]+\]\([^)]+\)/.test(normalized)
   ) {
     return normalized;
   }
@@ -191,218 +182,7 @@ function MessageContent({ content, formatPlainText = false }: { content: string;
   const normalized = (formatPlainText
     ? formatPlainAssistantMessage(content)
     : formatInterpretationMessage(content)).replace(/\r\n/g, "\n").trim();
-  const lines = normalized.split("\n");
-  const blocks: React.ReactNode[] = [];
-  let index = 0;
-
-  while (index < lines.length) {
-    const line = lines[index];
-    const trimmed = line.trim();
-
-    if (!trimmed) {
-      index += 1;
-      continue;
-    }
-
-    if (trimmed.startsWith("```")) {
-      const codeLines: string[] = [];
-      index += 1;
-      while (index < lines.length && !lines[index].trim().startsWith("```")) {
-        codeLines.push(lines[index]);
-        index += 1;
-      }
-      index += 1;
-      blocks.push(
-        <AiaBox
-          key={`code-${blocks.length}`}
-          component="pre"
-          sx={{
-            m: 0,
-            px: 1.5,
-            py: 1.25,
-            borderRadius: 1.5,
-            backgroundColor: "var(--aia-assitant-header-color)",
-            color: "var(--aia-assitant-header-textColor)",
-            fontSize: 12,
-            overflowX: "auto",
-            whiteSpace: "pre-wrap",
-          }}
-        >
-          <code>{codeLines.join("\n")}</code>
-        </AiaBox>
-      );
-      continue;
-    }
-
-    if (trimmed.includes("|") && index + 1 < lines.length && /^[\s|:-]+$/.test(lines[index + 1])) {
-      const headerCells = trimmed.split("|").map((cell) => cell.trim()).filter(Boolean);
-      index += 2;
-      const rows: string[][] = [];
-      while (index < lines.length && lines[index].includes("|")) {
-        rows.push(lines[index].split("|").map((cell) => cell.trim()).filter(Boolean));
-        index += 1;
-      }
-      blocks.push(
-        <AiaBox key={`table-${blocks.length}`} sx={{ overflowX: "auto" }}>
-          <AiaBox component="table" sx={{ width: "100%", borderCollapse: "collapse", fontSize: 13 }}>
-            <AiaBox component="thead">
-              <AiaBox component="tr">
-                {headerCells.map((cell, cellIndex) => (
-                  <AiaBox
-                    key={cellIndex}
-                    component="th"
-                    sx={{
-                      textAlign: "left",
-                      px: 1,
-                      py: 0.75,
-                      borderBottom: "1px solid #cbd5e1",
-                      fontWeight: 800,
-                      color: "#0f172a",
-                    }}
-                  >
-                    {cell}
-                  </AiaBox>
-                ))}
-              </AiaBox>
-            </AiaBox>
-            <AiaBox component="tbody">
-              {rows.map((row, rowIndex) => (
-                <AiaBox component="tr" key={rowIndex}>
-                  {row.map((cell, cellIndex) => (
-                    <AiaBox
-                      key={cellIndex}
-                      component="td"
-                      sx={{
-                        px: 1,
-                        py: 0.75,
-                        borderBottom: "1px solid #e2e8f0",
-                        color: "#334155",
-                        verticalAlign: "top",
-                      }}
-                    >
-                      {renderInline(cell)}
-                    </AiaBox>
-                  ))}
-                </AiaBox>
-              ))}
-            </AiaBox>
-          </AiaBox>
-        </AiaBox>
-      );
-      continue;
-    }
-
-    if (/^#{1,3}\s/.test(trimmed)) {
-      const level = trimmed.match(/^#+/)?.[0].length ?? 1;
-      blocks.push(
-        <AiaText
-          key={`heading-${blocks.length}`}
-          sx={{
-            fontSize: level === 1 ? 18 : level === 2 ? 16 : 14,
-            fontWeight: 800,
-            color: "#0f172a",
-            mt: blocks.length ? 0.5 : 0,
-          }}
-        >
-          {trimmed.replace(/^#{1,3}\s/, "")}
-        </AiaText>
-      );
-      index += 1;
-      continue;
-    }
-
-    if (/^[-*]\s/.test(trimmed) || /^\d+\.\s/.test(trimmed)) {
-      const items: string[] = [];
-      const ordered = /^\d+\.\s/.test(trimmed);
-      while (index < lines.length) {
-        const current = lines[index].trim();
-        if (ordered && /^\d+\.\s/.test(current)) {
-          items.push(current.replace(/^\d+\.\s/, ""));
-          index += 1;
-          continue;
-        }
-        if (!ordered && /^[-*]\s/.test(current)) {
-          items.push(current.replace(/^[-*]\s/, ""));
-          index += 1;
-          continue;
-        }
-        break;
-      }
-      blocks.push(
-        <AiaBox
-          key={`list-${blocks.length}`}
-          component={ordered ? "ol" : "ul"}
-          sx={{
-            pl: 2.5,
-            my: 0,
-            display: "grid",
-            gap: 0.5,
-            color: "#334155",
-          }}
-        >
-          {items.map((item, itemIndex) => (
-            <AiaBox key={itemIndex} component="li" sx={{ lineHeight: 1.6 }}>
-              {renderInline(item)}
-            </AiaBox>
-          ))}
-        </AiaBox>
-      );
-      continue;
-    }
-
-    const paragraphLines = [trimmed];
-    index += 1;
-    while (index < lines.length) {
-      const current = lines[index].trim();
-      if (!current) {
-        index += 1;
-        break;
-      }
-      if (
-        current.startsWith("```") ||
-        current.includes("|") ||
-        /^#{1,3}\s/.test(current) ||
-        /^[-*]\s/.test(current) ||
-        /^\d+\.\s/.test(current)
-      ) {
-        break;
-      }
-      paragraphLines.push(current);
-      index += 1;
-    }
-    blocks.push(
-      <AiaText
-        key={`p-${blocks.length}`}
-        variant="body1"
-        sx={{
-          minWidth: 0,
-          lineHeight: 1.7,
-          color: "#0f172a",
-          whiteSpace: "pre-wrap",
-          overflowWrap: "anywhere",
-          wordBreak: "break-word",
-        }}
-      >
-        {renderInline(paragraphLines.join(" "))}
-      </AiaText>
-    );
-  }
-
-  return (
-    <AiaBox
-      sx={{
-        display: "grid",
-        gap: 1.25,
-        minWidth: 0,
-        maxWidth: "100%",
-        overflowX: "hidden",
-        overflowWrap: "anywhere",
-        wordBreak: "break-word",
-      }}
-    >
-      {blocks}
-    </AiaBox>
-  );
+  return <AssistantMarkdown content={normalized} />;
 }
 
 function buildSignalUnderstandingText(signal: {
@@ -598,9 +378,11 @@ export default function AIAgentPanel({
     dismissPendingDerivedSourceDraft,
     applyPendingAiMappingReview,
     skipPendingAiMappingReview,
+    applyAllPendingAiMappingReviews,
     mappingCount,
     openPendingDerivedSourceDraft,
     pendingDerivedSourceDraft,
+    toggleDerivedSource,
     pendingAiMappingReviews,
     relationships,
     semanticBundleLabel,
@@ -657,6 +439,9 @@ export default function AIAgentPanel({
   const [pendingSignalResponses, setPendingSignalResponses] = useState<Record<string, { optionSelected?: string | null; rating?: number | null; comment: string }>>({});
   const [signalActionBusyId, setSignalActionBusyId] = useState<string | null>(null);
   const messagesRef = useRef<HTMLDivElement | null>(null);
+  const messageContentRef = useRef<HTMLDivElement | null>(null);
+  const scrollStatesRef = useRef(new Map<string, AssistantScrollState>());
+  const [showJumpToLatest, setShowJumpToLatest] = useState(false);
   const shownRecommendationIdsRef = useRef<Set<string>>(new Set());
   const assistantFirstName = useMemo(() => {
     const rawName =
@@ -990,11 +775,35 @@ export default function AIAgentPanel({
     );
   };
 
-  useEffect(() => {
+  const scrollScope = JSON.stringify([
+    activeProjectId, activeSttmId, cocoState.isActive,
+    variant === "sidebar" ? "assistant" : panelMode,
+  ]);
+  const syncMessageScroll = useCallback((event: AssistantScrollEvent = "layout") => {
     const node = messagesRef.current;
     if (!node) return;
-    node.scrollTop = node.scrollHeight;
-  }, [chatLoading, chatMessages, cocoMessages, cocoState.streamingText]);
+    const next = updateAssistantScroll(scrollStatesRef.current.get(scrollScope), {
+      scrollTop: node.scrollTop,
+      scrollHeight: node.scrollHeight,
+      clientHeight: node.clientHeight,
+    }, event);
+    scrollStatesRef.current.set(scrollScope, next.state);
+    if (Math.abs(node.scrollTop - next.scrollTop) > 1) node.scrollTop = next.scrollTop;
+    setShowJumpToLatest(next.showJump);
+  }, [scrollScope]);
+
+  // Follow the intent recorded BEFORE the render, not proximity after new
+  // tokens arrive or the loading indicator disappears.
+  useLayoutEffect(() => { syncMessageScroll(); });
+  useEffect(() => {
+    const node = messagesRef.current;
+    const content = messageContentRef.current;
+    if (!node || !content || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(() => syncMessageScroll());
+    observer.observe(node);
+    observer.observe(content);
+    return () => observer.disconnect();
+  }, [syncMessageScroll]);
 
   // Build workspace snapshot for CoCo
   const buildWorkspaceSnapshot = useCallback((): WorkbenchContextSnapshotV1 => {
@@ -1927,15 +1736,25 @@ export default function AIAgentPanel({
 
       <AiaBox
         ref={messagesRef}
+        onScroll={() => syncMessageScroll("scroll")}
         sx={{
-          p: 2,
           flexGrow: 1,
           minHeight: 0,
+          overflowY: "auto",
+          overflowAnchor: "none",
+          scrollBehavior: "auto",
+          backgroundColor: "#ffffff",
+        }}
+      >
+      <AiaBox
+        ref={messageContentRef}
+        sx={{
+          p: 2,
+          minHeight: "100%",
+          boxSizing: "border-box",
           display: "flex",
           flexDirection: "column",
           gap: 2,
-          overflowY: "auto",
-          backgroundColor: "#ffffff",
           ...(showWelcomeHero
             ? {
                 justifyContent: "center",
@@ -2772,6 +2591,9 @@ export default function AIAgentPanel({
               </AiaText>
               <AiaText sx={{ fontSize: 12, color: "#475569", mt: 0.35 }}>
                 {activeReview.targetColumn} · {Math.round(activeReview.confidenceScore * 100)}% confidence
+                {pendingAiMappingReviews.length > 1
+                  ? ` · Reviewing 1 of ${pendingAiMappingReviews.length}`
+                  : ""}
               </AiaText>
             </AiaBox>
             <AiaBox sx={{ display: "grid", gap: 0.75 }}>
@@ -2796,7 +2618,7 @@ export default function AIAgentPanel({
                 >
                   <strong>Suggested SQL rule:</strong>
                   {"\n"}
-                  {activeReview.preprocessingRule}
+                  {formatSqlForDisplay(activeReview.preprocessingRule)}
                 </AiaBox>
               ) : null}
               {activeReview.preprocessingNlRule ? (
@@ -2860,6 +2682,21 @@ export default function AIAgentPanel({
               >
                 Dismiss
               </AiaButton>
+              {pendingAiMappingReviews.length > 1 ? (
+                <AiaButton
+                  size="small"
+                  variant="outlined"
+                  onClick={applyAllPendingAiMappingReviews}
+                  sx={{
+                    textTransform: "none",
+                    borderRadius: "999px",
+                    borderColor: "#1d4ed8",
+                    color: "#1d4ed8",
+                  }}
+                >
+                  Apply All ({pendingAiMappingReviews.length})
+                </AiaButton>
+              ) : null}
             </AiaStack>
           </AiaPaper>
         ) : null}
@@ -2878,23 +2715,55 @@ export default function AIAgentPanel({
           >
             <AiaBox>
               <AiaText sx={{ fontSize: 13, fontWeight: 800, color: "#1d4ed8" }}>
-                Analyst-generated derived SQL is ready
+                {pendingDerivedSourceDraft.existingDerivedSource
+                  ? `This SQL is already saved as ${pendingDerivedSourceDraft.existingDerivedSource.name}`
+                  : "Derived SQL draft is ready for review"}
               </AiaText>
               <AiaText sx={{ fontSize: 12, color: "#334155", mt: 0.25 }}>
-                Open it in the derived-source builder to validate, preview, and save it through the existing flow.
+                {pendingDerivedSourceDraft.existingDerivedSource
+                  ? "Use the existing derived source instead of saving a duplicate, or open the SQL to change it."
+                  : "Open it in the derived-source builder to validate, preview, and save it through the existing flow."}
               </AiaText>
             </AiaBox>
             <AiaStack direction="row" spacing={1}>
+              {(() => {
+                const existing = pendingDerivedSourceDraft.existingDerivedSource;
+                const saved = existing ? derivedSources.find((item) => item.id === existing.id) : undefined;
+                if (!existing || !saved) return null;
+                return (
+                  <AiaButton
+                    size="small"
+                    variant="contained"
+                    onClick={() => {
+                      if (!saved.isSelected) toggleDerivedSource(saved.id);
+                      dismissPendingDerivedSourceDraft();
+                    }}
+                    sx={{
+                      textTransform: "none",
+                      borderRadius: "999px",
+                      boxShadow: "none",
+                      backgroundColor: "#1d4ed8",
+                      "&:hover": { backgroundColor: "#1e40af", boxShadow: "none" },
+                    }}
+                  >
+                    Use existing {existing.name}
+                  </AiaButton>
+                );
+              })()}
               <AiaButton
                 size="small"
-                variant="contained"
+                variant={pendingDerivedSourceDraft.existingDerivedSource ? "outlined" : "contained"}
                 onClick={openPendingDerivedSourceDraft}
                 sx={{
                   textTransform: "none",
                   borderRadius: "999px",
                   boxShadow: "none",
-                  backgroundColor: "#1d4ed8",
-                  "&:hover": { backgroundColor: "#1e40af", boxShadow: "none" },
+                  ...(pendingDerivedSourceDraft.existingDerivedSource
+                    ? {}
+                    : {
+                        backgroundColor: "#1d4ed8",
+                        "&:hover": { backgroundColor: "#1e40af", boxShadow: "none" },
+                      }),
                 }}
               >
                 Open In Derived Builder
@@ -2913,6 +2782,21 @@ export default function AIAgentPanel({
           </>
         ) : null}
       </AiaBox>
+      </AiaBox>
+
+      {showJumpToLatest ? (
+        <AiaBox sx={{ px: 2, py: 0.75, flexShrink: 0, backgroundColor: "#ffffff", borderTop: "1px solid #e2e8f0" }}>
+          <AiaButton
+            size="small"
+            variant="outlined"
+            onClick={() => syncMessageScroll("jump")}
+            startIcon={<KeyboardArrowDownIcon />}
+            sx={{ width: "100%", minWidth: 0, whiteSpace: "normal", textTransform: "none", color: "#1d4ed8", backgroundColor: "#ffffff", borderColor: "#93c5fd" }}
+          >
+            Jump to latest
+          </AiaButton>
+        </AiaBox>
+      ) : null}
 
       {hideComposer && !cocoState.isActive ? null : (
       <AiaBox

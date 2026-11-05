@@ -1,6 +1,7 @@
 import base64
 import json
 import hashlib
+import logging
 import re
 import uuid
 from typing import Any
@@ -11,7 +12,7 @@ from snowflake.snowpark import Session
 from snowflake.snowpark.types import StructField
 
 from app.core.config import Settings
-from app.core.exceptions import AppValidationError, SnowflakeQueryError
+from app.core.exceptions import AppValidationError, DerivedSourceNameConflictError, SnowflakeQueryError
 from app.core.table_selection import TableSelectionService
 from app.schema.common import TableRef
 from app.schema.derived_source import (
@@ -21,6 +22,46 @@ from app.schema.derived_source import (
     DerivedSourceRecord,
     DerivedSourceValidateResponse,
 )
+
+logger = logging.getLogger(__name__)
+
+_VERSION_SUFFIX = re.compile(r"_v\d+$", re.IGNORECASE)
+# Text older editor builds saved when the user gave no description; it says nothing.
+PLACEHOLDER_DESCRIPTION = re.compile(
+    r"^(?:Reusable source relation for .+|Derived relation .+ generated from the selected source graph\.?"
+    r"|Derived source .+ created from selected source-preparation SQL\.?)$",
+    re.IGNORECASE,
+)
+
+
+def derived_family_key(name: str) -> str:
+    """Name identity shared by every version (CUSTOMER, Customer_v2 -> CUSTOMER)."""
+    base = _VERSION_SUFFIX.sub("", str(name or "").strip())
+    return re.sub(r"[^A-Z0-9]+", "_", base.upper()).strip("_")
+
+
+def derived_sql_hash(sql_text: str) -> str:
+    """Whitespace-insensitive SQL identity; matches the SQL expression in _FAMILY_COLUMNS."""
+    return hashlib.sha256(re.sub(r"\s+", " ", str(sql_text or "")).strip().encode("utf-8")).hexdigest()
+
+
+# Rows saved before versioning have no metadata; derive the same values in SQL.
+_FAMILY_COLUMNS = """
+    COALESCE(SEMANTIC_PROJECTION:versioning:project_id::STRING, '') AS V_PROJECT_ID,
+    COALESCE(
+        SEMANTIC_PROJECTION:versioning:family_key::STRING,
+        TRIM(REGEXP_REPLACE(
+            UPPER(REGEXP_REPLACE(TRIM(DERIVED_SOURCE_NAME), '_[vV][0-9]+$', '')),
+            '[^A-Z0-9]+', '_'
+        ), '_')
+    ) AS V_FAMILY_KEY,
+    COALESCE(SEMANTIC_PROJECTION:versioning:version::NUMBER, 1) AS V_VERSION,
+    COALESCE(SEMANTIC_PROJECTION:versioning:is_latest::BOOLEAN, TRUE) AS V_IS_LATEST,
+    COALESCE(
+        SEMANTIC_PROJECTION:versioning:sql_hash::STRING,
+        SHA2(TRIM(REGEXP_REPLACE(SQL_TEXT, '[[:space:]]+', ' ')), 256)
+    ) AS V_SQL_HASH
+"""
 
 
 class DerivedSourceService:
@@ -265,10 +306,19 @@ class DerivedSourceService:
         if any(isinstance(node, forbidden) for node in statements[0].walk()):
             raise AppValidationError("Derived SQL must be read-only SELECT/CTE SQL.")
 
-    def list_sources(self) -> list[DerivedSourceRecord]:
+    def list_sources(self, project_id: str | None = None) -> list[DerivedSourceRecord]:
+        # A project sees its own derived sources plus legacy rows saved before
+        # derived sources were project-scoped.
+        project_filter = (
+            "AND COALESCE(SEMANTIC_PROJECTION:versioning:project_id::STRING, '') IN "
+            f"({self._quote_literal(project_id)}, '')"
+            if project_id
+            else ""
+        )
         try:
             rows = self._session.sql(
-                f"SELECT * FROM {self._table_name} WHERE IS_ACTIVE = TRUE ORDER BY UPDATED_AT DESC"
+                f"SELECT * FROM {self._table_name} WHERE IS_ACTIVE = TRUE {project_filter} "
+                "ORDER BY UPDATED_AT DESC"
             ).collect()
         except Exception as exc:
             if self._storage_unavailable(exc):
@@ -296,19 +346,179 @@ class DerivedSourceService:
         records = {record.derived_source_id: record for record in (self._row_to_record(row.as_dict()) for row in rows)}
         return [records[source_id] for source_id in source_ids if source_id in records]
 
+    def _family_rows(
+        self,
+        *,
+        project_id: str | None,
+        family_key: str,
+        sql_hash: str,
+        source_id: str | None,
+    ) -> list[dict[str, Any]]:
+        """Active rows that share the name family or SQL in this project (one query)."""
+        id_predicate = f" OR DERIVED_SOURCE_ID = {self._quote_literal(source_id)}" if source_id else ""
+        try:
+            rows = self._session.sql(
+                f"""
+                SELECT *
+                FROM (SELECT *, {_FAMILY_COLUMNS} FROM {self._table_name} WHERE IS_ACTIVE = TRUE)
+                WHERE (V_PROJECT_ID = {self._quote_literal(project_id or "")} OR V_PROJECT_ID = '')
+                  AND (V_FAMILY_KEY = {self._quote_literal(family_key)}
+                       OR V_SQL_HASH = {self._quote_literal(sql_hash)}{id_predicate})
+                ORDER BY V_VERSION DESC, UPDATED_AT DESC
+                """
+            ).collect()
+        except Exception as exc:
+            if self._storage_unavailable(exc):
+                return []
+            raise SnowflakeQueryError(f"Failed to check existing derived sources: {exc}") from exc
+        return [row.as_dict() for row in rows]
+
     def save_source(self, body: DerivedSourceDefinition) -> DerivedSourceRecord:
         self.ensure_table_exists()
+        # The persisted SQL is the qualified form, so compare that form; it is
+        # computed without touching the warehouse.
+        candidate_sql = self._qualify_selected_source_tables(
+            body.sql_text.strip().rstrip(";"), body.source_tables
+        )
+        sql_hash = derived_sql_hash(candidate_sql)
+        family_key = derived_family_key(body.derived_source_name)
+        project_id = str(body.project_id or "").strip() or None
+        parent_records = self.get_sources_by_ids(body.parent_derived_source_ids)
+        missing_parents = set(body.parent_derived_source_ids) - {record.derived_source_id for record in parent_records}
+        if missing_parents:
+            raise AppValidationError("Save or resolve the CTE dependencies before saving this source: " + ", ".join(sorted(missing_parents)))
+        from app.core.workspace_derived_sources import resolve_derived_closure
+        ancestors = resolve_derived_closure(body.parent_derived_source_ids, [], self.get_sources_by_ids, project_id)
+        if body.derived_source_id and any(record.derived_source_id == body.derived_source_id for record in ancestors):
+            raise AppValidationError("A CTE cannot depend on itself or its descendant.")
+        for parent in parent_records:
+            if parent.derived_source_id == body.derived_source_id or body.derived_source_id in parent.parent_derived_source_ids:
+                raise AppValidationError("A CTE cannot depend on itself or its descendant.")
+            if project_id and parent.project_id and project_id != str(parent.project_id):
+                raise AppValidationError("A CTE dependency belongs to a different project.")
+        definition_revision = self._upstream_hash(body.model_copy(update={"sql_text": candidate_sql}), parent_records)
+        family = self._family_rows(
+            project_id=project_id,
+            family_key=family_key,
+            sql_hash=sql_hash,
+            source_id=body.derived_source_id,
+        )
+        editing = next(
+            (row for row in family if row["DERIVED_SOURCE_ID"] == body.derived_source_id), None
+        ) if body.derived_source_id else None
+        if editing is not None and body.on_conflict == "ask":
+            previous = self._row_to_record(editing)
+            changed = (editing["V_SQL_HASH"] != sql_hash
+                       or self._metadata_changed(body, previous)
+                       or (previous.source_dependency_hash
+                           and previous.source_dependency_hash != definition_revision))
+            if changed:
+                next_version = max(int(row["V_VERSION"]) for row in family) + 1
+                base_name = _VERSION_SUFFIX.sub("", body.derived_source_name.strip())
+                raise DerivedSourceNameConflictError(
+                    "Choose whether to overwrite this CTE or save a new version.",
+                    details=[
+                        {"field": "existing_derived_source_id", "message": str(editing["DERIVED_SOURCE_ID"])},
+                        {"field": "existing_derived_source_name", "message": str(editing["DERIVED_SOURCE_NAME"])},
+                        {"field": "existing_version", "message": str(int(editing["V_VERSION"]))},
+                        {"field": "suggested_name", "message": f"{base_name}_v{next_version}"},
+                    ],
+                )
+        if editing is None:
+            identical = next(
+                (row for row in family if row["V_FAMILY_KEY"] == family_key
+                 and row["V_SQL_HASH"] == sql_hash and row["V_IS_LATEST"]), None
+            )
+            if identical is not None:
+                existing = self._row_to_record(identical)
+                if self._metadata_changed(body, existing) or (existing.source_dependency_hash
+                        and existing.source_dependency_hash != definition_revision):
+                    identical = None
+            if identical is not None:
+                # Same SQL already saved: return it instead of creating a duplicate,
+                # which also skips the preview query and the secure-view rebuild.
+                existing = self._row_to_record(identical)
+                materialization = existing.semantic_projection.get("materialization") or {}
+                if materialization.get("status") in {"pending", "failed"}:
+                    result = self._materialize_with_status(existing.derived_source_id)
+                    from app.core.semantic_context import invalidate_semantic_bundle_cache
+                    invalidate_semantic_bundle_cache()
+                    existing = existing.model_copy(update={"physical_view_name": result.get("physical_view_name"),
+                        "semantic_projection": {**existing.semantic_projection, "materialization": {"status": "ready"}}})
+                return existing.model_copy(update={"reused": True})
+        others = [
+            row for row in family
+            if row["V_FAMILY_KEY"] == family_key
+            and row["DERIVED_SOURCE_ID"] != body.derived_source_id
+            # Legacy rows without a project only collide by identical SQL.
+            and (row["V_PROJECT_ID"] or not project_id)
+        ]
+        version = int(editing["V_VERSION"]) if editing is not None else 1
+        previous_record = self._row_to_record(editing) if editing is not None else None
+        if editing is not None and (editing["V_SQL_HASH"] != sql_hash
+                or self._metadata_changed(body, previous_record)
+                or (previous_record.source_dependency_hash
+                    and previous_record.source_dependency_hash != definition_revision)):
+            version += 1
+        superseded_ids: list[str] = []
+        if others:
+            latest = others[0]
+            next_version = max(int(row["V_VERSION"]) for row in [*others, *([editing] if editing else [])]) + 1
+            base_name = _VERSION_SUFFIX.sub("", body.derived_source_name.strip())
+            if body.on_conflict == "ask":
+                raise DerivedSourceNameConflictError(
+                    f"A derived source named {latest['DERIVED_SOURCE_NAME']} already exists in this project.",
+                    details=[
+                        {"field": "existing_derived_source_id", "message": str(latest["DERIVED_SOURCE_ID"])},
+                        {"field": "existing_derived_source_name", "message": str(latest["DERIVED_SOURCE_NAME"])},
+                        {"field": "existing_version", "message": str(int(latest["V_VERSION"]))},
+                        {"field": "suggested_name", "message": f"{base_name}_v{next_version}"},
+                    ],
+                )
+            if body.on_conflict == "overwrite" and editing is None:
+                body = body.model_copy(update={"derived_source_id": str(latest["DERIVED_SOURCE_ID"])})
+                version = int(latest["V_VERSION"]) + 1
+            elif body.on_conflict == "new_version":
+                body = body.model_copy(
+                    update={"derived_source_name": f"{base_name}_v{next_version}"}
+                )
+                version = next_version
+                superseded_ids = [str(row["DERIVED_SOURCE_ID"]) for row in others]
+        versioning = {
+            "project_id": project_id
+            or (str(editing["V_PROJECT_ID"]) if editing is not None and editing["V_PROJECT_ID"] else None),
+            "origin_sttm_id": str(body.sttm_id or "").strip() or None,
+            "family_key": family_key,
+            "version": version,
+            "is_latest": True,
+            "sql_hash": sql_hash,
+            "definition_revision": definition_revision,
+        }
+        if editing is not None and isinstance(editing.get("SEMANTIC_PROJECTION"), (dict, str)):
+            previous = editing["SEMANTIC_PROJECTION"]
+            if isinstance(previous, str):
+                try:
+                    previous = json.loads(previous)
+                except json.JSONDecodeError:
+                    previous = {}
+            origin = ((previous or {}).get("versioning") or {}).get("origin_sttm_id")
+            versioning["origin_sttm_id"] = origin or versioning["origin_sttm_id"]
+
         validation = self.validate_sql(body)
         persisted_sql = validation.sql_text or body.sql_text
         if persisted_sql != body.sql_text:
             body = body.model_copy(update={"sql_text": persisted_sql})
 
+        from app.core.query_scope_contract import editable_scope_contract
+        query_scope = editable_scope_contract(body.sql_text, body.derived_source_name)
+        body = body.model_copy(update={"definition_sql": query_scope["definition_sql"], "query_scope": query_scope})
+
         source_id = body.derived_source_id or f"derived_{uuid.uuid4().hex[:12]}"
         current_user = self._current_user()
-        parent_records = self.get_sources_by_ids(body.parent_derived_source_ids)
         base_source_tables = self._resolve_base_source_tables(body, parent_records)
         lineage_depth = self._lineage_depth(parent_records)
         upstream_hash = self._upstream_hash(body, parent_records)
+        versioning["definition_revision"] = upstream_hash
         output_columns = self._reconcile_output_columns(
             body.output_columns,
             validation.preview_columns,
@@ -335,6 +545,14 @@ class DerivedSourceService:
             semantic_quality=semantic_quality,
             semantic_coverage_issues=semantic_coverage_issues,
         )
+        semantic_projection["versioning"] = versioning
+        semantic_projection["materialization"] = {"status": "pending"}
+        description = str(body.business_description or "").strip()
+        if not description or PLACEHOLDER_DESCRIPTION.match(description):
+            semantic_projection["description"] = self._structural_description(
+                body, output_columns
+            )
+            semantic_projection["description_source"] = "structural"
 
         merge_sql = f"""
         MERGE INTO {self._table_name} AS target
@@ -459,7 +677,10 @@ class DerivedSourceService:
                 ) from exc
             raise SnowflakeQueryError(f"Failed to save derived source: {exc}") from exc
 
-        materialization = self._materialize_secure_view(source_id)
+        if superseded_ids:
+            self._mark_not_latest(superseded_ids)
+        materialization = self._materialize_with_status(source_id)
+        semantic_projection["materialization"] = {"status": "ready"}
         physical_view_name = materialization.get("physical_view_name")
         try:
             bundle_table = self._settings.qualify_table_name(
@@ -481,6 +702,8 @@ class DerivedSourceService:
             derived_source_id=source_id,
             derived_source_name=body.derived_source_name,
             sql_text=body.sql_text,
+            definition_sql=body.definition_sql,
+            query_scope=body.query_scope,
             source_tables=body.source_tables,
             parent_derived_source_ids=body.parent_derived_source_ids,
             base_source_tables=base_source_tables,
@@ -504,7 +727,58 @@ class DerivedSourceService:
             semantic_quality=semantic_quality,
             created_by=current_user,
             is_active=True,
+            project_id=versioning["project_id"],
+            sttm_id=body.sttm_id,
+            version=version,
+            is_latest=True,
+            family_key=family_key,
+            sql_hash=sql_hash,
+            origin_sttm_id=versioning["origin_sttm_id"],
         )
+
+    def _mark_not_latest(self, source_ids: list[str]) -> None:
+        ids_sql = ", ".join(self._quote_literal(value) for value in source_ids)
+        try:
+            self._session.sql(
+                f"""
+                UPDATE {self._table_name}
+                SET SEMANTIC_PROJECTION = OBJECT_INSERT(
+                        COALESCE(SEMANTIC_PROJECTION, OBJECT_CONSTRUCT()),
+                        'versioning',
+                        OBJECT_INSERT(
+                            COALESCE(SEMANTIC_PROJECTION:versioning, OBJECT_CONSTRUCT()),
+                            'is_latest', FALSE, TRUE
+                        ),
+                        TRUE
+                    ),
+                    UPDATED_AT = CURRENT_TIMESTAMP()
+                WHERE DERIVED_SOURCE_ID IN ({ids_sql})
+                """
+            ).collect()
+        except Exception:
+            # The new version is saved; a stale latest flag only affects ranking.
+            logger.warning("Could not mark earlier derived-source versions as superseded", exc_info=True)
+
+    @staticmethod
+    def _structural_description(body: DerivedSourceDefinition, output_columns: list[dict[str, Any]]) -> str:
+        """Deterministic description when neither the user nor the agent supplied one."""
+        tables = [table.table for table in body.source_tables]
+        parts = [f"Derived from {', '.join(tables)}" if tables else "Derived source"]
+        if body.relationships:
+            joins = [
+                f"{item.join_type or 'INNER'} join {item.right_table.table if item.right_table else ''}".strip()
+                for item in body.relationships
+                if getattr(item, "right_table", None) is not None
+            ]
+            if joins:
+                parts.append("with " + ", ".join(joins))
+        if body.filters:
+            parts.append(f"applying {len(body.filters)} filter(s)")
+        names = [str(item.get("name")) for item in output_columns if isinstance(item, dict) and item.get("name")]
+        if names:
+            more = f" and {len(names) - 8} more" if len(names) > 8 else ""
+            parts.append(f"returning {', '.join(names[:8])}{more}")
+        return " ".join(parts) + "."
 
     def _materialize_secure_view(self, source_id: str) -> dict[str, Any]:
         procedure = self._settings.qualify_metadata_object_name(
@@ -524,6 +798,34 @@ class DerivedSourceService:
                 f"Derived source secure view materialization failed: {reason or 'unknown error'}"
             )
         return result
+
+    def _materialize_with_status(self, source_id: str) -> dict[str, Any]:
+        try:
+            result = self._materialize_secure_view(source_id)
+        except Exception:
+            try:
+                self._set_materialization_status(source_id, "failed")
+            except Exception:
+                logger.exception("Could not record failed materialization for %s; pending state remains", source_id)
+            raise
+        self._set_materialization_status(source_id, "ready")
+        return result
+
+    def _set_materialization_status(self, source_id: str, status: str) -> None:
+        self._session.sql(
+            f"UPDATE {self._table_name} SET SEMANTIC_PROJECTION = OBJECT_INSERT("
+            "COALESCE(SEMANTIC_PROJECTION, OBJECT_CONSTRUCT()), 'materialization', PARSE_JSON(?), TRUE), "
+            "UPDATED_AT = CURRENT_TIMESTAMP() WHERE DERIVED_SOURCE_ID = ?",
+            [json.dumps({"status": status}), source_id],
+        ).collect()
+
+    @staticmethod
+    def _metadata_changed(body: DerivedSourceDefinition, existing: DerivedSourceRecord) -> bool:
+        fields = ("purpose", "business_description", "grain", "keys", "column_semantics",
+                  "parent_derived_source_ids", "source_tables", "relationships", "filters", "selected_columns_by_table")
+        incoming = body.model_dump(mode="json")
+        previous = existing.model_dump(mode="json")
+        return any(incoming.get(field) != previous.get(field) for field in fields)
 
     def update_semantic_metadata(
         self,
@@ -572,6 +874,8 @@ class DerivedSourceService:
             or f"Derived source {body.derived_source_name} created from selected source-preparation SQL.",
             "purpose": body.purpose,
             "sql_text": body.sql_text,
+            "definition_sql": body.definition_sql,
+            "query_scope": body.query_scope,
             "source_tables": [table.model_dump(mode="json") for table in body.source_tables],
             "base_source_tables": [table.model_dump(mode="json") for table in base_source_tables],
             "parent_derived_source_ids": body.parent_derived_source_ids,
@@ -747,11 +1051,13 @@ class DerivedSourceService:
     def _resolve_primary_key_names(self, body: DerivedSourceDefinition) -> set[str]:
         pk_names: set[str] = set()
         for table in body.source_tables:
-            columns = self._table_selection._list_columns(table.database, table.schema, table.table)
             selected_names = {
                 name.upper()
                 for name in body.selected_columns_by_table.get(table.qualified_name, [])
             }
+            if not selected_names:
+                continue
+            columns = self._table_selection._list_columns(table.database, table.schema, table.table)
             for column in columns:
                 if column.is_primary_key and column.column_name.upper() in selected_names:
                     pk_names.add(column.column_name.upper())
@@ -782,8 +1088,12 @@ class DerivedSourceService:
         payload = {
             "source_tables": sorted(table.qualified_name for table in body.source_tables),
             "parent_derived_source_ids": sorted(body.parent_derived_source_ids),
-            "parent_hashes": sorted(filter(None, (record.upstream_hash for record in parent_records))),
+            "parent_revisions": sorted((record.derived_source_id, record.version, record.source_dependency_hash or record.upstream_hash or "") for record in parent_records),
             "sql_text": body.sql_text.strip(),
+            "semantics": {field: body.model_dump(mode="json").get(field) for field in (
+                "purpose", "business_description", "grain", "keys", "output_columns", "column_semantics",
+                "relationships", "filters", "selected_columns_by_table",
+            )},
         }
         return hashlib.sha256(
             json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
@@ -823,11 +1133,20 @@ class DerivedSourceService:
             parts = str(driving_table).split(".", 2)
             if len(parts) == 3:
                 driving_ref = TableRef(database=parts[0], schema=parts[1], table=parts[2])
+        versioning = (
+            semantic_projection.get("versioning")
+            if isinstance(semantic_projection, dict) and isinstance(semantic_projection.get("versioning"), dict)
+            else {}
+        )
+        name = str(_value("DERIVED_SOURCE_NAME"))
+        sql_text = str(_value("SQL_TEXT"))
 
         return DerivedSourceRecord(
             derived_source_id=str(_value("DERIVED_SOURCE_ID")),
-            derived_source_name=str(_value("DERIVED_SOURCE_NAME")),
-            sql_text=str(_value("SQL_TEXT")),
+            derived_source_name=name,
+            sql_text=sql_text,
+            definition_sql=semantic_projection.get("definition_sql"),
+            query_scope=semantic_projection.get("query_scope") or {},
             source_tables=source_tables,
             parent_derived_source_ids=parent_derived_source_ids,
             base_source_tables=base_source_tables,
@@ -860,4 +1179,10 @@ class DerivedSourceService:
             created_at=str(_value("CREATED_AT")) if _value("CREATED_AT") else None,
             updated_at=str(_value("UPDATED_AT")) if _value("UPDATED_AT") else None,
             is_active=bool(_value("IS_ACTIVE")),
+            project_id=versioning.get("project_id") or None,
+            version=int(versioning.get("version") or 1),
+            is_latest=bool(versioning.get("is_latest", True)),
+            family_key=versioning.get("family_key") or derived_family_key(name),
+            sql_hash=versioning.get("sql_hash") or derived_sql_hash(sql_text),
+            origin_sttm_id=versioning.get("origin_sttm_id") or None,
         )

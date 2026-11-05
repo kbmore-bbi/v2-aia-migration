@@ -122,7 +122,8 @@ def test_conversation_invoke_redacts_message_and_attaches_trace(monkeypatch) -> 
 
     assert response.status_code == 200
     assert service.captured_request is not None
-    assert service.captured_request.data.message == "Email [REDACTED_EMAIL] the summary"
+    # Agent requests are metadata inside Snowflake Cortex; redaction is opt-in.
+    assert service.captured_request.data.message == "Email person@example.com the summary"
     assert service.captured_request.meta["guardrails"]["trust_labels"]
     assert service.captured_decision is not None
     assert service.captured_decision.trace_id

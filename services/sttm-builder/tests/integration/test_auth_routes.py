@@ -35,6 +35,7 @@ def test_auth_session_route_returns_current_principal() -> None:
     payload = response.json()
     assert payload["operation"] == "auth.session"
     assert payload["data"] == {
+        "snowflake_role": None,
         "user_id": 7,
         "email": "publisher@example.com",
         "display_name": "publisher",

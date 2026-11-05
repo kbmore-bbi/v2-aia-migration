@@ -3,6 +3,7 @@
 import { useMemo } from "react";
 import { useAppSelector } from "@/store/hooks";
 import { computeMappingValidationSignature } from "@/features/sttm/shared/mapping-validation";
+import { useProjectAttributes } from "@/features/sttm/mapping/use-project-attributes";
 
 /**
  * Whether the current workspace has passed Compile & Validate since its last change.
@@ -24,10 +25,14 @@ export function useMappingValidationStatus() {
     sourceOrderBySql,
     sqlValidatedSignature,
   } = builder;
+  const { projectAttributes, isLoadingProjectAttributes } = useProjectAttributes(builder.activeProjectId);
 
   const signature = useMemo(
     () =>
       computeMappingValidationSignature({
+        projectId: builder.activeProjectId,
+        firmValues: projectAttributes,
+        semanticContext: builder.semanticContextItems,
         sourceDatabases,
         sources,
         targetDatabases,
@@ -41,6 +46,9 @@ export function useMappingValidationStatus() {
         sourceOrderBySql,
       }),
     [
+      builder.activeProjectId,
+      builder.semanticContextItems,
+      projectAttributes,
       derivedSources,
       drivingTableId,
       mappings,
@@ -57,6 +65,6 @@ export function useMappingValidationStatus() {
 
   return {
     signature,
-    isValidated: sqlValidatedSignature !== null && sqlValidatedSignature === signature,
+    isValidated: !isLoadingProjectAttributes && sqlValidatedSignature !== null && sqlValidatedSignature === signature,
   };
 }

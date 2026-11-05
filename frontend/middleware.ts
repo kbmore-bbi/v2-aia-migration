@@ -32,6 +32,13 @@ export function middleware(request: NextRequest) {
     return NextResponse.next();
   }
 
+  const localDevSession = process.env.NODE_ENV === "development"
+    && process.env.LOCAL_DEV_AUTH_ENABLED === "true"
+    && ["localhost", "127.0.0.1", "[::1]"].includes(request.nextUrl.hostname);
+  // Local API sessions use trusted dev identity rather than OAuth cookies.
+  // The backend remains responsible for authorizing every data request.
+  if (localDevSession) return NextResponse.next();
+
   const authenticated = hasAuthSession(request);
 
   if (pathname === "/") {
@@ -43,13 +50,6 @@ export function middleware(request: NextRequest) {
   if (!authenticated && !isPublicPath(pathname)) {
     const url = request.nextUrl.clone();
     url.pathname = "/home";
-    url.search = "";
-    return NextResponse.redirect(url);
-  }
-
-  if (authenticated && isPublicPath(pathname)) {
-    const url = request.nextUrl.clone();
-    url.pathname = "/dashboard";
     url.search = "";
     return NextResponse.redirect(url);
   }

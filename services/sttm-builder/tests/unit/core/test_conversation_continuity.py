@@ -83,6 +83,19 @@ def test_first_request_creates_durable_logical_segment() -> None:
     assert memory.created[0]["logical_conversation_id"] == "logical-1"
 
 
+def test_workspace_edit_reseeds_physical_thread_but_keeps_logical_memory():
+    memory = FakeMemory({"SEGMENT_ID": "segment-1", "SEGMENT_NUMBER": 1,
+                         "PHYSICAL_THREAD_ID": "old-thread", "TURN_COUNT": 2,
+                         "ESTIMATED_CONTEXT_TOKENS": 100})
+    service = ConversationContinuityService(memory, Settings(_env_file=None))
+    result = service.prepare(context=_context(thread_id=None), packed_request="Current selection changed",
+                             request_id="request-2", user_id="42")
+    assert result.logical_conversation_id == "logical-1"
+    assert result.physical_thread_id is None
+    assert result.rollover_reason == "workspace_context_reseed"
+    assert result.recent_turns == [{"role": "user", "content": "Keep this decision"}]
+
+
 def test_legacy_physical_thread_resolves_existing_logical_conversation() -> None:
     memory = FakeMemory(
         {

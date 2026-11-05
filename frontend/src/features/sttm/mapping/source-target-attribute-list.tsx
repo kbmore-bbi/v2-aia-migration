@@ -82,6 +82,9 @@ const SourceTargetAttributeList = ({ embedded = false }: SourceTargetAttributeLi
     runAutoMap,
     mappingLoading,
     autoMapBlockedByManualEdits,
+    autoMapAdvancedEnabled,
+    selectedMappingIds,
+    mappings,
   } = useSttmBuilderContext();
   const { notifyTourContextChanged } = useTour();
 
@@ -168,6 +171,8 @@ const SourceTargetAttributeList = ({ embedded = false }: SourceTargetAttributeLi
     return Boolean(suggestion && suggestion.sourceAttributes.length > 0);
   };
 
+  const checkedRows = mappings.filter(row => selectedMappingIds.includes(row.id));
+  const autoLabel = "Auto-map";
   const autoMapButton = (
     <AiaButton
       variant="contained"
@@ -175,7 +180,7 @@ const SourceTargetAttributeList = ({ embedded = false }: SourceTargetAttributeLi
       data-tour={TOUR_TARGETS.sttmAutoMapButton}
       size="small"
       fullWidth
-      disabled={mappingLoading || autoMapBlockedByManualEdits || !hasAvailableSourceColumns}
+      disabled={mappingLoading || autoMapBlockedByManualEdits || !hasAvailableSourceColumns || (checkedRows.length > 0 && !autoMapAdvancedEnabled)}
       startIcon={<AutoAwesomeRoundedIcon sx={{ fontSize: 14 }} />}
       onClick={() => {
         void runAutoMap();
@@ -189,14 +194,20 @@ const SourceTargetAttributeList = ({ embedded = false }: SourceTargetAttributeLi
         fontWeight: 700,
       }}
     >
-      {autoMapBlockedByManualEdits ? 'Save edits first' : 'Auto'}
+      {autoMapBlockedByManualEdits ? 'Save edits first' : autoLabel}
     </AiaButton>
   );
 
   const sourceColumnsContent = (
     <>
       <AiaBox sx={stickyColumnControlsSx}>
-        <AiaBox sx={{ mb: 1 }}>{autoMapButton}</AiaBox>
+        <AiaBox sx={{ mb: 1 }}>
+          {autoMapButton}
+          <AiaText sx={{ fontSize: '0.7rem', color: 'text.secondary', mt: .5 }}>
+            {checkedRows.length ? `Only ${checkedRows.length} checked targets. Existing definitions stay until replacements are accepted.`
+              : 'All targets reevaluated. Existing definitions stay until replacements are accepted.'}
+          </AiaText>
+        </AiaBox>
         <AiaSearchbox
           value={searchTerm}
           onChange={setSearchTerm}

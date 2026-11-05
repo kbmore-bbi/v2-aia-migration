@@ -296,7 +296,7 @@ def _refresh_tokens(refresh_token: str, settings: Settings) -> OAuthTokens:
     )
 
 
-def _session_select_row(session_id: str, settings: Settings) -> OAuthSessionRecord | None:
+def _session_select_row(session_id: str, settings: Settings, *, touch: bool = False) -> OAuthSessionRecord | None:
     with get_service_connection(settings) as connection:
         cursor = connection.cursor(DictCursor)
         try:
@@ -324,6 +324,16 @@ def _session_select_row(session_id: str, settings: Settings) -> OAuthSessionReco
                 (session_id,),
             )
             row = cursor.fetchone()
+            if row and touch:
+                # Keep the live revocation read on every request, but reuse its
+                # connection for access bookkeeping rather than logging in again.
+                cursor.execute(
+                    f"UPDATE {settings.qualified_oauth_sessions_table} "
+                    "SET LAST_ACCESSED_AT = CURRENT_TIMESTAMP() "
+                    "WHERE SESSION_ID = %s AND IS_ACTIVE = TRUE",
+                    (session_id,),
+                )
+                connection.commit()
         finally:
             cursor.close()
     if not row:
@@ -493,12 +503,13 @@ def decrypt_refresh_token(record: OAuthSessionRecord, settings: Settings) -> str
     return _decrypt(settings, record.refresh_token_encrypted)
 
 
-def _refresh_session_if_needed(record: OAuthSessionRecord, settings: Settings) -> OAuthSessionRecord:
+def _refresh_session_if_needed(record: OAuthSessionRecord, settings: Settings, *, touch: bool = True) -> OAuthSessionRecord:
     now = _utcnow()
     if record.access_token_expires_at > now + timedelta(
         seconds=max(30, settings.auth_access_token_refresh_skew_seconds)
     ):
-        _touch_session(record.session_id, settings)
+        if touch:
+            _touch_session(record.session_id, settings)
         return record
 
     refresh_token = decrypt_refresh_token(record, settings)
@@ -677,11 +688,11 @@ def extract_custom_oauth_context(request: Request, settings: Settings) -> dict[s
     if not session_id:
         raise HTTPException(status_code=401, detail="Missing authenticated session")
 
-    record = _session_select_row(session_id, settings)
+    record = _session_select_row(session_id, settings, touch=True)
     if not record:
         raise HTTPException(status_code=401, detail="Unknown or expired authenticated session")
 
-    record = _refresh_session_if_needed(record, settings)
+    record = _refresh_session_if_needed(record, settings, touch=False)
     return {
         "snowflake_user": record.snowflake_user,
         "email": record.email,

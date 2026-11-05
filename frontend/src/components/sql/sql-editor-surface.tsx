@@ -15,6 +15,7 @@ import {
   SQL_FONT,
 } from './sql-styles';
 import { tokenizeSql, type SqlToken } from './sql-tokenizer';
+import { formatSqlForDisplay } from './format-sql';
 
 type SqlEditorSurfaceProps = {
   value: string;
@@ -64,8 +65,8 @@ function splitTokensByLine(tokens: SqlToken[]): SqlToken[][] {
 }
 
 export function SqlEditorSurface({
-  value,
-  onChange,
+  value: sourceValue,
+  onChange: onSourceChange,
   readOnly = false,
   placeholder = '-- Write SQL here',
   emptyText = '-- No SQL to display',
@@ -75,6 +76,16 @@ export function SqlEditorSurface({
   editorRef,
   completionCandidates = [],
 }: SqlEditorSurfaceProps) {
+  const [lastEditedValue, setLastEditedValue] = useState<string | null>(null);
+  const value = useMemo(
+    () => !readOnly && sourceValue === lastEditedValue ? sourceValue : formatSqlForDisplay(sourceValue),
+    [sourceValue, lastEditedValue, readOnly],
+  );
+  const handleChange = useCallback((next: string) => {
+    setLastEditedValue(next);
+    onSourceChange?.(next);
+  }, [onSourceChange]);
+  const onChange = onSourceChange ? handleChange : undefined;
   const overlayRef = useRef<HTMLDivElement | null>(null);
   const lineNumbersRef = useRef<HTMLDivElement | null>(null);
   const internalEditorRef = useRef<HTMLTextAreaElement | null>(null);
@@ -209,7 +220,7 @@ export function SqlEditorSurface({
         }}
       >
         {value.trim() && showLineNumbers ? (
-    
+
           <AiaBox
             component="pre"
             sx={{

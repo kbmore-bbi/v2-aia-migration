@@ -7,6 +7,7 @@ export type PermissionSet = {
 };
  
 export type UserSession = {
+  snowflake_role?: string | null;
   user_id: number;
   email: string;
   display_name: string | null;

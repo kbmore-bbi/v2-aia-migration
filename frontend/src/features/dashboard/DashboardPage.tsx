@@ -8,6 +8,8 @@ import RecentMappingsPanel from "./RecentMappingsPanel";
 import DashboardHeader from "./DashboardHeader";
 import {
   getAllProjectsSummary,
+  getCachedProjectsSummary,
+  subscribeProjectMetadata,
   type ProjectRecord,
   type STTMRecord,
 } from "@/services/projectService";
@@ -17,13 +19,18 @@ type DashboardPageProps = {
 };
 
 export default function DashboardPage(_props: DashboardPageProps) {
-  const [projects, setProjects] = useState<ProjectRecord[]>([]);
-  const [sttms, setSttms] = useState<STTMRecord[]>([]);
-  const [isLoading, setIsLoading] = useState(true);
+  const [initialSummary] = useState(() => getCachedProjectsSummary());
+  const [projects, setProjects] = useState<ProjectRecord[]>(initialSummary?.projects ?? []);
+  const [sttms, setSttms] = useState<STTMRecord[]>(initialSummary?.sttms ?? []);
+  const [isLoading, setIsLoading] = useState(!initialSummary);
 
   useEffect(() => {
     let cancelled = false;
-    setIsLoading(true);
+    setIsLoading(!initialSummary);
+    const unsubscribe = subscribeProjectMetadata(() => {
+      const summary = getCachedProjectsSummary();
+      if (!cancelled && summary) { setProjects(summary.projects); setSttms(summary.sttms); setIsLoading(false); }
+    });
     getAllProjectsSummary()
       .then((summary) => {
         if (cancelled) return;
@@ -43,7 +50,7 @@ export default function DashboardPage(_props: DashboardPageProps) {
         if (!cancelled) setIsLoading(false);
       });
     return () => {
-      cancelled = true;
+      cancelled = true; unsubscribe();
     };
   }, []);
 
@@ -64,8 +71,8 @@ export default function DashboardPage(_props: DashboardPageProps) {
         <DashboardStats projects={projects} sttms={sttms} />
       </AiaBox>
 
-      <AiaBox className="mt-8 grid grid-cols-1 gap-6 xl:grid-cols-[1.35fr_1fr]">
-        <QuickStatsPanel />
+      <AiaBox className="mt-8 grid grid-cols-1 gap-6 xl:grid-cols-2">
+        <QuickStatsPanel sttms={sttms} />
         <RecentMappingsPanel projects={projects} sttms={sttms} />
       </AiaBox>
       <AiaLoadingOverlay open={isLoading} label="Loading dashboard data…" />

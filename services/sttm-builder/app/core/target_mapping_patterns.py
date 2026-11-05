@@ -9,9 +9,13 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any, Iterable
 
+from pydantic import ValidationError
+from sqlglot import exp, parse_one
 from snowflake.snowpark import Session
 
 from app.core.config import Settings
+from app.core.mapping_contracts import column_identity, optional_identifier, published_expression, relationship_signature
+from app.core.performance import increment, observe
 from app.schema.fir_patterns import (
     FIRLearningJobResponse,
     TargetMappingPatternCandidate,
@@ -24,6 +28,83 @@ _LITERAL = re.compile(
     re.IGNORECASE,
 )
 logger = logging.getLogger(__name__)
+
+
+def _clip(value: Any, limit: int) -> Any:
+    text = value if isinstance(value, str) else None
+    if text is None or len(text) <= limit:
+        return value
+    return text[: limit - 1].rstrip() + "…"
+
+
+def _names(values: Any, limit: int) -> list[str]:
+    """Reduce a column/table list (strings or dicts carrying expressions) to names."""
+    names: list[str] = []
+    for value in values if isinstance(values, list) else []:
+        if isinstance(value, dict):
+            value = value.get("name") or value.get("alias") or value.get("column") or value.get("table")
+        if value not in (None, ""):
+            names.append(_clip(str(value), 80))
+        if len(names) >= limit:
+            break
+    return names
+
+
+def compact_candidate_for_agent(candidate: dict[str, Any]) -> dict[str, Any]:
+    """Agent-facing view of a ranked pattern.
+
+    Stored patterns embed every CTE body, join and query-shaping rule of the source
+    mapping (avg ~25K chars, up to ~150K). The compatibility decision has already
+    been computed from them; the agent needs which CTEs/joins/rules the recipe relies
+    on, not their full SQL. Without this a single 6-column Auto-map batch exceeds the
+    payload budget and compaction drops all learning context.
+    """
+    pattern = dict(candidate.get("pattern") or {})
+    # Model context projection now resolves dependencies. Do not truncate the
+    # canonical rationale or CTE outputs before that selection has taken place.
+    recipe = pattern.get("mapping_recipe") or {}
+    dependencies = [*(recipe.get("source_dependencies") or []), *(recipe.get("logical_source_dependencies") or [])]
+    required_outputs = {str(value).rsplit(".", 1)[-1].strip('"').upper() for value in dependencies}
+    pattern["derived_dependencies"] = [
+        {
+            "name": item.get("name"),
+            "purpose": item.get("purpose"),
+            "output_columns": item.get("output_columns") or [],
+            "tables_referenced": item.get("tables_referenced") or [],
+            "sql_text": item.get("sql_text") if required_outputs & {
+                name.upper() for name in _names(item.get("output_columns"), 10000)
+            } or any(str(value).upper().startswith(str(item.get("name") or "").upper() + ".")
+                     for value in dependencies) else None,
+            "lineage_status": "candidate_requires_validation",
+        }
+        for item in pattern.get("derived_dependencies") or []
+        if isinstance(item, dict)
+    ]
+    pattern["relationship_dependencies"] = [
+        {
+            key: item.get(key)
+            for key in ("left_table", "right_table", "join_type", "condition", "conditions", "keys")
+            if item.get(key) not in (None, "", [])
+        }
+        for item in pattern.get("relationship_dependencies") or []
+        if isinstance(item, dict)
+    ]
+    pattern["query_shaping_dependencies"] = [
+        {
+            key: item.get(key)
+            for key in ("rule_type", "description", "sql_fragment")
+            if item.get(key) not in (None, "", [])
+        }
+        for item in pattern.get("query_shaping_dependencies") or []
+        if isinstance(item, dict)
+    ]
+    pattern["business_rationale"] = pattern.get("business_rationale")
+    for key in ("relationship_dependencies", "query_shaping_dependencies"):
+        pattern[key] = list({json.dumps(item, sort_keys=True, default=str): item
+                             for item in pattern[key]}.values())
+    for key in ("content_hash", "source_compatibility_signature"):
+        pattern.pop(key, None)
+    return {**candidate, "pattern": pattern}
 
 
 class _FIRWorkDeferred(RuntimeError):
@@ -50,6 +131,105 @@ def _semantic_role(name: str) -> str:
         if normalized.endswith(suffix):
             normalized = normalized[: -len(suffix)]
     return normalized
+
+
+_QUALIFIER = re.compile(r'(?:"?[A-Za-z_][A-Za-z0-9_$]*"?\s*\.\s*)+(?="?[A-Za-z_])')
+# Independent agreement raises a pattern's confidence by this step, up to the cap.
+_INDEPENDENT_SUPPORT_STEP = 0.01
+_REUSE_CONFIDENCE_CAP = 0.995
+
+
+def _normalize_expression(expression: Any) -> str:
+    """Normalize column qualifiers without changing case-sensitive literal values."""
+    text = str(expression or "").strip()
+    if not text:
+        return ""
+    try:
+        tree = parse_one(text, read="snowflake")
+        for column in tree.find_all(exp.Column):
+            column.set("catalog", None)
+            column.set("db", None)
+            column.set("table", None)
+            if not column.this.args.get("quoted"):
+                column.this.set("this", column.name.upper())
+            elif column.name == column.name.upper():
+                column.this.set("quoted", False)
+        return tree.sql(dialect="snowflake")
+    except Exception:
+        return text
+
+
+def _source_shape(column: Any) -> str:
+    """Table leaf plus column, so the same source read in another environment matches."""
+    parts = [part.strip().strip('"').upper() for part in str(column or "").split(".") if part.strip()]
+    return ".".join(parts[-2:])
+
+
+def reuse_key_for(
+    *,
+    target_key: Any,
+    target_column: Any,
+    source_system: Any,
+    mode: Any,
+    source_columns: Iterable[Any],
+    expression: Any,
+    placeholder: Any,
+    project_scope: Any,
+    contract_version: Any = None,
+    source_contract: Any = None,
+) -> str:
+    """Identity of "this target column is fed this way from this source shape".
+
+    Stored as PATTERN_PAYLOAD:reuse_key. The CLAIM_KEY column is not used: on
+    shared environments it holds a claim-type label written by the deep-agent
+    control plane, not an identity.
+    """
+    return "reuse_" + _stable_hash(
+        {
+            "v": 2,
+            "target": str(optional_identifier(target_key) or "").replace('"', "").strip().upper(),
+            "contract_version": optional_identifier(contract_version),
+            "source_contract": source_contract,
+            "target_column": str(target_column or "").strip().upper(),
+            "source_system": str(source_system or "").strip().upper(),
+            "mode": str(mode or "").lower(),
+            "sources": sorted({_source_shape(item) for item in source_columns if item}),
+            "expression": _normalize_expression(expression),
+            "placeholder": placeholder,
+            "project_scope": project_scope,
+        }
+    )[:40]
+
+
+def reuse_key_for_payload(payload: dict[str, Any]) -> str:
+    """Reuse key of a stored pattern payload (used for corrections and backfill)."""
+    target = payload.get("target_contract") if isinstance(payload.get("target_contract"), dict) else {}
+    recipe = payload.get("mapping_recipe") if isinstance(payload.get("mapping_recipe"), dict) else {}
+    profile = (
+        payload.get("source_system_profile")
+        if isinstance(payload.get("source_system_profile"), dict)
+        else {}
+    )
+    return reuse_key_for(
+        target_key=optional_identifier(target.get("logical_target_key")) or target.get("target_fqn"),
+        target_column=target.get("target_column"),
+        source_system=profile.get("vendor_family"),
+        mode=recipe.get("mode"),
+        source_columns=recipe.get("source_dependencies") or [],
+        expression=recipe.get("expression"),
+        placeholder=recipe.get("placeholder"),
+        project_scope=payload.get("project_id") if payload.get("scope") == "project" else None,
+        contract_version=target.get("contract_version"),
+        source_contract=payload.get("source_recipe_contract") or _source_recipe_contract(payload),
+    )
+
+
+def _source_recipe_contract(payload: dict[str, Any]) -> str | None:
+    dependencies = {
+        key: payload.get(key) or []
+        for key in ("relationship_dependencies", "derived_dependencies", "query_shaping_dependencies")
+    }
+    return _stable_hash(dependencies) if any(dependencies.values()) else None
 
 
 def _split_sources(value: Any) -> list[str]:
@@ -190,12 +370,7 @@ class TargetMappingPatternService:
             ).strip()
             if source_dataset and source_dataset not in source_tables:
                 source_tables = sorted({*source_tables, source_dataset})
-            expression = str(
-                row.get("transformation")
-                or row.get("preprocessing_rule")
-                or row.get("expression")
-                or ""
-            ).strip()
+            expression = published_expression(row)
             constant = row.get("constant_value")
             if not source_columns and not expression and constant is None:
                 continue
@@ -222,9 +397,10 @@ class TargetMappingPatternService:
                 else None
             )
             has_project_literal = bool(
-                constant is not None
-                and placeholder is None
-                and _LITERAL.match(str(constant))
+                placeholder is None and (
+                    constant is not None and _LITERAL.match(str(constant))
+                    or expression and _LITERAL.match(expression)
+                )
             )
             scope = (
                 "project"
@@ -240,33 +416,43 @@ class TargetMappingPatternService:
                 "placeholder": placeholder,
                 "has_project_specific_literal": has_project_literal,
                 "natural_language_rule": row.get("field_definition"),
-                "target_type": row.get("target_data_type"),
+                "target_type": row.get("target_data_type") or row.get("target_type"),
                 "processing_order": row.get("processing_order"),
                 "depends_on": row.get("depends_on"),
             }
             target_contract = {
                 "target_fqn": target_table,
-                "logical_target_key": parsed_document.get("logical_target_key"),
+                "logical_target_key": optional_identifier(parsed_document.get("logical_target_key")),
+                "contract_version": optional_identifier(parsed_document.get("target_contract_version")),
                 "target_column": target_column,
                 "business_meaning": row.get("field_definition"),
                 "semantic_role": _semantic_role(target_column),
-                "type": row.get("target_data_type"),
+                "type": row.get("target_data_type") or row.get("target_type"),
                 "grain": row.get("grain"),
                 "nullability": row.get("nullability"),
                 "synonyms": row.get("synonyms") or [],
-                "domain": row.get("domain"),
+                "domain": row.get("domain")
+                or (parsed_document.get("project_context") or {}).get("domain"),
+            }
+            captured_profiles = {
+                column_identity(item.get("physical_name")): item
+                for item in row.get("source_column_profiles") or []
+                if isinstance(item, dict) and item.get("physical_name")
             }
             source_profile = {
                 "vendor_family": parsed_document.get("source_system")
                 or parsed_document.get("crm_family"),
                 "source_tables": mapping_source_tables or source_tables,
                 "entity_meaning": parsed_document.get("entity_meaning"),
+                # Business purpose of the project this pattern was learned in.
+                "project_context": parsed_document.get("project_context") or None,
                 "source_columns": [
                     {
                         "physical_name": column,
-                        "semantic_role": _semantic_role(column),
-                        "type": None,
-                        "grain": None,
+                        "semantic_role": captured_profiles.get(column_identity(column), {}).get("semantic_role") or _semantic_role(column),
+                        # Row-level contracts only describe a single-source mapping.
+                        "type": captured_profiles.get(column_identity(column), {}).get("type") or (row.get("source_type") if len(source_columns) == 1 else None),
+                        "grain": captured_profiles.get(column_identity(column), {}).get("grain") or (row.get("source_grain") if len(source_columns) == 1 else None),
                     }
                     for column in source_columns
                 ],
@@ -283,13 +469,12 @@ class TargetMappingPatternService:
             )
             identity = {
                 "target_table": str(
-                    parsed_document.get("logical_target_key") or target_table
+                    optional_identifier(parsed_document.get("logical_target_key")) or target_table
                 ).upper(),
                 "target_column": target_column.upper(),
                 "recipe": recipe,
                 "project_scope": project_id if scope == "project" else None,
             }
-            content_hash = _stable_hash(identity)
             lineage_text = json.dumps(
                 row.get("lineage_path") or [],
                 default=str,
@@ -298,6 +483,8 @@ class TargetMappingPatternService:
                 cte
                 for cte in ctes
                 if str(cte.get("name") or "").upper() in lineage_text
+                or any(str(column).upper().startswith(str(cte.get("name") or "").upper() + ".")
+                       for column in logical_source_columns)
             ]
             dependency_tokens = {
                 token.upper()
@@ -315,6 +502,21 @@ class TargetMappingPatternService:
                     for token in dependency_tokens
                 )
             ]
+            source_recipe_contract = _source_recipe_contract({
+                "relationship_dependencies": mapping_joins,
+                "derived_dependencies": mapping_ctes,
+                "query_shaping_dependencies": query_shape,
+            })
+            reuse_key = reuse_key_for(
+                target_key=target_contract["logical_target_key"] or target_table,
+                target_column=target_column, source_system=source_profile["vendor_family"],
+                mode=mapping_mode, source_columns=source_columns,
+                expression=recipe["expression"], placeholder=placeholder,
+                project_scope=project_id if scope == "project" else None,
+                contract_version=target_contract.get("contract_version"),
+                source_contract=source_recipe_contract,
+            )
+            content_hash = _stable_hash({**identity, "source_recipe_contract": source_recipe_contract})
             patterns.append(
                 TargetMappingPatternV2(
                     pattern_id=f"tmp_{content_hash[:24]}",
@@ -344,75 +546,248 @@ class TargetMappingPatternService:
                     },
                     evidence_ids=[asset_id],
                     content_hash=content_hash,
+                    reuse_key=reuse_key,
+                    source_recipe_contract=source_recipe_contract,
                 )
             )
         return patterns
 
+    @staticmethod
+    def _support_key(pattern: TargetMappingPatternV2) -> str:
+        """The piece of evidence a pattern came from: one mapping or one uploaded asset."""
+        if pattern.sttm_id:
+            return f"sttm:{pattern.sttm_id}"
+        asset_id = str(pattern.provenance.get("asset_id") or "").strip()
+        return f"asset:{asset_id}" if asset_id else ""
+
+    def _merge_patterns_sql(self, rows_json: str) -> str:
+        history_enabled = getattr(self._settings, "fir_canonical_history_v1", False)
+        # The evidence already counted lives in PATTERN_PAYLOAD:support_keys.
+        # Rows written before it existed count their own mapping once.
+        existing_keys = (
+            "COALESCE(target.PATTERN_PAYLOAD:support_keys::ARRAY, IFF(target.STTM_ID IS NULL, "
+            "ARRAY_CONSTRUCT(), ARRAY_CONSTRUCT('sttm:' || target.STTM_ID)))"
+        )
+        independent = (
+            "(source.SUPPORT_KEY <> '' AND NOT ARRAY_CONTAINS("
+            f"source.SUPPORT_KEY::VARIANT, {existing_keys}))"
+        )
+        if history_enabled:
+            independent = f"({independent} AND source.VALIDATION_STATUS IN ('accepted', 'validated', 'published'))"
+        support_keys = (
+            f"IFF({independent}, ARRAY_APPEND({existing_keys}, source.SUPPORT_KEY), {existing_keys})"
+        )
+        hash_match = "target.CONTENT_HASH = source.CONTENT_HASH"
+        target_match = "target.TARGET_TABLE = source.TARGET_TABLE"
+        column_match = "target.TARGET_COLUMN = source.TARGET_COLUMN"
+        scope_match = """AND target.SCOPE = source.SCOPE
+                AND (source.SCOPE NOT IN ('project', 'mapping') OR COALESCE(target.PROJECT_ID, '') = source.PROJECT_ID)
+                AND (source.SCOPE <> 'mapping' OR COALESCE(target.STTM_ID, '') = source.STTM_ID)"""
+        source_confidence = "source.CONFIDENCE"
+        confidence_replacement = """(source.CONFIDENCE >= target.CONFIDENCE
+                AND (source.VALIDATION_STATUS IN ('accepted', 'validated', 'published')
+                     OR target.VALIDATION_STATUS NOT IN ('accepted', 'validated', 'published')))"""
+        if history_enabled:
+            source_confidence = "IFF(source.VALIDATION_STATUS IN ('accepted', 'validated', 'published'), source.CONFIDENCE, target.CONFIDENCE)"
+            hash_match = f"({hash_match} AND target.PATTERN_PAYLOAD:reuse_key::STRING = source.REUSE_KEY)"
+            target_match = "target.TARGET_TABLE = source.TARGET_TABLE"
+            column_match = "target.TARGET_COLUMN = source.TARGET_COLUMN"
+            confidence_replacement = """(source.CONFIDENCE >= target.CONFIDENCE
+                AND (source.VALIDATION_STATUS IN ('accepted', 'validated', 'published')
+                     OR target.VALIDATION_STATUS NOT IN ('accepted', 'validated', 'published')))"""
+        lifecycle = """CASE
+                    WHEN source.VALIDATION_STATUS = 'published' THEN 'published'
+                    WHEN source.VALIDATION_STATUS = 'validated'
+                         AND target.VALIDATION_STATUS <> 'published' THEN 'validated'
+                    WHEN source.VALIDATION_STATUS = 'accepted'
+                         AND target.VALIDATION_STATUS IN ('extracted', 'enriched') THEN 'accepted'
+                    ELSE target.VALIDATION_STATUS
+                END"""
+        # Both representations use the same authority; enrichment is not validation.
+        sql = f"""
+            MERGE INTO {self._patterns_table} target
+            USING (
+                SELECT
+                    f.value:pattern_id::STRING AS PATTERN_ID,
+                    f.value:content_hash::STRING AS CONTENT_HASH,
+                    NULLIF(f.value:reuse_key::STRING, '') AS REUSE_KEY,
+                    f.value:scope::STRING AS SCOPE,
+                    COALESCE(f.value:project_id::STRING, '') AS PROJECT_ID,
+                    COALESCE(f.value:sttm_id::STRING, '') AS STTM_ID,
+                    f.value:target_table::STRING AS TARGET_TABLE,
+                    f.value:target_column::STRING AS TARGET_COLUMN,
+                    f.value:payload AS PATTERN_PAYLOAD,
+                    f.value:confidence::FLOAT AS CONFIDENCE,
+                    f.value:validation_status::STRING AS VALIDATION_STATUS,
+                    COALESCE(f.value:support_key::STRING, '') AS SUPPORT_KEY
+                FROM TABLE(FLATTEN(INPUT => PARSE_JSON({self._quote(rows_json)}))) f
+            ) source
+            ON (
+                (source.REUSE_KEY IS NOT NULL
+                AND target.PATTERN_PAYLOAD:reuse_key::STRING = source.REUSE_KEY)
+                OR {hash_match}
+            )
+            AND {target_match}
+            AND {column_match}
+            {scope_match}
+            AND COALESCE(target.PATTERN_PAYLOAD:target_contract:contract_version::STRING, '')
+                = COALESCE(source.PATTERN_PAYLOAD:target_contract:contract_version::STRING, '')
+            WHEN MATCHED AND target.STATUS = 'active' AND target.SUPERSEDED_BY IS NULL THEN UPDATE SET
+                CONFIDENCE = IFF(
+                    {independent},
+                    LEAST(
+                        {_REUSE_CONFIDENCE_CAP},
+                        GREATEST(target.CONFIDENCE, {source_confidence}) + {_INDEPENDENT_SUPPORT_STEP}
+                    ),
+                    GREATEST(target.CONFIDENCE, {source_confidence})
+                ),
+                SUPPORT_COUNT = IFF({independent}, target.SUPPORT_COUNT + 1, target.SUPPORT_COUNT),
+                VALIDATION_STATUS = {lifecycle},
+                PATTERN_PAYLOAD = OBJECT_INSERT(
+                    OBJECT_INSERT(
+                    OBJECT_INSERT(
+                        CASE
+                            WHEN source.PATTERN_PAYLOAD:provenance:evidence_class::STRING
+                                 = 'explicit_user_correction'
+                              OR {confidence_replacement}
+                                THEN OBJECT_INSERT(source.PATTERN_PAYLOAD, 'pattern_id', target.PATTERN_ID, TRUE)
+                            ELSE target.PATTERN_PAYLOAD
+                        END,
+                        'support_keys', {support_keys}, TRUE
+                    ),
+                    'reuse_key',
+                    COALESCE(source.REUSE_KEY, target.PATTERN_PAYLOAD:reuse_key::STRING, ''),
+                    TRUE
+                    ), 'validation_status', {lifecycle}, TRUE
+                ),
+                UPDATED_AT = CURRENT_TIMESTAMP()
+            WHEN NOT MATCHED THEN INSERT (
+                PATTERN_ID, CONTENT_HASH, SCOPE, PROJECT_ID, STTM_ID,
+                TARGET_TABLE, TARGET_COLUMN, PATTERN_PAYLOAD, CONFIDENCE,
+                SUPPORT_COUNT, CONTRADICTION_COUNT, VALIDATION_STATUS,
+                STATUS, CREATED_AT, UPDATED_AT
+            ) VALUES (
+                source.PATTERN_ID, source.CONTENT_HASH, source.SCOPE,
+                NULLIF(source.PROJECT_ID, ''), NULLIF(source.STTM_ID, ''),
+                source.TARGET_TABLE, source.TARGET_COLUMN,
+                OBJECT_INSERT(
+                    source.PATTERN_PAYLOAD,
+                    'support_keys',
+                    IFF(source.SUPPORT_KEY = '', ARRAY_CONSTRUCT(), ARRAY_CONSTRUCT(source.SUPPORT_KEY)),
+                    TRUE
+                ),
+                source.CONFIDENCE,
+                1, 0, source.VALIDATION_STATUS,
+                'active', CURRENT_TIMESTAMP(), CURRENT_TIMESTAMP()
+            )
+            """
+        return sql
+
+    def read_pattern_history(self, *, history_ids: list[str]) -> list[dict[str, Any]]:
+        if not history_ids or len(history_ids) > 50:
+            raise ValueError("History reads require 1-50 exact IDs")
+        history = self._settings.qualify_table_name("TBL_FIR_PATTERN_HISTORY")
+        rows = self._session.sql(f"SELECT HISTORY_ID, PATTERN_ID, CANONICAL_KEY, RECORD_KIND, SUPPORT_KEY, PAYLOAD "
+            f"FROM {history} WHERE HISTORY_ID IN ({','.join('?' for _ in history_ids)})", params=history_ids).collect()
+        return [row.as_dict() for row in rows if str(row.as_dict().get("HISTORY_ID")) in history_ids]
+
+    def _archive_pattern_rows(self, rows: list[dict[str, Any]]) -> None:
+        """Archive observations and authoritative versions before any canonical mutation."""
+        history = self._settings.qualify_table_name("TBL_FIR_PATTERN_HISTORY")
+        observations = [{"history_id": "observation_" + _stable_hash(row), **row} for row in rows if row.get("payload")]
+        if observations:
+            self._session.sql(f"""
+            MERGE INTO {history} target USING (
+                SELECT f.value:history_id::STRING HISTORY_ID, f.value:pattern_id::STRING PATTERN_ID,
+                       f.value:reuse_key::STRING CANONICAL_KEY, f.value:support_key::STRING SUPPORT_KEY,
+                       f.value:payload PAYLOAD
+                FROM TABLE(FLATTEN(INPUT => PARSE_JSON(?))) f
+            ) source ON target.HISTORY_ID = source.HISTORY_ID
+            WHEN NOT MATCHED THEN INSERT (HISTORY_ID, PATTERN_ID, CANONICAL_KEY, RECORD_KIND, SUPPORT_KEY, PAYLOAD)
+                VALUES (source.HISTORY_ID, source.PATTERN_ID, source.CANONICAL_KEY, 'observation', source.SUPPORT_KEY, source.PAYLOAD)
+            """, params=[json.dumps(observations, default=str)]).collect()
+        self._session.sql(f"""
+            MERGE INTO {history} archived USING (
+                SELECT DISTINCT 'version_' || SHA2(TO_JSON(OBJECT_CONSTRUCT_KEEP_NULL(
+                       'pattern_id', current.PATTERN_ID, 'payload', current.PATTERN_PAYLOAD,
+                       'validation', current.VALIDATION_STATUS, 'status', current.STATUS,
+                       'superseded_by', current.SUPERSEDED_BY, 'support', current.SUPPORT_COUNT,
+                       'contradictions', current.CONTRADICTION_COUNT)), 256) HISTORY_ID,
+                       current.PATTERN_ID, current.PATTERN_PAYLOAD:reuse_key::STRING CANONICAL_KEY,
+                       OBJECT_CONSTRUCT_KEEP_NULL('payload', current.PATTERN_PAYLOAD,
+                           'validation_status', current.VALIDATION_STATUS, 'status', current.STATUS,
+                           'superseded_by', current.SUPERSEDED_BY, 'support_count', current.SUPPORT_COUNT,
+                           'contradiction_count', current.CONTRADICTION_COUNT) PAYLOAD
+                FROM {self._patterns_table} current, TABLE(FLATTEN(INPUT => PARSE_JSON(?))) incoming
+                WHERE current.PATTERN_PAYLOAD:reuse_key::STRING = incoming.value:reuse_key::STRING
+                   OR current.CONTENT_HASH = incoming.value:content_hash::STRING
+                   OR current.PATTERN_ID = incoming.value:pattern_id::STRING
+            ) source ON archived.HISTORY_ID = source.HISTORY_ID
+            WHEN NOT MATCHED THEN INSERT (HISTORY_ID, PATTERN_ID, CANONICAL_KEY, RECORD_KIND, PAYLOAD)
+                VALUES (source.HISTORY_ID, source.PATTERN_ID, source.CANONICAL_KEY, 'version', source.PAYLOAD)
+        """, params=[json.dumps(rows, default=str)]).collect()
+
     def upsert_patterns(
-        self, patterns: Iterable[TargetMappingPatternV2]
+        self, patterns: Iterable[TargetMappingPatternV2], *, _in_transaction: bool = False
     ) -> int:
-        count = 0
-        for pattern in patterns:
-            payload = pattern.model_dump(mode="json")
-            self._session.sql(
-                f"""
-                MERGE INTO {self._patterns_table} target
-                USING (
-                    SELECT
-                        {self._quote(pattern.pattern_id)} AS PATTERN_ID,
-                        {self._quote(pattern.content_hash)} AS CONTENT_HASH,
-                        {self._quote(pattern.scope)} AS SCOPE,
-                        {self._quote(pattern.project_id or '')} AS PROJECT_ID,
-                        {self._quote(pattern.sttm_id or '')} AS STTM_ID,
-                        {self._quote(str(pattern.target_contract.get('target_fqn') or ''))} AS TARGET_TABLE,
-                        {self._quote(str(pattern.target_contract.get('target_column') or ''))} AS TARGET_COLUMN,
-                        PARSE_JSON({self._quote(json.dumps(payload, default=str))}) AS PATTERN_PAYLOAD,
-                        {float(pattern.confidence)} AS CONFIDENCE,
-                        {self._quote(pattern.validation_status)} AS VALIDATION_STATUS
-                ) source
-                ON target.CONTENT_HASH = source.CONTENT_HASH
-                WHEN MATCHED THEN UPDATE SET
-                    CONFIDENCE = GREATEST(target.CONFIDENCE, source.CONFIDENCE),
-                    SUPPORT_COUNT = target.SUPPORT_COUNT + 1,
-                    VALIDATION_STATUS = CASE
-                        WHEN source.PATTERN_PAYLOAD:provenance:evidence_class::STRING
-                             = 'explicit_user_correction'
-                            THEN 'validated'
-                        WHEN source.VALIDATION_STATUS = 'published'
-                            THEN 'published'
-                        WHEN source.VALIDATION_STATUS = 'validated'
-                             AND target.VALIDATION_STATUS NOT IN ('published')
-                            THEN 'validated'
-                        WHEN source.VALIDATION_STATUS = 'accepted'
-                             AND target.VALIDATION_STATUS IN ('extracted', 'enriched')
-                            THEN 'accepted'
-                        ELSE target.VALIDATION_STATUS
-                    END,
-                    PATTERN_PAYLOAD = CASE
-                        WHEN source.PATTERN_PAYLOAD:provenance:evidence_class::STRING
-                             = 'explicit_user_correction'
-                            THEN source.PATTERN_PAYLOAD
-                        WHEN source.CONFIDENCE >= target.CONFIDENCE
-                            THEN source.PATTERN_PAYLOAD
-                        ELSE target.PATTERN_PAYLOAD
-                    END,
-                    UPDATED_AT = CURRENT_TIMESTAMP()
-                WHEN NOT MATCHED THEN INSERT (
-                    PATTERN_ID, CONTENT_HASH, SCOPE, PROJECT_ID, STTM_ID,
-                    TARGET_TABLE, TARGET_COLUMN, PATTERN_PAYLOAD, CONFIDENCE,
-                    SUPPORT_COUNT, CONTRADICTION_COUNT, VALIDATION_STATUS,
-                    STATUS, CREATED_AT, UPDATED_AT
-                ) VALUES (
-                    source.PATTERN_ID, source.CONTENT_HASH, source.SCOPE,
-                    NULLIF(source.PROJECT_ID, ''), NULLIF(source.STTM_ID, ''),
-                    source.TARGET_TABLE, source.TARGET_COLUMN,
-                    source.PATTERN_PAYLOAD, source.CONFIDENCE,
-                    1, 0, source.VALIDATION_STATUS,
-                    'active', CURRENT_TIMESTAMP(), CURRENT_TIMESTAMP()
-                )
-                """
-            ).collect()
-            count += 1
+        # One source row per reuse key keeps the MERGE deterministic.
+        by_identity: dict[str, TargetMappingPatternV2] = {}
+        history_enabled = getattr(self._settings, "fir_canonical_history_v1", False)
+        observations = list(patterns)
+        for pattern in observations:
+            if history_enabled:
+                from app.core.fir_canonical import canonical_key
+                pattern = pattern.model_copy(update={"reuse_key": canonical_key(pattern.model_dump(mode="json"))})
+            identity = pattern.reuse_key or pattern.content_hash
+            current = by_identity.get(identity)
+            if current is None or pattern.confidence > current.confidence:
+                by_identity[identity] = pattern
+        items = list(by_identity.values())
+        if history_enabled:
+            # One observation at a time retains each independent support key;
+            # a replay is still deduplicated by the existing support-key MERGE.
+            items = [pattern.model_copy(update={"reuse_key": canonical_key(pattern.model_dump(mode="json"))})
+                     for pattern in observations]
+        if not items:
+            return 0
+        # Bounded chunks keep each statement well under the SQL text limit.
+        chunk_size = 1 if history_enabled else 25
+        for start in range(0, len(items), chunk_size):
+            rows = [
+                {
+                    "pattern_id": pattern.pattern_id,
+                    "content_hash": pattern.content_hash,
+                    "reuse_key": pattern.reuse_key or "",
+                    "scope": pattern.scope,
+                    "project_id": pattern.project_id or "",
+                    "sttm_id": pattern.sttm_id or "",
+                    "target_table": str(pattern.target_contract.get("target_fqn") or pattern.target_contract.get("target_table") or ""),
+                    "target_column": str(pattern.target_contract.get("target_column") or ""),
+                    "payload": pattern.model_dump(mode="json"),
+                    "confidence": float(pattern.confidence),
+                    "validation_status": pattern.validation_status,
+                    "support_key": self._support_key(pattern),
+                }
+                for pattern in items[start : start + chunk_size]
+            ]
+            if history_enabled and not _in_transaction:
+                self._session.sql("BEGIN TRANSACTION").collect()
+            try:
+                if history_enabled:
+                    revoked = self._session.sql(f"SELECT PATTERN_ID FROM {self._patterns_table} "
+                        "WHERE CONTENT_HASH = ? AND (STATUS <> 'active' OR SUPERSEDED_BY IS NOT NULL) LIMIT 1",
+                        params=[rows[0]["content_hash"]]).collect()
+                    if revoked:
+                        raise ValueError("Revoked historical observation cannot reactivate a pattern")
+                    self._archive_pattern_rows(rows)
+                self._session.sql(self._merge_patterns_sql(json.dumps(rows, default=str))).collect()
+                if history_enabled and not _in_transaction:
+                    self._session.sql("COMMIT").collect()
+            except Exception:
+                if history_enabled and not _in_transaction:
+                    self._session.sql("ROLLBACK").collect()
+                raise
+        count = len(items)
         if count:
             # Same-replica readers must not retain an older target-column
             # pattern set. Cross-replica prepared contexts are versioned by the
@@ -426,7 +801,26 @@ class TargetMappingPatternService:
             invalidate_prepared_workspace_context_cache()
         return count
 
-    def record_correction(
+    def record_correction(self, *, original_pattern_id: str, corrected_pattern: dict[str, Any], actor: str,
+                          reason: str | None, evidence_ids: list[str]) -> TargetMappingPatternV2:
+        history_enabled = getattr(self._settings, "fir_canonical_history_v1", False)
+        if history_enabled:
+            self._session.sql("BEGIN TRANSACTION").collect()
+        try:
+            if history_enabled:
+                self._archive_pattern_rows([{"pattern_id": original_pattern_id, "payload": {},
+                                            "reuse_key": "", "content_hash": "", "support_key": ""}])
+            corrected = self._record_correction(original_pattern_id=original_pattern_id, corrected_pattern=corrected_pattern,
+                actor=actor, reason=reason, evidence_ids=evidence_ids)
+            if history_enabled:
+                self._session.sql("COMMIT").collect()
+            return corrected
+        except Exception:
+            if history_enabled:
+                self._session.sql("ROLLBACK").collect()
+            raise
+
+    def _record_correction(
         self,
         *,
         original_pattern_id: str,
@@ -452,7 +846,7 @@ class TargetMappingPatternService:
             raise ValueError("Target mapping pattern has invalid payload")
         merged = {**original, **corrected_pattern}
         merged["pattern_id"] = f"tmp_{uuid.uuid4().hex[:24]}"
-        merged["validation_status"] = "validated"
+        merged["validation_status"] = "accepted"
         merged["confidence"] = max(float(merged.get("confidence") or 0.0), 0.99)
         merged["provenance"] = {
             **(
@@ -477,6 +871,7 @@ class TargetMappingPatternService:
             }
         )
         merged["superseded_by"] = None
+        merged["contradiction_count"] = 0
         merged["content_hash"] = _stable_hash(
             {
                 "corrected_from": original_pattern_id,
@@ -492,19 +887,95 @@ class TargetMappingPatternService:
                 ),
             }
         )
+        if getattr(self._settings, "fir_canonical_history_v1", False):
+            from app.core.fir_canonical import canonical_key
+            merged["reuse_key"] = canonical_key(merged)
+        else:
+            merged["reuse_key"] = reuse_key_for_payload(merged)
         corrected = TargetMappingPatternV2.model_validate(merged)
-        self.upsert_patterns([corrected])
+        self.upsert_patterns([corrected], _in_transaction=getattr(self._settings, "fir_canonical_history_v1", False))
+        # A correction that keeps the same reuse key (for example only the rule
+        # description changed) merges into the original row; superseding it
+        # would deactivate the correction itself.
         self._session.sql(
             f"""
             UPDATE {self._patterns_table}
             SET STATUS = 'inactive',
                 VALIDATION_STATUS = 'rejected',
-                SUPERSEDED_BY = {self._quote(corrected.pattern_id)},
+                CONTRADICTION_COUNT = COALESCE(CONTRADICTION_COUNT, 0) + 1,
+                SUPERSEDED_BY = COALESCE(
+                    (
+                        SELECT MAX(PATTERN_ID)
+                        FROM {self._patterns_table}
+                        WHERE PATTERN_PAYLOAD:reuse_key::STRING = {self._quote(corrected.reuse_key)}
+                          AND STATUS = 'active'
+                    ),
+                    {self._quote(corrected.pattern_id)}
+                ),
                 UPDATED_AT = CURRENT_TIMESTAMP()
             WHERE PATTERN_ID = {self._quote(original_pattern_id)}
+              AND COALESCE(PATTERN_PAYLOAD:reuse_key::STRING, '') <> {self._quote(corrected.reuse_key)}
             """
         ).collect()
         return corrected
+
+    def supersede_published_patterns(self, *, sttm_id, publication_version_id):
+        """Idempotently supersede different recipes for this STTM/target publication."""
+        self._session.sql(f"""
+            UPDATE {self._patterns_table} old
+            SET SUPERSEDED_BY = current.PATTERN_ID, STATUS = 'inactive', UPDATED_AT = CURRENT_TIMESTAMP()
+            FROM (
+                SELECT PATTERN_ID, STTM_ID, TARGET_COLUMN, PATTERN_PAYLOAD
+                FROM {self._patterns_table}
+                WHERE TO_VARCHAR(STTM_ID) = ? AND VALIDATION_STATUS = 'published'
+                  AND PATTERN_PAYLOAD:provenance:publication_version_id::STRING = ?
+                  AND STATUS = 'active' AND SUPERSEDED_BY IS NULL
+                QUALIFY ROW_NUMBER() OVER (PARTITION BY STTM_ID, TARGET_COLUMN ORDER BY UPDATED_AT DESC, PATTERN_ID) = 1
+            ) current
+            WHERE old.STTM_ID = current.STTM_ID AND UPPER(old.TARGET_COLUMN) = UPPER(current.TARGET_COLUMN)
+              AND old.PATTERN_ID <> current.PATTERN_ID AND old.SUPERSEDED_BY IS NULL
+              AND old.VALIDATION_STATUS = 'published'
+              AND TRY_TO_NUMBER(old.PATTERN_PAYLOAD:provenance:publication_version_id::STRING) < TRY_TO_NUMBER(?)
+              AND COALESCE(old.PATTERN_PAYLOAD:mapping_recipe::STRING, '') <> COALESCE(current.PATTERN_PAYLOAD:mapping_recipe::STRING, '')
+        """, params=[str(sttm_id), str(publication_version_id), str(publication_version_id)]).collect()
+
+    def _persisted_job_patterns(self, patterns: list[TargetMappingPatternV2]) -> list[TargetMappingPatternV2]:
+        """Resolve the actual MERGE winners before constructing foreign work IDs."""
+        resolved: dict[str, TargetMappingPatternV2] = {}
+        normalized = []
+        for pattern in patterns:
+            if getattr(self._settings, "fir_canonical_history_v1", False):
+                from app.core.fir_canonical import canonical_key
+                pattern = pattern.model_copy(update={"reuse_key":canonical_key(pattern.model_dump(mode="json"))})
+            normalized.append(pattern)
+        # At most 50 canonical lookups per statement, instead of one round trip per row.
+        for start in range(0,len(normalized),50):
+            chunk = normalized[start:start+50]
+            queries, params = [], []
+            for ordinal, pattern in enumerate(chunk):
+                queries.append(f"SELECT {ordinal} ORDINAL, PATTERN_ID FROM {self._patterns_table} WHERE STATUS = 'active' AND SUPERSEDED_BY IS NULL "
+                    "AND TARGET_TABLE = ? AND TARGET_COLUMN = ? "
+                    "AND (CONTENT_HASH = ? OR (? <> '' AND PATTERN_PAYLOAD:reuse_key::STRING = ?)) "
+                    "AND COALESCE(PATTERN_PAYLOAD:target_contract:contract_version::STRING, '') = ? "
+                    "AND SCOPE = ? AND (SCOPE NOT IN ('project','mapping') OR COALESCE(PROJECT_ID,'') = ?) "
+                    "AND (SCOPE <> 'mapping' OR COALESCE(STTM_ID,'') = ?) QUALIFY ROW_NUMBER() OVER (ORDER BY PATTERN_ID) <= 2")
+                params.extend([str(pattern.target_contract.get('target_fqn') or pattern.target_contract.get('target_table') or ''),
+                    str(pattern.target_contract.get('target_column') or ''),pattern.content_hash,pattern.reuse_key or '',pattern.reuse_key or '',
+                    str(pattern.target_contract.get('contract_version') or ''),pattern.scope,pattern.project_id or '',pattern.sttm_id or ''])
+            if not queries:
+                continue
+            rows = self._session.sql(' UNION ALL '.join(queries),params=params).collect()
+            winners = {index:set() for index in range(len(chunk))}
+            for row in rows:
+                data = row.as_dict() if hasattr(row,'as_dict') else dict(row)
+                winners[int(data['ORDINAL'])].add(str(data['PATTERN_ID']))
+            for ordinal, pattern in enumerate(chunk):
+                identifiers = winners[ordinal]
+                if len(identifiers) != 1:
+                    raise ValueError("Learning work requires one unambiguous persisted canonical pattern")
+                identifier = next(iter(identifiers))
+                resolved.setdefault(identifier,pattern.model_copy(update={'pattern_id':identifier}))
+        return list(resolved.values())
 
     def create_learning_job(
         self,
@@ -512,19 +983,23 @@ class TargetMappingPatternService:
         asset_id: str,
         project_id: str,
         patterns: list[TargetMappingPatternV2],
+        processing_generation: str | None = None,
     ) -> FIRLearningJobResponse:
+        patterns = self._persisted_job_patterns(patterns)
         # A re-upload of identical evidence must resume the same durable job,
         # not create another enrichment pass. Pattern content hashes include
         # target identity, source evidence, and extraction semantics.
-        extraction_version = "2"
+        extraction_version = "3_canonical_work_ids"
         job_hash = _stable_hash(
             {
                 "asset_id": asset_id,
                 "project_id": project_id,
                 "extraction_version": extraction_version,
+                **({'processing_generation': processing_generation} if processing_generation else {}),
                 "pattern_content_hashes": sorted(
                     pattern.content_hash for pattern in patterns
                 ),
+                "canonical_pattern_ids": sorted(pattern.pattern_id for pattern in patterns),
             }
         )
         job_id = f"firjob_{job_hash[:32]}"
@@ -544,7 +1019,7 @@ class TargetMappingPatternService:
                 FAILED_PATTERN_COUNT, CHECKPOINT, CREATED_AT, UPDATED_AT
             ) VALUES (
                 source.LEARNING_JOB_ID, source.ASSET_ID, source.PROJECT_ID,
-                'running', 'target_row_extraction', {len(patterns)}, 0, 0,
+                'initializing', 'target_row_extraction', {len(patterns)}, 0, 0,
                 OBJECT_CONSTRUCT(
                     'extraction_version', {self._quote(extraction_version)},
                     'asset_id', source.ASSET_ID
@@ -587,45 +1062,41 @@ class TargetMappingPatternService:
                 {"asset_id": asset_id, "pattern_count": len(patterns)},
             ),
         ]
+        # One bound batch avoids a lock/round trip for every pattern. Keep
+        # item IDs stable so an interrupted initialization can be resumed.
+        documents = []
         for item_type, identity, payload in items:
-            item_hash = _stable_hash(
-                {
-                    "job": job_id,
-                    "type": item_type,
-                    "identity": identity,
-                    "version": extraction_version,
-                }
-            )
-            initial_status = (
-                "completed"
-                if item_type in {"document_parse"}
-                else "pending"
-            )
-            self._session.sql(
-                f"""
-                MERGE INTO {self._items_table} target
-                USING (
-                    SELECT
-                        {self._quote(f'firitem_{item_hash[:24]}')} AS WORK_ITEM_ID,
-                        {self._quote(job_id)} AS LEARNING_JOB_ID,
-                        {self._quote(item_type)} AS WORK_ITEM_TYPE,
-                        {self._quote(item_hash)} AS IDEMPOTENCY_KEY,
-                        PARSE_JSON({self._quote(json.dumps(payload))}) AS PAYLOAD,
-                        {self._quote(initial_status)} AS STATUS
-                ) source
-                ON target.IDEMPOTENCY_KEY = source.IDEMPOTENCY_KEY
-                WHEN NOT MATCHED THEN INSERT (
-                    WORK_ITEM_ID, LEARNING_JOB_ID, WORK_ITEM_TYPE,
-                    IDEMPOTENCY_KEY, PAYLOAD, STATUS, ATTEMPT_COUNT,
-                    CREATED_AT, UPDATED_AT
-                ) VALUES (
-                    source.WORK_ITEM_ID, source.LEARNING_JOB_ID,
-                    source.WORK_ITEM_TYPE, source.IDEMPOTENCY_KEY,
-                    source.PAYLOAD, source.STATUS, 0,
-                    CURRENT_TIMESTAMP(), CURRENT_TIMESTAMP()
-                )
-                """
-            ).collect()
+            item_hash = _stable_hash({'job': job_id, 'type': item_type,
+                'identity': identity, 'version': extraction_version})
+            documents.append({'WORK_ITEM_ID': f'firitem_{item_hash[:24]}',
+                'LEARNING_JOB_ID': job_id, 'WORK_ITEM_TYPE': item_type,
+                'IDEMPOTENCY_KEY': item_hash, 'PAYLOAD': payload,
+                'STATUS': 'completed' if item_type == 'document_parse' else 'pending'})
+        # Bounded metadata batches; no caller/model text is interpolated into SQL.
+        work_started = time.perf_counter()
+        for offset in range(0, len(documents), 100):
+            self._session.sql(f"""
+                MERGE INTO {self._items_table} target USING (
+                  SELECT VALUE:WORK_ITEM_ID::VARCHAR AS WORK_ITEM_ID,
+                    VALUE:LEARNING_JOB_ID::VARCHAR AS LEARNING_JOB_ID,
+                    VALUE:WORK_ITEM_TYPE::VARCHAR AS WORK_ITEM_TYPE,
+                    VALUE:IDEMPOTENCY_KEY::VARCHAR AS IDEMPOTENCY_KEY,
+                    VALUE:PAYLOAD AS PAYLOAD, VALUE:STATUS::VARCHAR AS STATUS
+                  FROM TABLE(FLATTEN(INPUT => PARSE_JSON(?)))
+                ) source ON target.IDEMPOTENCY_KEY = source.IDEMPOTENCY_KEY
+                WHEN NOT MATCHED THEN INSERT (WORK_ITEM_ID, LEARNING_JOB_ID,
+                  WORK_ITEM_TYPE, IDEMPOTENCY_KEY, PAYLOAD, STATUS, ATTEMPT_COUNT,
+                  CREATED_AT, UPDATED_AT) VALUES (source.WORK_ITEM_ID,
+                  source.LEARNING_JOB_ID, source.WORK_ITEM_TYPE,
+                  source.IDEMPOTENCY_KEY, source.PAYLOAD, source.STATUS, 0,
+                  CURRENT_TIMESTAMP(), CURRENT_TIMESTAMP())
+            """, params=[json.dumps(documents[offset:offset+100])]).collect()
+        observe('sql_upload.learning_work_items.duration_ms',(time.perf_counter()-work_started)*1000)
+        self._session.sql(
+            f"UPDATE {self._jobs_table} SET STATUS = 'running', STAGE = 'semantic_enrichment', "
+            "UPDATED_AT = CURRENT_TIMESTAMP() WHERE LEARNING_JOB_ID = ? AND STATUS = 'initializing'",
+            params=[job_id],
+        ).collect()
         existing = self.get_job(job_id)
         if existing is not None:
             return existing
@@ -654,7 +1125,7 @@ class TargetMappingPatternService:
         Deterministic target extraction has already been persisted before this
         method runs, so a Cortex timeout cannot lose per-column evidence.
         """
-        worker = worker_id or f"fir-worker-{uuid.uuid4().hex[:12]}"
+        worker = f"{worker_id or 'fir-worker'}:{uuid.uuid4().hex}"
         limit = max(
             1,
             min(
@@ -668,7 +1139,7 @@ class TargetMappingPatternService:
             raise ValueError(f"FIR learning job {job_id} was not found")
         if not self._settings.fir_pipeline_enabled:
             raise RuntimeError("The FIR pipeline is disabled.")
-        if job.status == "paused":
+        if job.status in {"paused", "initializing"}:
             return job
         if job.status in {"completed", "failed"}:
             return job
@@ -710,7 +1181,21 @@ class TargetMappingPatternService:
             if not isinstance(payload, dict):
                 payload = {}
             attempts = int(data.get("ATTEMPT_COUNT") or 0)
-            self._session.sql(
+            if not self._work_dependencies_complete(
+                job_id, item_type, expected_pattern_count=job.discovered_pattern_count
+            ):
+                continue
+            if attempts >= int(self._settings.fir_agent_retry_limit):
+                self._session.sql(
+                    f"UPDATE {self._items_table} SET STATUS = 'dead_letter', "
+                    "LEASE_OWNER = NULL, LEASE_EXPIRES_AT = NULL, UPDATED_AT = CURRENT_TIMESTAMP(), "
+                    "ERROR = OBJECT_CONSTRUCT('category', 'attempts_exhausted') "
+                    "WHERE WORK_ITEM_ID = ? AND (STATUS = 'pending' OR "
+                    "(STATUS = 'running' AND LEASE_EXPIRES_AT < CURRENT_TIMESTAMP()))",
+                    params=[item_id],
+                ).collect()
+                continue
+            claimed = self._session.sql(
                 f"""
                 UPDATE {self._items_table}
                 SET STATUS = 'running',
@@ -723,6 +1208,7 @@ class TargetMappingPatternService:
                     ATTEMPT_COUNT = ATTEMPT_COUNT + 1,
                     UPDATED_AT = CURRENT_TIMESTAMP()
                 WHERE WORK_ITEM_ID = {self._quote(item_id)}
+                  AND ATTEMPT_COUNT < {int(self._settings.fir_agent_retry_limit)}
                   AND (
                         STATUS = 'pending'
                         OR (
@@ -732,6 +1218,8 @@ class TargetMappingPatternService:
                       )
                 """
             ).collect()
+            if not self._work_item_changed(claimed):
+                continue
             lease_rows = self._session.sql(
                 f"""
                 SELECT LEASE_OWNER, STATUS
@@ -748,7 +1236,7 @@ class TargetMappingPatternService:
                 continue
             try:
                 result = self._process_work_item(item_type, payload)
-                self._session.sql(
+                completed = self._session.sql(
                     f"""
                     UPDATE {self._items_table}
                     SET STATUS = 'completed',
@@ -760,8 +1248,12 @@ class TargetMappingPatternService:
                         UPDATED_AT = CURRENT_TIMESTAMP()
                     WHERE WORK_ITEM_ID = {self._quote(item_id)}
                       AND LEASE_OWNER = {self._quote(worker)}
+                      AND STATUS = 'running'
+                      AND LEASE_EXPIRES_AT > CURRENT_TIMESTAMP()
                     """
                 ).collect()
+                if not self._work_item_changed(completed):
+                    raise RuntimeError("FIR work-item lease expired or was replaced before completion.")
             except _FIRWorkDeferred as exc:
                 self._session.sql(
                     f"""
@@ -778,6 +1270,7 @@ class TargetMappingPatternService:
                         UPDATED_AT = CURRENT_TIMESTAMP()
                     WHERE WORK_ITEM_ID = {self._quote(item_id)}
                       AND LEASE_OWNER = {self._quote(worker)}
+                      AND STATUS = 'running' AND LEASE_EXPIRES_AT > CURRENT_TIMESTAMP()
                     """
                 ).collect()
                 break
@@ -813,9 +1306,49 @@ class TargetMappingPatternService:
                         UPDATED_AT = CURRENT_TIMESTAMP()
                     WHERE WORK_ITEM_ID = {self._quote(item_id)}
                       AND LEASE_OWNER = {self._quote(worker)}
+                      AND STATUS = 'running' AND LEASE_EXPIRES_AT > CURRENT_TIMESTAMP()
                     """
                 ).collect()
         return self._refresh_job(job_id)
+
+    @staticmethod
+    def _work_item_changed(rows: list[Any]) -> bool:
+        if not rows:
+            return False
+        result = rows[0].as_dict() if hasattr(rows[0], "as_dict") else dict(rows[0])
+        return any(isinstance(value, (int, float)) and value > 0 for value in result.values())
+
+    def _work_dependencies_complete(
+        self, job_id: str, item_type: str, *, expected_pattern_count: int
+    ) -> bool:
+        stages = (
+            "document_parse", "semantic_enrichment", "pattern_conflict_analysis",
+            "agent_semantic_enrichment", "recommendation_generation", "search_index_promotion",
+        )
+        if item_type not in stages:
+            raise ValueError(f"Unsupported FIR work stage: {item_type}")
+        required = stages[:stages.index(item_type)]
+        if not required:
+            return True
+        rows = self._session.sql(
+            f"SELECT WORK_ITEM_TYPE, COUNT(*) AS ITEM_COUNT, "
+            "COUNT_IF(COALESCE(STATUS, '') <> 'completed') AS INCOMPLETE_DEPENDENCIES "
+            f"FROM {self._items_table} WHERE LEARNING_JOB_ID = ? "
+            f"AND WORK_ITEM_TYPE IN ({', '.join('?' for _ in required)}) "
+            "GROUP BY WORK_ITEM_TYPE",
+            params=[job_id, *required],
+        ).collect()
+        if not rows:
+            raise RuntimeError("FIR dependency status could not be verified.")
+        inventory = {row.as_dict()["WORK_ITEM_TYPE"]: row.as_dict() for row in rows}
+        for stage in required:
+            expected = expected_pattern_count if stage == "semantic_enrichment" else 1
+            actual = inventory.get(stage, {})
+            if int(actual.get("ITEM_COUNT") or 0) != expected:
+                return False
+            if int(actual.get("INCOMPLETE_DEPENDENCIES") or 0):
+                return False
+        return True
 
     @staticmethod
     def _is_transient_failure(exc: Exception) -> bool:
@@ -839,11 +1372,22 @@ class TargetMappingPatternService:
     def _process_work_item(
         self, item_type: str, payload: dict[str, Any]
     ) -> dict[str, Any]:
-        if item_type == "semantic_enrichment":
+        if item_type == "semantic_enrichment" and getattr(self._settings, "fir_canonical_history_v1", False):
+            self._session.sql("BEGIN TRANSACTION").collect()
+            try:
+                self._archive_pattern_rows([{"pattern_id": str(payload.get("pattern_id") or ""), "payload": {},
+                                            "reuse_key": "", "content_hash": "", "support_key": ""}])
+                result = self._process_work_item("canonical_semantic_enrichment", payload)
+                self._session.sql("COMMIT").collect()
+                return result
+            except Exception:
+                self._session.sql("ROLLBACK").collect()
+                raise
+        if item_type in {"semantic_enrichment", "canonical_semantic_enrichment"}:
             pattern_id = str(payload.get("pattern_id") or "")
             rows = self._session.sql(
                 f"""
-                SELECT PATTERN_PAYLOAD
+                SELECT PATTERN_PAYLOAD, VALIDATION_STATUS
                 FROM {self._patterns_table}
                 WHERE PATTERN_ID = {self._quote(pattern_id)}
                 LIMIT 1
@@ -892,7 +1436,10 @@ class TargetMappingPatternService:
                     "The mapping must pass compilation and validation before application.",
                 }
             )
-            pattern_payload["validation_status"] = "enriched"
+            current_validation = rows[0].as_dict().get("VALIDATION_STATUS") or pattern_payload.get("validation_status")
+            pattern_payload["validation_status"] = (
+                "enriched" if current_validation == "extracted" else current_validation
+            )
             self._session.sql(
                 f"""
                 UPDATE {self._patterns_table}
@@ -933,9 +1480,11 @@ class TargetMappingPatternService:
                   AND PATTERN_PAYLOAD:provenance:asset_id::STRING = {self._quote(asset_id)}
                 """
             ).collect()
+            if not escalation_rows:
+                raise RuntimeError("FIR escalation requirements could not be verified.")
             escalation_count = int(
                 escalation_rows[0].as_dict().get("ESCALATION_COUNT") or 0
-            ) if escalation_rows else 0
+            )
             if escalation_count == 0:
                 return {
                     "asset_id": asset_id,
@@ -981,72 +1530,56 @@ class TargetMappingPatternService:
                 raise _FIRWorkDeferred(
                     f"FIR agent work deferred: {status.replace('_', ' ')}."
                 )
-            if status not in {"success", "no_work"}:
+            if status != "success" or not response.get("agent_invoked") or response.get("errors"):
                 raise RuntimeError(
                     f"FIR agent enrichment failed with status {status or 'unknown'}."
                 )
             return {
                 "asset_id": payload.get("asset_id"),
-                "status": "agent_enriched",
+                "status": "agent_response_received",
+                "persisted_agent_outcomes_verified": False,
                 "agent_result": response,
             }
 
         if item_type == "pattern_conflict_analysis":
             asset_id = str(payload.get("asset_id") or "")
-            self._session.sql(
+            # Different source recipes for one target are not contradictions.
+            # Explicit corrections/supersession own negative evidence. This
+            # stage inventories alternatives without invalidating other firms.
+            rows = self._session.sql(
                 f"""
-                UPDATE {self._patterns_table} target
-                SET CONTRADICTION_COUNT = conflicts.CONTRADICTION_COUNT,
-                    UPDATED_AT = CURRENT_TIMESTAMP()
-                FROM (
-                    SELECT TARGET_TABLE, TARGET_COLUMN,
-                           GREATEST(COUNT(DISTINCT CONTENT_HASH) - 1, 0)
-                               AS CONTRADICTION_COUNT
-                    FROM {self._patterns_table}
-                    WHERE STATUS = 'active'
-                    GROUP BY TARGET_TABLE, TARGET_COLUMN
-                ) conflicts
-                WHERE target.TARGET_TABLE = conflicts.TARGET_TABLE
-                  AND target.TARGET_COLUMN = conflicts.TARGET_COLUMN
-                """
+                SELECT TARGET_TABLE, TARGET_COLUMN, COUNT(*) AS ACTIVE_RECIPE_COUNT
+                FROM {self._patterns_table}
+                WHERE STATUS = 'active' AND SUPERSEDED_BY IS NULL
+                  AND PATTERN_PAYLOAD:provenance:asset_id::STRING = ?
+                GROUP BY TARGET_TABLE, TARGET_COLUMN
+                """,
+                params=[asset_id],
             ).collect()
-            return {"asset_id": asset_id, "status": "conflicts_analyzed"}
+            return {"asset_id": asset_id, "status": "conflicts_analyzed",
+                    "target_groups": len(rows), "policy": "explicit_negative_evidence_only"}
 
         if item_type == "recommendation_generation":
             return {
                 "asset_id": payload.get("asset_id"),
-                "status": "patterns_available_for_ranked_retrieval",
+                "status": "postprocessing_complete",
+                "recommendation_generation_verified": False,
             }
         if item_type == "search_index_promotion":
             asset_id = str(payload.get("asset_id") or "")
-            try:
-                self._session.sql(
-                    f"""
-                    UPDATE {self._observability_table}
-                    SET PATTERNS_PROMOTED = {int(payload.get('pattern_count') or 0)},
-                        RESULT_VALIDATION_STATUS = 'promoted',
-                        UPDATED_AT = CURRENT_TIMESTAMP()
-                    WHERE RUN_ID = (
-                        SELECT RUN_ID
-                        FROM {self._observability_table}
-                        WHERE ASSET_ID = {self._quote(asset_id)}
-                        ORDER BY STARTED_AT DESC
-                        LIMIT 1
-                    )
-                    """
-                ).collect()
-            except Exception:
-                # A rolling deployment may not have the telemetry table yet.
-                pass
             return {
                 "asset_id": asset_id,
-                "status": "content_addressed_patterns_promoted",
+                "status": "ready_for_search_refresh",
+                "search_visibility_verified": False,
             }
         if item_type == "document_parse":
             return {"asset_id": payload.get("asset_id"), "status": "parsed"}
         raise ValueError(f"Unsupported FIR work item type: {item_type}")
 
     def _refresh_job(self, job_id: str) -> FIRLearningJobResponse:
+        existing = self.get_job(job_id)
+        if existing is None:
+            raise ValueError(f"FIR learning job {job_id} was not found")
         counts = self._session.sql(
             f"""
             SELECT
@@ -1059,32 +1592,39 @@ class TargetMappingPatternService:
                     WORK_ITEM_TYPE = 'semantic_enrichment'
                     AND STATUS = 'dead_letter'
                 ) AS FAILED,
-                COUNT_IF(STATUS IN ('pending', 'running')) AS REMAINING,
-                COUNT_IF(STATUS = 'dead_letter') AS DEAD_LETTER
+                COUNT_IF(COALESCE(STATUS, '') NOT IN ('completed', 'dead_letter')) AS REMAINING,
+                COUNT_IF(STATUS = 'dead_letter') AS DEAD_LETTER,
+                COUNT(*) AS TOTAL_ITEMS
             FROM {self._items_table}
             WHERE LEARNING_JOB_ID = {self._quote(job_id)}
             """
         ).collect()[0].as_dict()
-        discovered = int(counts.get("DISCOVERED") or 0)
+        discovered = existing.discovered_pattern_count
+        incomplete_inventory = (
+            int(counts.get("DISCOVERED") or 0) != discovered
+            or int(counts.get("TOTAL_ITEMS") or 0) != discovered + 5
+        )
         completed = int(counts.get("COMPLETED") or 0)
         failed = int(counts.get("FAILED") or 0)
         remaining = int(counts.get("REMAINING") or 0)
         dead_letter = int(counts.get("DEAD_LETTER") or 0)
-        status = "running" if remaining else ("failed" if dead_letter else "completed")
+        status = "failed" if dead_letter or incomplete_inventory else "running" if remaining else "completed"
         stage = "semantic_enrichment" if completed + failed < discovered else (
-            "failed" if status == "failed" else "completed"
+            "failed" if status == "failed" else "downstream_processing" if remaining else "completed"
         )
+        if incomplete_inventory:
+            stage = "incomplete_work_inventory"
         checkpoint = {
             "completed_patterns": completed,
             "failed_patterns": failed,
             "remaining_work_items": remaining,
+            "incomplete_work_inventory": incomplete_inventory,
         }
         self._session.sql(
             f"""
             UPDATE {self._jobs_table}
             SET STATUS = {self._quote(status)},
                 STAGE = {self._quote(stage)},
-                DISCOVERED_PATTERN_COUNT = {discovered},
                 COMPLETED_PATTERN_COUNT = {completed},
                 FAILED_PATTERN_COUNT = {failed},
                 CHECKPOINT = PARSE_JSON({self._quote(json.dumps(checkpoint))}),
@@ -1348,9 +1888,46 @@ class TargetMappingPatternService:
         derived_outputs: list[str] | None = None,
         workspace_context_id: str | None = None,
         project_id: str | None = None,
+        linked_project_ids: list[str] | None = None,
         logical_target_key: str | None = None,
         limit: int = 100,
+        per_column_limit: int = 4,
+        additional_pattern_ids: list[str] | None = None,
+        discovered_only: bool = False,
+        eligible_pattern_ids: list[str] | None = None,
+        hard_positive_limit: bool = False,
+        diagnostics: dict[str, Any] | None = None,
     ) -> list[TargetMappingPatternCandidate]:
+        def excluded(pattern_id, target_column, stage, reason, **details):
+            if diagnostics is not None:
+                diagnostics.setdefault("exclusions", []).append({
+                    "pattern_id": pattern_id, "target_column": target_column,
+                    "stage": stage, "reason": reason, **details,
+                })
+
+        # Bound query width, not total target coverage. Each page gets its own
+        # per-target quota; required corrections bypass that quota below.
+        normalized_columns = list(dict.fromkeys(str(column) for column in target_columns))
+        if len(normalized_columns) > 50:
+            candidates: dict[str, TargetMappingPatternCandidate] = {}
+            for start in range(0, len(normalized_columns), 50):
+                page = normalized_columns[start:start + 50]
+                for candidate in self.retrieve_candidates(
+                    target_table=target_table, target_columns=page, source_tables=source_tables,
+                    source_columns=source_columns, source_column_profiles=source_column_profiles,
+                    crm_family=crm_family, relationship_paths=relationship_paths, derived_outputs=derived_outputs,
+                    workspace_context_id=workspace_context_id, project_id=project_id,
+                    linked_project_ids=linked_project_ids, logical_target_key=logical_target_key,
+                    limit=max(len(page) * per_column_limit, 20), per_column_limit=per_column_limit,
+                    additional_pattern_ids=additional_pattern_ids,
+                    discovered_only=discovered_only,
+                    eligible_pattern_ids=eligible_pattern_ids,
+                    hard_positive_limit=hard_positive_limit,
+                    diagnostics=diagnostics,
+                ):
+                    candidates.setdefault(candidate.pattern.pattern_id, candidate)
+            return list(candidates.values())
+        logical_target_key = optional_identifier(logical_target_key)
         target_leaf = str(target_table).split(".")[-1]
         target_predicates = [
             f"UPPER(TARGET_TABLE) = UPPER({self._quote(target_table)})",
@@ -1361,28 +1938,57 @@ class TargetMappingPatternService:
                 "UPPER(PATTERN_PAYLOAD:target_contract:logical_target_key::STRING) = "
                 f"UPPER({self._quote(logical_target_key)})"
             )
-        predicates = [f"({' OR '.join(target_predicates)})", "STATUS = 'active'"]
+        predicates = [f"({' OR '.join(target_predicates)})", "STATUS = 'active'",
+                      "COALESCE(VALIDATION_STATUS, '') <> 'rejected'", "SUPERSEDED_BY IS NULL"]
+        query_params = None
+        if discovered_only:
+            identifiers = sorted(set(additional_pattern_ids or []))
+            if not identifiers:
+                return []
+            predicates.append(f"PATTERN_ID IN ({','.join('?' for _ in identifiers)})")
+            query_params = identifiers
+        if eligible_pattern_ids is not None:
+            if not eligible_pattern_ids:
+                return []
+            identifiers = sorted(set(eligible_pattern_ids))
+            predicates.append(f"PATTERN_ID IN ({','.join('?' for _ in identifiers)})")
+            query_params = [*(query_params or []), *identifiers]
+        if self._settings.automap_hybrid_context_v1 is True:
+            predicates.extend([
+                "VALIDATION_STATUS IN ('accepted', 'validated', 'published')",
+                "COALESCE(CONTRADICTION_COUNT, 0) = 0",
+                "COALESCE(PATTERN_PAYLOAD:provenance:evidence_class::STRING, '') NOT IN ('unvalidated_authored_sql', 'unvalidated_authored_mapping_workbook')",
+            ])
         if target_columns:
             values = ", ".join(
                 self._quote(str(item).upper()) for item in target_columns
             )
             predicates.append(f"UPPER(TARGET_COLUMN) IN ({values})")
+        linked = [str(value) for value in linked_project_ids or [] if value and str(value) != str(project_id)]
         if project_id:
-            predicates.append(
-                f"(SCOPE = 'client' OR PROJECT_ID = {self._quote(project_id)})"
-            )
-        if workspace_context_id:
-            predicates.append(
-                "(STTM_ID IS NULL OR "
-                f"STTM_ID = {self._quote(workspace_context_id)})"
-            )
-        rows = self._session.sql(
-            f"""
-            SELECT PATTERN_PAYLOAD, SUPPORT_COUNT, CONTRADICTION_COUNT,
-                   VALIDATION_STATUS, CONFIDENCE
-            FROM {self._patterns_table}
-            WHERE {' AND '.join(predicates)}
-            ORDER BY
+            # Reusable client recipes cross projects; project overrides do not.
+            predicates.append(f"(SCOPE <> 'project' OR PROJECT_ID = {self._quote(project_id)})")
+        else:
+            predicates.append("SCOPE <> 'project'")
+        predicates.append(
+            f"(SCOPE <> 'mapping' OR STTM_ID = {self._quote(workspace_context_id)})"
+            if workspace_context_id else "SCOPE <> 'mapping'"
+        )
+        # Other mappings' published patterns are the evidence a new mapping
+        # needs most, so the current mapping is ranked first, never filtered to.
+        scope_rank = "3"
+        if workspace_context_id or project_id:
+            scope_cases = []
+            if workspace_context_id:
+                scope_cases.append(f"WHEN STTM_ID = {self._quote(workspace_context_id)} THEN 0")
+            if project_id:
+                scope_cases.append(f"WHEN PROJECT_ID = {self._quote(project_id)} THEN 1")
+            if linked:
+                scope_cases.append(
+                    f"WHEN PROJECT_ID IN ({', '.join(self._quote(value) for value in linked)}) THEN 2"
+                )
+            scope_rank = f"CASE {' '.join(scope_cases)} ELSE 3 END"
+        evidence_tier = """
                 CASE
                     WHEN PATTERN_PAYLOAD:provenance:evidence_class::STRING
                          = 'explicit_user_correction' THEN 1
@@ -1409,11 +2015,22 @@ class TargetMappingPatternService:
                     WHEN PATTERN_PAYLOAD:provenance:evidence_class::STRING
                          = 'name_similarity' THEN 8
                     ELSE 9
-                END,
-                CONFIDENCE DESC,
-                SUPPORT_COUNT DESC
-            LIMIT {int(limit)}
-            """
+                END"""
+        rank_order = "EVIDENCE_TIER, SCOPE_RANK, CONFIDENCE DESC, SUPPORT_COUNT DESC, PATTERN_PAYLOAD:pattern_id::STRING"
+        rows = self._session.sql(
+            f"""
+            SELECT PATTERN_PAYLOAD, SUPPORT_COUNT, CONTRADICTION_COUNT,
+                   VALIDATION_STATUS, CONFIDENCE, PATTERN_ID, TARGET_COLUMN
+            FROM (
+                SELECT PATTERN_PAYLOAD, SUPPORT_COUNT, CONTRADICTION_COUNT,
+                       VALIDATION_STATUS, CONFIDENCE, TARGET_COLUMN, PATTERN_ID,
+                       {evidence_tier} AS EVIDENCE_TIER,
+                       {scope_rank} AS SCOPE_RANK
+                FROM {self._patterns_table}
+                WHERE {' AND '.join(predicates)}
+            )
+            ORDER BY {rank_order}
+            """, **({"params": query_params} if query_params is not None else {})
         ).collect()
         current_sources = {item.upper() for item in source_tables}
         current_vendor = (
@@ -1421,35 +2038,54 @@ class TargetMappingPatternService:
             or _vendor_family_from_sources(source_tables)
         )
         current_columns = [str(item) for item in source_columns or [] if item]
+        current_column_shapes = {_source_shape(item) for item in current_columns}
+        current_column_names = {str(item).upper() for item in current_columns}
         columns_by_role: dict[str, list[str]] = {}
-        for column in current_columns:
-            columns_by_role.setdefault(_semantic_role(column), []).append(column)
-        profiles_by_role = {
-            _semantic_role(
-                str(
-                    profile.get("physical_name")
-                    or profile.get("source_column")
-                    or profile.get("column")
-                    or ""
-                )
-            ): profile
-            for profile in source_column_profiles or []
-            if isinstance(profile, dict)
+        profiles_by_name = {
+            str(profile.get("physical_name") or "").upper(): profile
+            for profile in source_column_profiles or [] if isinstance(profile, dict)
         }
+        for column in current_columns:
+            profile = profiles_by_name.get(column.upper(), {})
+            role = str(profile.get("semantic_role") or _semantic_role(column)).upper()
+            columns_by_role.setdefault(role, []).append(column)
         current_relationships = {
-            str(item).strip().upper() for item in relationship_paths or [] if item
+            relationship_signature(item) for item in relationship_paths or [] if item
         }
         current_derived = {
             str(item).strip().upper() for item in derived_outputs or [] if item
         }
         result: list[TargetMappingPatternCandidate] = []
+        seen_reuse_keys: set[str] = set()
+        fetched_ids = set()
         for row in rows:
             data = row.as_dict()
+            identifier = str(data.get("PATTERN_ID") or "")
+            if identifier:
+                fetched_ids.add(identifier)
             payload = data.get("PATTERN_PAYLOAD")
             if isinstance(payload, str):
-                payload = json.loads(payload)
+                try:
+                    payload = json.loads(payload)
+                except ValueError:
+                    excluded(identifier, data.get("TARGET_COLUMN"), "schema", "invalid_json")
+                    continue
             if not isinstance(payload, dict):
+                excluded(identifier, data.get("TARGET_COLUMN"), "schema", "non_object_payload")
                 continue
+            identifier = identifier or str(payload.get("pattern_id") or "")
+            target_contract = payload.get("target_contract")
+            target_column = target_contract.get("target_column") if isinstance(target_contract, dict) else data.get("TARGET_COLUMN")
+            # Rows arrive best-first, so a repeated reuse key is a weaker duplicate.
+            if hard_positive_limit:
+                from app.core.fir_canonical import canonical_key
+                reuse_key = canonical_key(payload)
+            else:
+                reuse_key = reuse_key_for_payload(payload)
+            if reuse_key:
+                if reuse_key in seen_reuse_keys:
+                    excluded(identifier, target_column, "deduplication", "duplicate_recipe")
+                    continue
             payload["support_count"] = int(data.get("SUPPORT_COUNT") or 1)
             payload["contradiction_count"] = int(
                 data.get("CONTRADICTION_COUNT") or 0
@@ -1460,7 +2096,17 @@ class TargetMappingPatternService:
             payload["confidence"] = float(
                 data.get("CONFIDENCE") or payload.get("confidence") or 0.5
             )
-            pattern = TargetMappingPatternV2.model_validate(payload)
+            try:
+                pattern = TargetMappingPatternV2.model_validate(payload)
+            except ValidationError as exc:
+                # One malformed row must not hide every pattern for the target.
+                increment("fir_patterns.retrieve.invalid_row")
+                logger.warning("Skipping invalid target mapping pattern %s", payload.get("pattern_id"))
+                excluded(identifier, target_column, "schema", "invalid_pattern_contract",
+                         fields=[{"path": ".".join(map(str, error["loc"])), "type": error["type"]}
+                                 for error in exc.errors(include_input=False, include_url=False)])
+                continue
+            seen_reuse_keys.add(reuse_key)
             historical_sources = {
                 str(item).upper()
                 for item in pattern.source_system_profile.get("source_tables") or []
@@ -1479,6 +2125,15 @@ class TargetMappingPatternService:
                 for value in pattern.mapping_recipe.get("source_dependencies") or []
                 if value
             ]
+            # The columns a mapping actually reads decide exactness; requiring
+            # the whole historical source set rejected mappings whose workspace
+            # simply had a different set of other tables selected.
+            if dependency_columns and not exact:
+                exact = all(
+                    str(dependency).upper() in current_column_names
+                    or _source_shape(dependency) in current_column_shapes
+                    for dependency in dependency_columns
+                )
             adapted_columns: list[str] = []
             missing_roles: list[str] = []
             type_checks: list[bool] = []
@@ -1489,40 +2144,39 @@ class TargetMappingPatternService:
                 if isinstance(item, dict)
             }
             for dependency in dependency_columns:
-                role = _semantic_role(dependency)
-                matches = columns_by_role.get(role, [])
-                if matches:
+                historical_profile = historical_profiles.get(_semantic_role(dependency), {})
+                role = str(historical_profile.get("semantic_role") or _semantic_role(dependency)).upper()
+                matches = [column for column in current_columns if column.upper() == dependency.upper()]
+                if not matches and same_vendor:
+                    matches = [column for column in current_columns if _source_shape(column) == _source_shape(dependency)]
+                matches = matches or columns_by_role.get(role, [])
+                if len(matches) == 1:
                     adapted_columns.append(matches[0])
-                    current_profile = profiles_by_role.get(role, {})
-                    historical_profile = historical_profiles.get(role, {})
+                    current_profile = profiles_by_name.get(matches[0].upper(), {})
                     current_type = current_profile.get("type")
                     expected_type = (
                         historical_profile.get("type")
                         or pattern.target_contract.get("type")
                     )
-                    type_checks.append(
-                        bool(current_type and expected_type)
-                        and _type_family(current_type) == _type_family(expected_type)
-                    )
+                    # Unknown is retained as unknown rather than all([]) == True.
+                    if current_type and expected_type:
+                        type_checks.append(
+                            _type_family(current_type) == _type_family(expected_type)
+                        )
                     current_grain = current_profile.get("grain")
                     expected_grain = (
                         historical_profile.get("grain")
                         or pattern.target_contract.get("grain")
                     )
-                    grain_checks.append(
-                        bool(current_grain and expected_grain)
-                        and str(current_grain).strip().upper()
-                        == str(expected_grain).strip().upper()
-                    )
+                    if current_grain and expected_grain:
+                        grain_checks.append(
+                            str(current_grain).strip().upper()
+                            == str(expected_grain).strip().upper()
+                        )
                 else:
                     missing_roles.append(role)
             required_relationships = {
-                str(
-                    item.get("path")
-                    or item.get("condition")
-                    or item.get("relationship")
-                    or ""
-                ).strip().upper()
+                relationship_signature(item)
                 for item in pattern.relationship_dependencies
                 if isinstance(item, dict)
             } - {""}
@@ -1545,8 +2199,8 @@ class TargetMappingPatternService:
                 required_derived <= current_derived if required_derived else True
             )
             roles_ok = not missing_roles if dependency_columns else False
-            types_ok = bool(type_checks) and all(type_checks)
-            grain_ok = bool(grain_checks) and all(grain_checks)
+            types_ok = all(type_checks) if type_checks else None
+            grain_ok = all(grain_checks) if grain_checks else None
             if exact:
                 tier, score = 1, 1.0
                 decision = (
@@ -1572,11 +2226,7 @@ class TargetMappingPatternService:
             else:
                 tier, score, decision = 4, 0.4, "unresolved"
                 reasons = ["The business rule is known but no compatible current source is resolved."]
-            missing = [
-                source
-                for source in historical_sources
-                if source not in current_sources
-            ]
+            missing = []
             missing.extend(
                 f"semantic_role:{role}" for role in missing_roles
             )
@@ -1594,6 +2244,8 @@ class TargetMappingPatternService:
                 missing.append("compatible_source_grain")
             prepare_action = None
             if decision == "unresolved":
+                excluded(identifier, target_column, "applicability", "unresolved_dependencies",
+                         missing_dependencies=sorted(set(missing)))
                 prepare_action = {
                     "action_kind": "open_source_preparation",
                     "missing_semantic_roles": missing_roles,
@@ -1610,7 +2262,7 @@ class TargetMappingPatternService:
                     decision=decision,
                     compatibility_reasons=reasons,
                     missing_dependencies=sorted(set(missing)),
-                    adapted_source_columns=adapted_columns if tier == 3 else [],
+                    adapted_source_columns=adapted_columns if tier in {2, 3} else [],
                     compatibility_checks={
                         "columns_exist": roles_ok if dependency_columns else None,
                         "types_compatible": types_ok,
@@ -1621,7 +2273,43 @@ class TargetMappingPatternService:
                     prepare_source_action=prepare_action,
                 )
             )
-        return result
+        if discovered_only:
+            for identifier in sorted(set(additional_pattern_ids or []) - fetched_ids):
+                excluded(identifier, None, "canonical_read", "not_returned_by_canonical_filters")
+        def scope_priority(item):
+            pattern = item.pattern
+            return (0 if pattern.project_id == project_id else
+                    1 if str(pattern.project_id) in {str(value) for value in linked} else
+                    2 if current_vendor and str(pattern.source_system_profile.get("vendor_family") or "").upper() == current_vendor else 3)
+        def publication_recency(item):
+            from datetime import datetime, timezone
+            value = item.pattern.provenance.get("published_at") or item.pattern.provenance.get("validated_at")
+            try:
+                return -datetime.fromisoformat(str(value).replace("Z", "+00:00")).replace(tzinfo=timezone.utc).timestamp()
+            except (ValueError, TypeError):
+                return 0
+        result.sort(key=lambda item: (
+            item.decision == "unresolved",
+            item.pattern.provenance.get("evidence_class") != "explicit_user_correction",
+            item.pattern.validation_status != "published",
+            scope_priority(item), item.compatibility_tier, publication_recency(item),
+            -item.pattern.support_count, -item.pattern.confidence, item.pattern.pattern_id,
+        ))
+        counts: dict[str, int] = {}
+        selected = []
+        for candidate in result:
+            column = str(candidate.pattern.target_contract.get("target_column") or "").upper()
+            mandatory = (candidate.pattern.project_id == project_id and
+                         candidate.pattern.provenance.get("evidence_class") == "explicit_user_correction")
+            discovered = not hard_positive_limit and candidate.pattern.pattern_id in (additional_pattern_ids or [])
+            if counts.get(column, 0) >= per_column_limit and not mandatory and not discovered:
+                excluded(candidate.pattern.pattern_id, column, "quota", "per_target_limit")
+                continue
+            counts[column] = counts.get(column, 0) + 1
+            selected.append(candidate)
+        return selected[:limit] + [item for item in selected[limit:] if (not hard_positive_limit and item.pattern.pattern_id in (additional_pattern_ids or [])) or (
+            item.pattern.project_id == project_id and item.pattern.provenance.get("evidence_class") == "explicit_user_correction"
+        )]
 
     def retrieve_knowledge_graph(
         self,

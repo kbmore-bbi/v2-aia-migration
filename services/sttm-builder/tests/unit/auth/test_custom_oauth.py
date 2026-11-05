@@ -57,6 +57,45 @@ def _state_cookie(response: object, cookie_name: str) -> str:
     return header.split(prefix, 1)[1].split(";", 1)[0].strip('"')
 
 
+def test_session_lookup_and_touch_share_connection_without_caching(monkeypatch):
+    from contextlib import contextmanager
+    from datetime import datetime, timedelta, timezone
+    from unittest.mock import Mock
+    from app.auth import custom_oauth as oauth
+
+    settings = _settings()
+    cursor = Mock()
+    cursor.fetchone.return_value = {
+        'SESSION_ID': 'session', 'SNOWFLAKE_USER': 'user', 'EMAIL': 'user@example.test',
+        'APP_USER_ID': 'user', 'ACCESS_TOKEN_ENCRYPTED': 'encrypted',
+        'ACCESS_TOKEN_EXPIRES_AT': datetime.now(timezone.utc) + timedelta(hours=1),
+        'IS_ACTIVE': True,
+    }
+    connection = Mock()
+    connection.cursor.return_value = cursor
+    opened = []
+    @contextmanager
+    def connect(_settings):
+        opened.append(True)
+        yield connection
+    monkeypatch.setattr(oauth, 'get_service_connection', connect)
+    record = oauth._session_select_row('session', settings, touch=True)
+    assert record.session_id == 'session'
+    assert len(opened) == 1
+    assert cursor.execute.call_count == 2
+    assert 'IS_ACTIVE = TRUE' in cursor.execute.call_args_list[0].args[0]
+    assert cursor.execute.call_args_list[1].args[1] == ('session',)
+    connection.commit.assert_called_once()
+    cursor.close.assert_called_once()
+    monkeypatch.setattr(oauth, '_touch_session', Mock(side_effect=AssertionError('second connection')))
+    assert oauth._refresh_session_if_needed(record, settings, touch=False) is record
+    cursor.fetchone.return_value = None
+    cursor.execute.reset_mock()
+    assert oauth._session_select_row('session', settings, touch=True) is None
+    assert len(opened) == 2  # Every request rechecks revocation; no cached record.
+    assert cursor.execute.call_count == 1
+
+
 def test_login_redirect_uses_pkce_and_binds_verifier_to_signed_state() -> None:
     settings = _settings()
     response = build_login_redirect(_request("next=%2Fdashboard"), settings)

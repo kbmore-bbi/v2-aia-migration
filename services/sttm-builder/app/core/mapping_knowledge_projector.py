@@ -4,6 +4,8 @@ import logging
 from typing import Any
 
 from app.core.agent_learning_service import AgentLearningService
+from app.core.mapping_contracts import published_expression
+from app.core.learning_evidence import mapping_decision
 
 logger = logging.getLogger(__name__)
 
@@ -56,6 +58,9 @@ class MappingKnowledgeProjector:
         snapshot: dict[str, Any],
         outcome: str,
         user_id: str | None,
+        strict: bool = False,
+        evidence: dict[str, Any] | None = None,
+        rows_only: bool = False,
     ) -> int:
         provenance = str(
             snapshot.get("provenance")
@@ -82,6 +87,8 @@ class MappingKnowledgeProjector:
             "outcome": outcome,
             "reusability": "structural",
         }
+        if evidence is not None:
+            common["learning_evidence"] = evidence
         count = 0
 
         def record(
@@ -95,23 +102,32 @@ class MappingKnowledgeProjector:
             item_confidence: float = confidence,
         ) -> None:
             nonlocal count
+            from app.core.learning_evidence import capture_attributes
+
             try:
                 self._learning.record_learning(
                     agent_type=agent_type,
                     learning_type=learning_type,
                     summary=summary,
-                    attributes={**common, **attributes},
+                    attributes=capture_attributes(
+                        {**common, **attributes}, {"project_id": project_id, "sttm_id": sttm_id},
+                    ),
                     entity_type=entity_type,
                     entity_ids={"project_id": project_id, "sttm_id": sttm_id},
                     tags=tags,
                     confidence=item_confidence,
                     user_id=user_id,
+                    strict=strict,
                 )
                 count += 1
             except Exception as exc:  # learning must never block publication
                 logger.warning("Unable to project %s learning: %s", learning_type, exc)
+                if strict:
+                    raise
 
         for row in self._dict_list(snapshot, "mapping_rows", "mappings"):
+            if str(row.get("status") or "").lower() in {"unmapped", "unresolved", "processing"}:
+                continue
             target_column = str(
                 row.get("target_column")
                 or row.get("target_attribute")
@@ -125,12 +141,7 @@ class MappingKnowledgeProjector:
                 or row.get("source_column")
                 or row.get("source_expression")
             )
-            expression = str(
-                row.get("preprocessing_rule")
-                or row.get("transformation_logic")
-                or row.get("expression")
-                or ""
-            )
+            expression = published_expression(row)
             constant_value = row.get("constant_value")
             attribute_name = row.get("attribute_name")
             mapping_mode = str(row.get("mapping_mode") or "").strip().lower()
@@ -143,12 +154,17 @@ class MappingKnowledgeProjector:
                 else "structural"
             )
             attributes = {
+                "canonical_decision": mapping_decision(row),
                 "target_column": target_column,
                 "source_columns": source_columns,
                 "expression": expression,
                 "mapping_kind": mapping_kind,
                 "reusability": reusability,
                 "constant_present": constant_value is not None,
+                "learning_origin": row.get("learning_origin"),
+                "decision_stage": outcome if evidence is not None else (
+                    "applied_draft" if (row.get("learning_origin") or {}).get("kind") == "assistant_apply" else "observation"
+                ),
             }
             if constant_value is not None:
                 attributes["constant_value"] = constant_value
@@ -172,11 +188,14 @@ class MappingKnowledgeProjector:
                     tags=["transformation", outcome],
                 )
 
+        if rows_only:
+            return count
+
         for relationship in self._dict_list(snapshot, "relationships", "joins"):
             left = str(relationship.get("left_table") or relationship.get("source_table") or "")
             right = str(relationship.get("right_table") or relationship.get("target_table") or "")
             join_type = str(relationship.get("join_type") or relationship.get("type") or "INNER")
-            condition = relationship.get("condition") or relationship.get("conditions") or relationship.get("on")
+            condition = relationship.get("sql_predicate") or relationship.get("additional_predicate") or relationship.get("condition") or relationship.get("conditions") or relationship.get("on")
             record(
                 agent_type="STTM_BUILDER",
                 learning_type="table_relationship",
@@ -228,8 +247,20 @@ class MappingKnowledgeProjector:
                 summary=f"{name} is an intermediate source in the mapping lineage.",
                 attributes={
                     "name": name,
-                    "sql": cte.get("sql") or cte.get("query"),
-                    "input_tables": cte.get("input_tables") or cte.get("source_tables") or [],
+                    "sql": cte.get("sql_text") or cte.get("sql") or cte.get("query"),
+                    "definition_sql": cte.get("definition_sql"),
+                    "parent_ids": cte.get("parent_derived_source_ids") or cte.get("parent_ids") or [],
+                    "query_scope": cte.get("query_scope"),
+                    "column_semantics": cte.get("column_semantics") or {},
+                    "key_columns": cte.get("keys") or cte.get("key_columns") or [],
+                    "filters": cte.get("filters"),
+                    "relationships": cte.get("relationships") or [],
+                    "version": cte.get("version"),
+                    "upstream_hash": cte.get("upstream_hash"),
+                    "source_dependency_hash": cte.get("source_dependency_hash"),
+                    "semantic_quality": cte.get("semantic_quality"),
+                    "business_description": cte.get("business_description"),
+                    "input_tables": cte.get("base_source_tables") or cte.get("input_tables") or cte.get("source_tables") or cte.get("table_ids") or [],
                     "output_columns": cte.get("output_columns") or cte.get("selected_columns") or [],
                     "grain": cte.get("grain"),
                     "purpose": cte.get("purpose") or cte.get("description"),

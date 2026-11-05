@@ -1,7 +1,9 @@
 from functools import lru_cache
+import re
 from urllib.parse import urlparse
+from uuid import UUID
 
-from pydantic import BaseModel, Field, computed_field
+from pydantic import BaseModel, Field, computed_field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # Snowflake Cortex LLMs available for agent orchestration.
@@ -478,6 +480,10 @@ class Settings(BaseSettings):
         default=False,
         alias="SNOWFLAKE_SESSION_LEASE_POOL_V1",
     )
+    snowflake_write_lease_pool_v1: bool = Field(
+        default=False,
+        alias="SNOWFLAKE_WRITE_LEASE_POOL_V1",
+    )
     learning_parallel_v1: bool = Field(
         default=False,
         alias="LEARNING_PARALLEL_V1",
@@ -501,6 +507,12 @@ class Settings(BaseSettings):
     durable_sttm_route_v1: bool = Field(
         default=True,
         alias="DURABLE_STTM_ROUTE_V1",
+    )
+    agent_request_scoped_analyst_v1: bool = Field(
+        default=False, alias="AGENT_REQUEST_SCOPED_ANALYST_V1",
+    )
+    agent_bundle_view_schema: str = Field(
+        default="", alias="AGENT_BUNDLE_VIEW_SCHEMA",
     )
     agent_stream_batching_v1: bool = Field(
         default=True,
@@ -546,9 +558,26 @@ class Settings(BaseSettings):
         default=True,
         alias="ASSISTANT_STREAMING_V2",
     )
+    chat_deferred_writes_v1: bool = Field(
+        default=True,
+        alias="CHAT_DEFERRED_WRITES_V1",
+        description=(
+            "Send response.completed before the artifact and conversation-turn writes; "
+            "they still run on the same stream so the request session stays open"
+        ),
+    )
     fir_target_mapping_patterns_v2: bool = Field(
         default=True,
         alias="FIR_TARGET_MAPPING_PATTERNS_V2",
+    )
+    fir_recommendation_max_age_days: int = Field(
+        default=30,
+        ge=0,
+        alias="FIR_RECOMMENDATION_MAX_AGE_DAYS",
+        description=(
+            "Hide unvalidated FIR recommendations older than this many days "
+            "(0 disables the cutoff)"
+        ),
     )
     fir_document_lineage_v3: bool = Field(
         default=True,
@@ -647,6 +676,10 @@ class Settings(BaseSettings):
         default="claude-haiku-4-5",
         alias="FIR_UPLOAD_EXPLANATION_MODEL",
     )
+    fir_upload_explanation_timeout_seconds: int = Field(
+        default=60, ge=5, le=90,
+        alias="FIR_UPLOAD_EXPLANATION_TIMEOUT_SECONDS",
+    )
     fir_agent_daily_request_limit: int = Field(
         default=50,
         alias="FIR_AGENT_DAILY_REQUEST_LIMIT",
@@ -684,6 +717,11 @@ class Settings(BaseSettings):
         default=90,
         alias="AGENT_ARTIFACT_DRAFT_RETENTION_DAYS",
     )
+    agent_prompt_artifact_capture: bool = Field(
+        default=False,
+        alias="AGENT_PROMPT_ARTIFACT_CAPTURE",
+        description="Opt-in owner-scoped prompt artifacts; may contain sensitive source context.",
+    )
     snowflake_conversation_segments_table: str = Field(
         default="TBL_WORKBENCH_CONVERSATION_SEGMENTS",
         alias="SNOWFLAKE_CONVERSATION_SEGMENTS_TABLE",
@@ -700,6 +738,133 @@ class Settings(BaseSettings):
         default=65536,
         alias="AGENT_OUTBOUND_MESSAGE_MAX_BYTES",
     )
+    agent_payload_compact_encoding: bool = Field(
+        default=False,
+        alias="AGENT_PAYLOAD_COMPACT_ENCODING",
+        description="Experimental packed prompt encoding; keep off until mapping accuracy is evaluated.",
+    )
+    automap_hybrid_context_v1: bool = Field(default=False, alias="AUTOMAP_HYBRID_CONTEXT_V1")
+    automap_context_retrieval_v1: bool = Field(default=False, alias="AUTOMAP_CONTEXT_RETRIEVAL_V1")
+    automap_fast_path_v1: bool = Field(default=False, alias="AUTOMAP_FAST_PATH_V1")
+    automap_fast_project_ids: str = Field(
+        default="", alias="AUTOMAP_FAST_PROJECT_IDS",
+        description="Exact CSV allowlist: at most 32 unique positive decimal IDs, each at most 38 digits.",
+    )
+    automap_fast_canary_revision: str = Field(
+        default="", alias="AUTOMAP_FAST_CANARY_REVISION",
+        description="Non-secret deployment label only; never enables or expands the canary.",
+    )
+
+    @field_validator("automap_fast_path_v1", mode="before")
+    @classmethod
+    def validate_fast_boolean(cls, value):
+        if type(value) is bool:
+            return value
+        if isinstance(value, str) and value in {"true", "false"}:
+            return value == "true"
+        raise ValueError("AUTOMAP_FAST_PATH_V1 must be a boolean or canonical true/false")
+
+    @field_validator("automap_fast_project_ids", mode="before")
+    @classmethod
+    def validate_fast_project_ids(cls, value):
+        if not isinstance(value, str):
+            raise ValueError("AUTOMAP_FAST_PROJECT_IDS must be a CSV string")
+        if value == "":
+            return value
+        if len(value) > 1247 or not re.fullmatch(r"[1-9][0-9]{0,37}(?:,[1-9][0-9]{0,37}){0,31}", value):
+            raise ValueError("AUTOMAP_FAST_PROJECT_IDS requires at most 32 canonical positive decimal IDs of at most 38 digits")
+        projects = value.split(",")
+        if len(projects) != len(set(projects)):
+            raise ValueError("AUTOMAP_FAST_PROJECT_IDS must not contain duplicate IDs")
+        return value
+
+    @field_validator("automap_fast_canary_revision", mode="before")
+    @classmethod
+    def validate_fast_canary_revision(cls, value):
+        if not isinstance(value, str) or (value and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", value)):
+            raise ValueError("AUTOMAP_FAST_CANARY_REVISION must be an empty or bounded deployment label")
+        return value
+
+    @model_validator(mode="after")
+    def validate_fast_canary(self):
+        if self.automap_fast_path_v1 and not self.automap_fast_project_ids:
+            raise ValueError("AUTOMAP_FAST_PATH_V1 requires explicit AUTOMAP_FAST_PROJECT_IDS")
+        return self
+
+    automap_local_request_specs: bool = Field(default=False, alias="AUTOMAP_LOCAL_REQUEST_SPECS")
+    automap_local_sso_enabled: bool = Field(default=False, alias="AUTOMAP_LOCAL_SSO_ENABLED")
+    automap_fast_batch_targets: int = Field(default=4, ge=1, le=8, alias="AUTOMAP_FAST_BATCH_TARGETS")
+    automap_fast_max_in_flight: int = Field(default=8, ge=1, le=32, alias="AUTOMAP_FAST_MAX_IN_FLIGHT")
+    automap_fast_batch_seconds: int = Field(default=60, ge=10, le=180, alias="AUTOMAP_FAST_BATCH_SECONDS")
+    automap_fast_job_seconds: int = Field(default=180, ge=60, le=600, alias="AUTOMAP_FAST_JOB_SECONDS")
+
+    @model_validator(mode="after")
+    def validate_local_automap(self):
+        if self.automap_local_request_specs and not self.automap_local_sso_enabled:
+            raise ValueError("Local request specs require explicit DEV-only local Auto-map authentication")
+        if self.automap_local_sso_enabled:
+            from app.core.automap_local_session import validate_local_settings
+            validate_local_settings(self)
+        return self
+
+    automap_parallel_context_v1: bool = Field(default=False, alias="AUTOMAP_PARALLEL_CONTEXT_V1")
+    automap_parallel_test_agent: str = Field(default="", alias="AUTOMAP_PARALLEL_TEST_AGENT")
+    automap_parallel_permit_table_fqn: str = Field(default="", alias="AUTOMAP_PARALLEL_PERMIT_TABLE_FQN")
+    automap_parallel_archive_table_fqn: str = Field(default="", alias="AUTOMAP_PARALLEL_ARCHIVE_TABLE_FQN")
+    automap_parallel_account_namespace: str = Field(default="", alias="AUTOMAP_PARALLEL_ACCOUNT_NAMESPACE")
+    automap_parallel_pool_epoch: str = Field(default="", alias="AUTOMAP_PARALLEL_POOL_EPOCH")
+    # Provisioned scan/reduce admission only, not an account-wide cap on all LLM calls.
+    # Zero is the renderer's disabled sentinel; enabling requires capacity 1..32.
+    automap_parallel_pool_capacity: int | None = Field(default=None, ge=0, le=32, alias="AUTOMAP_PARALLEL_POOL_CAPACITY")
+    # Per-runtime scan workers; runtime clamps this to the provisioned capacity.
+    automap_parallel_max_workers: int = Field(default=2, ge=1, le=32, alias="AUTOMAP_PARALLEL_MAX_WORKERS")
+    automap_parallel_max_calls: int = Field(default=32, ge=1, le=64, alias="AUTOMAP_PARALLEL_MAX_CALLS")
+    automap_parallel_max_reduction_rounds: int = Field(default=16, ge=0, le=32, alias="AUTOMAP_PARALLEL_MAX_REDUCTION_ROUNDS")
+
+    @field_validator("automap_parallel_pool_capacity", "automap_parallel_max_workers",
+                     "automap_parallel_max_calls", "automap_parallel_max_reduction_rounds", mode="before")
+    @classmethod
+    def validate_parallel_integer(cls, value):
+        if isinstance(value, (bool, float)):
+            raise ValueError("Parallel capacity and limits must be integers")
+        return value
+
+    @model_validator(mode="after")
+    def validate_parallel_automap(self):
+        if self.automap_parallel_context_v1:
+            if not self.automap_context_retrieval_v1:
+                raise ValueError("AUTOMAP_PARALLEL_CONTEXT_V1 requires AUTOMAP_CONTEXT_RETRIEVAL_V1")
+            for name in ("automap_parallel_test_agent", "automap_parallel_permit_table_fqn",
+                         "automap_parallel_archive_table_fqn"):
+                value = getattr(self, name)
+                if (not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_$]*(?:\.[A-Za-z_][A-Za-z0-9_$]*){2}", value)
+                        or _looks_like_placeholder(value)):
+                    raise ValueError(f"{name.upper()} requires an explicit fully qualified name")
+            if not re.fullmatch(r"[A-Za-z0-9_]+\.[A-Za-z0-9_]+", self.automap_parallel_account_namespace):
+                raise ValueError("AUTOMAP_PARALLEL_ACCOUNT_NAMESPACE requires explicit canonical ORG.ACCOUNT")
+            try:
+                if str(UUID(self.automap_parallel_pool_epoch)) != self.automap_parallel_pool_epoch:
+                    raise ValueError
+            except ValueError:
+                raise ValueError("AUTOMAP_PARALLEL_POOL_EPOCH requires an explicit canonical UUID") from None
+            if self.automap_parallel_pool_capacity is None or self.automap_parallel_pool_capacity == 0:
+                raise ValueError("AUTOMAP_PARALLEL_POOL_CAPACITY requires explicit provisioned capacity in [1, 32]")
+        return self
+
+    automap_context_batch_count: int = Field(default=4, ge=3, le=4, alias="AUTOMAP_CONTEXT_BATCH_COUNT")
+    automap_context_max_rounds: int = Field(default=6, ge=1, le=12, alias="AUTOMAP_CONTEXT_MAX_ROUNDS")
+    automap_context_max_operations: int = Field(default=256, ge=1, le=1024, alias="AUTOMAP_CONTEXT_MAX_OPERATIONS")
+    automap_context_max_reads: int = Field(default=24, ge=1, le=64, alias="AUTOMAP_CONTEXT_MAX_READS")
+    automap_context_target_seconds: int = Field(default=240, ge=30, le=600, alias="AUTOMAP_CONTEXT_TARGET_SECONDS")
+    automap_learning_initial_limit: int = Field(default=4, ge=1, le=4, alias="AUTOMAP_LEARNING_INITIAL_LIMIT")
+    automap_learning_active_limit: int = Field(default=4, ge=1, le=4, alias="AUTOMAP_LEARNING_ACTIVE_LIMIT")
+    automap_search_more_rounds: int = Field(default=2, ge=0, le=2, alias="AUTOMAP_SEARCH_MORE_ROUNDS")
+    automap_learning_max_chars: int = Field(default=12000, ge=1024, le=30000, alias="AUTOMAP_LEARNING_MAX_CHARS")
+    fir_canonical_history_v1: bool = Field(default=False, alias="FIR_CANONICAL_HISTORY_V1")
+    automap_recipe_search_service: str = Field(
+        default="CSS_AUTOMAP_RECIPES_V1", alias="AUTOMAP_RECIPE_SEARCH_SERVICE",
+    )
+    automap_column_search_service: str = Field(default="", alias="AUTOMAP_COLUMN_SEARCH_SERVICE")
     agent_thread_context_max_chars: int = Field(
         default=80000,
         alias="AGENT_THREAD_CONTEXT_MAX_CHARS",
@@ -822,6 +987,8 @@ class Settings(BaseSettings):
         default=16,
         alias="AUTO_MAPPING_PROXY_BATCH_SIZE",
     )
+    # Per-request worker-batch dispatch cap; retrieval also caps at its batch count.
+    # This is not global admission for final mapping or other LLM calls.
     auto_mapping_proxy_max_in_flight: int = Field(
         default=5,
         alias="AUTO_MAPPING_PROXY_MAX_IN_FLIGHT",
@@ -882,6 +1049,10 @@ class Settings(BaseSettings):
     guardrails_reject_raw_pii: bool = Field(
         default=False,
         alias="GUARDRAILS_REJECT_RAW_PII",
+    )
+    guardrails_redact_agent_requests: bool = Field(
+        default=False,
+        alias="GUARDRAILS_REDACT_AGENT_REQUESTS",
     )
 
     @computed_field

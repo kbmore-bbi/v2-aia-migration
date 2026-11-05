@@ -145,6 +145,7 @@ class SemanticModelService:
         self._merge_native_views(session, tables, v2_records)
         self._merge_v2_column_views(session, tables, v2_records)
         self._overlay_curated_versions(session, v2_records)
+        self._merge_column_profile_samples(session, tables, v2_records)
         records_by_fqn = {
             _record_fqn(record): record
             for record in v2_records
@@ -357,6 +358,9 @@ class SemanticModelService:
             }
             yaml_model = str(native.get("ca_yaml_model") or "")
             model = record["semantic_model"]
+            from app.core.automap_semantic_catalog import hydrate_registry_yaml
+            model = hydrate_registry_yaml(model, yaml_model, fqn.split(".")[-1])
+            record["semantic_model"] = model
             model["native_semantic_view"] = native
             semantic_view = model.get("semantic_view")
             semantic_view = dict(semantic_view) if isinstance(semantic_view, dict) else {}
@@ -377,6 +381,51 @@ class SemanticModelService:
                     "native_table_view_id": native.get("table_view_id"),
                     "native_semantic_source": self._native_views_table,
                 })
+
+    def _merge_column_profile_samples(self, session, tables, records):
+        """Fill absent YAML/column-view samples from the existing registry cache."""
+        missing = {_record_fqn(record): record for record in records
+                   if any(not item.get("sample_values") for item in (record.get("semantic_model") or {}).get("attributes", [])
+                          if isinstance(item, dict))}
+        requested = [table for table in tables if table.qualified_name.upper() in missing]
+        if not requested:
+            return
+        registry_namespace = self._native_views_table.rsplit(".", 1)[0]
+        try:
+            values = ",".join("(?,?,?)" for _ in requested)
+            params = [part.upper() for table in requested for part in (table.database, table.schema, table.table)]
+            rows = session.sql(f"""
+                WITH requested(DB_NAME, SCHEMA_NAME, TABLE_NAME) AS (SELECT * FROM VALUES {values})
+                SELECT p.DB_NAME, p.SCHEMA_NAME, p.TABLE_NAME, p.COLUMN_NAME, p.SAMPLE_VALUES
+                FROM {registry_namespace}.COLUMN_PROFILE_CACHE p
+                JOIN requested r ON UPPER(p.DB_NAME)=r.DB_NAME AND UPPER(p.SCHEMA_NAME)=r.SCHEMA_NAME
+                  AND UPPER(p.TABLE_NAME)=r.TABLE_NAME
+                QUALIFY ROW_NUMBER() OVER (PARTITION BY p.DB_NAME,p.SCHEMA_NAME,p.TABLE_NAME,p.COLUMN_NAME
+                    ORDER BY p.LAST_REFRESHED DESC) = 1
+            """, params=params).collect()
+        except Exception:
+            # Optional cache availability never removes authoritative semantics.
+            logger.debug("Column profile sample cache is unavailable")
+            return
+        for row in rows:
+            data = row.as_dict() if hasattr(row, "as_dict") else dict(row)
+            fqn = ".".join(str(data.get(key) or "").upper() for key in ("DB_NAME", "SCHEMA_NAME", "TABLE_NAME"))
+            record = missing.get(fqn)
+            if not record:
+                continue
+            samples = data.get("SAMPLE_VALUES")
+            if isinstance(samples, str):
+                try:
+                    samples = json.loads(samples)
+                except (ValueError, TypeError):
+                    continue
+            if not isinstance(samples, list):
+                continue
+            for item in record["semantic_model"].get("attributes") or []:
+                if (isinstance(item, dict) and not item.get("sample_values")
+                        and str(item.get("name") or "").upper() == str(data.get("COLUMN_NAME") or "").upper()):
+                    item["sample_values"] = [str(value)[:120] for value in samples[:5]]
+                    item["sample_provenance"] = "column_profile_cache"
 
     def _merge_v2_column_views(
         self,

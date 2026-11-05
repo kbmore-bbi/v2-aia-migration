@@ -1,6 +1,6 @@
 "use client";
 
-import { APP_FONT_FAMILY } from '@/theme/fonts';
+import { APP_FONT_FAMILY } from "@/theme/fonts";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   Alert,
@@ -454,10 +454,10 @@ export function TestCasesTab({
   );
 
   useEffect(() => {
-    if (requestPayload && payloadKey && !result && !loading && !errorMessage) {
+    if (active && requestPayload && payloadKey && !result && !loading && !errorMessage) {
       void generate(false);
     }
-  }, [errorMessage, generate, loading, payloadKey, requestPayload, result]);
+  }, [active, errorMessage, generate, loading, payloadKey, requestPayload, result]);
 
   const testCases = useMemo(
     () => (result?.test_case_document ?? []).map(toUiTestCase),

@@ -1,9 +1,11 @@
 "use client";
+import { sqlTableReference } from '@/features/sttm/shared/sql-identifiers';
+import { resolveReviewSemanticContext } from '@/features/sttm/mapping/review-semantic-context';
 import { APP_FONT_FAMILY } from '@/theme/fonts';
 import { AiaAlert, AiaBox, AiaButton, AiaCircularProgress, AiaDialog, AiaDialogActions, AiaDialogContent, AiaDialogTitle, AiaIconButton, AiaCheckbox, AiaPaper, AiaStack, AiaTableBody, AiaTableCellPrimitive, AiaTableHead, AiaTablePrimitive, AiaTableRowPrimitive, AiaTooltip } from '@/components/ui';
 import { AiaText } from '@/components/ui/aia-text';
 
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { useRouter } from 'next/navigation';
 import {
   AccountTreeOutlinedIcon,
@@ -22,6 +24,9 @@ import SourceTargetAttributeMapping from '@/features/sttm/mapping/source-target-
 import PreProcessModal from '@/features/sttm/mapping/pre-process-modal';
 import { SttmLineageWorkspacePanel } from '@/features/sttm/lineage/sttm-lineage-workspace-panel';
 import { useSttmBuilderContext } from '@/features/sttm/context/sttm-builder-context';
+import { joinConnectorPayload } from '@/features/sttm/source-target/join-predicate';
+import { useProjectAttributes } from '@/features/sttm/mapping/use-project-attributes';
+import { buildRelationDisplayAliases, formatRelationDisplayText, splitSourceDisplayLabel } from '@/features/sttm/mapping/relation-alias';
 import { useAppDispatch } from '@/store/hooks';
 import { fetchAttributes, setSqlValidatedSignature } from '@/features/sttm/store/sttm-builder-slice';
 import { OPEN_MAPPING_TAB_STORAGE_KEY } from '@/features/sttm/shared/mapping-validation';
@@ -33,12 +38,16 @@ import {
   buildCompilerRelationGraph,
   buildMappingInsertSql,
   buildMappingSelectSql,
+  buildCteDraft,
+  canonicalizeMappingBindings,
   buildSourceQueryPreviewSql,
   generateMappingDescription,
   parseSourceColumns,
+  semanticGrainForTable,
 } from '@/features/sttm/mapping/mapping-utils';
 import { dbService } from '@/services/dbService';
 import { MappingSqlPreview } from '@/components/sql';
+import { formatSqlForDisplay } from '@/components/sql/format-sql';
 import { MappingProgressIndicator } from '@/features/sttm/shared/mapping-progress-indicator';
 import { BuilderWorkspaceTabBar } from '@/features/sttm/shared/builder-workspace-tab-bar';
 import { CARD_TITLE_SX, BODY_SX } from '@/config/typography-tokens';
@@ -55,6 +64,11 @@ import type {
 import type { JoinConfig, MappingState } from '@/features/sttm/types/sttm.types';
 import type { SqlUploadResult } from '@/features/sttm/mapping/sql-bundle-review-panel';
 import { buildSqlUploadWorkspace } from '@/features/sttm/mapping/sql-upload-workspace';
+import { workspaceDerivedSources } from '@/features/sttm/shared/derived-source-closure';
+import {
+  buildMappingCompilerContextHash,
+  selectMappingSqlArtifact,
+} from '@/features/sttm/mapping/mapping-sql-artifact';
 
 type MappingTab = 'mapping' | 'sql-preview' | 'data-preview' | 'data-lineage';
 
@@ -69,7 +83,7 @@ type PreviewDisplayRow = {
   targetType: string;
   sourceColumn: string;
   sourceColumnDisplay: string;
-  sourceColumnFullName: string;
+  sourceRelationDisplay: string;
   sourceValue: string;
   transformedValue: string;
   description: string;
@@ -102,11 +116,7 @@ function countFilterConditions(
 }
 
 function qualifiedNameToTableRef(qualifiedName: string): TableRef | null {
-  const [database, schema, table] = qualifiedName.split('.', 3);
-  if (!database || !schema || !table) {
-    return null;
-  }
-  return { database, schema, table };
+  return sqlTableReference(qualifiedName);
 }
 
 function buildEditedInsertSql(
@@ -128,9 +138,9 @@ function buildEditedInsertSql(
 }
 
 function stringifyPreviewValue(value: unknown): string {
-  if (value === null || value === undefined || value === '') {
-    return '—';
-  }
+  if (value === null) return 'NULL';
+  if (value === undefined) return 'Not sampled';
+  if (value === '') return '(empty)';
   if (typeof value === 'object') {
     try {
       return JSON.stringify(value);
@@ -139,14 +149,6 @@ function stringifyPreviewValue(value: unknown): string {
     }
   }
   return String(value);
-}
-
-function formatSourceColumnDisplay(sourceColumn: string) {
-  const parts = sourceColumn.split('.').filter(Boolean);
-  if (parts.length >= 2) {
-    return `${parts[parts.length - 2]}.${parts[parts.length - 1]}`;
-  }
-  return sourceColumn;
 }
 
 function confidenceTone(confidenceScore: number | null | undefined) {
@@ -163,8 +165,8 @@ function confidenceTone(confidenceScore: number | null | undefined) {
 }
 
 function buildUnifiedSqlDiffLines(originalSql: string, optimizedSql: string): SqlUnifiedDiffLine[] {
-  const originalLines = originalSql.split('\n');
-  const optimizedLines = optimizedSql.split('\n');
+  const originalLines = formatSqlForDisplay(originalSql).split('\n');
+  const optimizedLines = formatSqlForDisplay(optimizedSql).split('\n');
   const dp: number[][] = Array.from({ length: originalLines.length + 1 }, () =>
     Array.from({ length: optimizedLines.length + 1 }, () => 0),
   );
@@ -317,10 +319,10 @@ function MappingPageContent() {
   const [validatedPreviewData, setValidatedPreviewData] = useState<MappingSqlPreviewResponse | null>(null);
   const [editableSql, setEditableSql] = useState('');
   const [sqlParseLoading, setSqlParseLoading] = useState(false);
-  // Auto-map compiles once when it finishes. Later row/relationship edits mark
-  // the generated SQL stale and are compiled only by explicit user action.
+  // Compile settled mapping changes from both Auto-map and saved manual edits.
   const [isCompilingSql, setIsCompilingSql] = useState(false);
-  const autoMapWasRunningRef = useRef(false);
+  const [autoCompile, setAutoCompile] = useState(false);
+  const autoCompileEpoch = useRef(0);
   const [authoredSqlContextHash, setAuthoredSqlContextHash] = useState<string | null>(null);
   const previousMappingSqlRef = useRef('');
   const [sqlParseResult, setSqlParseResult] = useState<MappingSqlParseResponse | null>(null);
@@ -328,9 +330,10 @@ function MappingPageContent() {
   const [selectedPreviewRowIndex, setSelectedPreviewRowIndex] = useState(0);
   const {
     mappings,
+    pendingManualEditSnapshots,
     mappingLoading,
     targetAttributeGroup,
-    initializeMappings,
+    ensureTargetMappings,
     fullData,
     sources,
     targets,
@@ -345,25 +348,28 @@ function MappingPageContent() {
     sourceQuerySql,
     sourceGroupBySql,
     sourceOrderBySql,
+    sourceQueryModifiers,
     semanticBundleId,
     semanticBundleLabel,
     semanticViewName,
+    semanticContextItems,
     mappingSql,
+    authoredSqlIsCurrent,
     mappingPreviewSql,
-    mappingSqlVariant,
     compiledMappingSql,
+    compiledMappingScriptSql,
+    compiledMappingReady,
     compiledMappingPreviewSql,
     compiledMappingContextHash,
     openSttmStatus,
     sessionHydrated,
+    session,
     activeProjectId,
     activeSttmId,
-    activeSnapshotId,
     workspacePersistenceStatus,
     workspacePersistenceError,
     pendingSourceReconciliation,
     acknowledgeSourceReconciliation,
-    applySemanticRefresh,
     refreshAssistantSignals,
     setMappingPreviewSql,
     setMappingSql,
@@ -371,6 +377,7 @@ function MappingPageContent() {
     setCompiledMappingResult,
     applyParsedSqlWorkspace,
   } = useSttmBuilderContext();
+  const { projectAttributes, isLoadingProjectAttributes, projectAttributesError, reloadProjectAttributes } = useProjectAttributes(activeProjectId);
   const uploadHydratedRef = useRef(false);
 
   useEffect(() => {
@@ -521,8 +528,7 @@ function MappingPageContent() {
     if (
       savedWorkspaceHydrating ||
       !targetAttributeGroup ||
-      !targetColumnsSignature ||
-      mappings.length > 0
+      !targetColumnsSignature
     ) {
       return;
     }
@@ -551,13 +557,12 @@ function MappingPageContent() {
           aiSuggestedRuleType: null,
         };
       });
-    initializeMappings(initialMappings);
+    ensureTargetMappings(initialMappings);
   }, [
     targetAttributeGroup,
     targetTableKey,
     targetColumnsSignature,
-    mappings,
-    initializeMappings,
+    ensureTargetMappings,
     savedWorkspaceHydrating,
   ]);
 
@@ -604,7 +609,10 @@ function MappingPageContent() {
     () =>
       sources
         .filter((table) => table.isSelected)
-        .map((table) => qualifiedNameToTableRef(table.qualifiedName))
+        .map((table) => {
+          const ref = qualifiedNameToTableRef(table.qualifiedName);
+          return ref && table.tableId.startsWith('sql-instance:') ? {...ref, relation_id: table.tableId} : ref;
+        })
         .filter((table): table is TableRef => Boolean(table)),
     [sources],
   );
@@ -656,7 +664,7 @@ function MappingPageContent() {
   const relationshipPayload = useMemo(
     () =>
       relationships
-        .filter((join) => join.leftTableId && join.rightTableId && join.conditions?.length)
+        .filter((join) => join.leftTableId && join.rightTableId && (join.conditions?.length || join.sqlPredicate))
         .map((join) => {
           const leftTable = qualifiedNameToTableRef(String(join.leftTableId));
           const rightTable = qualifiedNameToTableRef(String(join.rightTableId));
@@ -668,12 +676,14 @@ function MappingPageContent() {
                 constraint_name: join.constraintName ?? null,
                 source: join.source ?? 'USER_DEFINED',
                 locked: join.locked ?? false,
-                conditions: (join.conditions ?? [])
+                sql_predicate: join.sqlPredicate || null,
+                conditions: join.sqlPredicate ? [] : (join.conditions ?? [])
                   .filter((condition) => condition.leftColumn && condition.rightColumn)
                   .map((condition) => ({
                     left_column: String(condition.leftColumn),
                     right_column: String(condition.rightColumn),
                     operator: condition.operator ?? '=',
+                    ...joinConnectorPayload(condition.connector),
                   })),
               }
             : null;
@@ -711,8 +721,10 @@ function MappingPageContent() {
         sourceFilterSql,
         sourceGroupBySql,
         sourceOrderBySql,
+        projectAttributes,
       }),
     [
+      projectAttributes,
       selectedDerivedSourceRecords,
       selectedSourceTables,
       mappings,
@@ -734,8 +746,10 @@ function MappingPageContent() {
         sourceFilterSql,
         sourceGroupBySql,
         sourceOrderBySql,
+        projectAttributes,
       }),
     [
+      projectAttributes,
       selectedDerivedSourceRecords,
       selectedSourceTables,
       mappings,
@@ -748,6 +762,7 @@ function MappingPageContent() {
 
   const compilerRelationGraph = useMemo(
     () => buildCompilerRelationGraph({
+      semanticContext: semanticContextItems,
       sourceTables: selectedSourceTables,
       sourceColumnsByTable: Object.fromEntries(
         sourceAttributeGroups.map((group) => [group.qualifiedName, group.columns]),
@@ -755,41 +770,31 @@ function MappingPageContent() {
       derivedSources: selectedDerivedSourceRecords,
       relationships,
       mappings,
+      queryModifiers: sourceQueryModifiers,
     }),
-    [mappings, relationships, selectedDerivedSourceRecords, selectedSourceTables, sourceAttributeGroups],
+    [semanticContextItems, mappings, relationships, selectedDerivedSourceRecords, selectedSourceTables, sourceAttributeGroups, sourceQueryModifiers],
   );
   const [compilerError, setCompilerError] = useState<string | null>(null);
+  const [compilerBindingNotes, setCompilerBindingNotes] = useState<string[]>([]);
   const compilerContextHash = useMemo(
-    () =>
-      JSON.stringify({
-        projectId: activeProjectId,
-        sttmId: activeSttmId,
-        snapshotId: activeSnapshotId,
-        relationGraph: compilerRelationGraph,
-        mappings: mappings.filter((mapping) => mapping.status === 'MAPPED').map((mapping) => ({
-          targetColumn: mapping.targetColumn,
-          targetType: mapping.targetType,
-          sourceColumn: mapping.sourceColumn,
-          sourceColumns: mapping.sourceColumns,
-          mappingMode: mapping.mappingMode,
-          constantValue: mapping.constantValue,
-          expression: mapping.expression,
-          rule: mapping.rule,
-          sourceDependencies: mapping.sourceDependencies,
-          valueBindingIds: mapping.valueBindingIds,
-        })),
-        targetTable: selectedTargetTableRef,
-        drivingTableId,
-        sourceFilterSql,
-        sourceGroupBySql,
-        sourceOrderBySql,
-      }),
-    [
-      activeProjectId,
-      activeSnapshotId,
-      activeSttmId,
-      compilerRelationGraph,
+    () => buildMappingCompilerContextHash({
+      projectId: activeProjectId,
+      firmValues: projectAttributes,
+      semanticContext: semanticContextItems,
+      relationGraph: compilerRelationGraph,
+      mappings,
+      targetTable: selectedTargetTableRef,
       drivingTableId,
+      sourceFilterSql,
+      sourceGroupBySql,
+      sourceOrderBySql,
+    }),
+    [
+      compilerRelationGraph,
+      activeProjectId,
+      projectAttributes,
+      drivingTableId,
+      semanticContextItems,
       mappings,
       selectedTargetTableRef,
       sourceFilterSql,
@@ -805,7 +810,12 @@ function MappingPageContent() {
     }
   }, [compilerContextHash, mappingSql]);
 
-  const compileCurrentMappingSql = useCallback(async (): Promise<MappingSqlCompileResponse | null> => {
+  const latestCompileContext = useRef(compilerContextHash);
+  useLayoutEffect(() => { latestCompileContext.current = compilerContextHash; }, [compilerContextHash]);
+  const compileSequence = useRef(0);
+  const compileCurrentMappingSql = useCallback(async (automatic = false): Promise<MappingSqlCompileResponse | null> => {
+    const epoch = autoCompileEpoch.current;
+    const sequence = ++compileSequence.current;
     const activeMappings = mappings.filter((mapping) => mapping.status === 'MAPPED');
     if (!activeMappings.length || !compilerRelationGraph.nodes.length) {
       compilerErrorRef.current = 'Map at least one target attribute before compiling SQL.';
@@ -818,8 +828,10 @@ function MappingPageContent() {
     try {
       const response = await dbService.compileMappingSql({
         relation_graph: compilerRelationGraph,
-        mappings: activeMappings.map((mapping) => ({
+        target_grain: semanticGrainForTable(semanticContextItems, selectedTargetTableRef),
+        mappings: activeMappings.map(mapping => canonicalizeMappingBindings(mapping, compilerRelationGraph)).map((mapping) => ({
           target_column: mapping.targetColumn,
+          target_sql_name: mapping.targetSqlName,
           target_type: mapping.targetType,
           source_column: mapping.sourceColumn,
           source_columns: mapping.sourceColumns ?? parseSourceColumns(mapping.sourceColumn),
@@ -832,18 +844,19 @@ function MappingPageContent() {
           nl_rule: mapping.nlRule,
           description: mapping.description,
           source_dependencies: mapping.sourceDependencies ?? mapping.sourceColumns ?? parseSourceColumns(mapping.sourceColumn),
+          // Match the row-owned binding created by buildCompilerRelationGraph,
+          // including reopened rows with legacy/model-generated binding IDs.
           value_binding_ids: mapping.mappingMode === 'constant' || mapping.mappingMode === 'attribute'
-            ? (mapping.valueBindingIds?.length ? mapping.valueBindingIds : [mapping.id])
+            ? [`value:${mapping.id}`]
             : [],
           precedent_decision: mapping.precedentDecision,
           precedent_mapping_id: mapping.precedentMappingId,
         })),
         target_table: selectedTargetTableRef,
-        // Let the compiler choose the relation used by mapped columns. An
-        // imported CTE can be the only required source while its physical
-        // inputs remain selected for lineage and metadata.
-        driving_relation_id: compilerRelationGraph.nodes.find((node) =>
-          node.relation_id === 'sql-cte:Imported Mapping Result')?.relation_id ?? null,
+        // The SQL's outer FROM relation drives the compiled query. It may be
+        // an imported CTE whose physical inputs stay selected for lineage.
+        driving_relation_id: compilerRelationGraph.nodes.some((node) =>
+          node.relation_id === drivingTableId) ? drivingTableId : null,
         where_predicates: sourceFilterSql?.trim() ? [sourceFilterSql.trim()] : [],
         group_by_expressions: sourceGroupBySql?.trim() ? [sourceGroupBySql.trim()] : [],
         order_by_expressions: sourceOrderBySql?.trim() ? [sourceOrderBySql.trim()] : [],
@@ -851,23 +864,40 @@ function MappingPageContent() {
         validate_with_explain: false,
         allow_unresolved_placeholders: true,
         accepted_precedent_sttm_id: null,
+        input_hash: compilerContextHash,
+        // The backend resolves this project's firm values into $placeholders.
+        project_id: activeProjectId ?? null,
       });
+      if (latestCompileContext.current !== compilerContextHash || sequence !== compileSequence.current
+          || (automatic && epoch !== autoCompileEpoch.current)) return null;
+      setCompilerBindingNotes(response.warnings.filter(note => note.includes('authored rule unchanged')));
       setCompiledMappingResult({
         generatedSql: response.generated_sql,
         previewSql: response.preview_sql,
-        contextHash: compilerContextHash,
+        scriptSql: response.script_sql,
+        ready: response.ready,
+        contextHash: response.input_hash ?? compilerContextHash,
       });
+      if (!response.ready) {
+        compilerErrorRef.current = response.warnings.join(' ') || 'Resolve the remaining mapping values before previewing.';
+        setCompilerError(compilerErrorRef.current);
+      }
       return response;
     } catch (error) {
+      if (latestCompileContext.current !== compilerContextHash || sequence !== compileSequence.current
+          || (automatic && epoch !== autoCompileEpoch.current)) return null;
       compilerErrorRef.current = error instanceof Error ? error.message : 'The relation graph could not be compiled.';
       setCompilerError(compilerErrorRef.current);
       return null;
     } finally {
-      setIsCompilingSql(false);
+      if (sequence === compileSequence.current) setIsCompilingSql(false);
     }
   }, [
+    activeProjectId,
     compilerRelationGraph,
     compilerContextHash,
+    semanticContextItems,
+    drivingTableId,
     mappings,
     selectedTargetTableRef,
     sourceFilterSql,
@@ -877,21 +907,10 @@ function MappingPageContent() {
   ]);
 
   useEffect(() => {
-    if (mappingLoading) {
-      autoMapWasRunningRef.current = true;
-      return;
-    }
-    if (!autoMapWasRunningRef.current) return;
-    autoMapWasRunningRef.current = false;
-    if (mappings.some((mapping) => mapping.status === 'MAPPED')) {
-      void compileCurrentMappingSql();
-    }
-  }, [compileCurrentMappingSql, mappingLoading, mappings]);
-
-  useEffect(() => {
     // Editing the graph invalidates compiler errors from the previous graph,
     // but does not launch another compile or block the mapping UI.
     setCompilerError(null);
+    setCompilerBindingNotes([]);
   }, [compilerContextHash]);
 
   const sourceQueryPreviewSql = useMemo(
@@ -908,33 +927,76 @@ function MappingPageContent() {
   // Keep imported/edited SQL until the mapping graph changes. Once rows,
   // relationships, filters, or the target change, the compiler result becomes
   // canonical so the mapping and SQL tabs stay synchronized.
-  const canonicalOrGeneratedPreviewSql = useMemo(
-    () => (mappingSqlVariant === 'optimized' && mappingPreviewSql.trim() && (authoredSqlContextHash === null || authoredSqlContextHash === compilerContextHash)
-        ? mappingPreviewSql
-        : compiledMappingContextHash === compilerContextHash && compiledMappingPreviewSql.trim()
-        ? compiledMappingPreviewSql
-        : mappingPreviewSql.trim() && (authoredSqlContextHash === null || authoredSqlContextHash === compilerContextHash)
-          ? mappingPreviewSql
-          : previewSql),
-    [authoredSqlContextHash, compiledMappingContextHash, compiledMappingPreviewSql, compilerContextHash, mappingPreviewSql, mappingSqlVariant, previewSql],
+  const currentSqlArtifact = useMemo(
+    () => selectMappingSqlArtifact({
+      authoredSql: mappingSql,
+      authoredPreviewSql: mappingPreviewSql,
+      authoredContextHash: authoredSqlContextHash,
+      authoredIsCurrent: authoredSqlIsCurrent,
+      compiledSql: compiledMappingSql,
+      compiledScriptSql: compiledMappingScriptSql,
+      compiledReady: compiledMappingReady,
+      compiledPreviewSql: compiledMappingPreviewSql,
+      compiledContextHash: compiledMappingContextHash,
+      currentContextHash: compilerContextHash,
+      fallbackSql: generatedInsertSql,
+      fallbackPreviewSql: previewSql,
+      allowFallback: false,
+    }),
+    [authoredSqlContextHash, authoredSqlIsCurrent, compiledMappingContextHash, compiledMappingPreviewSql, compiledMappingSql, compiledMappingScriptSql, compiledMappingReady, compilerContextHash, generatedInsertSql, mappingPreviewSql, mappingSql, previewSql],
   );
+  const canonicalOrGeneratedPreviewSql = currentSqlArtifact.previewSql;
+  const canonicalOrGeneratedExecutionSql = currentSqlArtifact.generatedSql;
+  // Display only: never pass this draft into artifacts, persistence or execution.
+  // Complex graphs require the backend's scope-aware compiler.
+  const provisionalSupported = compilerRelationGraph.nodes.length === 1
+    && Boolean(compilerRelationGraph.nodes[0].table)
+    && !selectedDerivedSourceRecords.length && !sourceQuerySql?.trim()
+    && !compilerRelationGraph.edges.length && !Object.keys(compilerRelationGraph.query_modifiers ?? {}).length;
+  const cteDraft = useMemo(() => buildCteDraft({graph: compilerRelationGraph,
+    drivingId: drivingTableId, mappings, filterSql: sourceFilterSql,
+    groupBySql: sourceGroupBySql, orderBySql: sourceOrderBySql}),
+    [compilerRelationGraph, drivingTableId, mappings, sourceFilterSql, sourceGroupBySql, sourceOrderBySql]);
+  const provisionalSql = !mappedCount ? '-- Map a target column to see SQL here.'
+    : isLoadingProjectAttributes || savedWorkspaceHydrating ? '-- Loading source context and project values...'
+    : provisionalSupported ? `-- Draft SQL - not compiled or validated.\n${previewSql}`
+    : cteDraft?.sql ?? '-- This source graph requires compilation. Select Compile & Validate to prepare its SQL.';
 
-  const canonicalOrGeneratedExecutionSql = useMemo(
-    () => (mappingSqlVariant === 'optimized' && mappingSql.trim() && (authoredSqlContextHash === null || authoredSqlContextHash === compilerContextHash)
-        ? mappingSql
-        : compiledMappingContextHash === compilerContextHash && compiledMappingSql.trim()
-        ? compiledMappingSql
-        : mappingSql.trim() && (authoredSqlContextHash === null || authoredSqlContextHash === compilerContextHash)
-          ? mappingSql
-          : generatedInsertSql),
-    [authoredSqlContextHash, compiledMappingContextHash, compiledMappingSql, compilerContextHash, generatedInsertSql, mappingSql, mappingSqlVariant],
-  );
+  // Preference is not mapping content and never dirties autosave or learning.
+  const autoCompilePreferenceKey = session?.user_id ? `sttm:auto-compile:${session.user_id}` : null;
+  useEffect(() => {
+    try { setAutoCompile(Boolean(autoCompilePreferenceKey && localStorage.getItem(autoCompilePreferenceKey) === 'true')); }
+    catch { setAutoCompile(false); }
+  }, [autoCompilePreferenceKey]);
+  const changeAutoCompile = (enabled: boolean) => {
+    autoCompileEpoch.current += 1;
+    lastAutomaticCompileHash.current = null;
+    setAutoCompile(enabled);
+    try { if (autoCompilePreferenceKey) localStorage.setItem(autoCompilePreferenceKey, String(enabled)); } catch { /* Storage may be unavailable. */ }
+  };
+
+  const lastAutomaticCompileHash = useRef<string | null>(null);
+  useEffect(() => {
+    if (!autoCompile || mappingLoading || savedWorkspaceHydrating || isLoadingProjectAttributes
+        || Object.keys(pendingManualEditSnapshots).length || currentSqlArtifact.source !== 'generated'
+        || isCompilingSql || reviewLoading
+        || !mappedCount || lastAutomaticCompileHash.current === compilerContextHash) return;
+    // Final batch updates and project-value refreshes can supersede a compile.
+    // Retry the settled input, not just the first loading -> idle transition.
+    const timer = window.setTimeout(() => {
+      lastAutomaticCompileHash.current = compilerContextHash;
+      void compileCurrentMappingSql(true);
+    }, 650);
+    return () => window.clearTimeout(timer);
+  }, [autoCompile, compileCurrentMappingSql, compilerContextHash, currentSqlArtifact.source,
+    isCompilingSql, isLoadingProjectAttributes, mappedCount, mappingLoading,
+    pendingManualEditSnapshots, reviewLoading, savedWorkspaceHydrating]);
 
   useEffect(() => {
     if (!sqlParseDialogOpen) {
-      setEditableSql(canonicalOrGeneratedPreviewSql);
+      setEditableSql(currentSqlArtifact.scriptSql);
     }
-  }, [canonicalOrGeneratedPreviewSql, sqlParseDialogOpen]);
+  }, [currentSqlArtifact.scriptSql, sqlParseDialogOpen]);
 
   const knownSqlTables = useMemo(() => {
     const refs = new Map<string, TableRef>();
@@ -962,89 +1024,31 @@ function MappingPageContent() {
   ) => {
     if (!parseResult.valid) return null;
     const workspace = parseResult.parsed_workspace;
-    const parsedMappings: MappingState[] = (workspace.mapping_rows ?? []).map((item, index) => {
-      const targetColumn = String(item.target_column ?? item.target_alias ?? `COLUMN_${index + 1}`);
-      const sourceColumns = Array.isArray(item.source_columns)
-        ? item.source_columns.map(String)
-        : [];
-      const mappingModeRaw = String(item.mapping_mode ?? '').toLowerCase();
-      const isValueBinding = mappingModeRaw === 'constant' || mappingModeRaw === 'attribute';
+    if (!workspace.parsed_document) throw new Error('The SQL parser did not return its scoped document. No workspace changes were applied.');
+    const parsedWorkspace = buildSqlUploadWorkspace({
+      asset_id: `mapping-${activeSttmId ?? 'new'}`,
+      parsed_summary: { ...workspace.parsed_document, target_table: workspace.target_table },
+      import_preview: {
+        sql: String(workspace.sql ?? editableSql),
+        table_references: (workspace.source_tables ?? []).map((fqn, index) => ({
+          raw_identifier: workspace.parsed_document?.source_tables?.[index] ?? fqn,
+          resolved_fqn: fqn, resolution_status: 'resolved', reference_role: 'source',
+        })),
+      },
+    });
+    const parsedMappings = parsedWorkspace.mappings.map((mapping, index) => {
+      const serverRow = workspace.mapping_rows?.[index];
+      const attribute = serverRow?.mapping_mode === 'attribute';
       return {
-        id: `sql:${targetColumn}:${index}`,
-        targetColumn,
-        targetType:
-          targetAttributeGroup?.columns.find((column) => column.name === targetColumn)?.type ?? 'TEXT',
-        sourceColumn:
-          isValueBinding
-            ? null
-            : sourceColumns[0] ?? (String(item.source_column ?? '') || null),
-        sourceColumns,
-        sourceType: null,
-        mappingMode:
-          mappingModeRaw === 'constant'
-            ? 'constant'
-            : mappingModeRaw === 'attribute'
-              ? 'attribute'
-              : 'source',
-        constantValue:
-          isValueBinding
-            ? String(item.constant_value ?? '')
-            : null,
-        attributeName:
-          mappingModeRaw === 'attribute'
-            ? String(item.attribute_name ?? '')
-            : null,
-        expression:
-          isValueBinding
-            ? null
-            : item.expression ? String(item.expression) : null,
-        rule:
-          isValueBinding
-            ? 'Value'
-            : item.expression ? 'Custom' : 'Direct',
-        status: 'MAPPED',
+        ...mapping,
+        targetType: targetAttributeGroup?.columns.find((column) => column.name === mapping.targetColumn)?.type ?? 'TEXT',
+        ...(attribute ? { mappingMode: 'attribute' as const, attributeName: String(serverRow.attribute_name ?? ''),
+          constantValue: String(serverRow.constant_value ?? ''), sourceColumn: null, sourceColumns: [],
+          sourceDependencies: [], expression: null, nlRule: null, rule: 'Value' } : {}),
       };
     });
-    const parsedRelationships: JoinConfig[] = (workspace.relationships ?? []).map((item, index) => {
-      const keys = Array.isArray(item.keys) ? item.keys.map(String) : [];
-      const condition = String(item.condition ?? '');
-      const conditionColumns = keys.length >= 2
-        ? keys.slice(0, 2)
-        : condition.split('=').map((value) => value.trim()).filter(Boolean).slice(0, 2);
-      const joinType = String(item.join_type ?? 'INNER').replace(/\s+JOIN$/i, '').toUpperCase();
-      return {
-        id: `sql-join:${index}`,
-        joinType: (['INNER', 'LEFT', 'RIGHT', 'FULL'].includes(joinType) ? joinType : 'INNER') as JoinConfig['joinType'],
-        leftTableId: String(item.left_table ?? ''),
-        rightTableId: String(item.right_table ?? ''),
-        source: 'USER_DEFINED',
-        conditions: conditionColumns.length >= 2
-          ? [{
-              leftColumn: conditionColumns[0].split('.').pop(),
-              operator: '=',
-              rightColumn: conditionColumns[1].split('.').pop(),
-            }]
-          : [],
-      };
-    });
-    const parsedWorkspace = {
-      sourceTableFqns: workspace.source_tables ?? [],
-      targetTableFqn: workspace.target_table ?? null,
-      relationships: parsedRelationships,
-      mappings: parsedMappings,
-      derivedSources: (workspace.derived_sources ?? []).map((item) => ({
-        name: String(item.name ?? 'derived_source'),
-        sqlText: item.sql_text ? String(item.sql_text) : null,
-        inputTables: Array.isArray(item.tables_referenced)
-          ? item.tables_referenced.map(String)
-          : [],
-      })),
-      filterSql: (workspace.filters ?? [])
-        .map((item) => String(item.sql_fragment ?? ''))
-        .filter(Boolean)
-        .join('\n'),
-      sql: String(workspace.sql ?? editableSql),
-    };
+    parsedWorkspace.mappings = parsedMappings;
+    const parsedRelationships = parsedWorkspace.relationships;
     if (commit) {
       applyParsedSqlWorkspace(parsedWorkspace);
       setSqlParseDialogOpen(false);
@@ -1058,6 +1062,7 @@ function MappingPageContent() {
     return { parsedMappings, parsedRelationships };
   }, [
     applyParsedSqlWorkspace,
+    activeSttmId,
     editableSql,
     refreshAssistantSignals,
     targetAttributeGroup,
@@ -1073,6 +1078,7 @@ function MappingPageContent() {
         .filter((mapping) => mapping.status === 'MAPPED')
         .map((mapping) => ({
           target_column: mapping.targetColumn,
+          target_sql_name: mapping.targetSqlName,
           target_type: mapping.targetType,
           source_column: mapping.sourceColumn,
           source_columns:
@@ -1110,8 +1116,10 @@ function MappingPageContent() {
       generated_sql: canonicalOrGeneratedExecutionSql,
       mappings: mappedMappings,
       preview_limit: 5,
+      project_id: activeProjectId ?? null,
     }),
     [
+      activeProjectId,
       derivedSources,
       drivingTableRef,
       canonicalOrGeneratedExecutionSql,
@@ -1157,6 +1165,7 @@ function MappingPageContent() {
   );
   const currentSqlHasValidationReceipt = Boolean(
     reviewResult?.execution_ready
+    && (validationSucceeded || isMappingSqlValidated)
     && [reviewResult.original_preview_sql, reviewResult.optimized_preview_sql]
       .some((sql) => sql?.trim().replace(/;\s*$/, '')
         === canonicalOrGeneratedPreviewSql.trim().replace(/;\s*$/, '')),
@@ -1234,6 +1243,7 @@ function MappingPageContent() {
     variant: 'original' | 'optimized',
     review: MappingSqlReviewResponse,
   ) => {
+    const requestContext = compilerContextHash;
     setPreviewLoading(true);
     setPreviewError(null);
     setReviewStage(
@@ -1255,6 +1265,7 @@ function MappingPageContent() {
         approved_preview_sql: approvedPreview,
         approved_generated_sql: approvedGenerated,
       });
+      if (latestCompileContext.current !== requestContext) return;
       setApprovedVariant(variant);
       setApprovedPreviewSql(approvedPreview);
       setMappingPreviewSql(result.executed_preview_sql || approvedPreview);
@@ -1265,6 +1276,7 @@ function MappingPageContent() {
         `${result.variant_used === 'optimized' ? 'Optimized' : 'Original'} SQL preview finished. ${result.preview_rows.length} sample row(s) were returned.`
       );
     } catch (error) {
+      if (latestCompileContext.current !== requestContext) return;
       setPreviewError(
         error instanceof Error ? error.message : 'Unable to run validated SQL preview.',
       );
@@ -1277,6 +1289,10 @@ function MappingPageContent() {
   };
 
   const handleRunPreview = async () => {
+    if (currentSqlArtifact.source === 'compiled' && !currentSqlArtifact.ready) {
+      setPreviewError('Resolve the compiler checks before running a preview.');
+      return;
+    }
     if ((!reviewResult || !currentSqlHasValidationReceipt) && isMappingSqlValidated) {
       // Validated earlier (e.g. before a reload) but this session has no validation
       // result to run against, and Compile & Validate is disabled while unchanged.
@@ -1308,6 +1324,7 @@ function MappingPageContent() {
     validationSignature = reviewContextSignature,
   ): Promise<MappingSqlReviewResponse | null> => {
     const baseReviewPayload = payloadOverride ?? mappingSqlRequestPayload;
+    const requestContext = compilerContextHash;
     if (!baseReviewPayload.mappings.length) {
       reviewErrorRef.current = 'Map at least one target attribute before validating SQL.';
       setReviewError(reviewErrorRef.current);
@@ -1325,15 +1342,14 @@ function MappingPageContent() {
     setReviewStage(
       requestOptimization
         ? 'Preparing the semantic model for Cortex Analyst optimization...'
-        : semanticViewName
-        ? 'Checking the generated SQL with Snowflake validation...'
-        : 'Preparing semantic context before Snowflake validates the SQL...',
+        : 'Checking the generated SQL with Snowflake validation...',
     );
     refreshAssistantSignals("before_validation");
     try {
-      let reviewPayload: MappingSqlReviewRequest = baseReviewPayload;
-      if (!baseReviewPayload.semantic_view_name) {
+      const semanticReview = await resolveReviewSemanticContext(baseReviewPayload, requestOptimization, async () => {
         const semanticRefresh = await dbService.refreshSemanticContext({
+          project_id: activeProjectId,
+          workspace_derived_sources: workspaceDerivedSources(derivedSources),
           selected_source_tables: baseReviewPayload.source_tables,
           selected_derived_sources: baseReviewPayload.selected_derived_sources ?? [],
           target_table: baseReviewPayload.target_table ?? null,
@@ -1341,26 +1357,26 @@ function MappingPageContent() {
           requested_level: 'FULL_REGISTRY',
           force: false,
         });
-        applySemanticRefresh(semanticRefresh);
-        reviewPayload = {
+        return {
           ...baseReviewPayload,
           semantic_bundle_id: semanticRefresh.bundle_id ?? baseReviewPayload.semantic_bundle_id,
           semantic_bundle_label: semanticRefresh.bundle_label ?? baseReviewPayload.semantic_bundle_label,
           semantic_view_name: semanticRefresh.semantic_view_name ?? null,
           semantic_model_yaml: semanticRefresh.semantic_model_yaml ?? null,
         };
-        setReviewStage(
-          semanticRefresh.semantic_view_name || semanticRefresh.semantic_model_yaml
-            ? requestOptimization
-              ? 'Semantic model ready. Cortex Analyst is optimizing the SQL...'
-              : 'Semantic context ready. Snowflake is validating the SQL...'
-            : 'No Analyst-ready semantic model was available. Running Snowflake validation only...',
-        );
-      }
+      });
+      if (latestCompileContext.current !== requestContext) return null;
+      if (semanticReview.warning) setReviewStage(semanticReview.warning);
       const result = await dbService.reviewMappingSql({
-        ...reviewPayload,
+        ...semanticReview.payload,
         request_optimization: requestOptimization,
       });
+      if (semanticReview.warning) result.warnings = [...(result.warnings ?? []), semanticReview.warning];
+      if (latestCompileContext.current !== requestContext) return null;
+      // Review-only semantic discovery must not replace the prepared mapping
+      // context after compilation: that invalidates the script we just built.
+      // Source preparation owns persisted semantic refreshes; this model is
+      // supplied to the review request above without mutating the workspace.
       lastValidatedReviewContextRef.current = validationSignature;
       setReviewResult(result);
       setReviewSelectionVariant(result.requires_approval ? 'original' : null);
@@ -1396,6 +1412,7 @@ function MappingPageContent() {
       refreshAssistantSignals("after_validation");
       return result;
     } catch (error) {
+      if (latestCompileContext.current !== requestContext) return null;
       refreshAssistantSignals("after_validation");
       reviewErrorRef.current =
         error instanceof Error ? error.message : 'Unable to validate the generated SQL.';
@@ -1411,7 +1428,7 @@ function MappingPageContent() {
     requestOptimization = false,
   ): Promise<MappingSqlReviewResponse | null> => {
     const compiled = await compileCurrentMappingSql();
-    if (!compiled) {
+    if (!compiled || !compiled.ready) {
       setSqlFailureNotice({
         title: 'SQL compilation failed',
         message: compilerErrorRef.current
@@ -1422,6 +1439,7 @@ function MappingPageContent() {
     const review = await handleValidateSql(requestOptimization, {
       ...mappingSqlRequestPayload,
       preview_sql: compiled.preview_sql,
+      canonical_preview_sql: compiled.canonical_preview_sql,
       generated_sql: compiled.generated_sql,
     });
     if (review?.execution_ready) {
@@ -1444,6 +1462,7 @@ function MappingPageContent() {
     try {
       const result = await dbService.parseMappingSql({
         sql: editableSql,
+        project_id: activeProjectId,
         known_tables: knownSqlTables,
         current_workspace: {
           source_tables: selectedSourceTables.map(
@@ -1470,6 +1489,7 @@ function MappingPageContent() {
         .filter((table): table is TableRef => Boolean(table));
       const parsedReviewMappings = parsed.parsedMappings.map((mapping) => ({
         target_column: mapping.targetColumn,
+          target_sql_name: mapping.targetSqlName,
         target_type: mapping.targetType,
         source_column: mapping.sourceColumn,
         source_columns: mapping.sourceColumns ?? parseSourceColumns(mapping.sourceColumn),
@@ -1486,8 +1506,8 @@ function MappingPageContent() {
         ...mappingSqlRequestPayload,
         source_tables: parsedSources.length ? parsedSources : mappingSqlRequestPayload.source_tables,
         target_table: parsedTarget ?? mappingSqlRequestPayload.target_table,
-        preview_sql: editableSql,
-        generated_sql: buildEditedInsertSql(editableSql, parsedTargetName, parsed.parsedMappings),
+        preview_sql: result.preview_sql ?? editableSql,
+        generated_sql: buildEditedInsertSql(result.preview_sql ?? editableSql, parsedTargetName, parsed.parsedMappings),
         mappings: parsedReviewMappings,
       });
       if (!review?.execution_ready) {
@@ -1518,6 +1538,7 @@ function MappingPageContent() {
   };
 
   const handleAiSqlRepair = useCallback(async () => {
+    const requestContext = compilerContextHash;
     setReviewLoading(true);
     setReviewError(null);
     setReviewStage('AI is repairing the syntax and Snowflake will validate the candidate...');
@@ -1526,6 +1547,7 @@ function MappingPageContent() {
         ...mappingSqlRequestPayload,
         attempt_ai_repair: true,
       });
+      if (latestCompileContext.current !== requestContext) return;
       setReviewResult(result);
       setReviewSelectionVariant(result.requires_approval ? 'original' : null);
       if (result.optimized_preview_sql) {
@@ -1538,12 +1560,13 @@ function MappingPageContent() {
         setReviewStage(result.review_summary || 'AI could not produce a safe validated repair.');
       }
     } catch (error) {
+      if (latestCompileContext.current !== requestContext) return;
       setReviewError(error instanceof Error ? error.message : 'Unable to generate an AI SQL repair.');
       setReviewStage('AI SQL repair failed. The current SQL was not changed.');
     } finally {
       setReviewLoading(false);
     }
-  }, [mappingSqlRequestPayload, setMappingPreviewSql, setMappingSqlVariant]);
+  }, [compilerContextHash, mappingSqlRequestPayload, setMappingPreviewSql, setMappingSqlVariant]);
 
   const handleApproveReviewedSql = useCallback(async (variant: 'original' | 'optimized') => {
     if (!reviewResult) {
@@ -1560,6 +1583,13 @@ function MappingPageContent() {
       setMappingSql(reviewResult.optimized_generated_sql ?? reviewResult.original_generated_sql);
       setMappingPreviewSql(optimizedPreviewSql);
       setMappingSqlVariant('optimized');
+      setCompiledMappingResult({
+        generatedSql: reviewResult.optimized_generated_sql ?? reviewResult.original_generated_sql,
+        previewSql: optimizedPreviewSql,
+        scriptSql: reviewResult.optimized_script_sql,
+        ready: reviewResult.execution_ready,
+        contextHash: compilerContextHash,
+      });
       setReviewStage(
         reviewResult.review_kind === 'repair'
           ? 'Suggested SQL repair applied. Run the preview when you are ready.'
@@ -1570,9 +1600,24 @@ function MappingPageContent() {
       setMappingSql(reviewResult.original_generated_sql);
       setMappingPreviewSql(reviewResult.original_preview_sql);
       setMappingSqlVariant('original');
+      setCompiledMappingResult({
+        generatedSql: reviewResult.original_generated_sql,
+        previewSql: reviewResult.original_preview_sql,
+        scriptSql: reviewResult.original_script_sql,
+        ready: !reviewResult.validation_error && reviewResult.execution_ready,
+        contextHash: compilerContextHash,
+      });
       setReviewStage('Original SQL selected. Run the preview when you are ready.');
     }
-  }, [reviewResult, setMappingPreviewSql, setMappingSql, setMappingSqlVariant]);
+  }, [compilerContextHash, reviewResult, setCompiledMappingResult, setMappingPreviewSql, setMappingSql, setMappingSqlVariant]);
+
+  const previewRelationLabels = useMemo(() => buildRelationDisplayAliases(
+    compilerRelationGraph.nodes.map((node) => ({
+      identity: node.relation_id,
+      alias: node.alias,
+      displaySeed: selectedDerivedSourceRecords.find((source) => source.id === node.relation_id)?.sourceName,
+    })),
+  ), [compilerRelationGraph.nodes, selectedDerivedSourceRecords]);
 
   const previewDisplayRows = useMemo<PreviewDisplayRow[]>(() => {
     if (!validatedPreviewData || !validatedPreviewData.preview_rows?.length) {
@@ -1613,6 +1658,7 @@ function MappingPageContent() {
 
       return effectiveSources.map((sourceColumn, index) => {
         const alias = validatedPreviewData.source_sample_aliases?.[sourceColumn];
+        const sourceLabel = splitSourceDisplayLabel(formatRelationDisplayText(sourceColumn, previewRelationLabels));
         const sourceValue =
           sourceColumn === '—'
             ? '—'
@@ -1622,15 +1668,15 @@ function MappingPageContent() {
           targetColumn: mapping.targetColumn,
           targetType: mapping.targetType,
           sourceColumn,
-          sourceColumnDisplay: formatSourceColumnDisplay(sourceColumn),
-          sourceColumnFullName: sourceColumn,
+          sourceColumnDisplay: sourceLabel.column,
+          sourceRelationDisplay: sourceLabel.relation,
           sourceValue,
           transformedValue,
-          description,
-          expressionLabel,
+          description: formatRelationDisplayText(description, previewRelationLabels),
+          expressionLabel: expressionLabel ? formatRelationDisplayText(expressionLabel, previewRelationLabels) : null,
           confidenceScore: mapping.confidenceScore ?? null,
-          confidenceReason: mapping.confidenceReason ?? null,
-          candidateSourceColumns: mapping.candidateSourceColumns ?? [],
+          confidenceReason: mapping.confidenceReason ? formatRelationDisplayText(mapping.confidenceReason, previewRelationLabels) : null,
+          candidateSourceColumns: (mapping.candidateSourceColumns ?? []).map((source) => formatRelationDisplayText(source, previewRelationLabels)),
           rowCount: effectiveSources.length,
           rowIndex: index,
           displayIndex,
@@ -1641,7 +1687,7 @@ function MappingPageContent() {
         return row;
       });
     });
-  }, [mappings, selectedPreviewRowIndex, validatedPreviewData]);
+  }, [mappings, previewRelationLabels, selectedPreviewRowIndex, validatedPreviewData]);
 
   const previewResultRows = useMemo<Array<Record<string, unknown> & { index: number }>>(
     () =>
@@ -1901,10 +1947,13 @@ function MappingPageContent() {
         trailing={progressTrailing}
       />
 
-      {workspacePersistenceStatus === 'saving' || workspacePersistenceStatus === 'saving_details' ? (
+      {workspacePersistenceStatus === 'saving' || workspacePersistenceStatus === 'saving_details'
+        || workspacePersistenceStatus === 'details_pending' ? (
         <AiaBox sx={{ px: 2, py: 0.5, bgcolor: '#eff6ff', borderBottom: '1px solid #bfdbfe' }}>
           <AiaText sx={{ fontSize: '0.75rem', color: '#1d4ed8', fontWeight: 700 }}>
-            {workspacePersistenceStatus === 'saving' ? 'Saving draft…' : 'Draft saved · Saving details…'}
+            {workspacePersistenceStatus === 'saving' ? 'Saving draft…'
+              : workspacePersistenceStatus === 'details_pending' ? 'Draft saved · Background details still pending'
+                : 'Draft saved · Updating background details…'}
           </AiaText>
         </AiaBox>
       ) : workspacePersistenceStatus === 'error' ? (
@@ -1913,6 +1962,15 @@ function MappingPageContent() {
             {workspacePersistenceError || 'The latest draft save needs attention.'}
           </AiaText>
         </AiaBox>
+      ) : null}
+
+      {projectAttributesError ? (
+        <AiaAlert severity="warning" sx={{ borderRadius: 0 }} action={(
+          <AiaButton size="small" variant="outlined" disabled={isLoadingProjectAttributes}
+            onClick={() => { void reloadProjectAttributes(); }}>Retry values</AiaButton>
+        )}>
+          {projectAttributesError}
+        </AiaAlert>
       ) : null}
 
       {pendingSourceReconciliation.length > 0 ? (
@@ -2039,12 +2097,19 @@ function MappingPageContent() {
             sx={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column' }}
           >
             <MappingSqlPreview
+              displayRelations={compilerRelationGraph.nodes.map((node) => ({
+                identity: node.relation_id,
+                alias: node.alias,
+                displaySeed: selectedDerivedSourceRecords.find((source) => source.id === node.relation_id)?.sourceName,
+              }))}
+              autoCompile={autoCompile}
+              onAutoCompileChange={changeAutoCompile}
+              provisional={currentSqlArtifact.source === 'generated'}
               sqlTitle={
-                compilerError
-                  ? 'Uncompiled draft'
-                  : mappingSql.trim()
-                    ? 'Imported SQL'
-                    : 'Generated SQL'
+                currentSqlArtifact.source === 'generated'
+                  ? isCompilingSql ? 'Draft SQL · Compiling' : cteDraft?.status === 'partial' ? 'Partial draft · Not validated'
+                    : cteDraft?.status === 'blocked' ? 'Draft unavailable · Not validated' : 'Draft SQL · Not validated'
+                  : currentSqlArtifact.source === 'authored' ? 'Imported SQL' : 'Compiled SQL'
               }
               targetLabel={selectedTargetQualifiedName?.split('.').pop() ?? null}
               mappedCount={mappedCount}
@@ -2052,9 +2117,9 @@ function MappingPageContent() {
               filterCount={filterCount}
               joinCount={relationships.length}
               generatedSql={
-                approvedVariant === 'optimized' && approvedPreviewSql
-                  ? approvedPreviewSql
-                  : canonicalOrGeneratedPreviewSql
+                approvedVariant === 'optimized' && approvedPreviewSql && currentSqlHasValidationReceipt
+                  ? reviewResult?.optimized_script_sql || approvedPreviewSql
+                  : currentSqlArtifact.source === 'generated' ? provisionalSql : currentSqlArtifact.scriptSql
               }
               suggestions={sqlCompletionCandidates}
               onCompile={() => {
@@ -2066,7 +2131,7 @@ function MappingPageContent() {
                 || !compilerRelationGraph.nodes.length
                 // Nothing changed in Select Tables or the mapping since the last
                 // successful validation, so there is nothing new to validate.
-                || isMappingSqlValidated
+                || (isMappingSqlValidated && currentSqlArtifact.source !== 'generated')
               }
               compileLoading={isCompilingSql || reviewLoading}
               onOptimize={() => {
@@ -2079,6 +2144,8 @@ function MappingPageContent() {
               }}
               runDisabled={
                 previewLoading
+                || currentSqlArtifact.source === 'generated'
+                || (currentSqlArtifact.source === 'compiled' && !currentSqlArtifact.ready)
                 || reviewLoading
                 || Boolean(compilerError)
                 || (!currentSqlHasValidationReceipt && !isMappingSqlValidated)
@@ -2088,12 +2155,37 @@ function MappingPageContent() {
               runLabel={previewLoading ? 'Running...' : 'Run Preview'}
               statusPanel={
                 <>
-                  {isMappingSqlValidated && !compilerError && !reviewLoading ? (
+                  {currentSqlArtifact.source === 'generated' && cteDraft && !savedWorkspaceHydrating ? (
+                    <AiaAlert severity={cteDraft.status === 'complete' ? 'info' : 'warning'} sx={{ mb: 1 }}>
+                      <AiaText sx={{ fontSize: '0.8rem', fontWeight: 700 }}>
+                        {cteDraft.shownCount} of {cteDraft.mappedCount} mapped targets shown. Draft not validated.
+                      </AiaText>
+                      {cteDraft.diagnostics.length > 0 || cteDraft.blockers.length > 0 ? (
+                        <AiaBox component="details" sx={{ mt: 0.35, fontSize: '0.76rem', lineHeight: 1.5, overflowWrap: 'anywhere' }}>
+                          <summary>Review draft issues ({cteDraft.diagnostics.length + cteDraft.blockers.length})</summary>
+                          <AiaBox sx={{ maxHeight: 180, overflow: 'auto' }}>
+                            <AiaText sx={{ fontSize: 'inherit', mt: 0.5 }}>All mapped rows remain included in compilation.</AiaText>
+                            {cteDraft.diagnostics.map(item => <AiaText key={item.targetColumn} sx={{ fontSize: 'inherit', mt: 0.5 }}>
+                              {item.targetColumn}: {item.reference} — {item.reason}
+                            </AiaText>)}
+                            {cteDraft.blockers.map(reason => <AiaText key={reason} sx={{ fontSize: 'inherit', mt: 0.5 }}>{reason}</AiaText>)}
+                          </AiaBox>
+                        </AiaBox>
+                      ) : null}
+                    </AiaAlert>
+                  ) : null}
+                  {isMappingSqlValidated && currentSqlArtifact.source !== 'generated' && !compilerError && !reviewLoading ? (
                     <AiaAlert severity="success" sx={{ mb: 1 }}>
                       <AiaText sx={{ fontSize: '0.8rem', fontWeight: 700 }}>
-                        SQL validated. No changes since the last successful Compile &amp; Validate, so this mapping is ready to publish.
+                        SQL validated for the mapped columns. Unmapped targets and business rules still require review before publishing.
                       </AiaText>
                     </AiaAlert>
+                  ) : null}
+                  {compilerBindingNotes.length > 0 && !compilerError ? (
+                    <details className="rounded-lg border border-slate-200 p-3 text-sm text-slate-600">
+                      <summary>CTE executable binding adaptations ({compilerBindingNotes.length})</summary>
+                      {compilerBindingNotes.map(note => <p key={note} className="mt-2 break-words">{note}</p>)}
+                    </details>
                   ) : null}
                   {compilerError ? (
                     <AiaAlert severity="warning" sx={{ mb: 1 }}>
@@ -2104,7 +2196,7 @@ function MappingPageContent() {
                         {compilerError}
                       </AiaText>
                       <AiaText sx={{ mt: 0.35, fontSize: '0.73rem', lineHeight: 1.45 }}>
-                        The live row-based preview is preserved below. Add the missing joins or map those targets to outputs from the connected derived source, then compile again.
+                        Resolve the compiler error and compile again. Any draft shown is not validated.
                       </AiaText>
                     </AiaAlert>
                   ) : null}
@@ -2197,7 +2289,7 @@ function MappingPageContent() {
                     <AiaBox sx={{ px: 2, py: 1.25, borderBottom: '1px solid #e5e7eb', bgcolor: '#f8fafc' }}>
                       <AiaText sx={{ fontSize: '0.82rem', fontWeight: 800 }}>Sample output rows</AiaText>
                       <AiaText sx={{ mt: 0.4, fontSize: '0.72rem', color: '#64748b' }}>
-                        Select one row to drive the column trace below.
+                        Select an output row to inspect its transformed values below.
                       </AiaText>
                     </AiaBox>
                     <AiaBox sx={{ overflow: 'auto' }}>
@@ -2249,6 +2341,10 @@ function MappingPageContent() {
                     <AiaBox sx={{ px: 2, py: 1.25, borderBottom: '1px solid #e5e7eb', bgcolor: '#f8fafc' }}>
                       <AiaText sx={{ fontSize: '0.82rem', fontWeight: 800 }}>
                         Column trace for sample row {selectedPreviewRowIndex + 1}
+                      </AiaText>
+                      <AiaText sx={{ mt: 0.4, fontSize: '0.72rem', color: '#64748b' }}>
+                        AI confidence estimates mapping fit, not value completeness. NULL means no returned value;
+                        Not sampled means no source sample was available. Source samples are queried separately and may not match this output row.
                       </AiaText>
                     </AiaBox>
                     <AiaBox sx={{ overflow: 'auto' }}>
@@ -2329,9 +2425,9 @@ function MappingPageContent() {
                                         </AiaBox>
                                     ) : null}
                                   </AiaBox>
-                                  {row.sourceColumnDisplay !== row.sourceColumnFullName ? (
+                                  {row.sourceRelationDisplay ? (
                                     <AiaText sx={{ fontSize: '0.7rem', color: '#94a3b8', lineHeight: 1.35, overflowWrap: 'anywhere' }}>
-                                      {row.sourceColumnFullName}
+                                      {row.sourceRelationDisplay}
                                     </AiaText>
                                   ) : null}
                                 </AiaBox>
@@ -2628,7 +2724,7 @@ function MappingPageContent() {
                     </AiaText>
                   </AiaBox>
                   <AiaBox sx={{ fontFamily: APP_FONT_FAMILY, fontSize: '0.72rem', maxHeight: '32vh', overflow: 'auto', bgcolor: '#fff' }}>
-                    {(reviewResult.original_preview_sql || '').split('\n').map((line, index) => (
+                    {formatSqlForDisplay(reviewResult.original_preview_sql || '').split('\n').map((line, index) => (
                       <AiaBox key={`original-sql-${index}`} sx={{ px: 1.5, py: 0.42, borderBottom: '1px solid #f3f4f6', whiteSpace: 'pre', color: "var(--aia-text-color)" }}>
                         {line || ' '}
                       </AiaBox>
@@ -2642,7 +2738,7 @@ function MappingPageContent() {
                     </AiaText>
                   </AiaBox>
                   <AiaBox sx={{ fontFamily: APP_FONT_FAMILY, fontSize: '0.72rem', maxHeight: '32vh', overflow: 'auto', bgcolor: '#fff' }}>
-                    {(reviewResult.optimized_preview_sql || '').split('\n').map((line, index) => (
+                    {formatSqlForDisplay(reviewResult.optimized_preview_sql || '').split('\n').map((line, index) => (
                       <AiaBox key={`optimized-sql-${index}`} sx={{ px: 1.5, py: 0.42, borderBottom: '1px solid #f3f4f6', whiteSpace: 'pre', color: "var(--aia-text-color)" }}>
                         {line || ' '}
                       </AiaBox>

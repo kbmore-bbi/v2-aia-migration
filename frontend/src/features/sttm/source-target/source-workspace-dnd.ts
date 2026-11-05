@@ -7,6 +7,7 @@ export type SourceWorkspaceDragItem =
   | { kind: "table"; tableId: string };
 
 export type SourceWorkspaceDragPayload = {
+  side: "source" | "target";
   items: SourceWorkspaceDragItem[];
 };
 
@@ -51,7 +52,7 @@ export function parseSourceWorkspaceDragPayload(
 
   try {
     const parsed = JSON.parse(raw) as SourceWorkspaceDragPayload;
-    if (!parsed?.items?.length) {
+    if (!parsed?.items?.length || !["source", "target"].includes(parsed.side)) {
       return null;
     }
     return parsed;

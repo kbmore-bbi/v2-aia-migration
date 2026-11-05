@@ -14,6 +14,7 @@ import { CheckIcon, MoreVertIcon, TableChartOutlinedIcon } from '@/utils/icons';
 import { useSttmBuilderContext } from '@/features/sttm/context/sttm-builder-context';
 import { AiaChip } from '@/components/ui/aia-chip';
 import { BODY_SX, SECONDARY_TEXT_SX, TYPOGRAPHY_TOKENS } from '@/config/typography-tokens';
+import type { TableNode } from '@/features/sttm/types/sttm.types';
 import {
   WORKSPACE_CARD_SELECTED_TEXT,
   workspaceCardSx,
@@ -27,8 +28,14 @@ export default function SourceTargetItem({
   item,
   selectHandler,
   isSelected = false,
-}: any) {
-  const { sourceInfo, targetInfo, drivingTableId, setDrivingTable }: any = useSttmBuilderContext();
+}: {
+  type?: 'source' | 'target';
+  item: TableNode;
+  selectHandler: (tableId: string, event: React.MouseEvent) => void;
+  isSelected?: boolean;
+}) {
+  const { sourceInfo, targetInfo, drivingTableId, setDrivingTable,
+    sourceAttributeGroups, targetAttributeGroup, errorState } = useSttmBuilderContext();
 
   const [anchorEl, setAnchorEl] = useState<null | HTMLElement>(null);
   const open = Boolean(anchorEl);
@@ -53,6 +60,11 @@ export default function SourceTargetItem({
 
   const metaLeft = type === 'source' ? sourceInfo : targetInfo;
   const itemQualifiedName = String(item.qualifiedName ?? item.tableId ?? "").trim();
+  const attributeGroup = type === 'source'
+    ? sourceAttributeGroups.find((group: { qualifiedName: string }) => group.qualifiedName === itemQualifiedName)
+    : targetAttributeGroup?.qualifiedName === itemQualifiedName ? targetAttributeGroup : null;
+  const columnCount = attributeGroup?.columns.length
+    ?? (item.columnItems?.length || ((item.columns ?? 0) > 0 ? item.columns : null));
   const qualifiedNameParts = itemQualifiedName.split(".").filter(Boolean);
   const itemDatabaseName = qualifiedNameParts.length >= 3 ? qualifiedNameParts[0] : "";
   const itemSchemaName = qualifiedNameParts.length >= 3 ? qualifiedNameParts[1] : "";
@@ -143,7 +155,8 @@ export default function SourceTargetItem({
               color: metaColor,
             }}
           >
-            {item.columns ?? '—'} cols
+            {columnCount !== null ? `${columnCount} cols`
+              : errorState.attributes ? 'Columns unavailable' : 'Loading columns...'}
           </AiaText>
         </AiaBox>
 

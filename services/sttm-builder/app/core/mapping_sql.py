@@ -9,9 +9,12 @@ from typing import Any, Literal
 
 from snowflake.snowpark import Session
 from sqlglot import exp, parse, parse_one
+from sqlglot.errors import ParseError, TokenError
 
 from app.core.exceptions import SnowflakeAgentError
+from app.core.join_connector import join_connector
 from app.core.config import Settings
+from app.core.mapping_contracts import valid_attribute_expression
 from app.core.snowflake_analyst import SnowflakeAnalystClient
 from app.core.performance import measured, observe
 from app.schema.mapping_sql import (
@@ -33,11 +36,48 @@ from app.schema.sttm_builder import (
     RelationNode,
     RelationNodeKind,
     RelationshipConditionItem,
+    ValueBinding,
 )
 from app.core.sql_parser import parse_sql_document
 from app.core.cortex_completion import CortexCompletionUnavailable, complete_text
 
 logger = logging.getLogger(__name__)
+
+# Snowflake reserved keywords; a readable relation name must not be one of them.
+_SQL_RESERVED_WORDS = frozenset("""
+ACCOUNT ALL ALTER AND ANY AS BETWEEN BY CASE CAST CHECK COLUMN CONNECT CONNECTION CONSTRAINT CREATE CROSS
+CURRENT CURRENT_DATE CURRENT_TIME CURRENT_TIMESTAMP CURRENT_USER DATABASE DELETE DISTINCT DROP ELSE EXCEPT
+EXISTS FALSE FOLLOWING FOR FROM FULL GRANT GROUP GSCLUSTER HAVING ILIKE IN INCREMENT INNER INSERT INTERSECT
+INTO IS ISSUE JOIN LATERAL LEFT LIKE LIMIT LOCALTIME LOCALTIMESTAMP MINUS NATURAL NOT NULL OF OFFSET ON OR
+ORDER ORGANIZATION OVER PARTITION QUALIFY REGEXP REVOKE RIGHT RLIKE ROW ROWS SAMPLE SCHEMA SELECT SET SOME
+START TABLE TABLESAMPLE THEN TO TOP TRIGGER TRUE TRY_CAST UNION UNIQUE UPDATE USING VALUES VIEW WHEN
+WHENEVER WHERE WINDOW WITH
+""".split())
+
+
+# An unqualified ``source`` word: not a qualifier (``source.X``), not part of a
+# longer identifier, a $placeholder or a quoted name.
+_SOURCE_PLACEHOLDER_RE = re.compile(r'(?<![\w$."])source(?![\w"]|\s*\.)', re.IGNORECASE)
+
+
+def _identity_digest(identity: str) -> str:
+    """The relation-alias digest the frontend appends (relation-alias.ts identityDigest).
+
+    FNV-1a over UTF-16 code units, rendered base-36, last six characters.
+    """
+    value = 0x811C9DC5
+    data = identity.encode("utf-16-le")
+    for index in range(0, len(data), 2):
+        value ^= data[index] | (data[index + 1] << 8)
+        value = (value * 0x01000193) & 0xFFFFFFFF
+    digits = "0123456789abcdefghijklmnopqrstuvwxyz"
+    text = ""
+    while True:
+        value, remainder = divmod(value, 36)
+        text = digits[remainder] + text
+        if not value:
+            break
+    return text.rjust(6, "0")[-6:]
 
 
 _PLACEHOLDER_MESSAGES = (
@@ -72,6 +112,9 @@ class MappingSqlService:
             raise ValueError("Preview SQL is empty.")
         if self._is_placeholder_sql(preview_sql) or self._is_placeholder_sql(generated_sql):
             raise ValueError("Map at least one target attribute before validating SQL.")
+        undefined_values = self._undefined_value_review(body, preview_sql, generated_sql)
+        if undefined_values is not None:
+            return undefined_values
 
         warnings: list[str] = []
         syntax_valid = False
@@ -94,6 +137,7 @@ class MappingSqlService:
 
         optimized_preview_sql: str | None = None
         optimized_generated_sql: str | None = None
+        optimized_script_sql: str | None = None
         review_summary = (
             "The generated SQL is ready to preview."
             if not validation_error
@@ -111,20 +155,29 @@ class MappingSqlService:
             try:
                 analyst_started = time.perf_counter()
                 analyst_response = self._analyst.ask(
-                    question=self._build_review_prompt(body, preview_sql, validation_error=validation_error),
+                    question=self._build_review_prompt(body, body.canonical_preview_sql or preview_sql, validation_error=validation_error),
                     semantic_view=body.semantic_view_name,
                     semantic_model_yaml=body.semantic_model_yaml,
                 )
                 if analyst_response.text and not self._is_unhelpful_review_summary(analyst_response.text):
                     review_summary = analyst_response.text.strip()
                 candidate_sql = self._normalize_sql(analyst_response.sql)
+                candidate_canonical_sql = candidate_sql
+                candidate_sql = self.resolve_sql_placeholders(candidate_sql, body.relation_graph)
                 if candidate_sql and candidate_sql != preview_sql:
-                    if not self._covers_target_aliases(candidate_sql, body.mappings):
+                    if body.canonical_preview_sql and {
+                        name.upper() for name in self._placeholders_in_sql(body.canonical_preview_sql)
+                    } - {name.upper() for name in self._placeholders_in_sql(candidate_canonical_sql or "")}:
+                        warnings.append("The suggested optimization removed project firm-value bindings; the original SQL was kept.")
+                    elif not self._covers_target_aliases(candidate_sql, body.mappings):
                         warnings.append(
                             "Cortex Analyst suggested SQL that did not preserve every target alias, so the original SQL was kept."
                         )
                     elif self._candidate_sql_is_valid(candidate_sql):
                         optimized_preview_sql = candidate_sql
+                        if body.relation_graph and candidate_canonical_sql:
+                            optimized_script_sql = self._firm_value_script(candidate_canonical_sql, body.relation_graph,
+                                self._resolved_placeholder_sql(body.relation_graph))
                         optimized_generated_sql = self._rebuild_insert_sql(
                             generated_sql,
                             candidate_sql,
@@ -166,11 +219,17 @@ class MappingSqlService:
 
         if validation_error and not optimized_preview_sql:
             repaired_preview_sql, repair_summary = self._attempt_sql_repair(
-                preview_sql,
+                body.canonical_preview_sql or preview_sql,
                 validation_error=validation_error,
             )
+            repaired_canonical_sql = repaired_preview_sql
+            if repaired_preview_sql:
+                repaired_preview_sql = self.resolve_sql_placeholders(repaired_preview_sql, body.relation_graph)
             if repaired_preview_sql and self._candidate_sql_is_valid(repaired_preview_sql):
                 optimized_preview_sql = repaired_preview_sql
+                if body.relation_graph and repaired_canonical_sql:
+                    optimized_script_sql = self._firm_value_script(repaired_canonical_sql, body.relation_graph,
+                        self._resolved_placeholder_sql(body.relation_graph))
                 optimized_generated_sql = self._rebuild_insert_sql(
                     generated_sql,
                     repaired_preview_sql,
@@ -188,11 +247,19 @@ class MappingSqlService:
         if validation_error and not optimized_preview_sql and body.attempt_ai_repair:
             repaired_preview_sql, repair_summary = self._attempt_cortex_sql_repair(
                 body,
-                preview_sql,
+                body.canonical_preview_sql or preview_sql,
                 validation_error=validation_error,
             )
-            if repaired_preview_sql and self._candidate_sql_is_valid(repaired_preview_sql):
+            repaired_canonical_sql = repaired_preview_sql
+            missing_bindings = {name.upper() for name in self._placeholders_in_sql(body.canonical_preview_sql or "")} - {
+                name.upper() for name in self._placeholders_in_sql(repaired_canonical_sql or "")}
+            if repaired_preview_sql:
+                repaired_preview_sql = self.resolve_sql_placeholders(repaired_preview_sql, body.relation_graph)
+            if repaired_preview_sql and not missing_bindings and self._candidate_sql_is_valid(repaired_preview_sql):
                 optimized_preview_sql = repaired_preview_sql
+                if body.relation_graph and repaired_canonical_sql:
+                    optimized_script_sql = self._firm_value_script(repaired_canonical_sql, body.relation_graph,
+                        self._resolved_placeholder_sql(body.relation_graph))
                 optimized_generated_sql = self._rebuild_insert_sql(generated_sql, repaired_preview_sql)
                 optimized = True
                 review_kind = "repair"
@@ -219,6 +286,9 @@ class MappingSqlService:
 
         return MappingSqlReviewResponse(
             valid=syntax_valid,
+            optimized_script_sql=optimized_script_sql,
+            original_script_sql=self._firm_value_script(body.canonical_preview_sql, body.relation_graph,
+                self._resolved_placeholder_sql(body.relation_graph)) if body.canonical_preview_sql and body.relation_graph else None,
             review_agent=review_agent,
             syntax_valid=syntax_valid,
             execution_ready=execution_ready,
@@ -234,6 +304,58 @@ class MappingSqlService:
             semantic_view_name=body.semantic_view_name,
             warnings=warnings,
             repair_options=repair_options,
+        )
+
+    def _undefined_value_review(
+        self,
+        body: MappingSqlReviewRequest,
+        preview_sql: str,
+        generated_sql: str,
+    ) -> MappingSqlReviewResponse | None:
+        """Stop before Snowflake when the SQL still uses an undefined firm value.
+
+        The project's firm values are resolved into the SQL before review, so a
+        ``$Name`` left over is not defined for this project. Snowflake could only
+        report it as a missing session variable.
+        """
+        undefined = sorted(self._placeholders_in_sql(preview_sql), key=str.upper)
+        if not undefined:
+            return None
+        message = (
+            f"Firm value {', '.join(undefined)} is not defined for this project. "
+            "Add it under the project's firm values, or remap the targets that use it, "
+            "then validate again."
+        )
+        return MappingSqlReviewResponse(
+            valid=False,
+            review_agent="WORKBENCH_COMPILER",
+            syntax_valid=False,
+            execution_ready=False,
+            review_summary=message,
+            validation_error=message,
+            original_preview_sql=preview_sql,
+            original_generated_sql=generated_sql,
+            semantic_view_name=body.semantic_view_name,
+            warnings=["Snowflake validation was not run because firm values are missing."],
+            repair_options=[
+                {
+                    "code": "resolve_value_binding",
+                    "title": f"Define the firm value {placeholder}",
+                    "description": (
+                        "Add this firm value to the project, or open the mapping row and map "
+                        "the target to a source column."
+                    ),
+                    "action": "open_mapping",
+                    "identifier": placeholder,
+                }
+                for placeholder in undefined
+            ] + [
+                option
+                for option in self._build_repair_options(
+                    validation_error=message, has_suggested_sql=False
+                )
+                if option["code"] == "edit_sql"
+            ],
         )
 
     @measured("mapping_sql.compile.total")
@@ -272,7 +394,7 @@ class MappingSqlService:
         alias_to_id: dict[str, str] = {}
         for node in graph.nodes:
             alias = self._safe_sql_identifier(node.alias, label="relation alias")
-            alias_key = alias.upper()
+            alias_key = self._sql_alias_key(alias)
             if alias_key in alias_to_id:
                 raise ValueError(f"Duplicate relation alias: {alias}")
             aliases[node.relation_id] = alias
@@ -291,7 +413,11 @@ class MappingSqlService:
             if not value:
                 continue
             if value in bindings_by_value and bindings_by_value[value].binding_id != binding.binding_id:
-                ambiguous_binding_values.add(value)
+                previous = bindings_by_value[value]
+                if (previous.resolved_value, previous.data_type, previous.resolution_status) != (
+                    binding.resolved_value, binding.data_type, binding.resolution_status
+                ):
+                    ambiguous_binding_values.add(value)
             else:
                 bindings_by_value[value] = binding
         for value in ambiguous_binding_values:
@@ -299,16 +425,20 @@ class MappingSqlService:
         for value, binding in bindings_by_value.items():
             bindings.setdefault(value, binding)
         resolved_placeholders = self._resolved_placeholder_sql(graph)
+        body, binding_notes = self._bind_connected_cte_outputs(body.model_copy(update={"relation_graph": graph}), nodes, alias_to_id)
         unresolved_placeholders: set[str] = set()
         required_relation_ids: set[str] = set()
         select_items: list[str] = []
         target_columns: list[str] = []
+        target_relation_ids: dict[str, set[str]] = {}
 
         for mapping in body.mappings:
             if str(mapping.status or "MAPPED").upper() not in {"MAPPED", "COMPLETE", "ACCEPTED"}:
                 raise ValueError(f"Target {mapping.target_column} is not mapped.")
-            target = self._safe_sql_identifier(mapping.target_column, label="target column")
-            dependencies = mapping.source_dependencies or mapping.source_columns
+            target = self._target_sql_identifier(mapping)
+            selected_sources = mapping.source_columns or ([mapping.source_column] if mapping.source_column else [])
+            dependencies = list(dict.fromkeys([*mapping.source_dependencies, *selected_sources]))
+            target_relation_ids[mapping.target_column] = set()
             for dependency in dependencies:
                 relation_id = self._resolve_dependency_relation(
                     dependency,
@@ -322,6 +452,7 @@ class MappingSqlService:
                         f"(target: {mapping.target_column})"
                     )
                 required_relation_ids.add(relation_id)
+                target_relation_ids[mapping.target_column].add(relation_id)
 
             for binding_id in mapping.value_binding_ids:
                 binding = bindings.get(binding_id)
@@ -330,30 +461,49 @@ class MappingSqlService:
                 if (
                     binding.is_placeholder
                     and binding.resolution_status.lower() not in {"resolved", "project_attribute"}
+                    and str(binding.value or "").strip().upper() not in resolved_placeholders
                 ):
                     unresolved_placeholders.add(binding.value)
 
             if mapping.mapping_mode in {"constant", "attribute"}:
                 placeholder = str(mapping.constant_value or "").strip()
-                if self._is_placeholder(placeholder) and placeholder in resolved_placeholders:
-                    expression = resolved_placeholders[placeholder]
-                else:
-                    expression = self._compile_constant(mapping.constant_value, mapping.target_type)
-                    if self._is_placeholder(mapping.constant_value):
-                        unresolved_placeholders.add(placeholder)
+                expression = self._compile_constant(mapping.constant_value, mapping.target_type)
+                if self._is_placeholder(placeholder) and placeholder.upper() not in resolved_placeholders:
+                    unresolved_placeholders.add(placeholder)
             else:
                 expression = (mapping.expression or "").strip()
                 if expression:
                     self._reject_query_level_expression(expression, target=mapping.target_column)
-                elif dependencies:
-                    expression = dependencies[0]
+                    if not valid_attribute_expression(expression):
+                        raise ValueError(f"Target {mapping.target_column} requires an executable attribute expression, not a rule label or query.")
+                    expression = self._bind_source_placeholder(expression, dependencies)
                 else:
-                    raise ValueError(f"Target {mapping.target_column} has no source or Value dependency.")
-            expression = self._substitute_placeholders(expression, resolved_placeholders)
+                    rule = str(mapping.rule or "").strip().upper()
+                    if rule not in {"", "DIRECT", "IDENTITY"}:
+                        raise ValueError(f"Target {mapping.target_column} requires a SQL expression for {mapping.rule}.")
+                    if mapping.source_column:
+                        if "," in mapping.source_column:
+                            raise ValueError(f"Target {mapping.target_column} selects multiple sources and requires a transformation expression.")
+                        expression = mapping.source_column
+                    elif len(selected_sources) == 1:
+                        expression = selected_sources[0]
+                    elif not selected_sources and len(dependencies) == 1:
+                        expression = dependencies[0]
+                    else:
+                        raise ValueError(f"Target {mapping.target_column} requires one explicitly selected source or a transformation expression.")
+            # Firm values stay as $Name here; the whole query is resolved once at
+            # the end, so the script form can keep the names.
             expression = self._normalize_expression_namespace(expression, nodes, aliases)
-            expression = self._normalize_legacy_expression_aliases(
-                expression, nodes, alias_to_id, aliases
-            )
+            try:
+                expression = self._normalize_legacy_expression_aliases(
+                    expression, nodes, alias_to_id, aliases
+                )
+                expression = self._bind_physical_column_case(expression, nodes, alias_to_id)
+            except (ParseError, TokenError) as exc:
+                raise ValueError(
+                    f"Invalid mapping expression syntax (target: {mapping.target_column}). "
+                    "Check literal quoting and expression syntax."
+                ) from exc
             self._validate_expression_aliases(expression, alias_to_id, nodes)
             # Expressions can reference a relation that was omitted from the
             # explicit dependency list. Once the qualifier is validated, make
@@ -361,6 +511,7 @@ class MappingSqlService:
             required_relation_ids.update(
                 self._expression_relation_ids(expression, alias_to_id)
             )
+            target_relation_ids[mapping.target_column].update(self._expression_relation_ids(expression, alias_to_id))
             select_items.append(f"  {expression} AS {target}")
             target_columns.append(target)
 
@@ -370,13 +521,16 @@ class MappingSqlService:
         if body.driving_relation_id and not driving_id:
             raise ValueError(f"Driving relation does not exist: {body.driving_relation_id}")
         if not driving_id:
-            driving_id = next(iter(required_relation_ids), graph.nodes[0].relation_id)
+            driving_id = next((node.relation_id for node in graph.nodes if node.relation_id in required_relation_ids), graph.nodes[0].relation_id)
         required_relation_ids.add(driving_id)
 
-        edges = [
-            edge for edge in graph.edges
-            if edge.left_relation_id in required_relation_ids or edge.right_relation_id in required_relation_ids
-        ]
+        # Prepared joins define the population even when no projected target
+        # reads their columns (including filters and fanout). Do not prune them.
+        edges = list(graph.edges)
+        required_relation_ids.update(
+            relation_id for edge in edges
+            for relation_id in (edge.left_relation_id, edge.right_relation_id)
+        )
         connected_ids, ordered_edges = self._connected_join_plan(driving_id, required_relation_ids, edges)
         disconnected = required_relation_ids - connected_ids
         if disconnected:
@@ -431,14 +585,30 @@ class MappingSqlService:
                         sorted(unjoined_bases)
                     )
                 disconnected_labels.append(label)
+            driver_label = aliases.get(driving_id, driving_id)
+            driver_hint = ""
+            derived_candidates = [node for node in graph.nodes
+                                  if node.relation_id in disconnected and driving_id in node.base_relation_ids]
+            if derived_candidates:
+                candidate_labels = ", ".join(aliases.get(node.relation_id, node.relation_id) for node in derived_candidates)
+                driver_hint = (
+                    f" Current driver is {driver_label}. Derived sources {candidate_labels} read this base internally; "
+                    "that lineage is not an outer join. If the derived output defines the mapping population, "
+                    "select it as the driver in Selection and review any mappings still bound to its base table. "
+                    "Changing the driver can change filters and row grain; existing mappings were not changed."
+                )
             raise ValueError(
                 "Required relations are disconnected from the driving relation: "
                 + "; ".join(disconnected_labels)
                 + ". Add validated relation edges from the driving graph to these relations, "
                 "or remap the affected targets to outputs already produced by a connected derived source."
+                + driver_hint
+                + ' Affected targets: ' + ', '.join(target for target, relations in target_relation_ids.items() if relations & disconnected)
             )
 
-        cte_nodes = self._ordered_cte_nodes(graph.nodes, required_relation_ids)
+        # The join plan can attach relations no column reads (they sit on a path
+        # or are adjacent to it); each joined derived relation needs its CTE too.
+        cte_nodes = self._ordered_cte_nodes(graph.nodes, required_relation_ids | connected_ids)
         cte_lines: list[str] = []
         for node in cte_nodes:
             if not body.self_contained_derived and node.physical_view_name:
@@ -460,8 +630,8 @@ class MappingSqlService:
             join_type = self._normalize_join_type(edge.join_type)
             if not left_joined:
                 join_type = self._reverse_join_type(join_type)
-            predicates: list[str] = []
-            for condition in edge.conditions:
+            predicates: list[tuple[str, str]] = []
+            for index, condition in enumerate(edge.conditions):
                 left_alias = aliases[edge.left_relation_id]
                 right_alias = aliases[edge.right_relation_id]
                 left_column = self._safe_sql_identifier(condition.left_column, label="join column")
@@ -469,15 +639,26 @@ class MappingSqlService:
                 operator = condition.operator.strip().upper()
                 if operator not in {"=", "!=", "<>", "<", "<=", ">", ">="}:
                     raise ValueError(f"Unsupported join operator: {condition.operator}")
-                predicates.append(f"{left_alias}.{left_column} {operator} {right_alias}.{right_column}")
+                predicates.append((
+                    join_connector(condition.connector, applies=index > 0),
+                    f"{left_alias}.{left_column} {operator} {right_alias}.{right_column}",
+                ))
             if edge.additional_predicate:
                 self._reject_query_level_expression(edge.additional_predicate, target="join predicate")
-                predicates.append(f"({edge.additional_predicate.strip()})")
+                self._validate_expression_aliases(edge.additional_predicate, alias_to_id, nodes)
+                predicate_relations = self._expression_relation_ids(edge.additional_predicate, alias_to_id)
+                unavailable = predicate_relations - joined - {attach_id}
+                if unavailable:
+                    raise ValueError(f"Join edge {edge.edge_id} references relations not yet joined: {', '.join(sorted(unavailable))}")
+                predicates.append(("AND", f"({edge.additional_predicate.strip()})"))
             if not predicates:
                 raise ValueError(f"Join edge {edge.edge_id} has no conditions.")
+            on_predicate = predicates[0][1]
+            for connector, predicate in predicates[1:]:
+                on_predicate = f"{on_predicate}\n  {connector} {predicate}"
             from_lines.append(
                 f"{join_type} JOIN {self._relation_sql(nodes[attach_id], aliases, body.self_contained_derived)}\n"
-                f"  ON " + "\n  AND ".join(predicates)
+                f"  ON {on_predicate}"
             )
             joined.add(attach_id)
 
@@ -501,7 +682,39 @@ class MappingSqlService:
             query_lines.extend(["QUALIFY", "  " + "\n  AND ".join(body.qualify_predicates)])
         if body.order_by_expressions:
             query_lines.extend(["ORDER BY", "  " + ",\n  ".join(body.order_by_expressions)])
-        preview_sql = "\n".join(query_lines)
+        if graph.query_modifiers:
+            query = parse_one("\n".join(query_lines), read="snowflake")
+            for modifier, clause in graph.query_modifiers.items():
+                if modifier not in {"having", "qualify", "distinct", "limit", "offset"}:
+                    raise ValueError(f"Unsupported query modifier: {modifier}")
+                probe_sql = f"SELECT {clause} 1" if modifier == "distinct" else f"SELECT 1 {clause}"
+                probes = parse(probe_sql, read="snowflake")
+                if len(probes) != 1 or not isinstance(probes[0], exp.Select):
+                    raise ValueError(f"Invalid {modifier} clause")
+                probe = probes[0]
+                allowed = {"expressions", modifier}
+                if any(value not in (None, False, []) and key not in allowed for key, value in probe.args.items()):
+                    raise ValueError(f"The {modifier} clause contains another query clause")
+                expression = probe.args.get(modifier)
+                if expression is None:
+                    raise ValueError(f"Missing {modifier} clause")
+                if modifier == "qualify" and query.args.get("qualify") is not None:
+                    expression = exp.Qualify(this=exp.and_(query.args["qualify"].this, expression.this))
+                query.set(modifier, expression.copy())
+            query_lines = [query.sql(dialect="snowflake", pretty=True)]
+        # Readable relation names (contacts, addresses_one_per_contacts) instead of
+        # the workspace's digest aliases, in every SQL form returned.
+        display_aliases = self._display_aliases(graph.nodes)
+        canonical_sql = self._bind_physical_column_case(
+            "\n".join(query_lines), nodes, alias_to_id, outer_query=True
+        )
+        canonical_sql = self._with_display_aliases(canonical_sql, display_aliases)
+        canonical_sql = self._render_imported_ctes(canonical_sql, cte_nodes, aliases)
+        # Preview and validation run one statement, so firm values are inlined.
+        preview_sql = self._substitute_placeholders(canonical_sql, resolved_placeholders)
+        # A name left anywhere in the query (custom transformation, filter, CTE) would
+        # run as an undefined session variable or load the literal name; block it.
+        unresolved_placeholders.update(self._placeholders_in_sql(preview_sql))
         generated_sql = preview_sql
         if body.target_table:
             target_name = body.target_table.qualified_name
@@ -510,11 +723,26 @@ class MappingSqlService:
                 + ",\n  ".join(target_columns)
                 + f"\n)\n{preview_sql};"
             )
+        script_sql = self._firm_value_script(canonical_sql, graph, resolved_placeholders)
 
         ready = not unresolved_placeholders
-        warnings: list[str] = []
+        warnings: list[str] = list(binding_notes)
+        grain_status = "not_checked"
+        if body.target_grain:
+            source_grain = nodes[driving_id].grain
+            grain_status = "unknown" if not source_grain else (
+                "compatible" if source_grain.strip().casefold() == body.target_grain.strip().casefold() else "requires_review"
+            )
+            if grain_status != "compatible":
+                ready = False
+                warnings.append("Confirm that the prepared source returns one row per target entity. "
+                                "The compiler has not changed the prepared driver, filters or deduplication rules.")
         if unresolved_placeholders:
-            warnings.append("Resolve project-specific Value placeholders before execution.")
+            warnings.append(
+                "Resolve project-specific Value placeholders before execution: "
+                + ", ".join(sorted(unresolved_placeholders))
+                + ". Add them as project firm values or map the targets to a source."
+            )
             if not body.allow_unresolved_placeholders:
                 ready = False
         if body.validate_with_explain and ready:
@@ -525,10 +753,56 @@ class MappingSqlService:
             ready=ready,
             preview_sql=preview_sql,
             generated_sql=generated_sql,
+            script_sql=script_sql,
+            canonical_preview_sql=canonical_sql,
+            grain_validation=grain_status,
             relation_aliases=aliases,
             required_relation_ids=sorted(required_relation_ids),
             unresolved_placeholders=sorted(unresolved_placeholders),
             warnings=warnings,
+            input_hash=body.input_hash,
+        )
+
+    @classmethod
+    def _firm_value_script(
+        cls,
+        canonical_sql: str,
+        graph: RelationGraphContext,
+        resolved_placeholders: dict[str, str],
+    ) -> str | None:
+        """The extraction script engineers run: firm values SET once, used as $Name.
+
+        Only firm values the query actually uses are declared, under the project's
+        own name for each (``$TRANSACTIONFIRMID`` is written ``$TransactionFirmID``).
+        Returns None when the query uses no resolved firm value.
+        """
+        used = sorted(
+            {
+                placeholder.upper()
+                for placeholder in cls._placeholders_in_sql(canonical_sql)
+                if placeholder.upper() in resolved_placeholders
+            }
+        )
+        if not used:
+            return None
+        names: dict[str, str] = {}
+        for binding in graph.value_bindings:
+            placeholder = str(binding.value or "").strip()
+            if cls._is_placeholder(placeholder) and placeholder.upper() in used:
+                name = str(binding.attribute_name or "").strip().lstrip("$") or placeholder[1:]
+                if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
+                    names.setdefault(placeholder.upper(), name)
+        canonical_names = {key: f"${names.get(key, key[1:])}" for key in used}
+        header = [
+            f"SET {canonical_names[key][1:]} = {resolved_placeholders[key]};" for key in used
+        ]
+        query = cls._substitute_placeholders(canonical_sql, canonical_names)
+        return (
+            "-- Firm values\n"
+            + "\n".join(header)
+            + "\n\n-- Read-only extraction query\n"
+            + query.rstrip().rstrip(";")
+            + ";"
         )
 
     def _compile_accepted_precedent(
@@ -619,24 +893,128 @@ class MappingSqlService:
             required_relation_ids=list(parsed.source_tables),
             unresolved_placeholders=unresolved,
             warnings=warnings,
+            input_hash=body.input_hash,
         )
+
+    @classmethod
+    def _target_sql_identifier(cls, mapping):
+        if not mapping.target_sql_name:
+            return cls._safe_sql_identifier(mapping.target_column,label='target column')
+        token = cls._safe_sql_identifier(mapping.target_sql_name,label='target column')
+        identifier = parse_one(token,read='snowflake',into=exp.Identifier)
+        if identifier.name != mapping.target_column:
+            raise ValueError('Target SQL identifier does not match target display identity')
+        return token
 
     @staticmethod
     def _safe_sql_identifier(value: str, *, label: str) -> str:
         token = str(value or "").strip()
-        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_$]*", token):
+        valid = bool(re.fullmatch(r'[A-Za-z_][A-Za-z0-9_$]*', token))
+        if label in {'column', 'join column', 'target column', 'relation alias'}:
+            valid = valid or bool(re.fullmatch(r'"(?:[^"]|"")+"', token))
+        if not valid:
             raise ValueError(f"Invalid {label}: {value}")
         return token
+
+    @staticmethod
+    def _sql_alias_key(value) -> str:
+        if isinstance(value, exp.Identifier):
+            return value.name if value.args.get('quoted') else value.name.upper()
+        text = str(value or '')
+        return text[1:-1].replace('""', '"') if text.startswith('"') and text.endswith('"') else text.upper()
 
     @staticmethod
     def _is_placeholder(value: str | None) -> bool:
         return bool(re.fullmatch(r"\$[A-Za-z_][A-Za-z0-9_]*", str(value or "").strip()))
 
+    @staticmethod
+    def _stored_project_value(value: Any) -> str:
+        """Firm values imported from SQL can keep their quotes (SET X = 'Active')."""
+        text = str(value).strip()
+        if len(text) >= 2 and text[0] == text[-1] == "'":
+            return text[1:-1].replace("''", "'")
+        return text
+
+    @staticmethod
+    def suspicious_project_values(attributes: list[Any]) -> list[str]:
+        """Names whose stored value looks like captured script text, not a value."""
+        names: list[str] = []
+        for attribute in attributes:
+            value = str(getattr(attribute, "attribute_value", "") or "")
+            if "\n" in value or "--" in value or re.search(r"(?i)';|\bSET\s+[A-Za-z_]\w*\s*=", value):
+                names.append(str(getattr(attribute, "attribute_name", "") or ""))
+        return sorted(name for name in names if name)
+
     @classmethod
-    def _resolved_placeholder_sql(cls, graph: RelationGraphContext) -> dict[str, str]:
-        """Return explicitly resolved Value contracts as safe SQL expressions."""
-        resolved: dict[str, str] = {}
+    def with_project_values(
+        cls,
+        graph: RelationGraphContext | None,
+        attributes: list[Any],
+    ) -> RelationGraphContext:
+        """Resolve the project's firm values into the graph's Value bindings.
+
+        The project attributes table is the source of truth: a binding for
+        ``$TransactionFirmID`` (any casing) takes the stored value and type, and
+        every other project value becomes an available binding, so placeholders
+        inside custom transformations resolve too.
+        """
+        graph = graph or RelationGraphContext()
+        by_name: dict[str, Any] = {}
+        for attribute in attributes:
+            name = str(getattr(attribute, "attribute_name", "") or "").strip()
+            if name and getattr(attribute, "attribute_value", None) is not None:
+                by_name.setdefault(name.upper(), attribute)
+        def resolved(binding: ValueBinding, attribute: Any) -> ValueBinding:
+            return binding.model_copy(
+                update={
+                    "resolved_value": cls._stored_project_value(attribute.attribute_value),
+                    "data_type": str(attribute.attribute_type or "").upper() or binding.data_type,
+                    "attribute_name": attribute.attribute_name,
+                    "is_placeholder": True,
+                    "allow_project_specific_value": True,
+                    "resolution_status": "project_attribute",
+                }
+            )
+
+        bindings: list[ValueBinding] = []
+        matched: set[str] = set()
         for binding in graph.value_bindings:
+            placeholder = str(binding.value or "").strip()
+            attribute = by_name.get(placeholder[1:].upper()) if cls._is_placeholder(placeholder) else None
+            if attribute is not None:
+                matched.add(placeholder[1:].upper())
+                binding = resolved(binding, attribute)
+            elif cls._is_placeholder(placeholder):
+                # Removed or unavailable current-project values cannot inherit
+                # another project's frontend snapshot resolution.
+                binding = binding.model_copy(update={"resolved_value": None,
+                    "resolution_status": "placeholder_contract", "is_placeholder": True,
+                    "allow_project_specific_value": False})
+            bindings.append(binding)
+        existing_ids = {binding.binding_id for binding in bindings}
+        for key, attribute in by_name.items():
+            if key in matched:
+                continue
+            binding_id = f"project-{attribute.attribute_name}"
+            if binding_id in existing_ids:
+                continue
+            bindings.append(
+                resolved(
+                    ValueBinding(binding_id=binding_id, value=f"${attribute.attribute_name}"),
+                    attribute,
+                )
+            )
+        return graph.model_copy(update={"value_bindings": bindings})
+
+    @classmethod
+    def _resolved_placeholder_sql(cls, graph: RelationGraphContext | None) -> dict[str, str]:
+        """Resolved Value contracts as safe SQL, keyed by upper-cased placeholder.
+
+        Project value names are unique ignoring case, so ``$TRANSACTIONFIRMID`` and
+        ``$TransactionFirmID`` are the same value.
+        """
+        resolved: dict[str, str] = {}
+        for binding in graph.value_bindings if graph is not None else []:
             placeholder = str(binding.value or "").strip()
             if not binding.is_placeholder or not cls._is_placeholder(placeholder):
                 continue
@@ -644,22 +1022,63 @@ class MappingSqlService:
                 continue
             if binding.resolved_value is None:
                 continue
-            resolved[placeholder] = cls._compile_constant(
-                binding.resolved_value,
-                binding.data_type,
+            resolved.setdefault(
+                placeholder.upper(),
+                cls._compile_constant(binding.resolved_value, binding.data_type),
             )
         return resolved
 
-    @staticmethod
-    def _substitute_placeholders(sql: str, resolved: dict[str, str]) -> str:
-        result = sql
-        for placeholder in sorted(resolved, key=len, reverse=True):
-            result = re.sub(
-                rf"(?<![A-Za-z0-9_$]){re.escape(placeholder)}(?![A-Za-z0-9_$])",
-                lambda _match, replacement=resolved[placeholder]: replacement,
-                result,
-            )
-        return result
+    # String literals and quoted identifiers are matched first so that placeholders
+    # are only replaced in SQL code, never inside text.
+    _SQL_PLACEHOLDER_SCAN = re.compile(
+        r"('(?:[^']|'')*')|(\"(?:[^\"]|\"\")*\")|(?<![A-Za-z0-9_$])(\$[A-Za-z_][A-Za-z0-9_]*)(?![A-Za-z0-9_$])"
+    )
+
+    @classmethod
+    def _substitute_placeholders(cls, sql: str, resolved: dict[str, str]) -> str:
+        if not resolved or "$" not in sql:
+            return sql
+
+        def replace(match: re.Match[str]) -> str:
+            literal, _identifier, placeholder = match.groups()
+            if placeholder:
+                return resolved.get(placeholder.upper(), placeholder)
+            if literal:
+                # '$TransactionFirmID' is the placeholder written as text; the value
+                # replaces the whole literal (never ''<value>'').
+                inner = literal[1:-1].strip()
+                if cls._is_placeholder(inner) and inner.upper() in resolved:
+                    return resolved[inner.upper()]
+            return match.group(0)
+
+        return cls._SQL_PLACEHOLDER_SCAN.sub(replace, sql)
+
+    @classmethod
+    def _placeholders_in_sql(cls, sql: str) -> set[str]:
+        """Placeholders still present as SQL code or as a whole quoted literal."""
+        found: set[str] = set()
+        for literal, _identifier, placeholder in cls._SQL_PLACEHOLDER_SCAN.findall(sql or ""):
+            if placeholder:
+                found.add(placeholder)
+            elif literal and cls._is_placeholder(literal[1:-1].strip()):
+                found.add(literal[1:-1].strip())
+        return found
+
+    @classmethod
+    def resolve_sql_placeholders(cls, sql: str, graph: RelationGraphContext | None) -> str:
+        return cls._substitute_placeholders(sql, cls._resolved_placeholder_sql(graph))
+
+    @classmethod
+    def resolve_payload_sql(cls, payload: Any) -> None:
+        """Resolve firm values in SQL the client sends for review/preview execution."""
+        graph = getattr(payload, "relation_graph", None)
+        for field in (
+            "source_query_sql", "preview_sql", "generated_sql",
+            "approved_preview_sql", "approved_generated_sql",
+        ):
+            value = getattr(payload, field, None)
+            if isinstance(value, str):
+                setattr(payload, field, cls.resolve_sql_placeholders(value, graph))
 
     @staticmethod
     def _qualify_precedent_physical_tables(
@@ -690,9 +1109,13 @@ class MappingSqlService:
 
     @classmethod
     def _compile_constant(cls, value: str | None, target_type: str | None) -> str:
-        token = str(value or "").strip()
-        if not token or token.upper() == "NULL":
+        raw = str(value) if value is not None else ''
+        token = raw.strip()
+        data_type = str(target_type or '').upper()
+        if value is None or token.upper() == "NULL":
             return "NULL"
+        if not token and re.match(r'^(NUMBER|DECIMAL|NUMERIC|INT|INTEGER|BIGINT|FLOAT|DOUBLE|BOOLEAN|BOOL|DATE|TIME)', data_type):
+            return "NULL"  # Existing typed non-text blank-input contract.
         if cls._is_placeholder(token):
             return token
         data_type = str(target_type or "").upper()
@@ -700,7 +1123,8 @@ class MappingSqlService:
             return token
         if re.match(r"^(BOOLEAN|BOOL)", data_type) and token.upper() in {"TRUE", "FALSE"}:
             return token.upper()
-        return "'" + token.replace("'", "''") + "'"
+        # Snowflake interprets backslash escapes as well as doubled quotes.
+        return "'" + raw.replace("\\", "\\\\").replace("'", "''") + "'"
 
     @staticmethod
     def _reject_query_level_expression(expression: str, *, target: str) -> None:
@@ -709,6 +1133,218 @@ class MappingSqlService:
             raise ValueError(f"Query-level SQL is not allowed inside {target}.")
         if ";" in scrubbed:
             raise ValueError(f"Statement separators are not allowed inside {target}.")
+
+    @staticmethod
+    def _display_aliases(nodes: list[RelationNode]) -> dict[str, str]:
+        """Readable SQL names for relations whose stored alias carries an identity digest.
+
+        The workspace keeps ``<name>_<digest>`` aliases so stored references stay
+        stable however the selection changes. The SQL a person reads names each
+        relation by its table or CTE name instead (``contacts``,
+        ``addresses_one_per_contacts``) when that name is unique in the graph, is
+        not a reserved word and is not already used inside any relation's SQL.
+        Otherwise the stored alias is kept.
+        """
+        stems: dict[str, str] = {}
+        cte_aliases: set[str] = set()
+        for node in nodes:
+            alias = str(node.alias or "")
+            match = re.fullmatch(r"([a-z_][a-z0-9_]*)_([0-9a-z]{6})", alias)
+            if not match:
+                continue
+            identities = [
+                node.relation_id,
+                node.derived_source_id,
+                node.table.qualified_name if node.table is not None else None,
+            ]
+            if any(
+                value and _identity_digest(str(value).strip()) == match.group(2)
+                for value in identities
+            ):
+                stems[alias] = match.group(1)
+                if node.table is None:
+                    cte_aliases.add(alias)
+        if not stems:
+            return {}
+        taken: dict[str, int] = {}
+        for node in nodes:
+            name = stems.get(str(node.alias or ""), str(node.alias or "")).lower()
+            taken[name] = taken.get(name, 0) + 1
+        # Same-name physical tables get a deterministic schema-qualified label,
+        # never a position-based suffix that changes when sources are reordered.
+        for node in nodes:
+            alias = str(node.alias or "")
+            stem = stems.get(alias)
+            if stem and taken.get(stem.lower(), 0) > 1 and node.table is not None:
+                qualifier = re.sub(r"[^a-z0-9_]", "_", node.table.schema.lower())
+                candidate = f"{stem}_{qualifier}"
+                if sum(1 for other in nodes if other.table is not None
+                       and other.table.table.lower() == node.table.table.lower()
+                       and other.table.schema.lower() == node.table.schema.lower()) > 1:
+                    database = re.sub(r"[^a-z0-9_]", "_", node.table.database.lower())
+                    candidate = f"{candidate}_{database}"
+                stems[alias] = candidate
+        taken = {}
+        for node in nodes:
+            name = stems.get(str(node.alias or ""), str(node.alias or "")).lower()
+            taken[name] = taken.get(name, 0) + 1
+        # A CTE name shadows an unqualified table of the same name, so a readable
+        # CTE name must not already appear as a word inside any relation's SQL.
+        relation_sql = " ".join(str(node.sql_text or "") for node in nodes).lower()
+        return {
+            alias: stem
+            for alias, stem in stems.items()
+            if taken.get(stem.lower()) == 1
+            and stem.upper() not in _SQL_RESERVED_WORDS
+            and not (
+                alias in cte_aliases
+                and re.search(
+                    rf"(?<![a-z0-9_$.]){re.escape(stem.lower())}(?![a-z0-9_$])", relation_sql
+                )
+            )
+        }
+
+    @classmethod
+    def _with_display_aliases(cls, sql: str, renames: dict[str, str]) -> str:
+        """Rename only bound outer-query aliases, preserving exact source text elsewhere."""
+        if not renames or not sql:
+            return sql
+        from sqlglot.optimizer.scope import traverse_scope
+
+        tree = parse_one(sql, read="snowflake")
+        scopes = list(traverse_scope(tree))
+        if not scopes:
+            return sql
+        root = scopes[-1]
+        lookup = {alias.upper(): stem for alias, stem in renames.items()}
+        occupied = {name.upper() for scope in scopes for name in scope.sources}
+        # Conservative across nested scopes: a new name must not capture any
+        # existing qualifier or unqualified table/CTE reference.
+        occupied.update(table.name.upper() for table in tree.find_all(exp.Table)
+                        if not table.db and not table.catalog)
+        edits: dict[tuple[int, int], str] = {}
+
+        def add(identifier, replacement):
+            if not isinstance(identifier, exp.Identifier) or identifier.args.get("quoted"):
+                raise ValueError("Cannot safely rename quoted generated alias")
+            start, end = identifier.meta.get("start"), identifier.meta.get("end")
+            if start is None or end is None:
+                raise ValueError("Missing source positions for generated alias")
+            edits[(start, end + 1)] = replacement
+
+        for name, (table, source) in root.selected_sources.items():
+            replacement = lookup.get(name.upper())
+            if not replacement or replacement.upper() in occupied:
+                continue
+            if not isinstance(table, exp.Table):
+                continue
+            pending = dict(edits)
+            try:
+                alias = table.args.get("alias")
+                if alias:
+                    add(alias.this, replacement)
+                elif not table.db and not table.catalog:
+                    # Generated CTE: rename its outer definition and bound use.
+                    cte = next((item for item in tree.ctes if item.alias == table.name), None)
+                    if cte is None:
+                        continue
+                    # Nested references to the CTE need a broader resolver.
+                    if any(other is not table and other.name == table.name and not other.db
+                           for other in tree.find_all(exp.Table)):
+                        continue
+                    add(cte.args["alias"].this, replacement)
+                    add(table.this, replacement)
+                else:
+                    continue
+                for scope in scopes:
+                    for column in scope.columns:
+                        if column.table.upper() != name.upper() or column.db or column.catalog:
+                            continue
+                        owner = scope
+                        while owner is not None and not any(
+                            key.upper() == column.table.upper() for key in owner.sources
+                        ):
+                            owner = owner.parent
+                        if owner is root:
+                            add(column.args.get("table"), replacement)
+            except ValueError:
+                edits = pending
+        for (start, end), replacement in sorted(edits.items(), reverse=True):
+            sql = sql[:start] + replacement + sql[end:]
+        return sql
+
+    @staticmethod
+    def _render_imported_ctes(sql: str, nodes: list[RelationNode], aliases: dict[str, str]) -> str:
+        """Keep durable bindings stable; render original names in the output AST."""
+        imported = [node for node in nodes if node.original_cte_name and node.relation_id.startswith("sql-cte:")]
+        if not imported:
+            return sql
+        from sqlglot.optimizer.scope import traverse_scope
+        query = parse_one(sql, read="snowflake")
+        root = list(traverse_scope(query))[-1]
+        outer_ctes = query.args.get("with_")
+        if not outer_ctes:
+            return sql
+        occupied = {table.alias_or_name.upper() for table in root.tables}
+        occupied.update(cte.alias_or_name.upper() for cte in outer_ctes.expressions)
+        for node in imported:
+            current = aliases[node.relation_id]
+            outer = next((cte for cte in outer_ctes.expressions if cte.alias_or_name == current), None)
+            if outer is None:
+                continue
+            body = outer.this
+            inner_with = body.args.get("with_")
+            from_clause = body.args.get("from_")
+            if not isinstance(body, exp.Select) or not inner_with or not from_clause or not isinstance(from_clause.this, exp.Table):
+                continue
+            if from_clause.this.db or from_clause.this.catalog or from_clause.this.args.get('alias'):
+                continue
+            # Only unwrap the exact standalone CTE envelope generated at upload.
+            if len(body.expressions) != 1 or not isinstance(body.expressions[0], exp.Star) or any(body.expressions[0].args.values()):
+                continue
+            if any(value for key, value in body.args.items() if key not in {"expressions", "from_", "with_"}):
+                continue
+            inner = next((cte for cte in inner_with.expressions if cte.alias_or_name == from_clause.this.name), None)
+            if inner is None or inner.args["alias"].args.get("columns") or inner_with.args.get("recursive"):
+                continue
+            original = inner.args["alias"].this.copy()
+            if original.sql(dialect="snowflake") != node.original_cte_name:
+                continue
+            definition = inner.this.copy()
+            dependencies = [cte.copy() for cte in inner_with.expressions if cte is not inner]
+            # Lexical dependencies and nested WITHs must never be flattened together.
+            if dependencies and definition.args.get("with_"):
+                continue
+            if dependencies:
+                definition.set("with_", exp.With(expressions=dependencies))
+            outer.set("this", definition)
+            candidate = original.name.upper()
+            # An unqualified physical table in any sibling/nested scope can be
+            # captured by a new outer CTE name. Keep the stable alias in that case.
+            if any(table.name.upper() == candidate and not table.db and not table.catalog
+                   for table in query.find_all(exp.Table)):
+                continue
+            if candidate in occupied and candidate != current.upper():
+                # Collision: keep the stable internal alias, not an ambiguous name.
+                continue
+            if not original.args.get("quoted") and candidate in _SQL_RESERVED_WORDS:
+                continue
+            # Resolve before renaming: textual matches in another scope are not
+            # sufficient evidence that a reference points at this CTE.
+            bound_references = []
+            for scope in traverse_scope(query):
+                for alias, (table, source) in scope.selected_sources.items():
+                    if isinstance(table, exp.Table) and getattr(source, 'expression', None) is outer.this:
+                        bound_references.append((scope, alias, table))
+            outer.args["alias"].set("this", original.copy())
+            for scope, alias, table in bound_references:
+                table.set('this', original.copy())
+                if not table.args.get('alias'):
+                    for column in scope.columns:
+                        if column.table == alias:
+                            column.set('table', original.copy())
+            occupied.add(candidate)
+        return query.sql(dialect="snowflake", pretty=True)
 
     @staticmethod
     def _alias_stem(token: str) -> str:
@@ -749,11 +1385,19 @@ class MappingSqlService:
             if node.physical_view_name:
                 register(node.physical_view_name.rsplit(".", 1)[-1], relation_id)
             register(relation_id.rsplit(".", 1)[-1], relation_id)
+            if node.kind in {RelationNodeKind.CTE, RelationNodeKind.DERIVED_SOURCE}:
+                for identity in (node.derived_source_id, node.relation_id):
+                    if identity and identity.startswith("sql-cte:"):
+                        display_name = identity.removeprefix("sql-cte:")
+                        if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_$]*", display_name):
+                            register(display_name, relation_id)
 
         for key in (qualifier, MappingSqlService._alias_stem(qualifier)):
             matches = candidates.get(str(key or "").strip().lower(), set())
             if len(matches) == 1:
                 return next(iter(matches))
+            if matches:
+                return None
         return None
 
     @staticmethod
@@ -764,20 +1408,71 @@ class MappingSqlService:
         *,
         nodes_by_upper_id: dict[str, str] | None = None,
     ) -> str | None:
-        qualifier, separator, _ = str(dependency).strip().rpartition(".")
+        token = str(dependency).strip()
+        if token in nodes:
+            return token
+        # Imported CTE parents may be embedded in a selected node's complete SQL,
+        # not separate FROM relations. Retain that owner rather than exposing the
+        # parent as a new source (which would bypass its population filters).
+        owners = []
+        for relation_id, node in nodes.items():
+            if token not in node.parent_relation_ids or not node.sql_text:
+                continue
+            if not token.startswith("sql-cte:"):
+                continue
+            name = token.rsplit(":", 1)[-1]
+            try:
+                tree = parse_one(node.sql_text, read="snowflake")
+                ctes = list(tree.find_all(exp.CTE))
+                matches = [cte for cte in ctes if cte.alias == name]
+                if len(matches) != 1:
+                    continue
+                from sqlglot.optimizer.scope import Scope, build_scope
+                from sqlglot.optimizer.normalize_identifiers import normalize_identifiers
+                match_index = ctes.index(matches[0])
+                tree = normalize_identifiers(tree, dialect="snowflake")
+                expected = list(tree.find_all(exp.CTE))[match_index].this
+                root_scope = build_scope(tree)
+                pending = [root_scope] if root_scope else []
+                visited = set()
+                while pending:
+                    scope = pending.pop()
+                    if id(scope) in visited:
+                        continue
+                    visited.add(id(scope))
+                    if scope.expression is expected:
+                        owners.append(relation_id)
+                        break
+                    pending.extend(source for _, source in scope.selected_sources.values()
+                                   if isinstance(source, Scope))
+            except (ParseError, TokenError, ValueError):
+                continue
+        if owners:
+            return owners[0] if len(owners) == 1 else None
+        qualifier, separator, _ = token.rpartition(".")
+        try:
+            reference = parse_one(token, read="snowflake")
+            if isinstance(reference, exp.Column) and len(reference.parts) >= 2:
+                qualifier = reference.args['table'].sql(dialect='snowflake') if len(reference.parts) == 2 else ".".join(
+                    part.sql(dialect="snowflake") for part in reference.parts[:-1])
+                separator = "."
+        except (ParseError, TokenError, ValueError):
+            pass  # Exact opaque graph IDs retain the existing guarded lookup.
         if not separator:
             return None
-        if qualifier.upper() in alias_to_id:
-            return alias_to_id[qualifier.upper()]
+        if MappingSqlService._sql_alias_key(qualifier) in alias_to_id:
+            return alias_to_id[MappingSqlService._sql_alias_key(qualifier)]
         if qualifier in nodes:
             return qualifier
         qualifier_upper = qualifier.upper()
         resolved_node_id = (nodes_by_upper_id or {}).get(qualifier_upper)
         if resolved_node_id is not None:
             return resolved_node_id
+        physical_matches = [relation_id for relation_id, node in nodes.items()
+                            if node.table and node.table.qualified_name.upper() == qualifier_upper]
+        if physical_matches:
+            return physical_matches[0] if len(physical_matches) == 1 else None
         for relation_id, node in nodes.items():
-            if node.table and node.table.qualified_name.upper() == qualifier_upper:
-                return relation_id
             if node.physical_view_name and node.physical_view_name.upper() == qualifier_upper:
                 return relation_id
         return MappingSqlService._resolve_legacy_alias_relation(
@@ -805,7 +1500,9 @@ class MappingSqlService:
             alias = aliases[relation_id]
             replacements.append((relation_id, alias))
             if node.table:
-                replacements.append((node.table.qualified_name, alias))
+                # A physical name shared by query instances cannot choose one.
+                if sum(other.table == node.table for other in nodes.values()) == 1:
+                    replacements.append((node.table.qualified_name, alias))
                 collect_short_forms(node.table.qualified_name, relation_id)
             if node.physical_view_name:
                 replacements.append((node.physical_view_name, alias))
@@ -821,11 +1518,11 @@ class MappingSqlService:
             replacements.append((candidate, aliases[next(iter(owners))]))
 
         for source, alias in sorted(replacements, key=lambda item: len(item[0]), reverse=True):
-            normalized = re.sub(
-                rf"(?i)(?<![A-Za-z0-9_$]){re.escape(source)}\.",
-                f"{alias}.",
-                normalized,
-            )
+            # Namespace substitution must not alter rule literals or comments.
+            pattern = rf"(?i)(?<![A-Za-z0-9_$]){re.escape(source)}\."
+            chunks = re.split(r"('(?:''|[^'])*'|--[^\r\n]*|/\*[\s\S]*?\*/|\$\$[\s\S]*?\$\$)", normalized)
+            normalized = ''.join(chunk if index % 2 else re.sub(pattern, f"{alias}.", chunk)
+                                 for index, chunk in enumerate(chunks))
         return normalized
 
     @staticmethod
@@ -836,29 +1533,72 @@ class MappingSqlService:
         aliases: dict[str, str],
     ) -> str:
         """Rewrite superseded alias qualifiers onto their current aliases."""
-        scrubbed = re.sub(r"'(?:''|[^'])*'", "''", expression)
+        tree = parse_one(expression, read="snowflake")
         known = set(alias_to_id)
         known.update(node.relation_id.upper() for node in nodes.values())
-        normalized = expression
-        rewritten: set[str] = set()
-        for qualifier, _column in re.findall(
-            r"(?<![$\w])([A-Za-z_][A-Za-z0-9_$]*)\s*\.\s*([A-Za-z_][A-Za-z0-9_$]*)",
-            scrubbed,
-        ):
-            if qualifier.upper() in known or qualifier in rewritten:
+        changed = False
+        for column in tree.find_all(exp.Column):
+            qualifier = column.table
+            identifier = column.args.get("table")
+            if not qualifier or column.db or column.catalog or identifier.args.get("quoted"):
+                continue
+            if qualifier.upper() in known:
                 continue
             relation_id = MappingSqlService._resolve_legacy_alias_relation(
                 qualifier, nodes, alias_to_id
             )
             if relation_id is None:
                 continue
-            rewritten.add(qualifier)
-            normalized = re.sub(
-                rf"(?<![A-Za-z0-9_$]){re.escape(qualifier)}\.",
-                f"{aliases[relation_id]}.",
-                normalized,
-            )
-        return normalized
+            alias = aliases[relation_id]
+            column.set("table", exp.to_identifier(alias[1:-1].replace('""','"'), quoted=True)
+                       if alias.startswith('"') else exp.to_identifier(alias))
+            changed = True
+        return tree.sql(dialect="snowflake") if changed else expression
+
+    @staticmethod
+    def _bind_physical_column_case(
+        expression: str,
+        nodes: dict[str, RelationNode],
+        alias_to_id: dict[str, str],
+        *,
+        outer_query: bool = False,
+    ) -> str:
+        """Bind metadata spelling; never rewrite quoted picks or nested CTE SQL."""
+        tree = parse_one(expression, read="snowflake")
+        if outer_query:
+            from sqlglot.optimizer.scope import traverse_scope
+            scopes = list(traverse_scope(tree))
+            columns = scopes[-1].columns if scopes else []
+        else:
+            columns = list(tree.find_all(exp.Column))
+        changed = False
+        for column in columns:
+            if column.this.args.get("quoted") or column.db or column.catalog:
+                continue
+            relation_id = alias_to_id.get(MappingSqlService._sql_alias_key(column.args.get("table")))
+            node = nodes.get(relation_id)
+            if node is None or node.kind != RelationNodeKind.PHYSICAL_TABLE:
+                continue
+            names = set()
+            for output in node.output_columns:
+                if not isinstance(output, dict):
+                    continue
+                name = str(output.get("name") or output.get("column_name") or "").strip()
+                if name.startswith('"') and name.endswith('"'):
+                    name = name[1:-1].replace('""', '"')
+                if name:
+                    names.add(name)
+            # Snowflake's unquoted uppercase identity takes precedence when it
+            # exists alongside a separately quoted mixed-case column.
+            if column.name.upper() in names:
+                continue
+            matches = [name for name in names if name.upper() == column.name.upper()]
+            if len(matches) > 1:
+                raise ValueError(f"Ambiguous source column case: {column.sql(dialect='snowflake')}")
+            if len(matches) == 1:
+                column.set("this", exp.to_identifier(matches[0], quoted=True))
+                changed = True
+        return tree.sql(dialect="snowflake", pretty=outer_query) if changed else expression
 
     @staticmethod
     def _validate_expression_aliases(
@@ -866,18 +1606,17 @@ class MappingSqlService:
         alias_to_id: dict[str, str],
         nodes: dict[str, RelationNode],
     ) -> None:
-        scrubbed = re.sub(r"'(?:''|[^'])*'", "''", expression)
+        tree = parse_one(expression, read="snowflake")
         known = set(alias_to_id)
         known.update(node.relation_id.upper() for node in nodes.values())
-        qualified_columns = re.findall(
-            r"(?<![$\w])([A-Za-z_][A-Za-z0-9_$]*)\s*\.\s*([A-Za-z_][A-Za-z0-9_$]*)",
-            scrubbed,
-        )
-        for qualifier, _column in qualified_columns:
-            if qualifier.upper() not in known:
+        qualified_columns = [column for column in tree.find_all(exp.Column) if column.table]
+        for column in qualified_columns:
+            qualifier = column.table
+            qualifier_identifier = column.args.get("table")
+            if (column.db or column.catalog or MappingSqlService._sql_alias_key(qualifier_identifier) not in known):
                 raise ValueError(f"Undefined SQL alias in mapping expression: {qualifier}")
-        for qualifier, column in qualified_columns:
-            relation_id = alias_to_id.get(qualifier.upper())
+        for column in qualified_columns:
+            relation_id = alias_to_id.get(MappingSqlService._sql_alias_key(column.args.get("table")))
             if relation_id is None:
                 continue
             node = nodes[relation_id]
@@ -888,11 +1627,31 @@ class MappingSqlService:
                         f"Derived relation {node.relation_id} has no validated output-column contract."
                     )
                 continue
-            if column.upper() not in available:
+            quoted = bool(column.this.args.get("quoted"))
+            exact_names = {
+                str(item.get("name") or item.get("column_name") or "").strip().strip('"')
+                for item in node.output_columns if isinstance(item, dict)
+            }
+            if not exact_names and node.sql_text:
+                statement = parse_one(node.sql_text, read="snowflake")
+                select = statement if isinstance(statement, exp.Select) else statement.find(exp.Select)
+                exact_names = {item.alias_or_name for item in select.expressions} if select else set()
+            if (column.name not in exact_names if quoted else column.name.upper() not in available):
                 raise ValueError(
-                    f"Column {column} is not produced by relation {node.relation_id}. "
+                    f"Column {column.name} is not produced by relation {node.relation_id}. "
                     f"Available columns: {', '.join(sorted(available))}"
                 )
+
+        # Bare function labels parse as columns. Check unqualified references
+        # when every relation supplies an output contract.
+        available_by_node = [MappingSqlService._relation_output_columns(node) for node in nodes.values()]
+        for column in tree.find_all(exp.Column):
+            if not column.table and column.name and all(available_by_node):
+                owners = sum(column.name.upper() in available for available in available_by_node)
+                if not owners:
+                    raise ValueError(f"Undefined column in mapping expression: {column.name}")
+                if owners > 1:
+                    raise ValueError(f"Ambiguous column in mapping expression: {column.name}; qualify the selected source alias.")
 
     @staticmethod
     def _relation_output_columns(node: RelationNode) -> set[str]:
@@ -956,16 +1715,79 @@ class MappingSqlService:
                 progressed = True
         return connected, ordered
 
+    @classmethod
+    def _bind_connected_cte_outputs(cls, body, nodes, alias_to_id):
+        """Adapt executable copies only; persisted rules and graph remain unchanged."""
+        from app.core.cte_bindings import direct_output_bindings, identifier_key
+
+        driver = next((key for key in nodes if key.upper() == str(body.driving_relation_id).upper()), None)
+        if driver is None or nodes[driver].kind != RelationNodeKind.DERIVED_SOURCE:
+            return body, []
+        connected, _ = cls._connected_join_plan(driver, set(nodes), body.relation_graph.edges)
+        # A passthrough on a nullable lookup side is not equivalent to the driver.
+        # Restrict implicit adaptation to the driver's proven output columns.
+        output_map = direct_output_bindings(nodes[driver].sql_text or '', nodes[driver].output_columns)
+        notes = []
+
+        def adapt(text, target):
+            if not text:
+                return text
+            try:
+                tree = parse_one(text, read='snowflake')
+            except (ParseError, TokenError):
+                return text
+            if any(tree.find_all(exp.Select)):
+                return text
+            changed = False
+            for column in tree.find_all(exp.Column):
+                qualifier = tuple(identifier_key(part) for part in column.parts[:-1])
+                candidates = []
+                for relation_id, node in nodes.items():
+                    names = [node.alias]
+                    if node.table:
+                        names.append(node.table.qualified_name)
+                    keys = [tuple(identifier_key(part) for part in parse_one(name, read='snowflake').parts) for name in names]
+                    if qualifier and any(len(qualifier) <= len(key) and key[-len(qualifier):] == qualifier for key in keys):
+                        candidates.append(relation_id)
+                if len(candidates) != 1:
+                    continue
+                relation_id = candidates[0]
+                node = nodes[relation_id]
+                if relation_id in connected or node.table is None:
+                    continue
+                table = parse_one(node.table.qualified_name, read='snowflake')
+                physical = tuple(identifier_key(part) for part in table.parts) + (identifier_key(column.this),)
+                choices = output_map.get(physical, [])
+                if len(choices) != 1:
+                    continue
+                replacement = parse_one(f'{nodes[driver].alias}.{choices[0]}', read='snowflake')
+                notes.append(f'Target {target}: executable binding {column.sql(dialect="snowflake")} -> {replacement.sql(dialect="snowflake")} (proven direct CTE output; authored rule unchanged).')
+                if column is tree:
+                    tree = replacement
+                else:
+                    column.replace(replacement)
+                changed = True
+            return tree.sql(dialect='snowflake') if changed else text
+
+        mappings = []
+        for mapping in body.mappings:
+            if mapping.mapping_mode != 'source':
+                mappings.append(mapping)
+                continue
+            mappings.append(mapping.model_copy(update={
+                'expression': adapt(mapping.expression, mapping.target_column),
+                'source_column': adapt(mapping.source_column, mapping.target_column),
+                'source_columns': [adapt(value, mapping.target_column) for value in mapping.source_columns],
+                'source_dependencies': [adapt(value, mapping.target_column) for value in mapping.source_dependencies],
+            }))
+        return body.model_copy(update={'mappings': mappings}), list(dict.fromkeys(notes))
+
     @staticmethod
     def _expression_relation_ids(expression: str, alias_to_id: dict[str, str]) -> set[str]:
         """Return relations referenced by qualified columns in an expression."""
-        scrubbed = re.sub(r"'(?:''|[^'])*'", "''", expression)
         found: set[str] = set()
-        for qualifier, _column in re.findall(
-            r"(?<![$\w])([A-Za-z_][A-Za-z0-9_$]*)\s*\.\s*([A-Za-z_][A-Za-z0-9_$]*)",
-            scrubbed,
-        ):
-            relation_id = alias_to_id.get(qualifier.upper())
+        for column in parse_one(expression, read="snowflake").find_all(exp.Column):
+            relation_id = alias_to_id.get(MappingSqlService._sql_alias_key(column.args.get("table")))
             if relation_id is not None:
                 found.add(relation_id)
         return found
@@ -1096,6 +1918,7 @@ class MappingSqlService:
                                     if base_on_left
                                     else derived_column
                                 ),
+                                connector=condition.connector,
                             )
                         )
                     if not rewritten:
@@ -1161,17 +1984,58 @@ class MappingSqlService:
         return ordered
 
     @staticmethod
+    def _bind_source_placeholder(expression: str, dependencies: list[str]) -> str:
+        """Bind a bare ``source`` token (rule-template shorthand) to the one mapped column.
+
+        Agents write rules such as ``CAST(source AS VARCHAR)``. Left as-is the
+        token is an undefined identifier at run time. Only an unqualified word
+        outside string literals is replaced, and only when exactly one column
+        is mapped, so the binding is unambiguous.
+        """
+        if len(dependencies) != 1:
+            return expression
+        column = dependencies[0]
+        parts = re.split(r"('(?:''|[^'])*')", expression)
+        return "".join(
+            part if index % 2 else _SOURCE_PLACEHOLDER_RE.sub(column, part)
+            for index, part in enumerate(parts)
+        )
+
+    @staticmethod
     def _relation_sql(node: RelationNode, aliases: dict[str, str], self_contained: bool) -> str:
         alias = aliases[node.relation_id]
         if node.kind == RelationNodeKind.PHYSICAL_TABLE:
             if not node.table:
                 raise ValueError(f"Physical relation {node.relation_id} has no table reference.")
             return f"{node.table.qualified_name} AS {alias}"
-        if not self_contained and node.physical_view_name:
+        if node.physical_view_name and (not self_contained or not node.sql_text):
+            # Without inline SQL no CTE is emitted, so the saved view is the only
+            # valid reference; a bare alias would point at an undefined CTE.
             return f"{node.physical_view_name} AS {alias}"
         return alias
 
-    def parse(self, body: MappingSqlParseRequest) -> MappingSqlParseResponse:
+    def parse(self, body: MappingSqlParseRequest, *, project_values: dict[str, str] | None = None) -> MappingSqlParseResponse:
+        canonical_sql = body.sql
+        if project_values is not None:
+            statements = [statement for statement in parse(body.sql, read="snowflake") if statement is not None]
+            if not statements or not isinstance(statements[-1], exp.Query):
+                raise ValueError("Edit one extraction SELECT query, optionally preceded by current-project SET declarations.")
+            for statement in statements[:-1]:
+                if not isinstance(statement, exp.Set):
+                    raise ValueError("Only current-project SET declarations may precede the extraction query.")
+                for item in statement.expressions:
+                    assignment = item.this
+                    if not isinstance(assignment, exp.EQ):
+                        raise ValueError("Use one named firm value per SET declaration.")
+                    name = "$" + assignment.this.name.lstrip("$").upper()
+                    expected = project_values.get(name)
+                    if expected is None or assignment.expression.sql(dialect="snowflake") != parse_one(expected, read="snowflake").sql(dialect="snowflake"):
+                        raise ValueError("SET declarations must match this project's firm values. Change firm values in Project Settings, then compile again.")
+            canonical_sql = statements[-1].sql(dialect="snowflake")
+            unresolved = {name for name in self._placeholders_in_sql(canonical_sql) if name.upper() not in project_values}
+            if unresolved:
+                raise ValueError("Add the missing firm values in Project Settings: " + ", ".join(sorted(unresolved)))
+            body = body.model_copy(update={"sql": canonical_sql})
         parsed = parse_sql_document(body.sql)
         known = {table.qualified_name.upper(): table for table in body.known_tables}
         cte_names = {item.name.upper() for item in parsed.ctes}
@@ -1247,7 +2111,11 @@ class MappingSqlService:
                 if variable_match:
                     candidate_name = variable_match.group(1)
                     resolved_value = parsed.variables.get(candidate_name.upper())
-                    if resolved_value is not None:
+                    if project_values is not None and f"${candidate_name.upper()}" in project_values:
+                        mapping_mode = "attribute"
+                        attribute_name = candidate_name
+                        constant_value = f"${candidate_name}"
+                    elif resolved_value is not None:
                         mapping_mode = "attribute"
                         attribute_name = candidate_name
                         constant_value = resolved_value
@@ -1268,6 +2136,7 @@ class MappingSqlService:
             if rule.rule_type in {"where_filter", "qualify_filter", "grouping", "sorting"}
         ]
         workspace = {
+            "parsed_document": parsed.to_dict(),
             "source_tables": source_tables,
             "target_table": target_table,
             "mapping_rows": mapping_rows,
@@ -1289,6 +2158,8 @@ class MappingSqlService:
             warnings.append("Resolve unqualified table references before applying SQL changes.")
         return MappingSqlParseResponse(
             valid=not ambiguous and not unresolved and bool(source_tables or target_table),
+            canonical_sql=canonical_sql,
+            preview_sql=self._substitute_placeholders(canonical_sql, project_values or {}),
             parsed_workspace=workspace,
             diff=diff,
             warnings=warnings,
@@ -1332,6 +2203,7 @@ class MappingSqlService:
                     body.source_query_sql,
                     source_aliases,
                     limit=body.preview_limit,
+                    graph=body.relation_graph,
                 )
             except Exception as exc:
                 warnings.append(
@@ -1422,21 +2294,14 @@ class MappingSqlService:
         alias_map: dict[str, str],
         *,
         limit: int,
+        graph: RelationGraphContext | None = None,
     ) -> _QueryExecutionResult:
         if not alias_map:
             return _QueryExecutionResult(columns=[], rows=[])
-        foundation_sql = self._normalize_source_foundation_sql(source_query_sql)
-        if not foundation_sql:
+        if not source_query_sql.strip():
             return _QueryExecutionResult(columns=[], rows=[])
-        select_items = ",\n  ".join(
-            f"{source_expr} AS {alias}"
-            for source_expr, alias in alias_map.items()
-        )
-        preview_query = (
-            "SELECT\n"
-            f"  {select_items}\n"
-            f"{foundation_sql}\n"
-            f"LIMIT {limit}"
+        preview_query = self._source_value_preview_query(
+            source_query_sql, alias_map, limit=limit, graph=graph,
         )
         self._assert_read_only_query(preview_query)
         dataframe = self._session.sql(preview_query)
@@ -1452,6 +2317,31 @@ class MappingSqlService:
             for row in rows
         ]
         return _QueryExecutionResult(columns=columns, rows=serialized_rows)
+
+    @classmethod
+    def _source_value_preview_query(
+        cls, source_query_sql: str, alias_map: dict[str, str], *, limit: int,
+        graph: RelationGraphContext | None = None,
+    ) -> str:
+        # Replacing the outer projection keeps CTEs and their aliases in scope;
+        # wrapping WITH ... SELECT * hides them from source column references.
+        normalized = cls._normalize_sql(source_query_sql)
+        if re.match(r"(?i)^FROM\b", normalized):
+            normalized = "SELECT * " + normalized
+        cls._assert_read_only_query(normalized)
+        query = parse_one(normalized, read="snowflake")
+        if not isinstance(query, exp.Select):
+            raise ValueError("Source comparison requires a single SELECT projection.")
+        nodes = {node.relation_id: node for node in (graph.nodes if graph else [])}
+        aliases = {relation_id: node.alias for relation_id, node in nodes.items()}
+        alias_to_id = {cls._sql_alias_key(alias): relation_id for relation_id, alias in aliases.items()}
+        expressions = []
+        for source_expr, sample_alias in alias_map.items():
+            expression = cls._normalize_expression_namespace(source_expr, nodes, aliases)
+            expression = cls._normalize_legacy_expression_aliases(expression, nodes, alias_to_id, aliases)
+            expressions.append(exp.alias_(parse_one(expression, read="snowflake"), sample_alias))
+        query.set("expressions", expressions)
+        return query.limit(limit).sql(dialect="snowflake")
 
     @staticmethod
     def _build_source_alias_map(mappings: list[MappingSqlMappingItem]) -> dict[str, str]:
@@ -1777,6 +2667,7 @@ class MappingSqlService:
             "6. Never reference a derived column that is absent from that relation's output contract.",
             "7. If a required business field cannot be produced from the current graph, do not invent a column; explain that no safe repair is possible.",
             "8. Do not return INSERT statements, explanations inside the SQL, markdown fences, or DDL.",
+            "9. Preserve every current-project $placeholder exactly; do not replace it with a literal or remove its business rule.",
         ]
         return "\n".join(prompt_lines)
 

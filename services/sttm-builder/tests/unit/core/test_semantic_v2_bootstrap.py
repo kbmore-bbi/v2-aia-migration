@@ -21,6 +21,72 @@ def _load_bootstrap_module():
     return module
 
 
+def test_fir_policy_restores_only_started_or_explicit_core_tasks(monkeypatch):
+    from unittest.mock import MagicMock
+    bootstrap = _load_bootstrap_module()
+    core = {"TSK_FIR_CAPTURE", "TSK_FIR_ENRICH_CONTEXT", "TSK_FIR_PROCESS_BATCH",
+            "TSK_FIR_PROMOTE_INDEX", "TSK_FIR_LEARNING_QUEUE"}
+    prior = {"TSK_FIR_PROFILE_FEATURES": "suspended", "TSK_FIR_FRESHNESS_FEATURES": "started"}
+    desired = core | {"TSK_FIR_FRESHNESS_FEATURES"}
+    states = iter([{name: "suspended" for name in core | prior.keys()},
+                   {name: "started" for name in desired}])
+    monkeypatch.setattr(bootstrap, "capture_fir_task_states", lambda *_: next(states))
+    connection = MagicMock()
+    bootstrap.restore_fir_task_states(connection, "DB.META", prior, "enable-core", 5)
+    statements = [call.args[0] for call in connection.cursor.return_value.__enter__.return_value.execute.call_args_list]
+    assert "ALTER TASK DB.META.TSK_FIR_LEARNING_QUEUE SET SCHEDULE = '5 MINUTE'" in statements
+    assert {sql.split('.')[2].split()[0] for sql in statements if sql.endswith(' RESUME')} == desired
+    assert not any("PROFILE_FEATURES" in sql for sql in statements)
+
+
+def test_fir_preserve_policy_does_not_activate_previously_suspended_tasks(monkeypatch):
+    from unittest.mock import MagicMock
+    bootstrap = _load_bootstrap_module()
+    monkeypatch.setattr(bootstrap, "capture_fir_task_states", lambda *_: {"TSK_FIR_CAPTURE": "suspended"})
+    connection = MagicMock()
+    bootstrap.restore_fir_task_states(connection, "DB.META", {"TSK_FIR_CAPTURE": "suspended"}, "preserve")
+    connection.cursor.assert_not_called()
+
+
+def test_existing_registry_validation_is_read_only():
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+    bootstrap = _load_bootstrap_module()
+    connection = MagicMock()
+    args = SimpleNamespace(semantic_table_object='SEM_TABLE_REGISTRY',
+                           semantic_column_object='SEM_COLUMN_REGISTRY',
+                           semantic_native_object='SEM_NATIVE_VIEWS')
+    bootstrap.verify_existing_semantic_registry(connection, 'DB.MCP', args)
+    statements = [call.args[0] for call in connection.cursor.return_value.__enter__.return_value.execute.call_args_list]
+    assert len(statements) == 3
+    assert all(sql.startswith('SELECT ') and sql.endswith('WHERE 1=0') for sql in statements)
+    assert all('FROM DB.MCP.SEM_' in sql for sql in statements)
+
+
+def test_preserve_registry_main_skips_semantic_install(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+    bootstrap = _load_bootstrap_module()
+    args = SimpleNamespace(database='DB', schema='META', semantic_database='DB', semantic_schema='MCP',
+        semantic_table_object='SEM_TABLE_REGISTRY', semantic_column_object='SEM_COLUMN_REGISTRY',
+        semantic_native_object='SEM_NATIVE_VIEWS', warehouse='WH', role='ROLE', artifact_stage='ARTIFACTS',
+        check_release_parity=False, linking_migration_only=False, performance_r13_only=False,
+        preserve_semantic_registry=True, restore_bundle_analyst_tools=False)
+    monkeypatch.setattr(bootstrap, 'parse_args', lambda: args)
+    for name in ('connect', 'activate_session', 'create_schema', 'create_stage', 'upload_skills',
+                 'apply_sql_files', 'apply_agents', 'apply_semantic_v2_agent',
+                 'verify_semantic_v2_install', 'verify_existing_semantic_registry', 'verify_sql_upload_recovery'):
+        monkeypatch.setattr(bootstrap, name, MagicMock())
+    assert bootstrap.main() == 0
+    bootstrap.verify_existing_semantic_registry.assert_called_once()
+    bootstrap.verify_sql_upload_recovery.assert_called_once()
+    bootstrap.apply_semantic_v2_agent.assert_not_called()
+    bootstrap.verify_semantic_v2_install.assert_not_called()
+    for call in bootstrap.apply_sql_files.call_args_list:
+        assert call.kwargs['namespace'] == 'DB.META'
+        assert not any(path in bootstrap.SEMANTIC_V2_SQL_FILES for path in call.args[1])
+
+
 def test_semantic_v2_assets_render_for_client_namespace() -> None:
     bootstrap = _load_bootstrap_module()
     rendered_assets: list[str] = []

@@ -4,6 +4,8 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+# Windows PowerShell 5.1 does not define the $IsWindows automatic variable.
+$runningOnWindows = $env:OS -eq 'Windows_NT'
 
 $RootDir = Split-Path -Parent $PSScriptRoot
 $ToolsVenv = Join-Path $RootDir ".client-tools-venv"
@@ -39,11 +41,15 @@ function Resolve-Python {
 function Resolve-SnowCli {
     param([string]$VenvPath)
 
-    $candidates = @(
-        (Join-Path $VenvPath "Scripts\snow.exe"),
-        (Join-Path $VenvPath "Scripts\snow.cmd"),
-        (Join-Path $VenvPath "Scripts\snow")
-    )
+    $candidates = if ($runningOnWindows) {
+        @(
+            (Join-Path $VenvPath "Scripts/snow.exe"),
+            (Join-Path $VenvPath "Scripts/snow.cmd"),
+            (Join-Path $VenvPath "Scripts/snow")
+        )
+    } else {
+        @((Join-Path $VenvPath "bin/snow"))
+    }
 
     foreach ($candidate in $candidates) {
         if (Test-Path $candidate) {
@@ -71,7 +77,11 @@ if (-not (Test-Path $ToolsVenv)) {
     Write-Host "Reusing tools virtualenv at $ToolsVenv"
 }
 
-$PythonExe = Join-Path $ToolsVenv "Scripts\python.exe"
+if ($runningOnWindows) {
+    $PythonExe = Join-Path $ToolsVenv "Scripts/python.exe"
+} else {
+    $PythonExe = Join-Path $ToolsVenv "bin/python"
+}
 
 Write-Host "Upgrading pip tooling"
 & $PythonExe -m pip install --upgrade pip setuptools wheel
@@ -86,11 +96,11 @@ if ($SnowflakeCliVersion) {
 
 $SnowExe = Resolve-SnowCli -VenvPath $ToolsVenv
 if (-not $SnowExe) {
-    $scriptsDir = Join-Path $ToolsVenv "Scripts"
+    $scriptsDir = if ($runningOnWindows) { Join-Path $ToolsVenv "Scripts" } else { Join-Path $ToolsVenv "bin" }
     $availableScripts = if (Test-Path $scriptsDir) {
         (Get-ChildItem $scriptsDir | Select-Object -ExpandProperty Name) -join ", "
     } else {
-        "<missing Scripts directory>"
+        "<missing directory: $scriptsDir>"
     }
     throw "Snowflake CLI appears to have installed without a runnable 'snow' command under $scriptsDir. Available files: $availableScripts"
 }

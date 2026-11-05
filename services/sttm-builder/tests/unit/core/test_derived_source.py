@@ -9,6 +9,14 @@ from app.schema.common import TableRef
 from app.schema.derived_source import DerivedSourceDefinition
 
 
+def test_selection_validation_skips_unselected_catalog_key_lookups():
+    service = DerivedSourceService.__new__(DerivedSourceService)
+    # No table-selection client: looking up unused metadata would fail this test.
+    body = DerivedSourceDefinition(derived_source_name='preview',sql_text='SELECT 1',
+        source_tables=[TableRef(database='D',schema='S',table=f'T_{index}') for index in range(100)])
+    assert service._resolve_primary_key_names(body) == set()
+
+
 def test_validation_rejects_synthetic_derived_database_before_snowflake_execution() -> None:
     service = DerivedSourceService.__new__(DerivedSourceService)
     service._session = None

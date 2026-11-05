@@ -1,4 +1,5 @@
 "use client";
+import { sqlTableReference } from '@/features/sttm/shared/sql-identifiers';
 import { AiaAlert, AiaBox, AiaIconButton, AiaLinearProgress } from '@/components/ui';
 import { AiaText } from '@/components/ui/aia-text';
 
@@ -16,9 +17,12 @@ import { AiaResizeHandle } from "@/components/ui/aia-resize-handle";
 import { MappingSqlPreview } from "@/components/sql";
 import { SttmLineageWorkspacePanel } from "@/features/sttm/lineage/sttm-lineage-workspace-panel";
 import { useSttmBuilderContext } from "@/features/sttm/context/sttm-builder-context";
+import { joinConnectorPayload } from "@/features/sttm/source-target/join-predicate";
+import { useProjectAttributes } from "@/features/sttm/mapping/use-project-attributes";
 import { TOUR_TARGETS } from "@/features/tour/constants/tour-targets";
 import { useTour } from "@/features/tour/engine/tour-context";
 import {
+  buildCompilerRelationGraph,
   buildFallbackSourceQuerySql,
   buildMappingInsertSql,
   buildMappingSelectSql,
@@ -28,6 +32,10 @@ import {
 import { BuilderWorkspaceTabBar } from "@/features/sttm/shared/builder-workspace-tab-bar";
 import { SttmSidebarCollapsedRail } from "@/features/sttm/layout/sttm-sidebar-collapsed-rail";
 import { dbService } from "@/services/dbService";
+import {
+  buildMappingCompilerContextHash,
+  selectMappingSqlArtifact,
+} from "@/features/sttm/mapping/mapping-sql-artifact";
 import { AiSummaryPanel } from "./ai-summary-panel";
 import {
   buildDbtConversionRequestPayload,
@@ -57,9 +65,7 @@ const COLLAPSED_AI_SUMMARY_WIDTH = 54;
 const DEFAULT_AI_SUMMARY_WIDTH = 320;
 
 function qualifiedNameToTableRef(qualifiedName: string) {
-  const [database, schema, table] = qualifiedName.split(".", 3);
-  if (!database || !schema || !table) return null;
-  return { database, schema, table };
+  return sqlTableReference(qualifiedName);
 }
 
 function countFilterConditions(
@@ -92,10 +98,14 @@ export function SummaryWorkspace() {
     sourceGroupBySql,
     sourceOrderBySql,
     mappingSql,
+    authoredSqlIsCurrent,
     mappingPreviewSql,
     mappingSqlVariant,
     compiledMappingSql,
+    compiledMappingScriptSql,
+    compiledMappingReady,
     compiledMappingPreviewSql,
+    compiledMappingContextHash,
     drivingTableId,
     semanticLineage,
     semanticContextItems,
@@ -106,6 +116,7 @@ export function SummaryWorkspace() {
     activeSttmId,
     activeProjectName,
   } = useSttmBuilderContext();
+  const { projectAttributes } = useProjectAttributes(activeProjectId);
 
   const [tab, setTab] = useState<SummaryTab>("sttm-sheet");
   const { notifyTourContextChanged } = useTour();
@@ -133,7 +144,10 @@ export function SummaryWorkspace() {
     () =>
       sources
         .filter((table) => table.isSelected)
-        .map((table) => qualifiedNameToTableRef(table.qualifiedName))
+        .map((table) => {
+          const ref = qualifiedNameToTableRef(table.qualifiedName);
+          return ref && table.tableId.startsWith('sql-instance:') ? {...ref, relation_id: table.tableId} : ref;
+        })
         .filter((table): table is NonNullable<typeof table> => Boolean(table)),
     [sources],
   );
@@ -151,7 +165,7 @@ export function SummaryWorkspace() {
   const relationshipPayload = useMemo(
     () =>
       relationships
-        .filter((join) => join.leftTableId && join.rightTableId && join.conditions?.length)
+        .filter((join) => join.leftTableId && join.rightTableId && (join.conditions?.length || join.sqlPredicate))
         .map((join) => {
           const leftTable = qualifiedNameToTableRef(String(join.leftTableId));
           const rightTable = qualifiedNameToTableRef(String(join.rightTableId));
@@ -163,12 +177,14 @@ export function SummaryWorkspace() {
                 constraint_name: join.constraintName ?? null,
                 source: join.source ?? "USER_DEFINED",
                 locked: join.locked ?? false,
-                conditions: (join.conditions ?? [])
+                sql_predicate: join.sqlPredicate || null,
+                conditions: join.sqlPredicate ? [] : (join.conditions ?? [])
                   .filter((condition) => condition.leftColumn && condition.rightColumn)
                   .map((condition) => ({
                     left_column: String(condition.leftColumn),
                     right_column: String(condition.rightColumn),
                     operator: condition.operator ?? "=",
+                    ...joinConnectorPayload(condition.connector),
                   })),
               }
             : null;
@@ -275,8 +291,10 @@ export function SummaryWorkspace() {
         sourceFilterSql,
         sourceGroupBySql,
         sourceOrderBySql,
+        projectAttributes,
       }),
     [
+      projectAttributes,
       selectedDerivedSourceRecords,
       selectedSourceTables,
       mappings,
@@ -298,8 +316,10 @@ export function SummaryWorkspace() {
         sourceFilterSql,
         sourceGroupBySql,
         sourceOrderBySql,
+        projectAttributes,
       }),
     [
+      projectAttributes,
       selectedDerivedSourceRecords,
       selectedSourceTables,
       mappings,
@@ -309,20 +329,53 @@ export function SummaryWorkspace() {
       sourceOrderBySql,
     ],
   );
-  const finalGeneratedSql = useMemo(
-    () => (mappingSql?.trim() ? mappingSql : compiledMappingSql?.trim() ? compiledMappingSql : generatedSql),
-    [compiledMappingSql, generatedSql, mappingSql],
+  const compilerRelationGraph = useMemo(
+    () => buildCompilerRelationGraph({
+      semanticContext: semanticContextItems,
+      sourceTables: selectedSourceTables,
+      sourceColumnsByTable: Object.fromEntries(
+        sourceAttributeGroups.map((group) => [group.qualifiedName, group.columns]),
+      ),
+      derivedSources: selectedDerivedSourceRecords,
+      relationships,
+      mappings,
+    }),
+    [semanticContextItems, mappings, relationships, selectedDerivedSourceRecords, selectedSourceTables, sourceAttributeGroups],
   );
-  const finalPreviewSql = useMemo(
-    () => (
-      mappingSql?.trim()
-        ? mappingPreviewSql?.trim() ? mappingPreviewSql : compiledMappingPreviewSql?.trim() ? compiledMappingPreviewSql : previewSql
-        : compiledMappingPreviewSql?.trim()
-          ? compiledMappingPreviewSql
-          : mappingPreviewSql?.trim() ? mappingPreviewSql : previewSql
-    ),
-    [compiledMappingPreviewSql, mappingPreviewSql, mappingSql, previewSql],
+  const compilerContextHash = useMemo(
+    () => buildMappingCompilerContextHash({
+      projectId: activeProjectId,
+      firmValues: projectAttributes,
+      semanticContext: semanticContextItems,
+      relationGraph: compilerRelationGraph,
+      mappings,
+      targetTable: selectedTargetTableRef,
+      drivingTableId,
+      sourceFilterSql,
+      sourceGroupBySql,
+      sourceOrderBySql,
+    }),
+    [activeProjectId, projectAttributes, semanticContextItems, compilerRelationGraph, drivingTableId, mappings, selectedTargetTableRef, sourceFilterSql, sourceGroupBySql, sourceOrderBySql],
   );
+  const currentSqlArtifact = useMemo(
+    () => selectMappingSqlArtifact({
+      authoredSql: mappingSql,
+      authoredPreviewSql: mappingPreviewSql,
+      compiledSql: compiledMappingSql,
+      compiledScriptSql: compiledMappingScriptSql,
+      compiledReady: compiledMappingReady,
+      compiledPreviewSql: compiledMappingPreviewSql,
+      compiledContextHash: compiledMappingContextHash,
+      currentContextHash: compilerContextHash,
+      authoredContextHash: compiledMappingContextHash,
+      authoredIsCurrent: authoredSqlIsCurrent,
+      fallbackSql: generatedSql,
+      fallbackPreviewSql: previewSql,
+    }),
+    [authoredSqlIsCurrent, compiledMappingContextHash, compiledMappingPreviewSql, compiledMappingSql, compiledMappingScriptSql, compiledMappingReady, compilerContextHash, generatedSql, mappingPreviewSql, mappingSql, previewSql],
+  );
+  const finalGeneratedSql = currentSqlArtifact.generatedSql;
+  const finalPreviewSql = currentSqlArtifact.previewSql;
   const sqlVariantLabel = useMemo(() => {
     if (mappingSqlVariant === "optimized") {
       return "Cortex Analyst optimized SQL";
@@ -463,7 +516,7 @@ export function SummaryWorkspace() {
     if (!finalGeneratedSql.trim()) {
       return;
     }
-    const blob = new Blob([finalGeneratedSql], { type: "text/sql;charset=utf-8" });
+    const blob = new Blob([currentSqlArtifact.scriptSql], { type: "text/sql;charset=utf-8" });
     const url = URL.createObjectURL(blob);
     const anchor = document.createElement("a");
     anchor.href = url;
@@ -563,6 +616,7 @@ export function SummaryWorkspace() {
         .filter((mapping) => mapping.status === "MAPPED")
         .map((mapping) => ({
           target_column: mapping.targetColumn,
+          target_sql_name: mapping.targetSqlName,
           target_type: mapping.targetType,
           source_column: mapping.sourceColumn,
           source_columns:
@@ -793,7 +847,7 @@ export function SummaryWorkspace() {
                 tableCount={selectedInputCount}
                 filterCount={filterCount}
                 joinCount={relationships.length}
-                generatedSql={finalPreviewSql}
+                generatedSql={currentSqlArtifact.scriptSql}
               />
             </AiaBox>
           ) : null}

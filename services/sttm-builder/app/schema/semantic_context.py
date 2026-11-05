@@ -4,6 +4,7 @@ from typing import Any
 from pydantic import BaseModel, Field, field_validator
 
 from app.schema.common import TableRef
+from app.schema.workspace_context import WorkspaceDerivedSourceRef
 
 
 class SemanticLevel(str, Enum):
@@ -108,6 +109,8 @@ class SemanticContextSummary(BaseModel):
 
 
 class SemanticContextRefreshRequest(BaseModel):
+    project_id: str | None = None
+    workspace_derived_sources: list[WorkspaceDerivedSourceRef] = Field(default_factory=list)
     selected_source_tables: list[TableRef] = Field(default_factory=list)
     selected_derived_sources: list[str] = Field(default_factory=list)
     target_table: TableRef | None = None

@@ -33,6 +33,8 @@ class ColumnMapping:
     mapping_mode: str = "source"
     constant_value: str | None = None
     target_table: str | None = None
+    target_sql_name: str | None = None
+    bound_expression: str | None = None
     physical_source_columns: list[str] = field(default_factory=list)
     lineage_path: list[dict[str, Any]] = field(default_factory=list)
     unresolved_references: list[str] = field(default_factory=list)
@@ -42,7 +44,9 @@ class ColumnMapping:
             "source_table": self.source_table,
             "source_column": self.source_column,
             "target_alias": self.target_alias,
+            "target_sql_name": self.target_sql_name,
             "transformation": self.transformation,
+            "bound_expression": self.bound_expression,
             "source_columns": self.source_columns,
             "mapping_mode": self.mapping_mode,
             "constant_value": self.constant_value,
@@ -60,6 +64,10 @@ class JoinPattern:
     right_table: str
     condition: str
     keys: list[str] = field(default_factory=list)
+    # "outer" for joins in the final query, otherwise the owning CTE name or
+    # "subquery". Only outer joins belong on the workspace relationship canvas.
+    scope: str = "outer"
+    key_pairs: list[dict[str, str]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -68,6 +76,8 @@ class JoinPattern:
             "right_table": self.right_table,
             "condition": self.condition,
             "keys": self.keys,
+            "scope": self.scope,
+            "key_pairs": self.key_pairs,
         }
 
 
@@ -84,10 +94,18 @@ class CTEDefinition:
     downstream_consumers: list[str] = field(default_factory=list)
     derived_source_candidate: bool = False
     derived_source_reasons: list[str] = field(default_factory=list)
+    driving_relation: str | None = None
+    definition_sql: str | None = None
+    scope_id: str | None = None
+    scope_contract: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "name": self.name,
+            "driving_relation": self.driving_relation,
+            "definition_sql": self.definition_sql,
+            "scope_id": self.scope_id,
+            "scope_contract": self.scope_contract,
             "purpose": self.purpose,
             "tables_referenced": self.tables_referenced,
             "sql_text": self.sql_text,
@@ -176,13 +194,39 @@ class ParsedSqlDocument:
         default_factory=lambda: {"nodes": [], "edges": []}
     )
     target_binding: dict[str, Any] = field(default_factory=dict)
+    # Relation in the outer FROM clause (may be a CTE name) and the physical
+    # table reached by following CTE FROM clauses down to storage.
+    driving_relation: str | None = None
+    driving_physical_table: str | None = None
+    # CTEs + outer FROM/JOIN/WHERE with a star projection: the relation
+    # graph without target transformations.
+    source_query_sql: str | None = None
+    use_context: dict[str, str | None] = field(
+        default_factory=lambda: {"database": None, "schema": None}
+    )
+    # Outer-query alias -> relation (CTE name or qualified table) and the outer
+    # query-shaping clauses, rendered without their keywords.
+    outer_relation_aliases: dict[str, str] = field(default_factory=dict)
+    outer_where_sql: str | None = None
+    outer_group_by_sql: str | None = None
+    outer_order_by_sql: str | None = None
+    query_scopes: list[dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "document_version": self.document_version,
+            "query_scopes": self.query_scopes,
             "source_tables": self.source_tables,
             "target_table": self.target_table,
             "preview_sql": self.preview_sql,
+            "source_query_sql": self.source_query_sql,
+            "driving_relation": self.driving_relation,
+            "driving_physical_table": self.driving_physical_table,
+            "use_context": self.use_context,
+            "outer_relation_aliases": self.outer_relation_aliases,
+            "outer_where_sql": self.outer_where_sql,
+            "outer_group_by_sql": self.outer_group_by_sql,
+            "outer_order_by_sql": self.outer_order_by_sql,
             "column_mappings": [m.to_dict() for m in self.column_mappings],
             "join_patterns": [j.to_dict() for j in self.join_patterns],
             "ctes": [c.to_dict() for c in self.ctes],
@@ -220,8 +264,17 @@ def parse_sql_document(sql_text: str) -> ParsedSqlDocument:
     result.variables = variables
     result.variable_bindings = variable_bindings
     result.preview_sql = _inline_declared_variables(result.preview_sql, variable_bindings)
+    result.source_query_sql = _inline_declared_variables(
+        result.source_query_sql, variable_bindings
+    )
+    result.outer_where_sql = _inline_declared_variables(
+        result.outer_where_sql, variable_bindings
+    )
     for cte in result.ctes:
         cte.sql_text = _inline_declared_variables(cte.sql_text, variable_bindings)
+        cte.definition_sql = _inline_declared_variables(cte.definition_sql, variable_bindings)
+        cte.scope_contract = _bind_scope_sql(cte.scope_contract, variable_bindings)
+    result.query_scopes = [_bind_scope_sql(scope, variable_bindings) for scope in result.query_scopes]
     _attach_variable_evidence(result)
     return result
 
@@ -248,6 +301,28 @@ def _inline_declared_variables(
         if match.group(1) else match.group(0),
         sql_text,
     )
+
+
+def _bind_scope_sql(scope: dict[str, Any], bindings: list[SqlVariableBinding]) -> dict[str, Any]:
+    """Keep executable bodies and the facts projected from them in one binding state."""
+    sql_fields = {"sql", "definition_sql", "executable_sql", "predicate", "projection_sql"}
+
+    def visit(value: Any, key: str = "") -> Any:
+        if isinstance(value, dict):
+            result = {name: visit(item, name) for name, item in value.items()}
+            if result.get("definition_sql") and "definition_hash" in result:
+                result["definition_hash"] = hashlib.sha256(result["definition_sql"].encode("utf-8")).hexdigest()
+            return result
+        if isinstance(value, list):
+            return [visit(item, key) for item in value]
+        if isinstance(value, str) and key in sql_fields:
+            return _inline_declared_variables(value, bindings)
+        return value
+
+    resolved = visit(scope)
+    if isinstance(resolved.get("clauses"), dict):
+        resolved["clauses"] = {key: _inline_declared_variables(value, bindings) for key, value in resolved["clauses"].items()}
+    return resolved
 
 
 def bind_sql_document_context(
@@ -349,10 +424,27 @@ def bind_sql_document_context(
     return parsed
 
 
-_SET_ASSIGNMENT = re.compile(
-    r"(?ims)^\s*SET\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.+?);\s*(?=\r?\n|$)"
-)
 _IDENTIFIER_CALL = re.compile(r"(?is)IDENTIFIER\s*\(([^()]*)\)")
+
+
+def _set_assignment_spans(sql_text: str) -> list[tuple[int, int, str, str]]:
+    """Use token boundaries so same-line SETs and semicolons in strings are safe."""
+    from sqlglot.tokens import TokenType
+    tokens = sqlglot.Dialect.get_or_raise("snowflake").tokenize(sql_text)
+    spans = []
+    start = 0
+    for index, token in enumerate(tokens):
+        if token.token_type != TokenType.SEMICOLON and index != len(tokens) - 1:
+            continue
+        statement = tokens[start:index] if token.token_type == TokenType.SEMICOLON else tokens[start:index + 1]
+        start = index + 1
+        if (len(statement) < 4 or statement[0].text.upper() != "SET"
+                or statement[2].token_type != TokenType.EQ
+                or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", statement[1].text)):
+            continue
+        spans.append((statement[0].start, token.end + 1, statement[1].text,
+                      sql_text[statement[3].start:statement[-1].end + 1]))
+    return spans
 
 
 def _split_snowflake_concat(expression: str) -> list[str]:
@@ -581,15 +673,17 @@ def _normalize_snowflake_scripting(
     """Resolve static SET variables used by IDENTIFIER for structural parsing only."""
     variables: dict[str, str] = {}
     assignments: list[tuple[str, str, str | None]] = []
-    for match in _SET_ASSIGNMENT.finditer(sql_text):
-        name = match.group(1)
-        raw_expression = match.group(2).strip()
+    assignment_spans = _set_assignment_spans(sql_text)
+    for _, _, name, expression in assignment_spans:
+        raw_expression = expression.strip()
         value = _evaluate_snowflake_variable_expression(raw_expression, variables)
         if value is not None:
             variables[name.upper()] = value
         assignments.append((name, raw_expression, value))
 
-    sql_without_set = _SET_ASSIGNMENT.sub("", sql_text)
+    sql_without_set = sql_text
+    for start, end, _, _ in reversed(assignment_spans):
+        sql_without_set = sql_without_set[:start] + sql_without_set[end:]
     variable_bindings: list[SqlVariableBinding] = []
     for name, raw_expression, value in assignments:
         usage_roles, reference_count = _variable_usage_roles(sql_without_set, name)
@@ -691,26 +785,29 @@ def _parse_with_sqlglot(sql_text: str) -> ParsedSqlDocument:
 
     current_database: str | None = None
     current_schema: str | None = None
-    for stmt in statements:
+    for statement_index, stmt in enumerate(statements):
         if stmt is None:
             continue
         if isinstance(stmt, exp.Use):
             # USE DATABASE/SCHEMA establishes parser context. It is not a data
             # source and must never become a selectable workspace table.
+            # Snowflake: USE <name> and USE DATABASE <name> select a database;
+            # USE <db>.<schema> and USE SCHEMA select a schema. USE WAREHOUSE,
+            # ROLE, and SECONDARY ROLES never change name resolution.
             location = stmt.this
-            kind = str(stmt.args.get("kind") or "").upper()
-            if isinstance(location, exp.Table):
-                if kind == "DATABASE":
-                    current_database = location.name
-                    current_schema = None
-                elif kind == "SCHEMA":
+            kind_node = stmt.args.get("kind")
+            kind = str(getattr(kind_node, "name", kind_node) or "").strip().upper()
+            if isinstance(location, exp.Table) and kind in {"", "DATABASE", "SCHEMA"}:
+                if kind == "SCHEMA" or (not kind and location.db):
                     current_database = location.db or current_database
                     current_schema = location.name
-                elif location.db:
-                    current_database = location.db
-                    current_schema = location.name
                 else:
-                    current_schema = location.name
+                    current_database = location.name
+                    current_schema = None
+                result.use_context = {
+                    "database": current_database,
+                    "schema": current_schema,
+                }
             continue
 
         cte_names = {
@@ -728,12 +825,14 @@ def _parse_with_sqlglot(sql_text: str) -> ParsedSqlDocument:
                 table.set("db", exp.to_identifier(current_schema))
             if current_database and not table.catalog and table.db:
                 table.set("catalog", exp.to_identifier(current_database))
+        statement_query = None
         if isinstance(stmt, exp.Insert):
-            query = stmt.args.get("expression")
-            if query is not None:
-                result.preview_sql = _render_sql(query)
+            statement_query = stmt.args.get("expression")
         elif isinstance(stmt, (exp.Select, exp.Union)):
-            result.preview_sql = _render_sql(stmt)
+            statement_query = stmt
+        if statement_query is not None:
+            result.preview_sql = _render_sql(statement_query)
+            _attach_driving_context(statement_query, cte_names, result)
         target_names: set[str] = set()
         target_expr = None
         if isinstance(stmt, (exp.Insert, exp.Update, exp.Delete, exp.Merge, exp.Create)):
@@ -760,6 +859,9 @@ def _parse_with_sqlglot(sql_text: str) -> ParsedSqlDocument:
 
         # Keep all CTEs in lineage. Only transformation-bearing CTEs become
         # selectable derived-source candidates in the workspace projection.
+        from app.core.query_scope_contract import query_scope_contract
+        scope_contract = query_scope_contract(stmt, f"statement:{statement_index}")
+        result.query_scopes.extend(scope_contract["scopes"])
         ctes = list(stmt.find_all(exp.CTE))
         for cte_index, cte in enumerate(ctes):
             cte_name = str(cte.alias or "")
@@ -771,11 +873,10 @@ def _parse_with_sqlglot(sql_text: str) -> ParsedSqlDocument:
                     dependencies.append(name)
                 elif name.upper() not in target_names:
                     cte_tables.append(name)
-            preceding_ctes = ctes[:cte_index + 1]
-            cte_sql = "WITH " + ", ".join(
-                _render_sql(item) for item in preceding_ctes
-            )
-            cte_sql += f" SELECT * FROM {cte_name}"
+            owned_scope = scope_contract["ctes_by_node"].get(id(cte), {})
+            cte_sql = owned_scope.get("executable_sql")
+            if not cte_sql:
+                result.parse_warnings.append(f"CTE {cte_name} needs scoped SQL review: {owned_scope.get('diagnostics') or 'unresolved scope'}")
             cte_query = cte.this
             has_transform = any(
                 True
@@ -796,13 +897,20 @@ def _parse_with_sqlglot(sql_text: str) -> ParsedSqlDocument:
                     not isinstance(item.this if isinstance(item, exp.Alias) else item, (exp.Column, exp.Star))
                     for item in cte_select.expressions
                 )
+            cte_top_select = _top_level_select(cte_query)
             result.ctes.append(CTEDefinition(
                 name=cte_name,
                 purpose=f"CTE referencing {', '.join(cte_tables[:3])}",
                 tables_referenced=list(dict.fromkeys(cte_tables)),
                 sql_text=cte_sql,
+                definition_sql=_render_sql(cte.this),
+                scope_id=owned_scope.get("scope_id"),
+                scope_contract=owned_scope,
                 dependencies=list(dict.fromkeys(dependencies)),
                 is_derived_source=has_transform,
+                driving_relation=(
+                    _from_relation(cte_top_select) if cte_top_select is not None else None
+                ),
             ))
 
         # Extract joins
@@ -816,17 +924,39 @@ def _parse_with_sqlglot(sql_text: str) -> ParsedSqlDocument:
             if alias:
                 table_aliases[alias.upper()] = qualified
         result.table_aliases.update(table_aliases)
+        top_select = _top_level_select(statement_query) if statement_query is not None else None
         for join in stmt.find_all(exp.Join):
-            join_type = "LEFT JOIN"
+            # A bare JOIN is an inner join; labelling it LEFT changed row
+            # counts when the uploaded join was replayed on the canvas.
+            join_type = "INNER JOIN"
             if join.side:
                 join_type = f"{join.side} JOIN"
             elif join.kind:
                 join_type = f"{join.kind} JOIN"
 
             right_table = ""
-            table_expr = join.find(exp.Table)
-            if table_expr:
+            right_alias = ""
+            joined = join.this
+            table_expr = joined if isinstance(joined, exp.Table) else None
+            if table_expr is None and isinstance(joined, exp.Expression):
+                right_alias = str(getattr(joined, "alias", "") or "")
+            if table_expr is not None:
                 right_table = _qualified_table_name(table_expr)
+                right_alias = str(table_expr.alias or "") or table_expr.name
+
+            # Resolve qualifiers against the join's own SELECT scope so aliases
+            # reused across CTEs never bind to a relation from another scope.
+            owner_select = _nearest_select(join)
+            scope_aliases = (
+                _scope_relations(owner_select)[0] if owner_select is not None else table_aliases
+            )
+            owner_cte = _nearest_ancestor(join, exp.CTE)
+            if owner_cte is not None:
+                scope = str(owner_cte.alias or "") or "subquery"
+            elif top_select is not None and owner_select is top_select:
+                scope = "outer"
+            else:
+                scope = "subquery"
 
             condition = ""
             on_clause = join.args.get("on")
@@ -839,7 +969,7 @@ def _parse_with_sqlglot(sql_text: str) -> ParsedSqlDocument:
                 for col in on_clause.find_all(exp.Column):
                     keys.append(_render_sql(col))
                     qualifier = str(col.table or "").strip().upper()
-                    resolved = table_aliases.get(qualifier)
+                    resolved = scope_aliases.get(qualifier) or table_aliases.get(qualifier)
                     if resolved and resolved not in referenced_tables:
                         referenced_tables.append(resolved)
 
@@ -856,18 +986,20 @@ def _parse_with_sqlglot(sql_text: str) -> ParsedSqlDocument:
                 join_type=join_type,
                 left_table=left_table,
                 right_table=right_table,
-                condition=condition[:200],
-                keys=keys[:4],
+                condition=condition,
+                keys=keys,
+                scope=scope,
+                key_pairs=_oriented_key_pairs(
+                    on_clause,
+                    right_alias=right_alias,
+                    right_table=right_table,
+                    scope_aliases=scope_aliases,
+                ),
             ))
 
         # The outer SELECT is the mapping projection. stmt.find(Select) returns
         # the first nested CTE SELECT and silently creates the wrong mappings.
-        outer_selects = [
-            candidate
-            for candidate in stmt.find_all(exp.Select)
-            if not _has_ancestor(candidate, exp.CTE)
-        ]
-        select = outer_selects[-1] if outer_selects else None
+        select = _top_level_select(statement_query) if statement_query is not None else _top_level_select(stmt)
         if select:
             statement_mappings: list[ColumnMapping] = []
             for col_expr in select.expressions:
@@ -886,7 +1018,7 @@ def _parse_with_sqlglot(sql_text: str) -> ParsedSqlDocument:
 
         # Extract CASE expressions as business rules
         for case_expr in stmt.find_all(exp.Case):
-            sql_frag = _render_sql(case_expr)[:300]
+            sql_frag = _render_sql(case_expr)
             result.business_rules.append(BusinessRule(
                 rule_type="case_expression",
                 description=f"CASE expression with {len(list(case_expr.find_all(exp.If)))} conditions",
@@ -898,28 +1030,28 @@ def _parse_with_sqlglot(sql_text: str) -> ParsedSqlDocument:
             result.business_rules.append(BusinessRule(
                 rule_type="where_filter",
                 description="WHERE clause filter",
-                sql_fragment=_render_sql(where)[:1000],
+                sql_fragment=_render_sql(where),
             ))
 
         for qualify in stmt.find_all(exp.Qualify):
             result.business_rules.append(BusinessRule(
                 rule_type="qualify_filter",
                 description="QUALIFY deduplication/filter",
-                sql_fragment=_render_sql(qualify)[:1000],
+                sql_fragment=_render_sql(qualify),
             ))
 
         for group in stmt.find_all(exp.Group):
             result.business_rules.append(BusinessRule(
                 rule_type="grouping",
                 description="GROUP BY clause",
-                sql_fragment=_render_sql(group)[:1000],
+                sql_fragment=_render_sql(group),
             ))
 
         for order in stmt.find_all(exp.Order):
             result.business_rules.append(BusinessRule(
                 rule_type="sorting",
                 description="ORDER BY clause",
-                sql_fragment=_render_sql(order)[:1000],
+                sql_fragment=_render_sql(order),
             ))
 
         # Extract window functions
@@ -944,19 +1076,141 @@ def _render_sql(expression: Any) -> str:
 
 
 def _qualified_table_name(table: Any) -> str:
-    name = str(getattr(table, "name", "") or "")
-    database = str(getattr(table, "db", "") or "")
-    catalog = str(getattr(table, "catalog", "") or "")
-    return ".".join(part for part in (catalog, database, name) if part)
+    return ".".join(part.sql(dialect="snowflake") for part in table.parts)
 
 
 def _has_ancestor(node: Any, ancestor_type: type[Any]) -> bool:
+    return _nearest_ancestor(node, ancestor_type) is not None
+
+
+def _nearest_ancestor(node: Any, ancestor_type: type[Any]) -> Any | None:
     parent = getattr(node, "parent", None)
     while parent is not None:
         if isinstance(parent, ancestor_type):
-            return True
+            return parent
         parent = getattr(parent, "parent", None)
-    return False
+    return None
+
+
+def _top_level_select(query: Any) -> Any | None:
+    """Return the SELECT that owns the outer FROM of a query.
+
+    For set operations the left-most branch owns the projection shape.
+    """
+    current = query
+    while current is not None:
+        if isinstance(current, exp.Select):
+            return current
+        if isinstance(current, exp.Subquery):
+            current = current.this
+        elif isinstance(current, exp.Union):
+            current = current.left
+        else:
+            return None
+    return None
+
+
+def _from_relation(select: Any) -> str | None:
+    from_clause = select.args.get("from_") or select.args.get("from")
+    relation = getattr(from_clause, "this", None)
+    if isinstance(relation, exp.Table):
+        return _qualified_table_name(relation) or None
+    return None
+
+
+def _attach_driving_context(
+    query: Any, cte_names: set[str], result: ParsedSqlDocument
+) -> None:
+    select = _top_level_select(query)
+    if select is None:
+        return
+    driving = _from_relation(select)
+    result.driving_relation = driving
+    cte_selects: dict[str, Any] = {}
+    for cte in query.find_all(exp.CTE):
+        alias = str(cte.alias or "").upper()
+        cte_select = _top_level_select(cte.this)
+        if alias and cte_select is not None:
+            cte_selects[alias] = cte_select
+    physical = driving
+    visited: set[str] = set()
+    while physical and physical.upper() in cte_names and physical.upper() not in visited:
+        visited.add(physical.upper())
+        cte_select = cte_selects.get(physical.upper())
+        physical = _from_relation(cte_select) if cte_select is not None else None
+    result.driving_physical_table = (
+        physical if physical and physical.upper() not in cte_names else None
+    )
+    result.source_query_sql = _source_query_sql(query, select)
+    result.outer_relation_aliases = _scope_relations(select)[0]
+    where = select.args.get("where")
+    result.outer_where_sql = _render_sql(where.this) if where is not None else None
+    group = select.args.get("group")
+    result.outer_group_by_sql = (
+        ", ".join(_render_sql(item) for item in group.expressions)
+        if group is not None and group.expressions
+        else None
+    )
+    order = select.args.get("order")
+    result.outer_order_by_sql = (
+        ", ".join(_render_sql(item) for item in order.expressions)
+        if order is not None and order.expressions
+        else None
+    )
+
+
+def _source_query_sql(query: Any, select: Any) -> str | None:
+    """Render CTEs plus the outer FROM/JOIN/WHERE without target projections."""
+    if select.args.get("from_") is None and select.args.get("from") is None:
+        return None
+    relation_query = select.copy()
+    relation_query.set("expressions", [exp.Star()])
+    for key in ("group", "having", "qualify", "order", "limit", "offset", "distinct"):
+        relation_query.set(key, None)
+    with_key = "with_" if "with_" in select.arg_types else "with"
+    if relation_query.args.get(with_key) is None and query is not select:
+        query_with = query.args.get(with_key)
+        if query_with is not None:
+            relation_query.set(with_key, query_with.copy())
+    return _render_sql(relation_query)
+
+
+def _oriented_key_pairs(
+    on_clause: Any,
+    *,
+    right_alias: str,
+    right_table: str,
+    scope_aliases: dict[str, str],
+) -> list[dict[str, str]]:
+    """Return equality keys oriented as existing-relation -> joined-relation."""
+    if on_clause is None:
+        return []
+    right_names = {
+        value.upper()
+        for value in (right_alias, right_table, right_table.rsplit(".", 1)[-1])
+        if value
+    }
+    pairs: list[dict[str, str]] = []
+    for equality in on_clause.find_all(exp.EQ):
+        left_col, right_col = equality.this, equality.expression
+        if not isinstance(left_col, exp.Column) or not isinstance(right_col, exp.Column):
+            continue
+        left_qualifier = str(left_col.table or "").upper()
+        right_qualifier = str(right_col.table or "").upper()
+        if left_qualifier in right_names and right_qualifier not in right_names:
+            left_col, right_col = right_col, left_col
+            left_qualifier, right_qualifier = right_qualifier, left_qualifier
+        if right_qualifier not in right_names or left_qualifier in right_names:
+            continue
+        pairs.append(
+            {
+                "left_table": scope_aliases.get(left_qualifier, left_qualifier),
+                "left_column": left_col.name,
+                "right_table": right_table,
+                "right_column": right_col.name,
+            }
+        )
+    return pairs
 
 
 def _extract_column_mapping(col_expr) -> ColumnMapping | None:
@@ -980,6 +1234,7 @@ def _extract_column_mapping(col_expr) -> ColumnMapping | None:
                 source_table=None,
                 source_column="",
                 target_alias=alias,
+                target_sql_name=col_expr.args['alias'].sql(dialect='snowflake') if isinstance(col_expr,exp.Alias) else None,
                 transformation=None,
                 source_columns=[],
                 mapping_mode="constant",
@@ -992,6 +1247,7 @@ def _extract_column_mapping(col_expr) -> ColumnMapping | None:
             source_table=str(first.table or "") or None,
             source_column=first.name,
             target_alias=alias or first.name,
+            target_sql_name=col_expr.args['alias'].sql(dialect='snowflake') if isinstance(col_expr,exp.Alias) else first.this.sql(dialect='snowflake'),
             transformation=None if direct else rendered,
             source_columns=source_columns,
             mapping_mode="source",
@@ -1078,7 +1334,7 @@ def _derived_candidate_reasons(select: Any) -> list[str]:
     return reasons
 
 
-def _projection_outputs(select: Any) -> list[dict[str, Any]]:
+def _projection_outputs(select: Any, scope=None) -> list[dict[str, Any]]:
     aliases, relations = _scope_relations(select)
     outputs: list[dict[str, Any]] = []
     for index, expression in enumerate(select.expressions):
@@ -1099,16 +1355,60 @@ def _projection_outputs(select: Any) -> list[dict[str, Any]]:
             continue
         references: list[dict[str, str]] = []
         unresolved: list[str] = []
-        for column in inner.find_all(exp.Column):
+        bound = inner.copy()
+        bound_columns = list(bound.find_all(exp.Column))
+        for column_index, column in enumerate(inner.find_all(exp.Column)):
             qualifier = str(column.table or "").strip().upper()
+            binding_alias = str(column.table or "")
+            if binding_alias and scope:
+                identifier = column.args.get('table')
+                key = identifier.name if identifier.args.get('quoted') else identifier.name.upper()
+                matching_aliases = []
+                for name, (node, _) in scope.selected_sources.items():
+                    alias_node = node.args.get('alias')
+                    alias_identifier = alias_node.this if alias_node else node.this
+                    if isinstance(alias_identifier, exp.Identifier):
+                        alias_key = alias_identifier.name if alias_identifier.args.get('quoted') else alias_identifier.name.upper()
+                        if alias_key == key:
+                            matching_aliases.append(name)
+                if len(matching_aliases) == 1:
+                    binding_alias = matching_aliases[0]
             relation = aliases.get(qualifier) if qualifier else None
             if not relation and not qualifier and len(relations) == 1:
                 relation = relations[0]
+                if scope and len(scope.selected_sources) == 1:
+                    binding_alias = next(iter(scope.selected_sources))
+            if not relation and not qualifier and scope is not None:
+                # Scope.selected_sources resolves nested/shadowed CTEs correctly.
+                # Only explicit projected outputs provide positive ownership evidence.
+                key = column.name if column.this.args.get('quoted') else column.name.upper()
+                owners = []
+                from sqlglot.optimizer.scope import Scope
+                for alias, (_, source) in scope.selected_sources.items():
+                    if not isinstance(source, Scope):
+                        continue
+                    identifiers = [item.args.get('alias') if isinstance(item, exp.Alias)
+                        else item.this if isinstance(item, exp.Column) else None
+                        for item in source.expression.selects]
+                    keys = {identifier.name if identifier.args.get('quoted') else identifier.name.upper()
+                            for identifier in identifiers if isinstance(identifier, exp.Identifier)}
+                    if key in keys:
+                        owners.append((alias, aliases.get(alias.upper(), alias)))
+                if len(owners) == 1:
+                    binding_alias, relation = owners[0]
             if not relation:
                 unresolved.append(_render_sql(column))
+            if binding_alias and not qualifier and _nearest_select(column) is select and scope:
+                source_node = scope.selected_sources[binding_alias][0]
+                table_alias = source_node.args.get('alias')
+                identifier = table_alias.this if table_alias else source_node.this
+                if isinstance(identifier, exp.Identifier):
+                    bound_columns[column_index].set('table',identifier.copy())
             references.append(
                 {
                     "relation": relation or qualifier,
+                    "binding_alias": binding_alias,
+                    "column_sql": column.this.sql(dialect="snowflake"),
                     "column": str(column.name or ""),
                     "reference": _render_sql(column),
                 }
@@ -1116,7 +1416,9 @@ def _projection_outputs(select: Any) -> list[dict[str, Any]]:
         outputs.append(
             {
                 "name": output_name or f"_EXPR_{index + 1}",
+                "sql_name": (expression.args.get('alias') if isinstance(expression, exp.Alias) else inner.this if isinstance(inner, exp.Column) else exp.to_identifier(output_name or f"_EXPR_{index + 1}")).sql(dialect="snowflake"),
                 "expression": _render_sql(inner),
+                "bound_expression": _render_sql(bound),
                 "source_references": references,
                 "unresolved_references": unresolved,
                 "ordinal": index,
@@ -1133,6 +1435,8 @@ def _enrich_lineage_v3(
     cte_definitions: list[CTEDefinition],
     result: ParsedSqlDocument,
 ) -> None:
+    from sqlglot.optimizer.scope import traverse_scope
+    scopes = {id(scope.expression):scope for scope in traverse_scope(stmt)}
     cte_nodes = list(stmt.find_all(exp.CTE))
     cte_by_name = {
         str(cte.alias or "").strip().upper(): cte for cte in cte_nodes if cte.alias
@@ -1146,7 +1450,7 @@ def _enrich_lineage_v3(
         cte_select = cte.this.find(exp.Select)
         if cte_select is None:
             continue
-        outputs = _projection_outputs(cte_select)
+        outputs = _projection_outputs(cte_select, scopes.get(id(cte_select)))
         outputs_by_cte[name] = {
             str(item.get("name") or "").upper(): item for item in outputs
         }
@@ -1178,55 +1482,35 @@ def _enrich_lineage_v3(
         ):
             dependency_definition.downstream_consumers.append("FINAL_PROJECTION")
 
-    def resolve_reference(
-        relation: str,
-        column: str,
-        *,
-        stack: tuple[str, ...] = (),
-    ) -> tuple[list[str], list[dict[str, Any]], list[str]]:
-        relation_key = str(relation or "").upper()
-        column_key = str(column or "").upper()
-        identity = f"{relation_key}.{column_key}"
-        if relation_key in outputs_by_cte:
-            if identity in stack:
-                return [], [], [f"cyclic_lineage:{identity}"]
-            output = outputs_by_cte[relation_key].get(column_key)
-            if output is None:
-                return [], [], [f"unresolved_cte_output:{identity}"]
-            leaves: list[str] = []
-            path = [
-                {
-                    "kind": "cte_output",
-                    "relation": relation,
-                    "column": column,
-                    "expression": output.get("expression"),
-                }
-            ]
-            unresolved = list(output.get("unresolved_references") or [])
-            for source in output.get("source_references") or []:
-                child_leaves, child_path, child_unresolved = resolve_reference(
-                    str(source.get("relation") or ""),
-                    str(source.get("column") or ""),
-                    stack=(*stack, identity),
-                )
-                leaves.extend(child_leaves)
-                path.extend(child_path)
-                unresolved.extend(child_unresolved)
-            return (
-                list(dict.fromkeys(leaves)),
-                path,
-                list(dict.fromkeys(unresolved)),
-            )
-        if relation_key:
-            leaf = f"{relation}.{column}"
-            return (
-                [leaf],
-                [{"kind": "physical_column", "column": leaf}],
-                [],
-            )
-        return [], [], [f"unresolved_column:{column}"]
+    def identifier_key(sql):
+        identifier = sqlglot.parse_one(sql, read='snowflake', into=exp.Identifier)
+        return identifier.name if identifier.args.get('quoted') else identifier.name.upper()
 
-    outer_outputs = _projection_outputs(outer_select)
+    def resolve_scoped(scope, source, stack=()):
+        from sqlglot.optimizer.scope import Scope
+        alias = source.get('binding_alias')
+        column = source.get('column_sql') or source['column']
+        if not scope or not alias or alias not in scope.selected_sources:
+            return [], [], [f"unresolved_column:{source.get('reference')}"]
+        _, owner = scope.selected_sources[alias]
+        if not isinstance(owner, Scope):
+            leaf = f"{_qualified_table_name(owner)}.{column}"
+            return [leaf], [{'kind':'physical_column','column':leaf}], []
+        identity = (id(owner), identifier_key(column))
+        if identity in stack:
+            return [], [], [f"cyclic_lineage:{column}"]
+        outputs = _projection_outputs(owner.expression, owner)
+        matches = [output for output in outputs if output.get('sql_name') and identifier_key(output['sql_name']) == identity[1]]
+        if len(matches) != 1:
+            return [], [], [f"unresolved_cte_output:{alias}.{column}"]
+        output = matches[0]
+        leaves, path, unresolved = [], [{'kind':'cte_output','relation':alias,'column':column,'expression':output['expression']}], list(output['unresolved_references'])
+        for child in output['source_references']:
+            child_leaves, child_path, child_unresolved = resolve_scoped(owner,child,(*stack,identity))
+            leaves.extend(child_leaves); path.extend(child_path); unresolved.extend(child_unresolved)
+        return list(dict.fromkeys(leaves)), path, list(dict.fromkeys(unresolved))
+
+    outer_outputs = _projection_outputs(outer_select, scopes.get(id(outer_select)))
     for mapping, output in zip(mappings, outer_outputs):
         leaves: list[str] = []
         lineage_path: list[dict[str, Any]] = [
@@ -1238,13 +1522,11 @@ def _enrich_lineage_v3(
         ]
         unresolved = list(output.get("unresolved_references") or [])
         for source in output.get("source_references") or []:
-            child_leaves, child_path, child_unresolved = resolve_reference(
-                str(source.get("relation") or ""),
-                str(source.get("column") or ""),
-            )
+            child_leaves, child_path, child_unresolved = resolve_scoped(scopes.get(id(outer_select)),source)
             leaves.extend(child_leaves)
             lineage_path.extend(child_path)
             unresolved.extend(child_unresolved)
+        mapping.bound_expression = output.get("bound_expression")
         mapping.physical_source_columns = list(dict.fromkeys(leaves))
         mapping.lineage_path = lineage_path
         mapping.unresolved_references = list(dict.fromkeys(unresolved))

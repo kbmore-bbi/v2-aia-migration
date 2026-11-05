@@ -119,3 +119,53 @@ export function toProjectAttributeSelectOptions(
     value: attribute.attribute_name,
   }));
 }
+
+const PLACEHOLDER_PATTERN = /^\$[A-Za-z_][A-Za-z0-9_]*$/;
+// String literals and quoted identifiers match first, so placeholders are only
+// replaced in SQL code. Mirrors MappingSqlService._SQL_PLACEHOLDER_SCAN.
+const SQL_PLACEHOLDER_SCAN =
+  /('(?:[^']|'')*')|("(?:[^"]|"")*")|(?<![A-Za-z0-9_$])(\$[A-Za-z_][A-Za-z0-9_]*)(?![A-Za-z0-9_$])/g;
+
+export function isValuePlaceholder(value: string | null | undefined): boolean {
+  return PLACEHOLDER_PATTERN.test(String(value ?? '').trim());
+}
+
+/** Firm value as a SQL literal, typed by its project attribute type. */
+export function projectValueSqlLiteral(attribute: Pick<ProjectAttributeRecord, 'attribute_type' | 'attribute_value'>): string {
+  let value = String(attribute.attribute_value ?? '').trim();
+  // Firm values imported from SQL can keep their quotes (SET X = 'Active').
+  if (value.length >= 2 && value.startsWith("'") && value.endsWith("'")) {
+    value = value.slice(1, -1).replaceAll("''", "'");
+  }
+  if (!value || value.toUpperCase() === 'NULL') return 'NULL';
+  const type = String(attribute.attribute_type ?? '').trim().toUpperCase();
+  if (/^(NUMBER|DECIMAL|NUMERIC|INT|INTEGER|BIGINT|FLOAT|DOUBLE)/.test(type) && /^[-+]?(?:\d+\.?\d*|\.\d+)$/.test(value)) {
+    return value;
+  }
+  if (/^(BOOLEAN|BOOL)/.test(type) && /^(TRUE|FALSE)$/i.test(value)) return value.toUpperCase();
+  return `'${value.replaceAll("'", "''")}'`;
+}
+
+/**
+ * Replace $FirmValue placeholders with the project's stored values (names match
+ * ignoring case). A quoted '$Name' is replaced whole; other text is never touched.
+ */
+export function resolveProjectValuePlaceholders(
+  sql: string,
+  attributes: ProjectAttributeRecord[],
+): string {
+  if (!sql.includes('$') || !attributes.length) return sql;
+  const byName = new Map<string, string>();
+  for (const attribute of attributes) {
+    const key = `$${attribute.attribute_name}`.toUpperCase();
+    if (!byName.has(key)) byName.set(key, projectValueSqlLiteral(attribute));
+  }
+  return sql.replace(SQL_PLACEHOLDER_SCAN, (match, literal?: string, _identifier?: string, placeholder?: string) => {
+    if (placeholder) return byName.get(placeholder.toUpperCase()) ?? placeholder;
+    if (literal) {
+      const inner = literal.slice(1, -1).trim();
+      if (isValuePlaceholder(inner)) return byName.get(inner.toUpperCase()) ?? match;
+    }
+    return match;
+  });
+}

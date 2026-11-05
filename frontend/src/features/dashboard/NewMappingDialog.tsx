@@ -16,10 +16,16 @@ import { TOUR_TARGETS } from "@/features/tour/constants/tour-targets";
 import { useTour } from "@/features/tour/engine/tour-context";
 import { API_ROUTES } from "@/api/routes";
 import { useRouter } from "next/navigation";
+import { useStore } from "react-redux";
 import { useAppDispatch } from "@/store/hooks";
-import {
+import type { RootState } from "@/store/store";
+import sttmBuilderReducer, {
+  applyParsedSqlWorkspace,
   openSttmFromBackend,
+  setPublishedMappingIdentity,
+  snapshotFromState,
 } from "@/features/sttm/store/sttm-builder-slice";
+import { isConfirmedUploadRejection, observeSqlUpload, uploadRecoveryKey, readSqlUploadHandle, sqlUploadFingerprint } from "@/features/sttm/mapping/sql-upload-recovery";
 import { buildSqlUploadWorkspace } from "@/features/sttm/mapping/sql-upload-workspace";
 import type { ParsedSqlWorkspaceApplyPayload } from "@/features/sttm/types/sttm.types";
 import {
@@ -28,11 +34,10 @@ import {
 } from "@/features/sttm/mapping/sql-bundle-review-panel";
 import { resolveApiBaseUrl } from "@/api/axiosInstance";
 import {
-  createProjectAttribute,
   createProjectSttm,
   autosaveSttm,
   getAllProjectsSummary,
-  listProjectAttributes,
+  upsertProjectAttributes,
 } from "@/services/projectService";
 
 type MappingCreationMode = "sql" | "excel" | "manual" | null;
@@ -82,48 +87,30 @@ function targetNamesMatch(expected: string, actual: string | null | undefined) {
   return expectedParts.at(-1) === actualParts.at(-1);
 }
 
-function uploadWorkspaceSnapshot(workspace: ParsedSqlWorkspaceApplyPayload) {
-  return {
-    page: workspace.targetTableFqn ? "mapping" : "builder",
-    source_tables: workspace.sourceTableFqns
-      .map(tableRefFromQualifiedName)
-      .filter(Boolean),
-    target_table: tableRefFromQualifiedName(workspace.targetTableFqn),
-    mapping_rows: workspace.mappings.map((mapping) => ({
-      id: mapping.id,
-      target_column: mapping.targetColumn,
-      target_type: mapping.targetType,
-      source_columns: mapping.sourceColumns ?? [],
-      mapping_mode: mapping.mappingMode ?? "source",
-      constant_value: mapping.constantValue ?? null,
-      attribute_name: mapping.attributeName ?? null,
-      expression: mapping.expression ?? null,
-      rule: mapping.rule,
-      status: mapping.status,
-    })),
-    relationships: workspace.relationships.map((relationship) => ({
-      id: relationship.id,
-      left_table: relationship.leftTableId,
-      right_table: relationship.rightTableId,
-      join_type: relationship.joinType,
-      source: relationship.source,
-      conditions: (relationship.conditions ?? []).map((condition) => ({
-        left_column: condition.leftColumn,
-        operator: condition.operator,
-        right_column: condition.rightColumn,
-      })),
-    })),
-    derived_sources: workspace.derivedSources.map((source, index) => ({
-      id: `upload-derived:${source.name}:${index}`,
-      name: source.name,
-      sql_text: source.sqlText,
-      table_ids: source.inputTables,
-      output_columns: source.outputColumns ?? [],
-      purpose: source.purpose ?? null,
-    })),
-    filters: { filter_sql: workspace.filterSql },
-    raw_mapping_sql: workspace.sql,
-  };
+function uploadWorkspaceSnapshot(
+  currentState: RootState["sttmBuilder"],
+  workspace: ParsedSqlWorkspaceApplyPayload,
+  identity: { projectId: string; sttmId: string | null; sttmName: string },
+) {
+  // Build the snapshot exactly as later autosaves will, from the state the
+  // upload produces, so the first autosave after navigation is a no-op.
+  const nextState = sttmBuilderReducer(currentState, applyParsedSqlWorkspace(workspace));
+  const snapshot = snapshotFromState(
+    {
+      ...nextState,
+      activeProjectId: identity.projectId,
+      activeSttmId: identity.sttmId,
+      activeSttmName: identity.sttmName,
+      chatMessages: [],
+      agentThreadId: null,
+    },
+    "import.completed",
+    {
+      page: workspace.targetTableFqn ? "mapping" : "builder",
+      surface: workspace.targetTableFqn ? "MAPPING" : "SOURCE_SELECTION",
+    },
+  );
+  return { ...snapshot, raw_mapping_sql: workspace.sql };
 }
 
 type MappingOption = {
@@ -178,6 +165,7 @@ export default function NewMappingDialog({
   sourceSystemKey,
 }: NewMappingDialogProps) {
   const dispatch = useAppDispatch();
+  const store = useStore<RootState>();
   const { registerModalTour, startTour } = useTour();
   const [selectedMode, setSelectedMode] = useState<MappingCreationMode>(null);
   const [selectedProjectId, setSelectedProjectId] = useState("");
@@ -347,13 +335,96 @@ export default function NewMappingDialog({
   const [uploadResult, setUploadResult] = useState<UploadResult | null>(null);
   const [learningInProgress, setLearningInProgress] = useState(false);
   const [learningComplete, setLearningComplete] = useState(false);
+  const [learningStatus, setLearningStatus] = useState("queued");
   const [selectedProjectValueNames, setSelectedProjectValueNames] = useState<string[]>([]);
+
+  const [recoveryIdentity,setRecoveryIdentity] = useState<string | null>(null);
+  useEffect(() => {
+    if (!open) return;
+    setRecoveryIdentity(null);
+    const controller = new AbortController();
+    fetch(`${resolveApiBaseUrl()}/v1/upload/sql/recovery-identity`, {signal:AbortSignal.any([controller.signal,AbortSignal.timeout(8000)])})
+      .then(async response => { if (!response.ok) throw new Error('identity unavailable'); return response.json(); })
+      .then(body => { if (!controller.signal.aborted && typeof body.scope === 'string') setRecoveryIdentity(body.scope); })
+      .catch(() => { if (!controller.signal.aborted) setUploadRecoveryNotice('SQL upload is unavailable. Please ask an administrator to verify upload dependencies and access.'); });
+    return () => controller.abort();
+  },[open]);
+  const [uploadRecoveryNotice, setUploadRecoveryNotice] = useState("");
+  const [uploadRecoveryPending, setUploadRecoveryPending] = useState(false);
+  const [uploadRetryAllowed, setUploadRetryAllowed] = useState(false);
+  const recoverSqlUpload = async (requestId: string, project: string, signal: AbortSignal) => {
+    const receipt = await observeSqlUpload(resolveApiBaseUrl(), project, requestId, signal, {onProgress:progress => {
+      if (signal.aborted) return;
+      setUploadingOperation(progress.result ? 'Preview ready' : progress.stage === 'parsing' ? 'Parsing SQL…' : progress.stage === 'verification_and_learning' ? 'Checking sources…' : 'Uploading → Parsing…');
+    }});
+    if (signal.aborted) return;
+    setUploadRecoveryPending(!receipt.result && !['completed','failed','needs_reupload'].includes(receipt.status));
+    setUploadRetryAllowed(['failed','needs_reupload'].includes(receipt.status));
+    setUploadingOperation(receipt.result ? 'Preview ready' : receipt.stage === 'queued' ? 'Uploading → Parsing' : 'Parsing → Checking sources');
+    const clearHandle = () => {
+      const key = uploadRecoveryKey(project, existingSttmId || '', recoveryIdentity || '');
+      if (readSqlUploadHandle(localStorage.getItem(key))?.requestId === requestId) localStorage.removeItem(key);
+    };
+    if (receipt.result) {
+      const uploaded = receipt.result as UploadResult;
+      setUploadResult(previous => previous?.upload_request_id === uploaded.upload_request_id && previous?.asset_id === uploaded.asset_id
+        ? {...uploaded,
+            import_preview:{...uploaded.import_preview, table_references:previous.import_preview?.table_references ?? uploaded.import_preview?.table_references}}
+        : uploaded);
+      const bindings = uploaded.import_preview?.project_value_candidates ?? uploaded.parsed_summary?.variable_bindings ?? [];
+      setSelectedProjectValueNames(bindings.filter(item => item.project_value_candidate).map(item => item.name));
+      setUploadRecoveryNotice(receipt.status === 'failed' ? 'The preview is saved; background processing failed. You can review the SQL and retry the upload.' : receipt.status !== 'completed' ? 'Preview ready. Source checks and optional learning continue automatically.' : '');
+      // Only a known terminal outcome retires the browser's recovery handle.
+      // Keep the handle until successful Apply; reload must recover this preview.
+    } else if (receipt.status === 'needs_reupload') {
+      clearHandle();
+      setUploadResult(null);
+      setUploadRecoveryNotice('The upload processor changed. Select the file again for a new processing run; the earlier run remains in history.');
+    } else if (receipt.status === 'not_accepted') {
+      clearHandle();
+      setUploadRecoveryNotice('No accepted upload was found. Select the file again to retry; compatible accepted uploads are deduplicated.');
+    } else if (receipt.status === 'failed') {
+      clearHandle();
+      setUploadRecoveryNotice('SQL processing failed. Select the file again to start a new processing run.');
+    } else {
+      setUploadRecoveryNotice('Processing your SQL. Progress is being checked automatically.');
+    }
+  };
+  const checkSavedUpload = async () => {
+    abortControllerRef.current?.abort();
+    const project = selectedProjectId || projectId || 'default';
+    const saved = readSqlUploadHandle(localStorage.getItem(uploadRecoveryKey(project, existingSttmId || '', recoveryIdentity || '')));
+    if (!saved) return;
+    const controller = new AbortController();
+    abortControllerRef.current?.abort(); abortControllerRef.current = controller;
+    setUploading(true); setUploadingOperation('Recovering SQL upload...');
+    try { await recoverSqlUpload(saved.requestId, project, controller.signal); }
+    catch (error) { setUploadRecoveryPending(false); if (!isAbortError(error)) setUploadRecoveryNotice('Upload progress is unavailable for this session. Your request is retained; sign in and reopen the dialog to resume.'); }
+    finally { setUploading(false); setUploadingOperation(''); }
+  };
+  useEffect(() => {
+    if (!open || !recoveryIdentity || selectedMode !== 'sql') return;
+    setUploadRecoveryNotice('');
+    void checkSavedUpload();
+    return () => abortControllerRef.current?.abort();
+    // Recovery is scoped to the same project and mapping across reloads.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, selectedProjectId, projectId, existingSttmId, recoveryIdentity, selectedMode]);
+
+  useEffect(() => {
+    if (!open || selectedMode !== 'sql' || !uploadRecoveryPending || uploading || !recoveryIdentity) return;
+    const timer = setTimeout(() => void checkSavedUpload(), 3000);
+    return () => clearTimeout(timer);
+    // A lost acknowledgment is observed using its existing ID, never reposted.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, selectedMode, uploadRecoveryPending, uploading, recoveryIdentity]);
 
   const handleFileUpload = async (
     e: React.ChangeEvent<HTMLInputElement>,
     type: "sql" | "excel"
   ) => {
     const file = e.target.files?.[0];
+    e.target.value = ""; // Reselecting the same file is a deliberate retry after a terminal failure.
     if (!file) return;
 
     if (file.size > 5 * 1024 * 1024) {
@@ -378,8 +449,51 @@ export default function NewMappingDialog({
       if (fixedTargetTable) formData.append("expected_target_table", fixedTargetTable);
       if (logicalTargetKey) formData.append("logical_target_key", logicalTargetKey);
       if (sourceSystemKey) formData.append("source_system_key", sourceSystemKey);
+      // Tables of the mapping being re-imported qualify partial names in the
+      // upload. Another mapping's workspace must never influence resolution.
+      const builderState = store.getState().sttmBuilder;
+      const knownTables = existingSttmId && builderState.activeSttmId === existingSttmId
+        ? builderState.sources
+          .map((table) => table.qualifiedName)
+          .filter((name) => name.split(".").filter(Boolean).length === 3)
+        : [];
+      if (knownTables.length) formData.append("known_tables", JSON.stringify(knownTables));
 
-      const endpoint = type === "sql" ? API_ROUTES.upload.sql : API_ROUTES.upload.excel;
+      if (type === 'sql') {
+        if (!recoveryIdentity) throw new Error('Your upload identity is not ready. Reopen this dialog after signing in.');
+        const project = selectedProjectId || projectId || 'default';
+        const key = uploadRecoveryKey(project, existingSttmId || '', recoveryIdentity || '');
+        const fingerprint = await sqlUploadFingerprint(file, Array.from(formData.entries())
+          .filter(([name])=>name !== 'file').map(([name,value])=>[name,String(value)]));
+        if (controller.signal.aborted) return;
+        const existing = readSqlUploadHandle(localStorage.getItem(key));
+        if (existing?.fingerprint === fingerprint && !uploadRetryAllowed) {
+          await recoverSqlUpload(existing.requestId, project, controller.signal);
+          return;
+        }
+        setUploadRetryAllowed(false); setUploadRecoveryPending(false);
+        const requestId = crypto.randomUUID();
+        localStorage.setItem(key, JSON.stringify({requestId,fingerprint})); // Before POST: its acknowledgment can be lost.
+        formData.append('upload_request_id', requestId);
+        let accepted: Response | undefined;
+        try {
+          accepted = await fetch(`${resolveApiBaseUrl()}${API_ROUTES.upload.sql}`, {
+            method:'POST', body:formData, signal:AbortSignal.any([controller.signal,AbortSignal.timeout(30000)]),
+          });
+        } catch (error) {
+          if (controller.signal.aborted) throw error;
+          // Transport uncertainty and server errors reconcile the durable identity.
+        }
+        const rejectionBody = accepted && !accepted.ok && accepted.status >= 500
+          ? await accepted.clone().json().catch(() => null) : null;
+        if (accepted && !accepted.ok && isConfirmedUploadRejection(accepted.status,rejectionBody)) {
+          localStorage.removeItem(key);
+          throw new Error(await accepted.text());
+        }
+        await recoverSqlUpload(requestId, project, controller.signal);
+        return;
+      }
+      const endpoint = API_ROUTES.upload.excel;
       const response = await fetch(`${resolveApiBaseUrl()}${endpoint}`, {
         method: "POST",
         body: formData,
@@ -402,7 +516,7 @@ export default function NewMappingDialog({
       }
 
       const result = await response.json() as UploadResult;
-      const uploaded = { ...result, filename: file.name };
+      const uploaded = { ...result, project_id: selectedProjectId || projectId || "default", filename: file.name };
       setUploadResult(uploaded);
       const bindings = uploaded.import_preview?.project_value_candidates
         ?? uploaded.parsed_summary?.variable_bindings
@@ -436,6 +550,9 @@ export default function NewMappingDialog({
       const workspace = buildSqlUploadWorkspace(uploadResult, {
         approvedProjectValueNames: selectedProjectValueNames,
       });
+      if (workspace.unresolvedSourceTables?.length) {
+        throw new Error(`Resolve these SQL source identities before continuing: ${workspace.unresolvedSourceTables.join(", ")}`);
+      }
       if (fixedTargetTable) {
         if (!targetNamesMatch(fixedTargetTable, workspace.targetTableFqn)) {
           throw new Error(
@@ -446,43 +563,30 @@ export default function NewMappingDialog({
         }
         workspace.targetTableFqn = fixedTargetTable;
       }
-      const existingAttributes = await listProjectAttributes(selectedProject, controller.signal);
-      const attributesByName = new Map(
-        existingAttributes.map((attribute) => [attribute.attribute_name.toUpperCase(), attribute]),
-      );
       const parsedBindings = uploadResult.import_preview?.project_value_candidates
         ?? uploadResult.parsed_summary?.variable_bindings
         ?? [];
       const selectedKeys = new Set(selectedProjectValueNames.map((name) => name.toUpperCase()));
+      const firmValues = new Map<string, {
+        attribute_name: string;
+        attribute_type: string;
+        attribute_value: string;
+      }>();
       for (const binding of parsedBindings) {
         if (!binding.project_value_candidate || !selectedKeys.has(binding.name.toUpperCase())) continue;
         if (binding.resolved_value === null || binding.resolved_value === undefined) continue;
         const key = binding.name.toUpperCase();
-        const existing = attributesByName.get(key);
-        if (existing) {
-          if (existing.attribute_value !== String(binding.resolved_value)) {
-            throw new Error(
-              `Firm Value ${binding.name} already exists with a different value. Review it in Firm Values before applying this SQL preview.`,
-            );
-          }
-          continue;
-        }
-        const created = await createProjectAttribute(selectedProject, {
+        firmValues.set(key, {
           attribute_name: binding.name,
           attribute_type: String(binding.inferred_type || "VARCHAR").toUpperCase(),
           attribute_value: String(binding.resolved_value),
-        }, controller.signal);
-        attributesByName.set(key, created);
+        });
       }
       for (const mapping of workspace.mappings) {
         if (mapping.mappingMode !== "attribute" || !mapping.attributeName) continue;
         const key = mapping.attributeName.toUpperCase();
-        const existing = attributesByName.get(key);
-        if (existing) {
-          mapping.constantValue = existing.attribute_value;
-          continue;
-        }
-        const created = await createProjectAttribute(selectedProject, {
+        if (firmValues.has(key)) continue;
+        firmValues.set(key, {
           attribute_name: mapping.attributeName,
           attribute_type:
             !mapping.targetType || mapping.targetType.toUpperCase() === "TEXT"
@@ -490,21 +594,48 @@ export default function NewMappingDialog({
               : mapping.targetType,
           attribute_value: String(mapping.constantValue ?? ""),
         });
-        attributesByName.set(key, created);
-        mapping.constantValue = created.attribute_value;
+      }
+      if (firmValues.size) {
+        const upserted = await upsertProjectAttributes(
+          selectedProject,
+          [...firmValues.values()],
+          controller.signal,
+        );
+        const valuesByName = new Map(
+          upserted.attributes.map((attribute) => [
+            attribute.attribute_name.toUpperCase(),
+            attribute.attribute_value,
+          ]),
+        );
+        for (const mapping of workspace.mappings) {
+          if (mapping.attributeName) {
+            mapping.constantValue = valuesByName.get(mapping.attributeName.toUpperCase())
+              ?? mapping.constantValue;
+          }
+        }
       }
       const filename = uploadResult.filename || "SQL mapping";
-      const sttm = existingSttmId
-        ? { sttm_id: existingSttmId }
+      const sttmName = filename.replace(/\.[^.]+$/, "");
+      const builderState = store.getState().sttmBuilder;
+      const createdSttm = existingSttmId
+        ? null
         : await createProjectSttm(selectedProject, {
-            sttm_name: filename.replace(/\.[^.]+$/, ""),
+            sttm_name: sttmName,
             description: `Imported from ${filename}`,
             target_table: tableRefFromQualifiedName(workspace.targetTableFqn),
-            workspace_snapshot: uploadWorkspaceSnapshot(workspace),
+            workspace_snapshot: uploadWorkspaceSnapshot(builderState, workspace, {
+              projectId: selectedProject,
+              sttmId: null,
+              sttmName,
+            }),
           }, controller.signal);
-      if (existingSttmId) {
-        await autosaveSttm(existingSttmId, {
-          workspace_snapshot: uploadWorkspaceSnapshot(workspace),
+      const saved = existingSttmId
+        ? await autosaveSttm(existingSttmId, {
+          workspace_snapshot: uploadWorkspaceSnapshot(builderState, workspace, {
+            projectId: selectedProject,
+            sttmId: existingSttmId,
+            sttmName,
+          }),
           action: "import.completed",
           metadata: {
             upload_asset_id: uploadResult.asset_id,
@@ -512,19 +643,25 @@ export default function NewMappingDialog({
             upload_filename: filename,
             expected_target_table: fixedTargetTable,
           },
-        });
-      }
-      await dispatch(openSttmFromBackend({
-        sttmId: sttm.sttm_id,
+        })
+        : null;
+      const sttmId = existingSttmId ?? createdSttm!.sttm_id;
+      dispatch(applyParsedSqlWorkspace(workspace));
+      dispatch(setPublishedMappingIdentity({
         projectId: selectedProject,
-      })).unwrap();
+        sttmId,
+        sttmName: createdSttm?.sttm_name ?? sttmName,
+        projectName: projectOptions?.find((option) => option.value === selectedProject)?.label ?? null,
+        snapshotId: saved?.snapshot_id ?? createdSttm?.last_snapshot_id ?? null,
+      }));
+      localStorage.removeItem(uploadRecoveryKey(selectedProject, existingSttmId || '', recoveryIdentity || ''));
       sessionStorage.removeItem("upload_parsed_data");
       setUploadResult(null);
       setSelectedMode(null);
       onClose();
       router.push(
         process.env.NEXT_PUBLIC_DURABLE_STTM_ROUTE_V1 !== "false"
-          ? `/sttm/builder/${encodeURIComponent(sttm.sttm_id)}${workspace.targetTableFqn ? "/mapping" : ""}?source=upload`
+          ? `/sttm/builder/${encodeURIComponent(sttmId)}${workspace.targetTableFqn ? "/mapping" : ""}?source=upload`
           : workspace.targetTableFqn
             ? "/sttm/builder/new/mapping?source=upload"
             : "/sttm/builder/new?source=upload",
@@ -547,9 +684,11 @@ export default function NewMappingDialog({
 
     setUploadingOperation("Submitting for offline learning...");
     setLearningInProgress(true);
+    setLearningComplete(false);
     try {
       const formData = new FormData();
       formData.append("asset_id", uploadResult.asset_id);
+      if (uploadResult.upload_request_id) formData.append('upload_request_id', uploadResult.upload_request_id);
       formData.append("project_id", selectedProjectId || projectId || "default");
       formData.append("approved_project_values", JSON.stringify(selectedProjectValueNames));
       const response = await fetch(
@@ -571,11 +710,11 @@ export default function NewMappingDialog({
         ?? uploadResult.learning_job_id
         ?? "",
       );
+      let status = String(queued?.learning_job?.status ?? "queued").toLowerCase();
       if (jobId) {
-        let status = String(queued?.learning_job?.status ?? "running");
         let attempts = 0;
         while (!["completed", "failed"].includes(status) && attempts < 20) {
-          if (controller.signal.aborted) break;
+          if (controller.signal.aborted) return;
           attempts += 1;
           const resume = await fetch(
             `${resolveApiBaseUrl()}${API_ROUTES.workbench.firJobResume(jobId)}`,
@@ -586,15 +725,22 @@ export default function NewMappingDialog({
               signal: controller.signal,
             },
           );
-          if (!resume.ok) break;
+          if (!resume.ok) {
+            throw new Error("Document submitted, but its learning status could not be checked. Processing may still be running; check FIR jobs before retrying.");
+          }
           const envelope = await resume.json().catch(() => ({}));
-          status = String(envelope?.data?.status ?? "running");
+          status = String(envelope?.data?.status ?? "running").toLowerCase();
         }
       }
+      if (controller.signal.aborted) return;
+      if (status === "failed") {
+        throw new Error("Offline learning failed. Review the FIR job errors; this document is not confirmed as reusable learning.");
+      }
+      setLearningStatus(status);
       setLearningComplete(true);
     } catch (error) {
       if (isAbortError(error)) return;
-      alert("Failed to create learnings. Please try again.");
+      alert(error instanceof Error ? error.message : "Unable to confirm offline learning status. Check FIR jobs before retrying.");
     } finally {
       setLearningInProgress(false);
       setUploadingOperation("");
@@ -795,10 +941,12 @@ export default function NewMappingDialog({
                     <AiaText sx={{ fontSize: 28 }}>&#10003;</AiaText>
                   </AiaBox>
                   <AiaText sx={{ fontSize: 16, fontWeight: 700, color: "#0f172a", textAlign: "center" }}>
-                    Document Queued for Learning
+                    {learningStatus === "completed" ? "Offline Processing Completed" : "Document Submitted for Learning"}
                   </AiaText>
                   <AiaText sx={{ fontSize: 13.5, color: "#64748b", textAlign: "center" }}>
-                    FIR will resolve the referenced tables and prepare evidence, inferences, and recommendations offline.
+                    {learningStatus === "completed"
+                      ? "Processing finished. Extracted SQL remains candidate evidence until validated or explicitly accepted; completion does not confirm Search visibility or Auto-map eligibility."
+                      : "Offline processing is not yet confirmed complete. Check FIR jobs for progress. Submission does not approve this SQL as a reusable mapping."}
                   </AiaText>
                   <AiaButton variant="contained" color="primary" rounded="lg" size="medium" onClick={handleLearningDone} sx={{ mt: 1, borderRadius: "14px", fontWeight: 700 }}>
                     Done
@@ -836,6 +984,15 @@ export default function NewMappingDialog({
                       onApplyDraft={handleContinueEditing}
                       selectedProjectValueNames={selectedProjectValueNames}
                       onProjectValueSelectionChange={setSelectedProjectValueNames}
+                      onUploadStatusChange={(next) => setUploadResult(current =>
+                        current?.upload_request_id === next.upload_request_id && current?.asset_id === next.asset_id
+                          ? {...current,...next,import_preview:{...next.import_preview,table_references:current.import_preview?.table_references ?? next.import_preview?.table_references}}
+                          : current)}
+                      onReferencesChange={(assetId, references) => setUploadResult((current) =>
+                        current?.asset_id === assetId ? {
+                          ...current,
+                          import_preview: { ...current.import_preview, table_references: references },
+                        } : current)}
                     />
                   ) : null}
                   {uploadResult.learning_coverage ? (
@@ -859,12 +1016,12 @@ export default function NewMappingDialog({
                     sx={{ width: "100%", minWidth: 0, overflow: "hidden", textTransform: "none", display: "block", px: 2.25, py: 2, borderRadius: "14px", border: "1px solid #dbe2ea", textAlign: "left", "&:hover": { borderColor: "var(--aia-button-color)", bgcolor: "#fafbff" } }}
                   >
                     <AiaText sx={{ fontSize: 14, fontWeight: 700, color: "#0f172a" }}>
-                      {buildSqlUploadWorkspace(uploadResult).targetTableFqn
+                      {(fixedTargetTable || uploadResult.parsed_summary?.target_table || uploadResult.parsed_summary?.target_tables?.[0])
                         ? "Continue Editing"
                         : "Continue to Target Selection"}
                     </AiaText>
                     <AiaText sx={{ display: "block", maxWidth: "100%", whiteSpace: "normal", overflowWrap: "anywhere", wordBreak: "break-word", fontSize: 12.5, lineHeight: 1.5, color: "#64748b", mt: 0.5 }}>
-                      {buildSqlUploadWorkspace(uploadResult).targetTableFqn
+                      {(fixedTargetTable || uploadResult.parsed_summary?.target_table || uploadResult.parsed_summary?.target_tables?.[0])
                         ? "Auto-populate the mapping builder with parsed tables and columns from this file."
                         : "Keep the parsed sources, joins, CTE candidates, and columns, then choose the target table before mapping."}
                     </AiaText>
@@ -1045,6 +1202,17 @@ export default function NewMappingDialog({
           </AiaBox>
           )}
 
+          {uploadRecoveryNotice && selectedMode === "sql" && (
+            <AiaBox role="status">
+              <AiaText>{uploadRecoveryNotice}</AiaText>
+              {uploadRetryAllowed && <AiaButton disabled={uploading} onClick={() => {
+                if (!recoveryIdentity) return;
+                localStorage.removeItem(uploadRecoveryKey(selectedProjectId || projectId || 'default',existingSttmId || '',recoveryIdentity));
+                setUploadResult(null); setUploadRecoveryNotice(''); setUploadRetryAllowed(false); setUploadRecoveryPending(false);
+                sqlInputRef.current?.click();
+              }}>Retry SQL upload</AiaButton>}
+            </AiaBox>
+          )}
           {selectedMode && !uploadResult && (
             <AiaBox sx={{ px: 4, pb: selectedMode === "manual" ? 0 : 3 }}>
               <AiaText sx={{ fontSize: 11, fontWeight: 700, color: "#64748B", mb: 0.75 }}>
@@ -1191,6 +1359,7 @@ export default function NewMappingDialog({
                 disabled={
                   uploading ||
                   !selectedMode ||
+                  (selectedMode === "sql" && !recoveryIdentity) ||
                   !selectedProjectId.trim() ||
                   (selectedMode === "manual" && !canSubmitManual)
                 }
@@ -1205,7 +1374,9 @@ export default function NewMappingDialog({
               >
                 {uploading
                   ? "Uploading…"
-                  : selectedMode === "manual"
+                  : selectedMode === "sql" && !recoveryIdentity
+                    ? uploadRecoveryNotice ? "SQL upload unavailable" : "Checking upload access…"
+                    : selectedMode === "manual"
                     ? "Build Mapping"
                     : "Choose File"}
               </AiaButton>

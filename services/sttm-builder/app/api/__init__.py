@@ -65,13 +65,23 @@ router.include_router(recommendation_actions.router)
 router.include_router(bundle_curation.router)
 
 
+@router.get("/workbench/auto-map-capabilities")
+def auto_map_capabilities(request: Request, project_id: str,
+    proxy: Annotated[AutoMappingProxyClient, Depends(get_auto_mapping_proxy_client)]) -> ApiResponseEnvelope[dict]:
+    get_current_principal(request)
+    from app.core.automap_batch import fast_project_enabled
+    enabled = fast_project_enabled(proxy._settings, project_id)
+    return build_response_envelope(operation="sttm.auto_map.capabilities", request=request,
+        data={"selected_scope": enabled, "reevaluation": enabled,
+              "modes": ["preserve_and_complete", "reeval_selected", "reeval_all"] if enabled else ["preserve_and_complete"]})
+
+
 @router.post("/workbench/auto-map-jobs", status_code=202)
 def start_auto_map_job(
     request: Request,
     body: STTMBuilderEnvelopeRequest | STTMBuilderRequest,
-    service: Annotated[STTMBuilderService, Depends(get_sttm_builder_service)],
     proxy: Annotated[AutoMappingProxyClient, Depends(get_auto_mapping_proxy_client)],
-    client: Annotated[SnowflakeClient, Depends(get_automap_snowflake_client)],
+    client: Annotated[SnowflakeClient, Depends(get_snowflake_client)],
 ) -> ApiResponseEnvelope[dict]:
     normalized, _decision = sttm_builder._apply_sttm_preflight(request, body)
     if normalized.data.intent != Interface.AUTO_MAP:
@@ -81,14 +91,26 @@ def start_auto_map_job(
             status_code=503,
             detail="The Auto-map worker service is not configured for this environment",
         )
-    prepared = service.prepare_auto_map_request(normalized)
-    job = proxy.start_job(request, prepared, session=client.session)
+    job = proxy.start_job(request, normalized, session=client.session, prepare=True)
     return build_response_envelope(
         operation="sttm.auto_map.job.start",
         request=request,
-        request_id=prepared.request_id,
+        request_id=normalized.request_id,
         data=job,
     )
+
+
+@router.get("/workbench/auto-map-jobs/by-request/{request_id}")
+def find_auto_map_job(
+    request: Request,
+    request_id: str,
+    proxy: Annotated[AutoMappingProxyClient, Depends(get_auto_mapping_proxy_client)],
+    client: Annotated[SnowflakeClient, Depends(get_snowflake_client)],
+) -> ApiResponseEnvelope[dict]:
+    get_current_principal(request)
+    job = proxy.find_job(request, request_id, session=client.session)
+    return build_response_envelope(operation="sttm.auto_map.job.get", request=request,
+                                   request_id=request_id, data=job)
 
 
 @router.get("/workbench/auto-map-jobs/{job_id}")
@@ -96,7 +118,7 @@ def get_auto_map_job(
     request: Request,
     job_id: str,
     proxy: Annotated[AutoMappingProxyClient, Depends(get_auto_mapping_proxy_client)],
-    client: Annotated[SnowflakeClient, Depends(get_automap_snowflake_client)],
+    client: Annotated[SnowflakeClient, Depends(get_snowflake_client)],
 ) -> ApiResponseEnvelope[dict]:
     get_current_principal(request)
     job = proxy.get_job(request, job_id, session=client.session)

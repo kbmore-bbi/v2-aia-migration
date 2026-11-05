@@ -1,14 +1,17 @@
 "use client";
 
-import { APP_FONT_FAMILY } from '@/theme/fonts';
-import { useEffect, useMemo, useState } from "react";
+import { APP_FONT_FAMILY } from "@/theme/fonts";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { AiaBox, AiaButton, AiaStack } from "@/components/ui";
 import { AiaText } from "@/components/ui/aia-text";
 import { API_ROUTES } from "@/api/routes";
 import { resolveApiBaseUrl } from "@/api/axiosInstance";
+import { formatSqlForDisplay } from "@/components/sql/format-sql";
 
 export type SqlUploadResult = {
   asset_id: string;
+  upload_request_id?: string;
+  project_id?: string;
   filename?: string;
   learning_job_id?: string | null;
   parsed_summary?: {
@@ -16,6 +19,13 @@ export type SqlUploadResult = {
     source_datasets?: string[];
     target_table?: string | null;
     preview_sql?: string | null;
+    source_query_sql?: string | null;
+    driving_relation?: string | null;
+    driving_physical_table?: string | null;
+    outer_relation_aliases?: Record<string, string>;
+    outer_where_sql?: string | null;
+    outer_group_by_sql?: string | null;
+    outer_order_by_sql?: string | null;
     target_tables?: string[];
     column_mappings?: Array<Record<string, unknown>>;
     join_patterns?: Array<Record<string, unknown>>;
@@ -23,6 +33,7 @@ export type SqlUploadResult = {
     variables?: Record<string, string>;
     variable_bindings?: SqlProjectValueCandidate[];
     parse_warnings?: string[];
+    query_scopes?: Array<Record<string, unknown>>;
     stats?: Record<string, number>;
   };
   import_preview?: {
@@ -40,12 +51,14 @@ export type SqlUploadResult = {
     sql?: string;
   };
   bundle_context?: {
+    project_id?: string;
     context_hash?: string | null;
     semantic_bundle_hash?: string | null;
     semantic_bundle_id?: string | null;
     semantic_bundle_resolution?: string | null;
   };
   warnings?: string[];
+  explanations?: UploadExplanations;
   learning_coverage?: {
     parsed_mapping_rows: number;
     resolved_mapping_rows: number;
@@ -116,6 +129,16 @@ function referenceLabel(item: Record<string, unknown>): string {
   return label(item.resolved_fqn ?? item.raw_identifier ?? item.raw_reference);
 }
 
+export function referenceDisplay(item: Record<string, unknown>) {
+  const parts = referenceLabel(item).match(/"(?:""|[^"])*"|[^.]+/g) ?? [];
+  return {
+    name: String(item.table_name ?? parts.at(-1) ?? referenceLabel(item)),
+    namespace: item.database_name && item.schema_name
+      ? `${item.database_name}.${item.schema_name}`
+      : parts.slice(0, -1).join("."),
+  };
+}
+
 function candidateHint(item: Record<string, unknown>): string {
   if (String(item.resolution_status ?? '') !== 'ambiguous') return '';
   const candidates = Array.isArray(item.candidate_fqns)
@@ -172,7 +195,7 @@ function highlightedSqlLine(line: string, lineIndex: number) {
 }
 
 function SqlCodeViewer({ sql }: { sql: string }) {
-  const lines = sql.split("\n");
+  const lines = formatSqlForDisplay(sql).split("\n");
   return (
     <AiaBox
       sx={{
@@ -253,35 +276,102 @@ export function SqlBundleReviewPanel({
   onApplyDraft,
   selectedProjectValueNames = [],
   onProjectValueSelectionChange,
+  onReferencesChange,
+  onUploadStatusChange,
 }: {
   result: SqlUploadResult;
   onApplyDraft?: () => void;
   selectedProjectValueNames?: string[];
   onProjectValueSelectionChange?: (names: string[]) => void;
+  onUploadStatusChange?: (result: SqlUploadResult) => void;
+  onReferencesChange?: (assetId: string, references: Array<Record<string, unknown>>) => void;
 }) {
   const [section, setSection] = useState<ReviewSection>("Tables");
-  const [explanations, setExplanations] = useState<UploadExplanations | null>(null);
-  const [explanationLoading, setExplanationLoading] = useState(true);
+  const explanations = result.explanations;
   const [selectedCte, setSelectedCte] = useState(0);
   const [showCteSql, setShowCteSql] = useState(false);
+  const [tableReferences, setTableReferences] = useState(result.import_preview?.table_references ?? []);
+  const [referenceWarning, setReferenceWarning] = useState<string | null>(null);
+  const projectId = result.project_id ?? result.bundle_context?.project_id;
+  const onReferencesChangeRef = useRef(onReferencesChange);
+  onReferencesChangeRef.current = onReferencesChange;
+  const onUploadStatusChangeRef = useRef(onUploadStatusChange);
+  onUploadStatusChangeRef.current = onUploadStatusChange;
 
   useEffect(() => {
-    let cancelled = false;
-    void fetch(
-      `${resolveApiBaseUrl()}${API_ROUTES.upload.sqlExplanations(result.asset_id)}`,
-      { method: "POST" },
-    )
-      .then(async (response) => response.ok ? response.json() : null)
-      .then((body) => {
-        if (!cancelled && body) setExplanations(body as UploadExplanations);
-      })
-      .finally(() => {
-        if (!cancelled) setExplanationLoading(false);
-      });
-    return () => {
-      cancelled = true;
+    setTableReferences(result.import_preview?.table_references ?? []);
+  }, [result.asset_id, result.upload_request_id, result.import_preview?.table_references]);
+
+  useEffect(() => {
+    if (!projectId) return;
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let attempts = 0;
+    let referencesReady = false;
+    const deadline = Date.now() + 60000;
+    const deadlineTimer = setTimeout(() => {
+      setReferenceWarning('Background status observation timed out. Your preview and verified references are retained; reopen to resume.');
+      controller.abort();
+    },60000);
+    const refresh = async () => {
+      attempts += 1;
+      try {
+        let receiptTerminal = !result.upload_request_id;
+        if (result.upload_request_id) {
+          try {
+            const statusResponse = await fetch(`${resolveApiBaseUrl()}/v1/upload/sql/requests/${encodeURIComponent(result.upload_request_id)}?project_id=${encodeURIComponent(projectId)}`,
+              {cache:'no-store', signal:AbortSignal.any([controller.signal,AbortSignal.timeout(Math.max(1,Math.min(8000,deadline-Date.now())))]), credentials:'include'});
+            if (controller.signal.aborted) return;
+            if (statusResponse.ok) {
+              const receipt = await statusResponse.json();
+              receiptTerminal = ["completed","failed","needs_reupload"].includes(receipt.status);
+              if (controller.signal.aborted) return;
+              if (receipt.result?.asset_id === result.asset_id && receipt.result?.upload_request_id === result.upload_request_id)
+                onUploadStatusChangeRef.current?.(receipt.result);
+            }
+            if ([401,403,404,409].includes(statusResponse.status)) {
+              setReferenceWarning('Upload status is unavailable to this session. Existing results are retained; sign in or reopen this upload.');
+              clearTimeout(deadlineTimer); return;
+            }
+          } catch {
+            // Optional receipt observation cannot block independently persisted references.
+            if (controller.signal.aborted) return;
+          }
+        }
+        if (referencesReady && receiptTerminal) { clearTimeout(deadlineTimer); return; }
+        if (!referencesReady) {
+          const response = await fetch(
+            `${resolveApiBaseUrl()}${API_ROUTES.upload.sqlReferences(result.asset_id)}?project_id=${encodeURIComponent(projectId)}${result.upload_request_id ? `&upload_request_id=${encodeURIComponent(result.upload_request_id)}` : ''}`,
+            { cache:'no-store', signal: AbortSignal.any([controller.signal,AbortSignal.timeout(Math.max(1,Math.min(8000,deadline-Date.now())))]), credentials: "include" },
+          );
+          if (controller.signal.aborted) return;
+          if (!response.ok && response.status < 500) {
+            clearTimeout(deadlineTimer);
+            setReferenceWarning(`Reference checks are unavailable (${response.status}). Check that the frontend and backend use the same version. Initial verified results are retained.`);
+            return;
+          }
+          if (!response.ok) throw new Error(`Reference lookup failed (${response.status})`);
+          const body = await response.json();
+          if (controller.signal.aborted) return;
+          if (Array.isArray(body.table_references) && body.table_references.length) {
+            setReferenceWarning(null);
+            setTableReferences(body.table_references);
+            onReferencesChangeRef.current?.(result.asset_id, body.table_references);
+            if (body.status === "ready") {
+              referencesReady = true;
+              if (receiptTerminal) { clearTimeout(deadlineTimer); return; }
+            }
+          }
+        }
+      } catch {
+        if (controller.signal.aborted) return;
+      }
+      if (attempts < 20 && Date.now() < deadline) timer = setTimeout(refresh, 1500);
+      else setReferenceWarning("Background identity and semantic checks have not completed. The initial verified results are retained; no missing-semantics conclusion was made.");
     };
-  }, [result.asset_id]);
+    void refresh();
+    return () => { controller.abort(); clearTimeout(deadlineTimer); if (timer) clearTimeout(timer); };
+  }, [projectId, result.asset_id, result.upload_request_id]);
 
   const coverage = result.import_preview?.coverage ?? {};
   const mappings =
@@ -327,7 +417,7 @@ export function SqlBundleReviewPanel({
     (item) => String(item.name ?? "").toUpperCase() ===
       String(selectedCteItem?.name ?? "").toUpperCase(),
   );
-  const sourceTables = (result.import_preview?.table_references ?? [])
+  const sourceTables = tableReferences
     .filter((item) => String(item.reference_role ?? "") === "source")
     .slice(0, 6);
 
@@ -356,10 +446,8 @@ export function SqlBundleReviewPanel({
 
       <AiaBox sx={{ p: 1, bgcolor: "#f8fafc", borderRadius: 2 }}>
         <AiaText sx={{ fontSize: 11.5, color: "#475569", lineHeight: 1.45 }}>
-          {explanationLoading
-            ? "Preparing a plain-language explanation with the fast model…"
-            : explanations?.overview ??
-              "Deterministic SQL structure is ready. FIR semantic learning continues separately."}
+          {explanations?.overview ??
+            "Deterministic SQL structure is ready. FIR semantic learning continues separately."}
         </AiaText>
         {explanations?.warning ? (
           <AiaText sx={{ fontSize: 10.5, color: "#b45309", mt: 0.4 }}>
@@ -383,15 +471,20 @@ export function SqlBundleReviewPanel({
       </AiaBox>
 
       <AiaBox sx={{ width: "100%", minWidth: 0, maxHeight: "min(360px, 42vh)", overflow: "auto", border: "1px solid #e2e8f0", borderRadius: 2, p: 1.5 }}>
+        {referenceWarning ? <AiaText role="status" sx={{ color: "warning.main", fontSize: 12 }}>{referenceWarning}</AiaText> : null}
         {section === "Tables" &&
-          (result.import_preview?.table_references ?? []).map((item, index) => (
+          tableReferences.map((item, index) => (
             <AiaBox key={index} sx={{ py: 0.55, borderBottom: "1px solid #f1f5f9" }}>
               <AiaText sx={{ fontSize: 12.5, fontWeight: 700, overflowWrap: "anywhere" }}>
-                {referenceLabel(item)}
+                {referenceDisplay(item).name}
+              </AiaText>
+              <AiaText sx={{ fontSize: 11, color: "#94a3b8", overflowWrap: "anywhere" }}>
+                {referenceDisplay(item).namespace}
               </AiaText>
               <AiaText sx={{ fontSize: 11.5, color: "#64748b" }}>
-                {label(item.reference_role)} · {label(item.classification)}{candidateHint(item)}
+                {label(item.reference_role)} · {label(item.classification).replaceAll("_", " ")}{candidateHint(item)}
               </AiaText>
+              {item.resolution_error ? <AiaText sx={{ fontSize: 11, color: "#b45309" }}>{String(item.resolution_error)}</AiaText> : null}
             </AiaBox>
           ))}
 

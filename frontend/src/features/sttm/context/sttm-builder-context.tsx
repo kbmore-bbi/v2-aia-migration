@@ -2,9 +2,16 @@
 
 import { createContext, useContext, useEffect, useMemo, useRef, useState, useCallback } from "react";
 import { usePathname } from "next/navigation";
+import { useStore } from "react-redux";
+import type { RootState } from "@/store/store";
+import { workbenchService } from "@/services/workbenchService";
 import { dbService } from "@/services/dbService";
 import { preparedContextService } from "@/services/preparedContextService";
 import { authService } from "@/services/authService";
+import { isEmptyTargetPlaceholder } from "@/features/sttm/mapping/authored-sql-key";
+import { durableDerivedColumns } from "@/features/sttm/shared/derived-source-columns";
+import { workspaceDerivedSources } from "@/features/sttm/shared/derived-source-closure";
+import { joinConnectorPayload } from "@/features/sttm/source-target/join-predicate";
 import { getSttmBuilderAssistantPage } from "@/features/sttm/shared/sttm-builder-routes";
 import { useAppDispatch, useAppSelector } from "@/store/hooks";
 import {
@@ -47,10 +54,11 @@ import {
   applyPreparedWorkspaceContext,
   failPreparedWorkspaceContext,
   initializeMappings as initializeMappingsAction,
+  ensureTargetMappings as ensureTargetMappingsAction,
   updateMapping as updateMappingAction,
   cancelPendingManualMappingEdits as cancelPendingManualMappingEditsAction,
   commitPendingManualMappingEdits as commitPendingManualMappingEditsAction,
-  applyPendingAiMappingReview as applyPendingAiMappingReviewAction,
+  acceptPendingAiMappingReviews,
   skipPendingAiMappingReview as skipPendingAiMappingReviewAction,
   toggleMappingSelection as toggleMappingSelectionAction,
   selectAllMappings as selectAllMappingsAction,
@@ -67,8 +75,11 @@ import {
   openSttmFromBackend,
   setActiveProjectIdentity as setActiveProjectIdentityAction,
   snapshotFromState,
+  selectAuthoredSqlIsCurrent,
   preparedWorkspaceSnapshot,
   type PersistedSttmBuilderSession,
+  type SttmBuilderState,
+  autoMapCompletionMessage,
 } from "@/features/sttm/store/sttm-builder-slice";
 import { autosaveSttm, getPostSaveJobStatus } from "@/services/projectService";
 import {
@@ -78,6 +89,7 @@ import {
 import type {
   AutoMapCompletionNotice,
   DerivedSource,
+  JoinConfig,
   RuleGroup,
   SelectionSide,
   TableNode,
@@ -154,6 +166,7 @@ function compactPersistedSessionForBrowser(
     mappingSql: keepSmallBrowserArtifact(session.mappingSql),
     mappingPreviewSql: keepSmallBrowserArtifact(session.mappingPreviewSql),
     compiledMappingSql: keepSmallBrowserArtifact(session.compiledMappingSql),
+    compiledMappingScriptSql: keepSmallBrowserArtifact(session.compiledMappingScriptSql ?? ""),
     compiledMappingPreviewSql: keepSmallBrowserArtifact(
       session.compiledMappingPreviewSql,
     ),
@@ -202,12 +215,235 @@ function persistBrowserWorkspace(
 }
 
 // Debounce times for different state categories
-const CRITICAL_STATE_DEBOUNCE_MS = 1500;   // mappings, relationships, sources/targets
+const CRITICAL_STATE_DEBOUNCE_MS = 5000;   // coalesce durable editing bursts
+const CRITICAL_STATE_MAX_WAIT_MS = 30000; // bound recovery lag during continuous edits
 const NON_CRITICAL_STATE_DEBOUNCE_MS = 5000; // chat, semantic context
 const SELECTION_METADATA_DEBOUNCE_MS = 750;
 const PREPARED_CONTEXT_DEBOUNCE_MS = 750;
 const PREPARED_CONTEXT_SESSION_KEY = "sttm-prepared-context-v2";
 const PREPARED_CONTEXT_CHANNEL = "sttm-prepared-context-v2";
+
+export function completedConversationFingerprint(messages: SttmBuilderState["chatMessages"]) {
+  const completed = messages.filter(message => !message.isStreaming && message.status !== "failed");
+  let lastAnswer = completed.length - 1;
+  while (lastAnswer >= 0 && completed[lastAnswer].role !== "assistant") lastAnswer -= 1;
+  // Persist a turn once its answer finishes, not once for the question and
+  // again for the answer. The next dirty snapshot still captures full history.
+  return completed.slice(0, lastAnswer + 1).map(message => ({role: message.role, content: message.content}));
+}
+
+export function durableWorkspaceState(state: SttmBuilderState): SttmBuilderState {
+  return {
+    ...state,
+    mappings: state.mappings.map(mapping => state.pendingManualEditSnapshots[mapping.id] ?? mapping),
+  };
+}
+
+export function semanticWorkspaceFingerprint(liveState: SttmBuilderState): string {
+  const state = durableWorkspaceState(liveState);
+  const derivedColumns = durableDerivedColumns(state.derivedSources, state.sourceAttributeGroups);
+  const selectedSources = resolveSelectedSourceTables(state)
+    .map((table) => table.qualifiedName)
+    .sort();
+  const selectedTarget = resolveSelectedTargetTable(state)?.qualifiedName ?? null;
+  const selectedColumns = state.sourceAttributeGroups
+    .map((group) => ({
+      table: group.qualifiedName,
+      columns: group.columns
+        .filter((column) => column.selected)
+        .map((column) => column.name ?? "")
+        .filter(Boolean)
+        .sort(),
+    }))
+    .filter((group) => group.columns.length)
+    .sort((left, right) => left.table.localeCompare(right.table));
+  const mappings = state.mappings.map((persisted, targetOrdinal) => {
+    if (isEmptyTargetPlaceholder(persisted)) return null;
+    return {
+      id: persisted.id,
+      targetColumn: persisted.targetColumn,
+      targetType: persisted.targetType,
+      sourceColumns: persisted.sourceColumns ?? (persisted.sourceColumn ? [persisted.sourceColumn] : []),
+      sourceDependencies: persisted.sourceDependencies ?? [],
+      sourceType: persisted.sourceType,
+      mappingMode: persisted.mappingMode ?? "source",
+      constantValue: persisted.constantValue ?? null,
+      attributeName: persisted.attributeName ?? null,
+      expression: persisted.expression,
+      rule: persisted.rule,
+      status: persisted.status === "PROCESSING" ? "UNMAPPED" : persisted.status,
+      nlRule: persisted.nlRule ?? null,
+      loadOrder: persisted.loadOrder ?? null,
+      description: persisted.description ?? null,
+      targetOrdinal: persisted.targetOrdinal ?? targetOrdinal,
+      confidenceScore: persisted.confidenceScore ?? null,
+      confidenceReason: persisted.confidenceReason ?? null,
+      unmatchedReason: persisted.unmatchedReason ?? null,
+      candidateSourceColumns: persisted.candidateSourceColumns ?? [],
+      manuallySaved: persisted.manuallySaved ?? false,
+      learningOrigin: persisted.learningOrigin ?? null,
+      manuallyEditedAfterAutoMap: persisted.manuallyEditedAfterAutoMap ?? false,
+      valueBindingIds: persisted.valueBindingIds ?? [],
+      transformationClassification: persisted.transformationClassification ?? null,
+      precedentDecision: persisted.precedentDecision ?? null,
+      precedentMappingId: persisted.precedentMappingId ?? null,
+      overrideEvidence: persisted.overrideEvidence ?? [],
+      usedInferenceIds: persisted.usedInferenceIds ?? [],
+      usedRecommendationIds: persisted.usedRecommendationIds ?? [],
+      usedLearningIds: persisted.usedLearningIds ?? [],
+    };
+  }).filter(Boolean);
+  return JSON.stringify({
+    selectedSources,
+    selectedTarget,
+    selectedColumns,
+    mappingIntent: state.mappingIntent,
+    mappings,
+    mappingSql: state.mappingSql,
+    authoredSqlSemanticKey: state.authoredSqlSemanticKey,
+    unresolvedSourceTables: state.unresolvedSourceTables,
+    mappingPreviewSql: state.mappingPreviewSql,
+    mappingSqlVariant: state.mappingSqlVariant,
+    compiledMappingSql: state.compiledMappingSql,
+    compiledMappingPreviewSql: state.compiledMappingPreviewSql,
+    compiledMappingContextHash: state.compiledMappingContextHash,
+    // A passed Compile & Validate is a durable publish gate; save it so it
+    compiledMappingScriptSql: state.compiledMappingScriptSql,
+    compiledMappingReady: state.compiledMappingReady,
+    // survives reload (see mapping-validation.ts).
+    sqlValidatedSignature: state.sqlValidatedSignature,
+    drivingTableId: state.drivingTableId,
+    relationships: state.relationships,
+    derivedSources: state.derivedSources
+      .map((source, index) => ({source, catalog: derivedColumns[index]}))
+      .filter(({source}) => source.isSelected)
+      .map(({source, catalog}) => ({
+        id: source.id,
+        name: source.sourceName,
+        sqlText: source.sqlText ?? null,
+        definitionSql: source.definitionSql ?? null,
+        queryScope: source.queryScope ?? null,
+        tableIds: source.tableIds ?? [],
+        baseSourceTables: source.baseSourceTables ?? [],
+        selectedColumnsByTable: source.selectedColumnsByTable ?? {},
+        joins: source.joins ?? [],
+        filters: source.filters ?? [],
+        columns: catalog.columns,
+        grain: source.grain ?? null,
+        keys: source.keys ?? [],
+        alias: source.alias ?? null,
+        drivingTableId: source.drivingTableId ?? null,
+        derivedSourceIds: source.derivedSourceIds ?? [],
+        parentDerivedSourceIds: source.parentDerivedSourceIds ?? [],
+        physicalViewName: source.physicalViewName ?? null,
+        purpose: source.purpose ?? null,
+        businessDescription: source.businessDescription ?? null,
+        outputColumns: catalog.outputColumns,
+        columnSemantics: source.columnSemantics ?? [],
+        semanticProjection: source.semanticProjection ?? {},
+        semanticQuality: source.semanticQuality ?? null,
+        lineageDepth: source.lineageDepth ?? 0,
+      })),
+    selectedMappingIds: state.selectedMappingIds,
+    sourceFilterSql: state.sourceFilterSql,
+    sourceQueryModifiers: state.sourceQueryModifiers,
+    sourceFilterGroups: state.sourceFilterGroups,
+    sourceQuerySql: state.sourceQuerySql,
+    sourceGroupBySql: state.sourceGroupBySql,
+    sourceOrderBySql: state.sourceOrderBySql,
+  });
+}
+
+function criticalWorkspaceFingerprint(state: SttmBuilderState): string {
+  return JSON.stringify({
+    semantics: semanticWorkspaceFingerprint(state),
+    outcome: state.autoMapOutcome ?? null,
+    conversationId: state.agentLogicalConversationId,
+    // This triggers snapshot persistence, not semantic context preparation.
+    // The backend's semantic equality guard keeps publication status intact.
+    history: completedConversationFingerprint(state.chatMessages),
+  });
+}
+
+function persistedWorkspaceSession(state: SttmBuilderState) {
+  return {
+    autoMapOutcome: state.autoMapOutcome,
+    sourceDatabases: state.sourceDatabases,
+    targetDatabases: state.targetDatabases,
+    cacheMetadata: state.cacheMetadata,
+    sources: state.sources,
+    targets: state.targets,
+    sourceInfo: state.sourceInfo,
+    targetInfo: state.targetInfo,
+    sourceAttributeGroups: state.sourceAttributeGroups,
+    targetAttributeGroup: state.targetAttributeGroup,
+    mappingSuggestions: state.mappingSuggestions,
+    chatMessages: state.chatMessages,
+    assistantSignals: state.assistantSignals,
+    assistantInferences: state.assistantInferences,
+    assistantUnreadCount: state.assistantUnreadCount,
+    mappingIntent: state.mappingIntent,
+    agentThreadId: state.agentThreadId,
+    agentLogicalConversationId: state.agentLogicalConversationId,
+    agentPhysicalThreadSegment: state.agentPhysicalThreadSegment,
+    agentParentMessageId: state.agentParentMessageId,
+    semanticBundleId: state.semanticBundleId,
+    semanticBundleHash: state.semanticBundleHash,
+    learningContextId: state.learningContextId,
+    learningContextHash: state.learningContextHash,
+    workspaceContextId: state.workspaceContextId,
+    workspaceContextHash: state.workspaceContextHash,
+    workspaceContextSnapshotHash: state.workspaceContextSnapshotHash,
+    workspaceContextPendingSnapshotHash: state.workspaceContextPendingSnapshotHash,
+    workspaceContextStatus: state.workspaceContextStatus,
+    workspaceContextCacheStatus: state.workspaceContextCacheStatus,
+    workspaceContextError: state.workspaceContextError,
+    semanticBundleLabel: state.semanticBundleLabel,
+    semanticLevel: state.semanticLevel,
+    semanticStatus: state.semanticStatus,
+    semanticViewName: state.semanticViewName,
+    semanticContextSummary: state.semanticContextSummary,
+    semanticContextItems: state.semanticContextItems,
+    semanticLineage: state.semanticLineage,
+    semanticDatahubContext: state.semanticDatahubContext,
+    datahubStatus: state.datahubStatus,
+    pendingDerivedSourceDraft: state.pendingDerivedSourceDraft,
+    derivedSourceDraftRequested: state.derivedSourceDraftRequested,
+    drivingTableId: state.drivingTableId,
+    relationships: state.relationships,
+    relationshipCandidates: state.relationshipCandidates,
+    derivedSources: state.derivedSources,
+    sourceFilterSql: state.sourceFilterSql,
+    sourceFilterGroups: state.sourceFilterGroups,
+    sourceQuerySql: state.sourceQuerySql,
+    sourceGroupBySql: state.sourceGroupBySql,
+    sourceOrderBySql: state.sourceOrderBySql,
+    mappings: state.mappings,
+    sourceQueryModifiers: state.sourceQueryModifiers,
+    selectedMappingIds: state.selectedMappingIds,
+    mappingSql: state.mappingSql,
+    authoredSqlSemanticKey: state.authoredSqlSemanticKey,
+    unresolvedSourceTables: state.unresolvedSourceTables,
+    mappingPreviewSql: state.mappingPreviewSql,
+    mappingSqlVariant: state.mappingSqlVariant,
+    compiledMappingSql: state.compiledMappingSql,
+    compiledMappingPreviewSql: state.compiledMappingPreviewSql,
+    compiledMappingContextHash: state.compiledMappingContextHash,
+    sqlValidatedSignature: state.sqlValidatedSignature,
+    isPreProcessModalOpen: state.isPreProcessModalOpen,
+    compiledMappingScriptSql: state.compiledMappingScriptSql,
+    compiledMappingReady: state.compiledMappingReady,
+    activeMappingId: state.activeMappingId,
+    pendingAiMappingReviews: state.pendingAiMappingReviews,
+    activeSttmId: state.activeSttmId,
+    activeProjectId: state.activeProjectId,
+    activeSttmName: state.activeSttmName,
+    activeSttmDescription: state.activeSttmDescription,
+    activeProjectName: state.activeProjectName,
+    activeSnapshotId: state.activeSnapshotId,
+    sessionSavedAt: new Date().toISOString(),
+  };
+}
 
 export function SttmBuilderProvider({
   children,
@@ -216,6 +452,7 @@ export function SttmBuilderProvider({
 }) {
   const pathname = usePathname();
   const dispatch = useAppDispatch();
+  const store = useStore<RootState>();
   const state = useAppSelector((s) => s.sttmBuilder);
   const lastAssistantSignalSignature = useRef<string | null>(null);
   const signalEvaluationTimerRef = useRef<number | null>(null);
@@ -229,19 +466,34 @@ export function SttmBuilderProvider({
   const semanticRefreshInFlightSignatureRef = useRef<string | null>(null);
   const lastSemanticRefreshSignatureRef = useRef<string | null>(null);
   const backendHydrationAttemptRef = useRef<string | null>(null);
+  const [autoMapAdvancedEnabled, setAutoMapAdvancedEnabled] = useState(false);
+  useEffect(() => {
+    let current = true;
+    setAutoMapAdvancedEnabled(false);
+    if (state.activeProjectId) {
+      void workbenchService.getAutoMapCapabilities(state.activeProjectId).then(capabilities => {
+        if (current) setAutoMapAdvancedEnabled(capabilities.selected_scope && capabilities.reevaluation);
+      }).catch(() => { if (current) setAutoMapAdvancedEnabled(false); });
+    }
+    return () => { current = false; };
+  }, [state.activeProjectId]);
   const [sessionHydrated, setSessionHydrated] = useState(false);
+  const [sourcePreviewGate, setSourcePreviewGate] = useState({ validated: false, synced: false });
+  useEffect(() => {
+    setSourcePreviewGate({ validated: false, synced: false });
+  }, [state.activeProjectId, state.activeSttmId]);
   // Held here rather than in the slice so it is never persisted with the
   // workspace, and outlives the mapping page if the user navigates away.
   const [autoMapCompletionNotice, setAutoMapCompletionNotice] =
     useState<AutoMapCompletionNotice | null>(null);
   const showAutoMapCompletionNotice = useCallback(
-    (severity: AutoMapCompletionNotice["severity"], message: string) => {
-      setAutoMapCompletionNotice({ id: Date.now(), severity, message });
+    (severity: AutoMapCompletionNotice["severity"], message: string, reviewCount = 0) => {
+      setAutoMapCompletionNotice({ id: Date.now(), severity, message, reviewCount });
     },
     [],
   );
   // Track last persisted state signatures to avoid redundant writes
-  const lastCriticalStateSignatureRef = useRef<string | null>(null);
+  const backendBaselineIdentityRef = useRef<string | null>(null);
   const lastNonCriticalStateSignatureRef = useRef<string | null>(null);
   const criticalPersistTimerRef = useRef<number | null>(null);
   const nonCriticalPersistTimerRef = useRef<number | null>(null);
@@ -290,26 +542,36 @@ export function SttmBuilderProvider({
   const selectionMetadataTimerRef = useRef<number | null>(null);
   const semanticPrefetchTimerRef = useRef<number | null>(null);
   const backendAutosaveInFlightRef = useRef(false);
+  const backendAutosaveActiveRef = useRef<{ sttmId: string; signature: string; revision: number } | null>(null);
+  const lastBackendAutosaveAcknowledgementRef = useRef<{ sttmId: string; signature: string; revision: number } | null>(null);
+  const backendAutosavePromiseRef = useRef<Promise<void> | null>(null);
+  const backendAutosaveErrorRef = useRef<Error | null>(null);
+  const persistenceRevisionRef = useRef(0);
   const activePostSaveJobRef = useRef<string | null>(null);
   const [workspacePersistenceStatus, setWorkspacePersistenceStatus] = useState<
-    "idle" | "saving" | "saving_details" | "saved" | "error"
+    "idle" | "saving" | "saving_details" | "details_pending" | "saved" | "error"
   >("idle");
   const [workspacePersistenceError, setWorkspacePersistenceError] = useState<string | null>(null);
   const lastBackendAutosaveSignatureRef = useRef<string | null>(null);
   const pendingBackendAutosaveRef = useRef<{
     sttmId: string;
     payload: Parameters<typeof autosaveSttm>[1];
+    signature: string;
+    revision: number;
   } | null>(null);
 
-  const trackPostSaveJob = useCallback(async (sttmId: string, jobId: string) => {
+  const trackPostSaveJob = useCallback(async (sttmId: string, jobId: string, revision: number) => {
+    const isCurrent = () => activePostSaveJobRef.current === jobId
+      && persistenceRevisionRef.current === revision;
+    if (persistenceRevisionRef.current !== revision) return;
     activePostSaveJobRef.current = jobId;
     setWorkspacePersistenceStatus("saving_details");
-    for (let attempt = 0; attempt < 8; attempt += 1) {
+    for (let attempt = 0; attempt < 40; attempt += 1) {
       await new Promise<void>((resolve) => window.setTimeout(resolve, 1500));
-      if (activePostSaveJobRef.current !== jobId) return;
+      if (!isCurrent()) return;
       try {
         const job = await getPostSaveJobStatus(sttmId, jobId);
-        if (activePostSaveJobRef.current !== jobId) return;
+        if (!isCurrent()) return;
         if (job.status === "completed") {
           activePostSaveJobRef.current = null;
           setWorkspacePersistenceStatus("saved");
@@ -321,50 +583,73 @@ export function SttmBuilderProvider({
           setWorkspacePersistenceError("Draft saved, but its background details need retry.");
           return;
         }
-      } catch {
-        if (attempt === 7 && activePostSaveJobRef.current === jobId) {
-          setWorkspacePersistenceStatus("saving_details");
-        }
-      }
+      } catch { /* A transient status-read failure does not undo a committed draft. */ }
+    }
+    if (isCurrent()) {
+      activePostSaveJobRef.current = null;
+      setWorkspacePersistenceStatus("details_pending");
     }
   }, []);
 
   const enqueueBackendAutosave = useCallback((
     sttmId: string,
     payload: Parameters<typeof autosaveSttm>[1],
+    signature: string,
   ) => {
+    // Repeated visibility/explicit flushes of the same pending revision are
+    // observers, not new edits. Failed saves remain explicitly retryable.
+    const queued = pendingBackendAutosaveRef.current ?? backendAutosaveActiveRef.current;
+    if (backendAutosaveInFlightRef.current && queued?.sttmId === sttmId && queued.signature === signature) return queued.revision;
     // Coalesce rapid UI mutations while preserving write order. Without this,
     // a slower pre-join save can finish after the join save and erase the
     // newest relation graph from the durable snapshot.
-    pendingBackendAutosaveRef.current = { sttmId, payload };
+    const revision = ++persistenceRevisionRef.current;
+    activePostSaveJobRef.current = null;
+    backendAutosaveErrorRef.current = null;
+    pendingBackendAutosaveRef.current = { sttmId, payload, signature, revision };
     setWorkspacePersistenceStatus("saving");
     setWorkspacePersistenceError(null);
-    if (backendAutosaveInFlightRef.current) return;
+    if (backendAutosaveInFlightRef.current) return revision;
     backendAutosaveInFlightRef.current = true;
-    void (async () => {
+    backendAutosavePromiseRef.current = (async () => {
       while (pendingBackendAutosaveRef.current) {
         const pending = pendingBackendAutosaveRef.current;
         pendingBackendAutosaveRef.current = null;
+        backendAutosaveActiveRef.current = pending;
         try {
           const result = await autosaveSttm(pending.sttmId, pending.payload);
-          if (result.post_save_job_id && result.post_save_job_status !== "completed") {
-            void trackPostSaveJob(pending.sttmId, result.post_save_job_id);
-          } else if (!pendingBackendAutosaveRef.current) {
-            activePostSaveJobRef.current = null;
-            setWorkspacePersistenceStatus("saved");
+          lastBackendAutosaveSignatureRef.current = pending.signature;
+          lastBackendAutosaveAcknowledgementRef.current = {
+            sttmId: pending.sttmId, signature: pending.signature, revision: pending.revision,
+          };
+          if (!pendingBackendAutosaveRef.current && pending.revision === persistenceRevisionRef.current) {
+            if (result.post_save_job_id && result.post_save_job_status !== "completed") {
+              void trackPostSaveJob(pending.sttmId, result.post_save_job_id, pending.revision);
+            } else {
+              setWorkspacePersistenceStatus("saved");
+            }
           }
         } catch (error) {
-          lastBackendAutosaveSignatureRef.current = null;
+          // A newer coalesced snapshot supersedes the failed request. Never
+          // replace it with stale data or run the two writes concurrently.
+          if (pendingBackendAutosaveRef.current) continue;
+          pendingBackendAutosaveRef.current = pending;
+          backendAutosaveErrorRef.current = error instanceof Error
+            ? error : new Error("Unable to save the draft workspace.");
           setWorkspacePersistenceStatus("error");
           setWorkspacePersistenceError(
             error instanceof Error ? error.message : "Unable to save the draft workspace.",
           );
           console.warn("Unable to autosave the active STTM workspace.", error);
+          break;
         }
       }
     })().finally(() => {
+      backendAutosaveActiveRef.current = null;
       backendAutosaveInFlightRef.current = false;
+      backendAutosavePromiseRef.current = null;
     });
+    return revision;
   }, [trackPostSaveJob]);
 
   const currentAssistantPage = useMemo(
@@ -396,6 +681,13 @@ export function SttmBuilderProvider({
         // Authentication errors are handled by the normal database bootstrap.
       }
       if (cancelled) return;
+      const durableRouteId = pathname.match(/^\/sttm\/builder\/([^/]+)/)?.[1];
+      if (durableRouteId && durableRouteId !== "new") {
+        // SavedSttmLoader owns ID-route hydration. Keeping one owner avoids a
+        // second dispatch from the global pointer recovery path.
+        setSessionHydrated(true);
+        return;
+      }
       // Uploads navigate directly to /sttm/builder/new/mapping. Consume the
       // explicit-new marker anywhere under the new-builder route so an old
       // backend workspace pointer cannot hydrate over the uploaded preview.
@@ -500,7 +792,7 @@ export function SttmBuilderProvider({
       dispatch(fetchDatabases()),
       dispatch(fetchDerivedSources()),
     ]);
-  }, [dispatch, sessionHydrated, isInSttmBuilder]);
+  }, [dispatch, sessionHydrated, isInSttmBuilder, state.activeProjectId]);
 
   // Backend snapshots persist selected table/column contracts, but not the
   // transient Redux attribute groups used by Selection and Derived Source UI.
@@ -535,13 +827,17 @@ export function SttmBuilderProvider({
       ? [selectedTarget.qualifiedName]
       : [];
 
-    const relationshipSignature = [...selectedSourceNames].sort().join("|");
+    const selectedDerivedSources = state.derivedSources.filter((source) => source.isSelected);
+    const relationshipSourceCount = selectedSourceNames.length + selectedDerivedSources.length;
+    const relationshipSignature = JSON.stringify([
+      state.activeSttmId ?? null,
+      state.activeProjectId ?? null,
+      [...selectedSourceNames].sort(),
+      selectedDerivedSources.map((source) => [source.id, source.sqlText]).sort(),
+    ]);
     const attributesComplete = !missingSourceNames.length && !missingTargetNames.length;
     const relationshipsComplete =
-      selectedSourceNames.length < 2
-      // A durable STTM's saved relation graph is authoritative. Reopening it
-      // must not silently merge newly discovered joins back into user work.
-      || Boolean(state.activeSttmId && state.openSttmStatus === "success")
+      relationshipSourceCount < 2
       || relationshipHydrationSignatureRef.current === relationshipSignature;
 
     if (attributesComplete && relationshipsComplete) {
@@ -582,7 +878,7 @@ export function SttmBuilderProvider({
           missingTargetNames.forEach((name) => targetAttributesInFlightRef.current.delete(name));
         }));
       }
-      if (selectedSourceNames.length >= 2 && !relationshipsComplete) {
+      if (relationshipSourceCount >= 2 && !relationshipsComplete) {
         relationshipHydrationSignatureRef.current = relationshipSignature;
         requests.push(dispatch(fetchRelationships()));
       }
@@ -595,6 +891,9 @@ export function SttmBuilderProvider({
       if (selectionMetadataTimerRef.current !== null) {
         window.clearTimeout(selectionMetadataTimerRef.current);
         selectionMetadataTimerRef.current = null;
+        // A cancelled debounce did not fetch this signature. Do not let the
+        // next render mistake it for an in-flight/completed hydration request.
+        attributeHydrationSignatureRef.current = null;
       }
     };
   }, [
@@ -602,10 +901,14 @@ export function SttmBuilderProvider({
     isInSttmBuilder,
     sessionHydrated,
     state.activeSttmId,
+    state.activeProjectId,
+    state.derivedSources,
     state.openSttmStatus,
     state.sourceAttributeGroups,
+    state.sourceDatabases,
     state.sources,
     state.targetAttributeGroup,
+    state.targetDatabases,
     state.targets,
   ]);
 
@@ -727,79 +1030,20 @@ export function SttmBuilderProvider({
     state.sources,
     state.targetDatabases,
     state.targets,
+    state.activeProjectId,
+    state.activeSttmId,
+    state.sourceAttributeGroups,
+    state.sourceFilterSql,
+    state.sourceFilterGroups,
+    state.sourceQuerySql,
+    state.sourceGroupBySql,
+    state.sourceOrderBySql,
+    state.sourceQueryModifiers,
+    state.mappingSql,
+    state.compiledMappingSql,
   ]);
 
-  const persistedBuilderSession = useMemo<PersistedSttmBuilderSession>(() => ({
-    sourceDatabases: state.sourceDatabases,
-    targetDatabases: state.targetDatabases,
-    cacheMetadata: state.cacheMetadata,
-    sources: state.sources,
-    targets: state.targets,
-    sourceInfo: state.sourceInfo,
-    targetInfo: state.targetInfo,
-    sourceAttributeGroups: state.sourceAttributeGroups,
-    targetAttributeGroup: state.targetAttributeGroup,
-    mappingSuggestions: state.mappingSuggestions,
-    chatMessages: state.chatMessages,
-    assistantSignals: state.assistantSignals,
-    assistantInferences: state.assistantInferences,
-    assistantUnreadCount: state.assistantUnreadCount,
-    mappingIntent: state.mappingIntent,
-    agentThreadId: state.agentThreadId,
-    agentLogicalConversationId: state.agentLogicalConversationId,
-    agentPhysicalThreadSegment: state.agentPhysicalThreadSegment,
-    agentParentMessageId: state.agentParentMessageId,
-    semanticBundleId: state.semanticBundleId,
-    semanticBundleHash: state.semanticBundleHash,
-    learningContextId: state.learningContextId,
-    learningContextHash: state.learningContextHash,
-    workspaceContextId: state.workspaceContextId,
-    workspaceContextHash: state.workspaceContextHash,
-    workspaceContextSnapshotHash: state.workspaceContextSnapshotHash,
-    workspaceContextPendingSnapshotHash: state.workspaceContextPendingSnapshotHash,
-    workspaceContextStatus: state.workspaceContextStatus,
-    workspaceContextCacheStatus: state.workspaceContextCacheStatus,
-    workspaceContextError: state.workspaceContextError,
-    semanticBundleLabel: state.semanticBundleLabel,
-    semanticLevel: state.semanticLevel,
-    semanticStatus: state.semanticStatus,
-    semanticViewName: state.semanticViewName,
-    semanticContextSummary: state.semanticContextSummary,
-    semanticContextItems: state.semanticContextItems,
-    semanticLineage: state.semanticLineage,
-    semanticDatahubContext: state.semanticDatahubContext,
-    datahubStatus: state.datahubStatus,
-    pendingDerivedSourceDraft: state.pendingDerivedSourceDraft,
-    derivedSourceDraftRequested: state.derivedSourceDraftRequested,
-    drivingTableId: state.drivingTableId,
-    relationships: state.relationships,
-    relationshipCandidates: state.relationshipCandidates,
-    derivedSources: state.derivedSources,
-    sourceFilterSql: state.sourceFilterSql,
-    sourceFilterGroups: state.sourceFilterGroups,
-    sourceQuerySql: state.sourceQuerySql,
-    sourceGroupBySql: state.sourceGroupBySql,
-    sourceOrderBySql: state.sourceOrderBySql,
-    mappings: state.mappings,
-    selectedMappingIds: state.selectedMappingIds,
-    mappingSql: state.mappingSql,
-    mappingPreviewSql: state.mappingPreviewSql,
-    mappingSqlVariant: state.mappingSqlVariant,
-    compiledMappingSql: state.compiledMappingSql,
-    compiledMappingPreviewSql: state.compiledMappingPreviewSql,
-    compiledMappingContextHash: state.compiledMappingContextHash,
-    sqlValidatedSignature: state.sqlValidatedSignature,
-    isPreProcessModalOpen: state.isPreProcessModalOpen,
-    activeMappingId: state.activeMappingId,
-    pendingAiMappingReviews: state.pendingAiMappingReviews,
-    activeSttmId: state.activeSttmId,
-    activeProjectId: state.activeProjectId,
-    activeSttmName: state.activeSttmName,
-    activeSttmDescription: state.activeSttmDescription,
-    activeProjectName: state.activeProjectName,
-    activeSnapshotId: state.activeSnapshotId,
-    sessionSavedAt: new Date().toISOString(),
-  }), [state]);
+  const persistedBuilderSession = useMemo<PersistedSttmBuilderSession>(() => persistedWorkspaceSession(state), [state]);
   const latestStateRef = useRef(state);
   const latestPersistedSessionRef = useRef(persistedBuilderSession);
   const latestAssistantPageRef = useRef(currentAssistantPage);
@@ -810,67 +1054,44 @@ export function SttmBuilderProvider({
   latestAssistantPageRef.current = currentAssistantPage;
   latestAssistantSurfaceRef.current = currentAssistantSurface;
 
-  // Compute signatures for critical and non-critical state to detect changes
-  const criticalStateSignature = useMemo(() => {
-    return JSON.stringify({
-      sourceDatabases: state.sourceDatabases,
-      targetDatabases: state.targetDatabases,
-      sources: state.sources,
-      targets: state.targets,
-      sourceInfo: state.sourceInfo,
-      targetInfo: state.targetInfo,
-      sourceAttributeGroups: state.sourceAttributeGroups,
-      targetAttributeGroup: state.targetAttributeGroup,
-      mappings: state.mappings,
-      mappingSql: state.mappingSql,
-      mappingPreviewSql: state.mappingPreviewSql,
-      mappingSqlVariant: state.mappingSqlVariant,
-      compiledMappingSql: state.compiledMappingSql,
-      compiledMappingPreviewSql: state.compiledMappingPreviewSql,
-      compiledMappingContextHash: state.compiledMappingContextHash,
-      sqlValidatedSignature: state.sqlValidatedSignature,
-      mappingSuggestions: state.mappingSuggestions,
-      drivingTableId: state.drivingTableId,
-      relationships: state.relationships,
-      derivedSources: state.derivedSources,
-      selectedMappingIds: state.selectedMappingIds,
-      sourceFilterSql: state.sourceFilterSql,
-      sourceFilterGroups: state.sourceFilterGroups,
-      sourceQuerySql: state.sourceQuerySql,
-      sourceGroupBySql: state.sourceGroupBySql,
-      sourceOrderBySql: state.sourceOrderBySql,
-      cacheMetadata: state.cacheMetadata,
-    });
-  }, [
-    state.sourceDatabases,
-    state.targetDatabases,
-    state.sources,
-    state.targets,
-    state.sourceInfo,
-    state.targetInfo,
-    state.sourceAttributeGroups,
-    state.targetAttributeGroup,
-    state.mappings,
-    state.mappingSql,
-    state.mappingPreviewSql,
-    state.mappingSqlVariant,
-    state.compiledMappingSql,
-    state.compiledMappingPreviewSql,
-    state.compiledMappingContextHash,
-    state.sqlValidatedSignature,
-    state.mappingSuggestions,
-    state.drivingTableId,
-    state.relationships,
-    state.derivedSources,
-    state.selectedMappingIds,
-    state.sourceFilterSql,
-    state.sourceFilterGroups,
-    state.sourceQuerySql,
-    state.sourceGroupBySql,
-    state.sourceOrderBySql,
-    state.cacheMetadata,
-  ]);
+  // Only durable user-authored semantics make a backend draft dirty. Catalog
+  // hydration, recommendation refreshes, and cache timestamps stay browser-only.
+  const criticalStateSignature = useMemo(
+    () => criticalWorkspaceFingerprint(state),
+    [state],
+  );
   latestCriticalSignatureRef.current = criticalStateSignature;
+
+  useEffect(() => {
+    // One baseline per open request: reopening the same snapshot recaptures
+    // it, while autosaves inside one open never reset it (which would silently
+    // swallow edits made while a save was in flight).
+    if (state.openSttmStatus === "loading") {
+      backendBaselineIdentityRef.current = null;
+      return;
+    }
+    const identity = state.activeSttmId
+      ? `${state.activeProjectId}:${state.activeSttmId}`
+      : null;
+    if (
+      sessionHydrated
+      && identity
+      && state.openSttmStatus === "success"
+      && state.loadState.attributes !== "loading"
+      && backendBaselineIdentityRef.current !== identity
+    ) {
+      backendBaselineIdentityRef.current = identity;
+      lastBackendAutosaveSignatureRef.current = criticalStateSignature;
+    }
+  }, [
+    criticalStateSignature,
+    sessionHydrated,
+    state.activeSnapshotId,
+    state.activeSttmId,
+    state.loadState.attributes,
+    state.openSttmRequestId,
+    state.openSttmStatus,
+  ]);
 
   const nonCriticalStateSignature = useMemo(() => {
     return JSON.stringify({
@@ -907,7 +1128,7 @@ export function SttmBuilderProvider({
   ]);
 
   // Persist full state to localStorage with scoped key
-  const persistState = useCallback((persistBackend = false) => {
+  const persistState = useCallback((persistBackend = false, requireAcknowledgement = false) => {
     try {
       const latestState = latestStateRef.current;
       const storageKey = getScopedStorageKey(
@@ -930,15 +1151,17 @@ export function SttmBuilderProvider({
         );
         if (
           persistBackend
-          && latestCriticalSignatureRef.current !== lastBackendAutosaveSignatureRef.current
+          && (latestCriticalSignatureRef.current !== lastBackendAutosaveSignatureRef.current
+            || pendingBackendAutosaveRef.current !== null
+            || backendAutosaveInFlightRef.current)
         ) {
-          lastBackendAutosaveSignatureRef.current = latestCriticalSignatureRef.current;
-          const workspaceSnapshot = snapshotFromState(latestState, "workspace.autosaved", {
+          const signature = latestCriticalSignatureRef.current;
+          const workspaceSnapshot = snapshotFromState(durableWorkspaceState(latestState), "workspace.autosaved", {
             page: latestAssistantPageRef.current,
             surface: latestAssistantSurfaceRef.current,
             milestone: "workspace.autosaved",
           });
-          enqueueBackendAutosave(latestState.activeSttmId, {
+          const revision = enqueueBackendAutosave(latestState.activeSttmId, {
             workspace_snapshot: workspaceSnapshot as unknown as Record<string, unknown>,
             action: "workspace.autosaved",
             session_id: latestState.session?.user_id != null ? String(latestState.session.user_id) : null,
@@ -948,23 +1171,45 @@ export function SttmBuilderProvider({
               typeof latestState.semanticContextSummary?.bundle_hash === "string"
                 ? latestState.semanticContextSummary.bundle_hash
                 : null,
-          });
+          }, signature);
+          return { sttmId: latestState.activeSttmId, signature, revision };
         }
       }
     } catch (error) {
       console.warn("Unable to persist STTM builder draft session.", error);
+      if (requireAcknowledgement) throw error;
     }
   }, [enqueueBackendAutosave]);
 
   const flushWorkspace = useCallback(async () => {
-    persistState(true);
+    // Dispatch commits synchronously; React may not have rendered it yet. All
+    // persistence refs must describe that same state, without committing edits.
+    const currentState = store.getState().sttmBuilder;
+    const currentSession = persistedWorkspaceSession(currentState);
+    const currentSignature = criticalWorkspaceFingerprint(currentState);
+    latestStateRef.current = currentState;
+    latestPersistedSessionRef.current = currentSession;
+    latestCriticalSignatureRef.current = currentSignature;
+    const requested = persistState(true, true);
     while (
       pendingBackendAutosaveRef.current
       || backendAutosaveInFlightRef.current
     ) {
-      await new Promise<void>((resolve) => window.setTimeout(resolve, 25));
+      const request = backendAutosavePromiseRef.current;
+      if (!request) {
+        throw backendAutosaveErrorRef.current ?? new Error("The draft save needs retry.");
+      }
+      await request;
+      if (backendAutosaveErrorRef.current) throw backendAutosaveErrorRef.current;
     }
-  }, [persistState]);
+    if (requested) {
+      const acknowledged = lastBackendAutosaveAcknowledgementRef.current;
+      if (!acknowledged || acknowledged.sttmId !== requested.sttmId
+        || acknowledged.signature !== requested.signature || acknowledged.revision < requested.revision) {
+        throw new Error("The requested draft revision was superseded. Please save again.");
+      }
+    }
+  }, [persistState, store]);
 
   const getWorkspaceSnapshot = useCallback(() => (
     snapshotFromState(latestStateRef.current, "recommendation.preview", {
@@ -1007,7 +1252,9 @@ export function SttmBuilderProvider({
   useEffect(() => {
     if (!sessionHydrated || !isInSttmBuilder) return;
     const flushForExplicitAction = () => {
-      void flushWorkspace();
+      void flushWorkspace().catch((error) => {
+        console.warn("Unable to flush the draft workspace.", error);
+      });
     };
     const events = [
       "sttm:explicit-save",
@@ -1020,24 +1267,34 @@ export function SttmBuilderProvider({
     };
   }, [flushWorkspace, isInSttmBuilder, sessionHydrated]);
 
-  // Critical state persistence (1.5s backend debounce)
+  const dirtySinceRef = useRef<number | null>(null);
+  const dirtyWorkspaceRef = useRef<string | null>(null);
+  // Coalesced draft persistence with a maximum continuous-edit wait.
   useEffect(() => {
     if (!sessionHydrated || !isInSttmBuilder || state.openSttmStatus === "loading") {
       return;
     }
-    // Skip if signature hasn't changed
-    if (criticalStateSignature === lastCriticalStateSignatureRef.current) {
+    const workspaceIdentity = `${state.activeProjectId}:${state.activeSttmId}`;
+    if (dirtyWorkspaceRef.current !== workspaceIdentity) {
+      dirtyWorkspaceRef.current = workspaceIdentity;
+      dirtySinceRef.current = null;
+    }
+    if (criticalStateSignature === lastBackendAutosaveSignatureRef.current) {
+      dirtySinceRef.current = null;
       return;
     }
-    lastCriticalStateSignatureRef.current = criticalStateSignature;
-
+    // Only a backend-acknowledged signature is clean. Effect cleanup can cancel
+    // scheduled work, so scheduling must not consume its dirty signature.
     if (criticalPersistTimerRef.current !== null) {
       window.clearTimeout(criticalPersistTimerRef.current);
     }
+    dirtySinceRef.current ??= Date.now();
+    const remaining = Math.max(0, CRITICAL_STATE_MAX_WAIT_MS - (Date.now() - dirtySinceRef.current));
     criticalPersistTimerRef.current = window.setTimeout(() => {
       persistState(true);
+      dirtySinceRef.current = null;
       criticalPersistTimerRef.current = null;
-    }, CRITICAL_STATE_DEBOUNCE_MS);
+    }, Math.min(CRITICAL_STATE_DEBOUNCE_MS, remaining));
 
     return () => {
       if (criticalPersistTimerRef.current !== null) {
@@ -1045,7 +1302,8 @@ export function SttmBuilderProvider({
         criticalPersistTimerRef.current = null;
       }
     };
-  }, [criticalStateSignature, sessionHydrated, persistState, isInSttmBuilder, state.openSttmStatus]);
+  }, [criticalStateSignature, sessionHydrated, persistState, isInSttmBuilder, state.openSttmStatus,
+    state.activeProjectId, state.activeSttmId]);
 
   // Non-critical state persistence (5s debounce)
   useEffect(() => {
@@ -1090,7 +1348,10 @@ export function SttmBuilderProvider({
           join.rightTableId ?? "",
           join.joinType ?? "INNER",
           (join.conditions ?? [])
-            .map((condition) => `${condition.leftColumn ?? ""}${condition.operator ?? "="}${condition.rightColumn ?? ""}`)
+            .map((condition, index) => {
+              const text = `${condition.leftColumn ?? ""}${condition.operator ?? "="}${condition.rightColumn ?? ""}`;
+              return index > 0 && String(condition.connector ?? "").toUpperCase() === "OR" ? `${text}|OR` : text;
+            })
             .join("&"),
         ].join("|"),
       )
@@ -1359,6 +1620,51 @@ export function SttmBuilderProvider({
         ? { sources: state.sourceDatabases, targets: state.targetDatabases }
         : null;
 
+    // Accepted joins become learned evidence for later Add Join suggestions;
+    // rejected ones lower it.
+    const recordRelationshipReview = (join: JoinConfig, outcome: "accepted" | "rejected") => {
+      if (!join.leftTableId || !join.rightTableId) return;
+      // A derived endpoint is workspace-scoped, not a physical-table FK.
+      // Its accepted graph is captured by publication, never sent to the
+      // physical relationship-learning endpoint with fabricated TableRefs.
+      if (join.evidence?.projection_kind === "single_table_passthrough") return;
+      const tableRef = (qualifiedName: string) => {
+        const parts = qualifiedName.split(".");
+        return {
+          database: parts.at(-3) ?? "",
+          schema: parts.at(-2) ?? "",
+          table: parts.at(-1) ?? qualifiedName,
+        };
+      };
+      void dbService.recordRelationshipReview(
+        {
+          id: join.id ?? `${join.leftTableId}__${join.rightTableId}`,
+          left_table: tableRef(join.leftTableId),
+          right_table: tableRef(join.rightTableId),
+          constraint_name: join.constraintName ?? null,
+          join_type: join.joinType,
+          source: join.source,
+          locked: join.locked,
+          review_required: true,
+          confidence: join.confidence,
+          review_reason: join.reviewReason,
+          evidence: join.evidence,
+          conditions: (join.conditions ?? []).map((condition) => ({
+            left_column: condition.leftColumn,
+            right_column: condition.rightColumn,
+            operator: condition.operator,
+            ...joinConnectorPayload(condition.connector),
+          })),
+        },
+        outcome,
+        {
+          project_id: state.activeProjectId,
+          sttm_id: state.activeSttmId,
+          context_hash: state.workspaceContextHash,
+        },
+      ).catch((error) => console.warn(`Could not record relationship ${outcome} feedback.`, error));
+    };
+
     return {
       sessionHydrated,
       // Tree data
@@ -1498,7 +1804,8 @@ export function SttmBuilderProvider({
       clearTargets: () => dispatch(clearTargetsAction()),
 
       // Actions — AI
-      runAutoMap: () => {
+      autoMapAdvancedEnabled,
+      runAutoMap: (options) => {
         if (state.autoMapBlockedByManualEdits) {
           return;
         }
@@ -1511,7 +1818,7 @@ export function SttmBuilderProvider({
             candidateAction: "run_auto_map",
           }),
         );
-        void dispatch(runAutoMapThunk()).then((action) => {
+        void dispatch(runAutoMapThunk(options)).then((action) => {
           if (runAutoMapThunk.rejected.match(action)) {
             showAutoMapCompletionNotice(
               "error",
@@ -1523,11 +1830,12 @@ export function SttmBuilderProvider({
           // A null result means auto-map was skipped (no sources/target selected).
           if (!result) return;
           const issueCount = result.failedTargets.length;
+          const reviewCount = result.completion.newProposals + result.completion.replacementProposals;
+          const message = autoMapCompletionMessage(result.totalCount, result.completion);
           showAutoMapCompletionNotice(
-            issueCount > 0 ? "warning" : "success",
-            issueCount > 0
-              ? `Auto-Mapping completed for ${result.totalCount} target column(s); ${issueCount} need review.`
-              : `Auto-Mapping completed for ${result.totalCount} target column(s).`,
+            issueCount > 0 || result.completion.unresolved > 0 || reviewCount > 0 ? "warning" : "success",
+            message,
+            reviewCount,
           );
         }).finally(() => {
           void dispatch(
@@ -1600,13 +1908,15 @@ export function SttmBuilderProvider({
         }
         const selectedTargetTable = resolveSelectedTargetTable(state);
         const payload = {
+          project_id: state.activeProjectId,
+          workspace_derived_sources: workspaceDerivedSources(state.derivedSources),
           selected_source_tables: selectedSourceTables,
           selected_derived_sources: selectedDerivedSourceIds,
           target_table: selectedTargetTable
             ? { database: selectedTargetTable.qualifiedName.split(".", 3)[0], schema: selectedTargetTable.qualifiedName.split(".", 3)[1], table: selectedTargetTable.qualifiedName.split(".", 3)[2] }
             : null,
           relationships: state.relationships
-            .filter((join) => join.leftTableId && join.rightTableId && join.conditions?.length)
+            .filter((join) => join.leftTableId && join.rightTableId && (join.conditions?.length || join.sqlPredicate))
             .flatMap((join) => {
               const leftParts = String(join.leftTableId).split(".", 3);
               const rightParts = String(join.rightTableId).split(".", 3);
@@ -1618,10 +1928,12 @@ export function SttmBuilderProvider({
                 join_type: join.joinType ?? "INNER",
                 source: join.source ?? "USER_DEFINED",
                 locked: join.locked ?? false,
-                conditions: (join.conditions ?? []).map((condition) => ({
+                sql_predicate: join.sqlPredicate || null,
+                conditions: (join.sqlPredicate ? [] : join.conditions ?? []).map((condition) => ({
                   left_column: condition.leftColumn,
                   right_column: condition.rightColumn,
                   operator: condition.operator ?? "=",
+                  ...joinConnectorPayload(condition.connector),
                 })),
               }];
           }),
@@ -1678,10 +1990,13 @@ export function SttmBuilderProvider({
         dispatch(sourceReconciliationAcknowledgedAction());
       },
       applyPendingAiMappingReview: () => {
-        dispatch(applyPendingAiMappingReviewAction());
+        dispatch(acceptPendingAiMappingReviews(undefined));
       },
       skipPendingAiMappingReview: () => {
         dispatch(skipPendingAiMappingReviewAction());
+      },
+      applyAllPendingAiMappingReviews: () => {
+        dispatch(acceptPendingAiMappingReviews({ all: true }));
       },
 
       // Computed - use tree-based count if available, fall back to flat sources
@@ -1698,84 +2013,21 @@ export function SttmBuilderProvider({
       relationships: state.relationships,
       setRelationships: (joins) => dispatch(setRelationshipsAction({ joins })),
       relationshipCandidates: state.relationshipCandidates,
+      refreshRelationships: () => { void dispatch(fetchRelationships({ forceRefresh: true })); },
       approveRelationshipCandidate: (id) => {
         const candidate = state.relationshipCandidates.find((item) => item.id === id);
-        if (candidate?.leftTableId && candidate.rightTableId) {
-          const tableRef = (qualifiedName: string) => {
-            const parts = qualifiedName.split(".");
-            return {
-              database: parts.at(-3) ?? "",
-              schema: parts.at(-2) ?? "",
-              table: parts.at(-1) ?? qualifiedName,
-            };
-          };
-          void dbService.recordRelationshipReview(
-            {
-              id,
-              left_table: tableRef(candidate.leftTableId),
-              right_table: tableRef(candidate.rightTableId),
-              constraint_name: candidate.constraintName ?? null,
-              join_type: candidate.joinType,
-              source: candidate.source,
-              locked: candidate.locked,
-              review_required: true,
-              confidence: candidate.confidence,
-              review_reason: candidate.reviewReason,
-              evidence: candidate.evidence,
-              conditions: (candidate.conditions ?? []).map((condition) => ({
-                left_column: condition.leftColumn,
-                right_column: condition.rightColumn,
-                operator: condition.operator,
-              })),
-            },
-            "accepted",
-            {
-              project_id: state.activeProjectId,
-              sttm_id: state.activeSttmId,
-              context_hash: state.workspaceContextHash,
-            },
-          ).catch((error) => console.warn("Could not record relationship approval feedback.", error));
-        }
+        if (candidate) recordRelationshipReview(candidate, "accepted");
         dispatch(approveRelationshipCandidateAction({ id }));
+      },
+      acceptRelationshipCandidate: (join) => {
+        // The caller already placed the (possibly edited) join on the canvas;
+        // record what the user actually added and drop the suggestion.
+        recordRelationshipReview(join, "accepted");
+        if (join.id) dispatch(rejectRelationshipCandidateAction({ id: String(join.id) }));
       },
       rejectRelationshipCandidate: (id) => {
         const candidate = state.relationshipCandidates.find((item) => item.id === id);
-        if (candidate?.leftTableId && candidate.rightTableId) {
-          const tableRef = (qualifiedName: string) => {
-            const parts = qualifiedName.split(".");
-            return {
-              database: parts.at(-3) ?? "",
-              schema: parts.at(-2) ?? "",
-              table: parts.at(-1) ?? qualifiedName,
-            };
-          };
-          void dbService.recordRelationshipReview(
-            {
-              id,
-              left_table: tableRef(candidate.leftTableId),
-              right_table: tableRef(candidate.rightTableId),
-              constraint_name: candidate.constraintName ?? null,
-              join_type: candidate.joinType,
-              source: candidate.source,
-              locked: candidate.locked,
-              review_required: true,
-              confidence: candidate.confidence,
-              review_reason: candidate.reviewReason,
-              evidence: candidate.evidence,
-              conditions: (candidate.conditions ?? []).map((condition) => ({
-                left_column: condition.leftColumn,
-                right_column: condition.rightColumn,
-                operator: condition.operator,
-              })),
-            },
-            "rejected",
-            {
-              project_id: state.activeProjectId,
-              sttm_id: state.activeSttmId,
-              context_hash: state.workspaceContextHash,
-            },
-          ).catch((error) => console.warn("Could not record relationship rejection feedback.", error));
-        }
+        if (candidate) recordRelationshipReview(candidate, "rejected");
         dispatch(rejectRelationshipCandidateAction({ id }));
       },
       derivedSources: state.derivedSources,
@@ -1792,8 +2044,11 @@ export function SttmBuilderProvider({
       sourceFilterSql: state.sourceFilterSql,
       sourceFilterGroups: state.sourceFilterGroups,
       sourceQuerySql: state.sourceQuerySql,
+      sourcePreviewGate,
+      setSourcePreviewGate,
       sourceGroupBySql: state.sourceGroupBySql,
       sourceOrderBySql: state.sourceOrderBySql,
+      sourceQueryModifiers: state.sourceQueryModifiers,
       setSourceFilterConditions: (payload: {
         sql: string;
         groups: RuleGroup[];
@@ -1807,9 +2062,14 @@ export function SttmBuilderProvider({
       mappings: state.mappings,
       selectedMappingIds: state.selectedMappingIds,
       mappingSql: state.mappingSql,
+      authoredSqlIsCurrent: selectAuthoredSqlIsCurrent(state),
+      authoredSqlSemanticKey: state.authoredSqlSemanticKey,
+      unresolvedSourceTables: state.unresolvedSourceTables,
       mappingPreviewSql: state.mappingPreviewSql,
       mappingSqlVariant: state.mappingSqlVariant,
       compiledMappingSql: state.compiledMappingSql,
+      compiledMappingScriptSql: state.compiledMappingScriptSql,
+      compiledMappingReady: state.compiledMappingReady,
       compiledMappingPreviewSql: state.compiledMappingPreviewSql,
       compiledMappingContextHash: state.compiledMappingContextHash,
       isPreProcessModalOpen: state.isPreProcessModalOpen,
@@ -1819,6 +2079,7 @@ export function SttmBuilderProvider({
       // UI Mapping actions
       applySemanticRefresh: (payload) => dispatch(applySemanticRefreshAction(payload)),
       initializeMappings: (mappings) => dispatch(initializeMappingsAction(mappings)),
+      ensureTargetMappings: (mappings) => dispatch(ensureTargetMappingsAction(mappings)),
       updateMapping: (id, updates, options) =>
         dispatch(updateMappingAction({ id, updates, options })),
       cancelPendingManualMappingEdits: () => dispatch(cancelPendingManualMappingEditsAction()),
@@ -1836,6 +2097,7 @@ export function SttmBuilderProvider({
     };
   }, [
     state,
+    sourcePreviewGate,
     dispatch,
     currentAssistantPage,
     currentAssistantSurface,
@@ -1846,7 +2108,8 @@ export function SttmBuilderProvider({
     workspacePersistenceError,
     workspacePersistenceStatus,
     autoMapCompletionNotice,
-    showAutoMapCompletionNotice
+    showAutoMapCompletionNotice,
+    autoMapAdvancedEnabled
   ]);
 
   return (

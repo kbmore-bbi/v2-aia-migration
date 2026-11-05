@@ -1,6 +1,7 @@
 import { APP_FONT_FAMILY } from '@/theme/fonts';
 
 /** SQL editors and previews use the app font like the rest of the UI. */
+export const SQL_MONO_FONT = APP_FONT_FAMILY;
 export const SQL_FONT = APP_FONT_FAMILY;
 
 export const SQL_EDITOR_COLORS = {

@@ -16,6 +16,9 @@ export type QueryClauseSummary = {
   groupBy: string[];
   having: string | null;
   orderBy: string[];
+  qualify?: string | null;
+  limit?: string | null;
+  offset?: string | null;
 };
 
 export type SqlHydratedCte = {
@@ -45,6 +48,8 @@ export type SqlHydrationResult = {
   detectedFunctions: DetectedFunction[];
   computedColumns: ComputedColumn[];
   clauses: QueryClauseSummary;
+  projectionSql: string;
+  relationAliases: Record<string, string>;
   ctes: SqlHydratedCte[];
   diagnostics: SqlHydrationDiagnostics;
 };
@@ -57,6 +62,9 @@ type SegmentMap = {
   having: string | null;
   orderBy: string | null;
   cteSection: string | null;
+  qualify: string | null;
+  limit: string | null;
+  offset: string | null;
 };
 
 type AliasBinding = {
@@ -116,10 +124,17 @@ function normalizeWhitespace(value: string) {
 
 function stripSqlComments(value: string) {
   return value
-    .replace(/\/\*[\s\S]*?\*\//g, " ")
-    .replace(/--[^\n\r]*/g, " ")
+    .replace(/'(?:''|[^'])*'|"(?:""|[^"])*"|\$\$[\s\S]*?\$\$|\/\*[\s\S]*?\*\/|--[^\n\r]*/g,
+      (token) => token.startsWith("--") || token.startsWith("/*") ? " " : token)
     .replace(/;+\s*$/g, "")
     .trim();
+}
+
+/** True if `value[index]` begins the standalone keyword `word` (not part of a longer identifier). */
+function matchesWordAt(value: string, index: number, word: string) {
+  if (value.slice(index, index + word.length).toLowerCase() !== word) return false;
+  const isWordChar = (ch: string | undefined) => !!ch && /[A-Za-z0-9_$]/.test(ch);
+  return !isWordChar(value[index - 1]) && !isWordChar(value[index + word.length]);
 }
 
 function trimWrappingParens(value: string) {
@@ -130,8 +145,12 @@ function trimWrappingParens(value: string) {
   return next;
 }
 
+/** Depth/quote tracker shared by isBalanced/splitTopLevel/findTopLevelKeyword/findCaseExpressionEnd.
+ * Tracks parens, quotes, and CASE...END nesting so a bare CASE WHEN...END inside a
+ * WHERE/SELECT clause is never mistaken for a top-level delimiter or boundary. */
 function isBalanced(value: string) {
   let depth = 0;
+  let caseDepth = 0;
   let inSingle = false;
   let inDouble = false;
   for (let i = 0; i < value.length; i += 1) {
@@ -141,20 +160,46 @@ function isBalanced(value: string) {
     else if (!inSingle && !inDouble) {
       if (char === "(") depth += 1;
       else if (char === ")") depth -= 1;
+      else if (matchesWordAt(value, i, "case")) caseDepth += 1;
+      else if (matchesWordAt(value, i, "end") && caseDepth > 0) caseDepth -= 1;
       if (depth < 0) return false;
     }
   }
-  return depth === 0 && !inSingle && !inDouble;
+  return depth === 0 && caseDepth === 0 && !inSingle && !inDouble;
+}
+
+/** Finds the index immediately after the `END` that closes the CASE starting at `startIndex`. */
+function findCaseExpressionEnd(value: string, startIndex: number): number {
+  let caseDepth = 0;
+  let inSingle = false;
+  let inDouble = false;
+  for (let i = startIndex; i < value.length; i += 1) {
+    const char = value[i];
+    if (char === "'" && !inDouble && value[i - 1] !== "\\") { inSingle = !inSingle; continue; }
+    if (char === '"' && !inSingle && value[i - 1] !== "\\") { inDouble = !inDouble; continue; }
+    if (inSingle || inDouble) continue;
+    if (matchesWordAt(value, i, "case")) { caseDepth += 1; continue; }
+    if (matchesWordAt(value, i, "end")) {
+      caseDepth -= 1;
+      if (caseDepth === 0) return i + 3;
+    }
+  }
+  return -1;
 }
 
 function splitTopLevel(value: string, delimiter: string) {
   const parts: string[] = [];
   let current = "";
   let depth = 0;
+  let caseDepth = 0;
+  // `X BETWEEN a AND b` has its own bare AND that must never be mistaken for
+  // a real top-level AND connector when splitting a WHERE clause on "and".
+  let pendingBetweenAnd = false;
   let inSingle = false;
   let inDouble = false;
   const source = value;
   const delimiterLower = delimiter.toLowerCase();
+  const isAndDelimiter = delimiterLower === "and";
 
   for (let i = 0; i < source.length; i += 1) {
     const char = source[i];
@@ -171,8 +216,11 @@ function splitTopLevel(value: string, delimiter: string) {
     if (!inSingle && !inDouble) {
       if (char === "(") depth += 1;
       else if (char === ")" && depth > 0) depth -= 1;
+      else if (matchesWordAt(source, i, "case")) caseDepth += 1;
+      else if (matchesWordAt(source, i, "end") && caseDepth > 0) caseDepth -= 1;
+      else if (isAndDelimiter && depth === 0 && caseDepth === 0 && matchesWordAt(source, i, "between")) pendingBetweenAnd = true;
 
-      if (depth === 0) {
+      if (depth === 0 && caseDepth === 0) {
         const segment = source.slice(i, i + delimiter.length).toLowerCase();
         const before = source[i - 1];
         const after = source[i + delimiter.length];
@@ -180,6 +228,12 @@ function splitTopLevel(value: string, delimiter: string) {
         const boundaryBefore = isCommaDelimiter ? true : !before || /[\s(]/.test(before);
         const boundaryAfter = isCommaDelimiter ? true : !after || /[\s)]/.test(after);
         if (segment === delimiterLower && boundaryBefore && boundaryAfter) {
+          if (isAndDelimiter && pendingBetweenAnd) {
+            pendingBetweenAnd = false;
+            current += source.slice(i, i + delimiter.length);
+            i += delimiter.length - 1;
+            continue;
+          }
           if (current.trim()) parts.push(current.trim());
           current = "";
           i += delimiter.length - 1;
@@ -201,6 +255,7 @@ function splitSelectExpressions(selectClause: string) {
 function findTopLevelKeyword(value: string, keyword: string, startIndex = 0) {
   const lower = value.toLowerCase();
   let depth = 0;
+  let caseDepth = 0;
   let inSingle = false;
   let inDouble = false;
   for (let i = startIndex; i < value.length; i += 1) {
@@ -222,7 +277,15 @@ function findTopLevelKeyword(value: string, keyword: string, startIndex = 0) {
       depth -= 1;
       continue;
     }
-    if (depth !== 0) continue;
+    if (matchesWordAt(value, i, "case")) {
+      caseDepth += 1;
+      continue;
+    }
+    if (matchesWordAt(value, i, "end") && caseDepth > 0) {
+      caseDepth -= 1;
+      continue;
+    }
+    if (depth !== 0 || caseDepth !== 0) continue;
     if (lower.slice(i, i + keyword.length) !== keyword) continue;
     const before = lower[i - 1];
     const after = lower[i + keyword.length];
@@ -245,36 +308,42 @@ function parseSegments(sqlText: string): SegmentMap | null {
   const groupByIndex = findTopLevelKeyword(sql, "group by", fromIndex + 4);
   const havingIndex = findTopLevelKeyword(sql, "having", fromIndex + 4);
   const orderByIndex = findTopLevelKeyword(sql, "order by", fromIndex + 4);
+  const qualifyIndex = findTopLevelKeyword(sql, "qualify", fromIndex + 4);
+  const limitIndex = findTopLevelKeyword(sql, "limit", fromIndex + 4);
+  const offsetIndex = findTopLevelKeyword(sql, "offset", fromIndex + 4);
 
   const sectionEnd = (...indexes: number[]) =>
     indexes.filter((index) => index !== -1).sort((a, b) => a - b)[0] ?? sql.length;
 
   const select = sql.slice(selectIndex + 6, fromIndex).trim();
-  const from = sql.slice(fromIndex + 4, sectionEnd(whereIndex, groupByIndex, havingIndex, orderByIndex)).trim();
+  const from = sql.slice(fromIndex + 4, sectionEnd(whereIndex, groupByIndex, havingIndex, qualifyIndex, orderByIndex, limitIndex, offsetIndex)).trim();
   const where =
     whereIndex === -1
       ? null
       : sql
-          .slice(whereIndex + 5, sectionEnd(groupByIndex, havingIndex, orderByIndex))
+          .slice(whereIndex + 5, sectionEnd(groupByIndex, havingIndex, qualifyIndex, orderByIndex, limitIndex, offsetIndex))
           .trim();
   const groupBy =
     groupByIndex === -1
       ? null
       : sql
-          .slice(groupByIndex + "group by".length, sectionEnd(havingIndex, orderByIndex))
+          .slice(groupByIndex + "group by".length, sectionEnd(havingIndex, qualifyIndex, orderByIndex, limitIndex, offsetIndex))
           .trim();
   const having =
     havingIndex === -1
       ? null
-      : sql.slice(havingIndex + 6, sectionEnd(orderByIndex)).trim();
+      : sql.slice(havingIndex + 6, sectionEnd(qualifyIndex, orderByIndex, limitIndex, offsetIndex)).trim();
   const orderBy =
-    orderByIndex === -1 ? null : sql.slice(orderByIndex + "order by".length).trim();
+    orderByIndex === -1 ? null : sql.slice(orderByIndex + "order by".length, sectionEnd(limitIndex, offsetIndex)).trim();
+  const qualify = qualifyIndex === -1 ? null : sql.slice(qualifyIndex + 7, sectionEnd(orderByIndex, limitIndex, offsetIndex)).trim();
+  const limit = limitIndex === -1 ? null : sql.slice(limitIndex + 5, sectionEnd(offsetIndex)).trim();
+  const offset = offsetIndex === -1 ? null : sql.slice(offsetIndex + 6).trim();
   const cteSection = selectIndex > 0 && sql.slice(0, selectIndex).trim().toLowerCase().startsWith("with")
     ? sql.slice(0, selectIndex).trim()
     : null;
 
   if (!select || !from) return null;
-  return { select, from, where, groupBy, having, orderBy, cteSection };
+  return { select, from, where, groupBy, having, orderBy, cteSection, qualify, limit, offset };
 }
 
 type ParsedCte = {
@@ -343,8 +412,7 @@ function resolveTableId(
   const normalizedToken = tokenLower.replace(/^_+/, "");
 
   const tokenParts = token.split(".");
-  return (
-    availableTables.find((table) => {
+  const matches = availableTables.filter((table) => {
       const tableId = String(table.id ?? "");
       const qualified = `${table.database}.${table.schema}.${table.name}`.toLowerCase();
       const flattenedQualified = `${table.database}_${table.schema}_${table.name}`
@@ -356,13 +424,12 @@ function resolveTableId(
       if (qualified === tokenLower || tableId.toLowerCase() === tokenLower) return true;
       if ((table.name ?? "").toLowerCase() === tokenLower) return true;
       if (normalizedToken === flattenedQualified || normalizedToken === flattenedTable) return true;
-      if (normalizedToken.endsWith(`_${(table.name ?? "").toLowerCase()}`)) return true;
       if (tokenParts.length === 2) {
         return `${table.schema}.${table.name}`.toLowerCase() === tokenLower;
       }
       return false;
-    })?.id ?? null
-  ) as string | null;
+    });
+  return matches.length === 1 ? String(matches[0].id) : null;
 }
 
 function getTableById(tableId: string | null, availableTables: TableMeta[]) {
@@ -433,7 +500,8 @@ function parseFromAndJoins(
     if (!tableId) unresolvedTableTokens.push(match[2]);
     aliasBindings.push({ alias, tableId });
 
-    const onConditions = splitTopLevel(match[4], "and")
+    const rawConditions = splitTopLevel(match[4], "and");
+    const onConditions = rawConditions
       .map((item) => item.trim())
       .filter(Boolean)
       .map((condition) => {
@@ -464,7 +532,7 @@ function parseFromAndJoins(
       rightColumn: string;
     }>;
 
-    if (!onConditions.length) {
+    if (!onConditions.length || onConditions.length !== rawConditions.length) {
       unparsedJoinConditions.push(normalizeWhitespace(match[4]));
       continue;
     }
@@ -584,20 +652,8 @@ function fieldTokenToUiValue(
       (table.columns ?? []).map((column) => `${table.schema ?? ""}.${table.name ?? ""}.${String(column.name ?? "")}`.replace(/\.+/g, ".")),
     ),
   );
-  const unwrapFieldExpression = (raw: string): string => {
-    const trimmed = raw.trim();
-    const directField = trimmed.match(/^("?[\w$]+"?)\."?([\w$]+)"?$/);
-    if (directField) return trimmed;
-
-    const wrapperMatch = trimmed.match(/^([A-Za-z_][A-Za-z0-9_]*)\(([\s\S]+)\)$/);
-    if (!wrapperMatch || !isBalanced(trimmed)) return trimmed;
-
-    const innerArgs = splitTopLevel(wrapperMatch[2], ",");
-    if (!innerArgs.length) return trimmed;
-    return unwrapFieldExpression(innerArgs[0].trim());
-  };
-
-  const cleaned = unwrapFieldExpression(field).replace(/^"+|"+$/g, "");
+  // Function predicates cannot be edited as a bare field without changing SQL.
+  const cleaned = field.trim().replace(/^"+|"+$/g, "");
   const aliasedMatch = cleaned.match(/^([A-Za-z0-9_$"]+)\.([A-Za-z0-9_$"]+)$/);
   if (aliasedMatch) {
     const alias = aliasedMatch[1].replace(/^"+|"+$/g, "").toLowerCase();
@@ -643,6 +699,53 @@ function normalizeLiteral(raw: string) {
   return trimmed;
 }
 
+/** Parses an operator + value tail (e.g. `= 'Yes'`, `IN (1, 2)`) when the LHS is already known. */
+function parseOperatorAndValue(remainder: string): {
+  operator: string;
+  value: string;
+  secondaryValue?: string;
+  valueMode: "literal";
+  secondaryValueMode?: "literal";
+} | null {
+  const trimmedRemainder = remainder.trim();
+
+  const nullMatch = trimmedRemainder.match(/^(is\s+not\s+null|is\s+null)$/i);
+  if (nullMatch) {
+    return { operator: nullMatch[1].toUpperCase().replace(/\s+/g, " "), value: "", valueMode: "literal" };
+  }
+
+  const betweenMatch = trimmedRemainder.match(/^(not\s+between|between)\s+(.+?)\s+and\s+(.+)$/i);
+  if (betweenMatch) {
+    return {
+      operator: betweenMatch[1].toUpperCase().replace(/\s+/g, " "),
+      value: normalizeLiteral(betweenMatch[2]),
+      secondaryValue: normalizeLiteral(betweenMatch[3]),
+      valueMode: "literal",
+      secondaryValueMode: "literal",
+    };
+  }
+
+  const inMatch = trimmedRemainder.match(/^(not\s+in|in)\s*\((.+)\)$/i);
+  if (inMatch) {
+    return {
+      operator: inMatch[1].toUpperCase().replace(/\s+/g, " "),
+      value: splitTopLevel(inMatch[2], ",").map(normalizeLiteral).join(", "),
+      valueMode: "literal",
+    };
+  }
+
+  const binaryMatch = trimmedRemainder.match(/^(=|!=|<>|>=|<=|>|<|not\s+like|like|not\s+ilike|ilike)\s*(.+)$/i);
+  if (binaryMatch) {
+    return {
+      operator: binaryMatch[1].toUpperCase() === "<>" ? "!=" : binaryMatch[1].toUpperCase().replace(/\s+/g, " "),
+      value: normalizeLiteral(binaryMatch[2]),
+      valueMode: "literal",
+    };
+  }
+
+  return null;
+}
+
 function parseLeafCondition(
   expression: string,
   aliasToTableId: Map<string, string>,
@@ -650,6 +753,26 @@ function parseLeafCondition(
 ): RuleCondition | RuleGroup | null {
   const trimmed = trimWrappingParens(expression);
   if (!trimmed) return null;
+
+  // A bare CASE...END predicate (e.g. `CASE WHEN ... END = 'Yes'`) cannot be
+  // decomposed per-WHEN into this boolean filter-group model. Store the whole
+  // CASE expression verbatim as the condition's field so it round-trips
+  // losslessly as one editable row, instead of letting the regexes below
+  // mis-split on an AND/OR/= that actually lives inside a WHEN branch.
+  if (matchesWordAt(trimmed, 0, "case")) {
+    const caseEnd = findCaseExpressionEnd(trimmed, 0);
+    if (caseEnd !== -1) {
+      const caseExpr = normalizeWhitespace(trimmed.slice(0, caseEnd));
+      const remainder = trimmed.slice(caseEnd).trim();
+      if (!remainder) {
+        return { id: generateId("cond"), type: "condition", field: caseExpr, operator: "=", value: "TRUE", valueMode: "literal" };
+      }
+      const parsedOperator = parseOperatorAndValue(remainder);
+      if (parsedOperator) {
+        return { id: generateId("cond"), type: "condition", field: caseExpr, ...parsedOperator };
+      }
+    }
+  }
 
   const negatedNullMatch = trimmed.match(/^not\s+(.+?)\s+is\s+null$/i);
   if (negatedNullMatch) {
@@ -957,10 +1080,16 @@ export function hydrateBuilderFromSql(
     detectedFunctions,
     computedColumns,
     clauses: {
-      groupBy: parseGroupBy(segments.groupBy, aliasToTableId, hydrationTables),
+      groupBy: segments.groupBy ? splitTopLevel(segments.groupBy, ",") : [],
       having: segments.having ? normalizeWhitespace(segments.having) : null,
-      orderBy: parseOrderBy(segments.orderBy, aliasToTableId, hydrationTables),
+      orderBy: segments.orderBy ? splitTopLevel(segments.orderBy, ",") : [],
+      qualify: segments.qualify,
+      limit: segments.limit,
+      offset: segments.offset,
     },
+    projectionSql: segments.select,
+    relationAliases: Object.fromEntries(aliasBindings.filter((binding) => binding.tableId)
+      .map((binding) => [binding.tableId as string, binding.alias])),
     ctes,
     diagnostics: {
       unresolvedTables: Array.from(new Set([

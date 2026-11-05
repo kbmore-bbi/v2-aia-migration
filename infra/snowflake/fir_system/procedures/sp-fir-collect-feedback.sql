@@ -98,69 +98,75 @@ def _determine_target_agents(source_type: str, event_type: str, entity_type: str
     return list(set(agents))
 
 
+def _drain_stream(session, stream_name: str) -> None:
+    """Advance a stream past the rows this transaction read, copying nothing."""
+    session.sql(
+        "INSERT INTO __STTM_METADATA_NAMESPACE__.TBL_FIR_STREAM_DRAIN "
+        f"SELECT '{stream_name}', CURRENT_TIMESTAMP() "
+        f"FROM __STTM_METADATA_NAMESPACE__.{stream_name} WHERE 0 = 1"
+    ).collect()
+
+
 def collect_feedback(session) -> dict:
-    """Main handler to collect feedback from all streams."""
+    """Main handler to collect feedback from all streams.
+
+    Every collector reads its stream inside one explicit transaction, so all
+    reads see the same snapshot. A stream is advanced only when its collector
+    finished without error; a failing source is retried on the next run
+    instead of silently skipped, and a healthy source can never go stale.
+    """
     results = {
         'status': 'success',
         'collected_by_source': {},
         'total_collected': 0,
         'errors': [],
+        'drained_streams': [],
         'processed_at': datetime.utcnow().isoformat()
     }
+    collectors = (
+        ('explicit', 'STM_FIR_WORKBENCH_FEEDBACK', _collect_explicit_feedback),
+        ('mapping_feedback', 'STM_FIR_STTM_ATTRIBUTES', _collect_mapping_feedback),
+        ('implicit_derived', 'STM_FIR_DERIVED_SOURCES', _collect_derived_source_feedback),
+        ('implicit_semantic', 'STM_FIR_SEM_TABLE_VIEWS', _collect_semantic_feedback),
+        ('conversation', 'STM_FIR_CONVERSATION_TURNS', _collect_conversation_feedback),
+        # Publish events are the highest-confidence evidence.
+        ('publish', 'STM_FIR_STTM_VERSIONS', _collect_publish_feedback),
+        ('document_upload', 'STM_FIR_CLIENT_SQL_ASSETS', _collect_document_upload_feedback),
+        # High-frequency semantic refresh evaluation events are telemetry,
+        # not business feedback; the collector filters them out.
+        ('ui_events', 'STM_FIR_WORKBENCH_EVENTS', _collect_ui_events),
+        # Outcomes count only once the user uses, accepts, corrects, rejects,
+        # or publishes the exact recommendation.
+        ('recommendation_outcomes', 'STM_FIR_RECOMMENDATION_OUTCOMES', _collect_recommendation_outcomes),
+    )
 
+    session.sql("BEGIN TRANSACTION").collect()
     try:
-        # 1. Collect explicit feedback from STM_FIR_WORKBENCH_FEEDBACK
-        explicit_count = _collect_explicit_feedback(session, results)
-        results['collected_by_source']['explicit'] = explicit_count
-
-        # 2. Collect mapping feedback from STM_FIR_STTM_ATTRIBUTES
-        mapping_count = _collect_mapping_feedback(session, results)
-        results['collected_by_source']['mapping_feedback'] = mapping_count
-
-        # 3. Collect implicit feedback from STM_FIR_DERIVED_SOURCES
-        derived_count = _collect_derived_source_feedback(session, results)
-        results['collected_by_source']['implicit_derived'] = derived_count
-
-        # 4. Collect semantic evolution from STM_FIR_SEM_TABLE_VIEWS
-        semantic_count = _collect_semantic_feedback(session, results)
-        results['collected_by_source']['implicit_semantic'] = semantic_count
-
-        # 5. Collect conversation feedback from STM_FIR_CONVERSATION_TURNS
-        conversation_count = _collect_conversation_feedback(session, results)
-        results['collected_by_source']['conversation'] = conversation_count
-
-        # 6. Collect publish events from STM_FIR_STTM_VERSIONS (high confidence)
-        publish_count = _collect_publish_feedback(session, results)
-        results['collected_by_source']['publish'] = publish_count
-
-        # 7. Collect document upload feedback from STM_FIR_CLIENT_SQL_ASSETS
-        doc_upload_count = _collect_document_upload_feedback(session, results)
-        results['collected_by_source']['document_upload'] = doc_upload_count
-
-        # 8. Collect meaningful canonical UI actions. High-frequency semantic
-        # refresh evaluation events are telemetry, not business feedback.
-        ui_event_count = _collect_ui_events(session, results)
-        results['collected_by_source']['ui_events'] = ui_event_count
-
-        # 9. Recommendation outcomes are evidence only after the user uses,
-        # accepts, corrects, rejects, or publishes the exact recommendation.
-        outcome_count = _collect_recommendation_outcomes(session, results)
-        results['collected_by_source']['recommendation_outcomes'] = outcome_count
-
-        results['total_collected'] = sum(results['collected_by_source'].values())
-
+        for source, stream_name, collector in collectors:
+            errors_before = len(results['errors'])
+            results['collected_by_source'][source] = collector(session, results)
+            if len(results['errors']) == errors_before:
+                try:
+                    _drain_stream(session, stream_name)
+                    results['drained_streams'].append(stream_name)
+                except Exception as e:
+                    results['errors'].append(f'drain {stream_name}: {str(e)}')
+        session.sql("COMMIT").collect()
     except Exception as e:
-        results['status'] = 'partial' if results['total_collected'] > 0 else 'failed'
+        session.sql("ROLLBACK").collect()
         results['errors'].append(str(e))
 
+    results['total_collected'] = sum(results['collected_by_source'].values())
+    if results['errors']:
+        results['status'] = 'partial' if results['total_collected'] > 0 else 'failed'
     return results
 
 
-def _collect_explicit_feedback(session, results: dict) -> int:
+def _collect_explicit_feedback(session, results: dict, retained_rows=None) -> int:
     """Collect explicit feedback (thumbs up/down, option selection)."""
     count = 0
     try:
-        stream_data = session.sql("""
+        stream_data = retained_rows if retained_rows is not None else session.sql("""
             SELECT
                 FEEDBACK_ID,
                 REQUEST_ID,
@@ -206,12 +212,12 @@ def _collect_explicit_feedback(session, results: dict) -> int:
                     PROCESSING_STAGE, FEEDBACK_PAYLOAD,
                     INITIAL_CONFIDENCE, CURRENT_CONFIDENCE, TARGET_AGENTS,
                     CREATED_AT, UPDATED_AT
-                ) VALUES (?, ?, ?, 'explicit', 'conversation.feedback', ?, ?, ?, 'pending',
+                ) VALUES (?, ?, ?, 'explicit', 'conversation.feedback', ?, ?, PARSE_JSON(?), 'pending',
                     PARSE_JSON(?), ?, ?, PARSE_JSON(?), CURRENT_TIMESTAMP(), CURRENT_TIMESTAMP())
             """, [
                 record_key,
                 fir_record_id, record_key, row['FEEDBACK_ID'],
-                row['USER_ID'], row['ENTITY_TYPE'], entity_ids,
+                row['USER_ID'], row['ENTITY_TYPE'], json.dumps(entity_ids),
                 json.dumps(feedback_payload),
                 _get_initial_confidence('explicit', 'conversation.feedback'),
                 _get_initial_confidence('explicit', 'conversation.feedback'),
@@ -225,10 +231,10 @@ def _collect_explicit_feedback(session, results: dict) -> int:
     return count
 
 
-def _collect_ui_events(session, results: dict) -> int:
+def _collect_ui_events(session, results: dict, retained_rows=None) -> int:
     count = 0
     try:
-        rows = session.sql("""
+        rows = retained_rows if retained_rows is not None else session.sql("""
             SELECT EVENT_ID, EVENT_TYPE, USER_ID, SESSION_ID, REQUEST_ID,
                    PAGE, SURFACE, ENTITY_TYPE, ENTITY_IDS, EVENT_PAYLOAD,
                    CONTEXT_KEY, SNAPSHOT_ID, MILESTONE, CREATED_AT
@@ -243,6 +249,12 @@ def _collect_ui_events(session, results: dict) -> int:
 
         for row in rows:
             raw_type = str(row['EVENT_TYPE'] or '')
+            if raw_type in {
+                'signal_evaluate.semantic_context_refreshed',
+                'signal_evaluate.selection_changed',
+                'signal_evaluate.mapping_context_changed',
+            }:
+                continue
             event_type = _normalize_event_type(raw_type)
             payload = row['EVENT_PAYLOAD'] or {}
             if isinstance(payload, str):
@@ -296,12 +308,12 @@ def _collect_ui_events(session, results: dict) -> int:
                     PROCESSING_STAGE, FEEDBACK_PAYLOAD, INITIAL_CONFIDENCE,
                     CURRENT_CONFIDENCE, TARGET_AGENTS, CONTEXT_KEY, SNAPSHOT_ID,
                     MILESTONE, CREATED_AT, UPDATED_AT
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', PARSE_JSON(?),
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, PARSE_JSON(?), 'pending', PARSE_JSON(?),
                     ?, ?, PARSE_JSON(?), ?, ?, ?, CURRENT_TIMESTAMP(), CURRENT_TIMESTAMP())
             """, [
                 record_key, fir_record_id, record_key, source_type, event_type,
                 row['USER_ID'], row['SESSION_ID'], project_id, sttm_id,
-                row['ENTITY_TYPE'], entity_ids, json.dumps(feedback_payload),
+                row['ENTITY_TYPE'], json.dumps(entity_ids), json.dumps(feedback_payload),
                 confidence, confidence,
                 json.dumps(_determine_target_agents(source_type, event_type, row['ENTITY_TYPE'])),
                 row['CONTEXT_KEY'], row['SNAPSHOT_ID'], row['MILESTONE']
@@ -312,10 +324,10 @@ def _collect_ui_events(session, results: dict) -> int:
     return count
 
 
-def _collect_recommendation_outcomes(session, results: dict) -> int:
+def _collect_recommendation_outcomes(session, results: dict, retained_rows=None) -> int:
     count = 0
     try:
-        rows = session.sql("""
+        rows = retained_rows if retained_rows is not None else session.sql("""
             SELECT OUTCOME_ID, AGENT_RECOMMENDATION_ID, CONTEXT_KEY, SNAPSHOT_ID,
                    REQUEST_ID, ARTIFACT_ID, USER_ID, OUTCOME_TYPE, OUTCOME_PAYLOAD, CREATED_AT
             FROM __STTM_METADATA_NAMESPACE__.STM_FIR_RECOMMENDATION_OUTCOMES
@@ -512,11 +524,11 @@ def _promote_recommendation_learning(
         ]).collect()
 
 
-def _collect_mapping_feedback(session, results: dict) -> int:
+def _collect_mapping_feedback(session, results: dict, retained_rows=None) -> int:
     """Collect mapping feedback from STTM attributes changes."""
     count = 0
     try:
-        stream_data = session.sql("""
+        stream_data = retained_rows if retained_rows is not None else session.sql("""
             SELECT
                 ATTRIBUTE_ID,
                 STTM_ID,
@@ -531,11 +543,12 @@ def _collect_mapping_feedback(session, results: dict) -> int:
                 METADATA$ACTION,
                 METADATA$ISUPDATE
             FROM __STTM_METADATA_NAMESPACE__.STM_FIR_STTM_ATTRIBUTES
+            WHERE METADATA$ACTION = 'INSERT'
         """).collect()
 
         for row in stream_data:
             is_update = row['METADATA$ISUPDATE']
-            event_type = 'mapping.edit' if is_update else 'mapping.accept'
+            event_type = 'mapping.snapshot_observed' if retained_rows is not None else ('mapping.edit' if is_update else 'mapping.accept')
 
             fir_record_id = str(uuid.uuid4())
             entity_ids = [row['ATTRIBUTE_ID'], row['STTM_ID']]
@@ -563,12 +576,12 @@ def _collect_mapping_feedback(session, results: dict) -> int:
                     PROCESSING_STAGE, FEEDBACK_PAYLOAD,
                     INITIAL_CONFIDENCE, CURRENT_CONFIDENCE, TARGET_AGENTS,
                     CREATED_AT, UPDATED_AT
-                ) VALUES (?, ?, 'mapping_feedback', ?, ?, ?, 'mapping_attribute', ?, 'pending',
+                ) VALUES (?, ?, 'mapping_feedback', ?, ?, ?, 'mapping_attribute', PARSE_JSON(?), 'pending',
                     PARSE_JSON(?), ?, ?, PARSE_JSON(?), CURRENT_TIMESTAMP(), CURRENT_TIMESTAMP())
             """, [
                 record_key,
                 fir_record_id, record_key,
-                event_type, user_id, row['STTM_ID'], entity_ids,
+                event_type, user_id, row['STTM_ID'], json.dumps(entity_ids),
                 json.dumps(feedback_payload),
                 _get_initial_confidence('mapping_feedback', event_type),
                 _get_initial_confidence('mapping_feedback', event_type),
@@ -582,11 +595,11 @@ def _collect_mapping_feedback(session, results: dict) -> int:
     return count
 
 
-def _collect_derived_source_feedback(session, results: dict) -> int:
+def _collect_derived_source_feedback(session, results: dict, retained_rows=None) -> int:
     """Collect implicit feedback from derived source changes."""
     count = 0
     try:
-        stream_data = session.sql("""
+        stream_data = retained_rows if retained_rows is not None else session.sql("""
             SELECT
                 DERIVED_SOURCE_ID,
                 DERIVED_SOURCE_NAME,
@@ -602,12 +615,12 @@ def _collect_derived_source_feedback(session, results: dict) -> int:
                 METADATA$ACTION,
                 METADATA$ISUPDATE
             FROM __STTM_METADATA_NAMESPACE__.STM_FIR_DERIVED_SOURCES
-            WHERE IS_ACTIVE = TRUE
+            WHERE IS_ACTIVE = TRUE AND METADATA$ACTION = 'INSERT'
         """).collect()
 
         for row in stream_data:
             is_update = row['METADATA$ISUPDATE']
-            event_type = 'derived_source.update' if is_update else 'derived_source.create'
+            event_type = 'derived_source.snapshot_observed' if retained_rows is not None else ('derived_source.update' if is_update else 'derived_source.create')
 
             fir_record_id = str(uuid.uuid4())
             entity_ids = [row['DERIVED_SOURCE_ID']]
@@ -635,12 +648,12 @@ def _collect_derived_source_feedback(session, results: dict) -> int:
                     PROCESSING_STAGE, FEEDBACK_PAYLOAD,
                     INITIAL_CONFIDENCE, CURRENT_CONFIDENCE, TARGET_AGENTS,
                     CREATED_AT, UPDATED_AT
-                ) VALUES (?, ?, 'implicit', ?, ?, ?, 'derived_source', ?, 'pending',
+                ) VALUES (?, ?, 'implicit', ?, ?, ?, 'derived_source', PARSE_JSON(?), 'pending',
                     PARSE_JSON(?), ?, ?, PARSE_JSON(?), CURRENT_TIMESTAMP(), CURRENT_TIMESTAMP())
             """, [
                 record_key,
                 fir_record_id, record_key,
-                event_type, row['CREATED_BY'], row['SEMANTIC_BUNDLE_ID'], entity_ids,
+                event_type, row['CREATED_BY'], row['SEMANTIC_BUNDLE_ID'], json.dumps(entity_ids),
                 json.dumps(feedback_payload),
                 _get_initial_confidence('implicit', event_type),
                 _get_initial_confidence('implicit', event_type),
@@ -654,11 +667,11 @@ def _collect_derived_source_feedback(session, results: dict) -> int:
     return count
 
 
-def _collect_semantic_feedback(session, results: dict) -> int:
+def _collect_semantic_feedback(session, results: dict, retained_rows=None) -> int:
     """Collect implicit feedback from semantic view changes."""
     count = 0
     try:
-        stream_data = session.sql("""
+        stream_data = retained_rows if retained_rows is not None else session.sql("""
             SELECT
                 VIEW_ID,
                 DATABASE_NAME,
@@ -674,11 +687,11 @@ def _collect_semantic_feedback(session, results: dict) -> int:
                 GENERATED_AT,
                 METADATA$ACTION
             FROM __STTM_METADATA_NAMESPACE__.STM_FIR_SEM_TABLE_VIEWS
-            WHERE STATUS = 'ACTIVE'
+            WHERE STATUS = 'ACTIVE' AND METADATA$ACTION = 'INSERT'
         """).collect()
 
         for row in stream_data:
-            event_type = 'semantic_view.update'
+            event_type = 'semantic_view.snapshot_observed' if retained_rows is not None else 'semantic_view.update'
 
             fir_record_id = str(uuid.uuid4())
             entity_ids = [row['VIEW_ID'], row['FQN']]
@@ -705,12 +718,12 @@ def _collect_semantic_feedback(session, results: dict) -> int:
                     PROCESSING_STAGE, FEEDBACK_PAYLOAD,
                     INITIAL_CONFIDENCE, CURRENT_CONFIDENCE, TARGET_AGENTS,
                     CREATED_AT, UPDATED_AT
-                ) VALUES (?, ?, 'implicit', ?, ?, 'semantic_view', ?, 'pending',
+                ) VALUES (?, ?, 'implicit', ?, ?, 'semantic_view', PARSE_JSON(?), 'pending',
                     PARSE_JSON(?), ?, ?, PARSE_JSON(?), CURRENT_TIMESTAMP(), CURRENT_TIMESTAMP())
             """, [
                 record_key,
                 fir_record_id, record_key,
-                event_type, row['REQUEST_ID'], entity_ids,
+                event_type, row['REQUEST_ID'], json.dumps(entity_ids),
                 json.dumps(feedback_payload),
                 _get_initial_confidence('implicit', event_type),
                 _get_initial_confidence('implicit', event_type),
@@ -724,11 +737,11 @@ def _collect_semantic_feedback(session, results: dict) -> int:
     return count
 
 
-def _collect_conversation_feedback(session, results: dict) -> int:
+def _collect_conversation_feedback(session, results: dict, retained_rows=None) -> int:
     """Collect conversation feedback from conversation turns."""
     count = 0
     try:
-        stream_data = session.sql("""
+        stream_data = retained_rows if retained_rows is not None else session.sql("""
             SELECT
                 TURN_ID,
                 CONVERSATION_ID,
@@ -769,12 +782,12 @@ def _collect_conversation_feedback(session, results: dict) -> int:
                     PROCESSING_STAGE, FEEDBACK_PAYLOAD,
                     INITIAL_CONFIDENCE, CURRENT_CONFIDENCE, TARGET_AGENTS,
                     CREATED_AT, UPDATED_AT
-                ) VALUES (?, ?, 'conversation', ?, ?, 'conversation_turn', ?, 'pending',
+                ) VALUES (?, ?, 'conversation', ?, ?, 'conversation_turn', PARSE_JSON(?), 'pending',
                     PARSE_JSON(?), ?, ?, PARSE_JSON(?), CURRENT_TIMESTAMP(), CURRENT_TIMESTAMP())
             """, [
                 record_key,
                 fir_record_id, record_key,
-                event_type, row['USER_ID'], entity_ids,
+                event_type, row['USER_ID'], json.dumps(entity_ids),
                 json.dumps(feedback_payload),
                 _get_initial_confidence('conversation', event_type),
                 _get_initial_confidence('conversation', event_type),
@@ -788,11 +801,11 @@ def _collect_conversation_feedback(session, results: dict) -> int:
     return count
 
 
-def _collect_publish_feedback(session, results: dict) -> int:
+def _collect_publish_feedback(session, results: dict, retained_rows=None) -> int:
     """Collect high-confidence feedback from STTM publish events."""
     count = 0
     try:
-        stream_data = session.sql("""
+        stream_data = retained_rows if retained_rows is not None else session.sql("""
             SELECT
                 VERSION_ID,
                 STTM_ID,
@@ -829,12 +842,12 @@ def _collect_publish_feedback(session, results: dict) -> int:
                     PROCESSING_STAGE, FEEDBACK_PAYLOAD,
                     INITIAL_CONFIDENCE, CURRENT_CONFIDENCE, TARGET_AGENTS,
                     CREATED_AT, UPDATED_AT
-                ) VALUES (?, ?, 'mapping_feedback', ?, ?, ?, 'sttm_version', ?, 'pending',
+                ) VALUES (?, ?, 'mapping_feedback', ?, ?, ?, 'sttm_version', PARSE_JSON(?), 'pending',
                     PARSE_JSON(?), ?, ?, PARSE_JSON(?), CURRENT_TIMESTAMP(), CURRENT_TIMESTAMP())
             """, [
                 record_key,
                 fir_record_id, record_key,
-                event_type, row['PUBLISHED_BY'], row['STTM_ID'], entity_ids,
+                event_type, row['PUBLISHED_BY'], row['STTM_ID'], json.dumps(entity_ids),
                 json.dumps(feedback_payload),
                 _get_initial_confidence('mapping_feedback', event_type),
                 _get_initial_confidence('mapping_feedback', event_type),
@@ -848,7 +861,7 @@ def _collect_publish_feedback(session, results: dict) -> int:
     return count
 
 
-def _collect_document_upload_feedback(session, results: dict) -> int:
+def _collect_document_upload_feedback(session, results: dict, retained_rows=None) -> int:
     """Collect feedback from uploaded SQL scripts and Excel mapping imports.
 
     This handles previously-created mapping documents that users upload
@@ -857,7 +870,7 @@ def _collect_document_upload_feedback(session, results: dict) -> int:
     """
     count = 0
     try:
-        stream_data = session.sql("""
+        stream_data = retained_rows if retained_rows is not None else session.sql("""
             SELECT
                 SQL_ASSET_ID,
                 PROJECT_ID,
@@ -877,7 +890,7 @@ def _collect_document_upload_feedback(session, results: dict) -> int:
                 METADATA$ACTION,
                 METADATA$ISUPDATE
             FROM __STTM_METADATA_NAMESPACE__.STM_FIR_CLIENT_SQL_ASSETS
-            WHERE STATUS = 'active'
+            WHERE STATUS = 'active' AND METADATA$ACTION = 'INSERT'
         """).collect()
 
         for row in stream_data:
@@ -896,7 +909,20 @@ def _collect_document_upload_feedback(session, results: dict) -> int:
             fir_record_id = str(uuid.uuid4())
             entity_ids_raw = row['ENTITY_IDS']
             entity_ids_list = entity_ids_raw if isinstance(entity_ids_raw, list) else [row['SQL_ASSET_ID']]
-            record_key = _generate_record_key('document_upload', event_type, entity_ids_list, row['AUTHOR_NAME'], None)
+            # Preserve a pre-existing canonical identity only when it belongs
+            # to this exact asset/project, not merely the same target entities.
+            existing = session.sql("""
+                SELECT FIR_RECORD_KEY
+                FROM __STTM_METADATA_NAMESPACE__.TBL_AGENT_FIR_360
+                WHERE FEEDBACK_PAYLOAD:sql_asset_id::STRING = ?
+                  AND TO_VARCHAR(PROJECT_ID) = ?
+                LIMIT 2
+            """, [str(row['SQL_ASSET_ID']), str(row['PROJECT_ID'])]).collect()
+            if len(existing) > 1:
+                raise ValueError('Multiple canonical records for SQL asset; reconciliation required')
+            record_key = str(existing[0]['FIR_RECORD_KEY']) if existing else hashlib.sha256(
+                f"sql_asset|{row['PROJECT_ID']}|{row['SQL_ASSET_ID']}".encode()
+            ).hexdigest()[:32]
 
             sql_text = row['SQL_TEXT'] or ''
             sql_preview = sql_text[:2000] if len(sql_text) > 2000 else sql_text
@@ -947,13 +973,13 @@ def _collect_document_upload_feedback(session, results: dict) -> int:
                     PROCESSING_STAGE, FEEDBACK_PAYLOAD,
                     INITIAL_CONFIDENCE, CURRENT_CONFIDENCE, TARGET_AGENTS,
                     CREATED_AT, UPDATED_AT
-                ) VALUES (?, ?, 'document_upload', ?, ?, ?, ?, ?, 'pending',
+                ) VALUES (?, ?, 'document_upload', ?, ?, ?, ?, PARSE_JSON(?), 'pending',
                     PARSE_JSON(?), ?, ?, PARSE_JSON(?), CURRENT_TIMESTAMP(), CURRENT_TIMESTAMP())
             """, [
                 record_key,
                 fir_record_id, record_key,
                 event_type, row['AUTHOR_NAME'], row['PROJECT_ID'],
-                row['ENTITY_TYPE'], entity_ids_list,
+                row['ENTITY_TYPE'], json.dumps(entity_ids_list),
                 json.dumps(feedback_payload),
                 confidence,
                 confidence,

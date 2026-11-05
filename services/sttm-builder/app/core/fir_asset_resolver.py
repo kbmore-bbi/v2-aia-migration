@@ -28,7 +28,7 @@ class FIRAssetTableResolver:
         defaults = self._project_defaults(project_id)
         catalog = self._catalog([identifier for identifier, _role in references])
         self._session.sql(
-            f"DELETE FROM {self._references_table} WHERE SQL_ASSET_ID = ? AND PROJECT_ID = ?",
+            f"DELETE FROM {self._references_table} WHERE SQL_ASSET_ID = ? AND PROJECT_ID = ? AND COALESCE(ATTRIBUTES:verification_generation::STRING,'')=''",
             [asset_id, project_id],
         ).collect()
         resolved = [
@@ -58,6 +58,38 @@ class FIRAssetTableResolver:
             )
         except Exception:
             return "", ""
+
+    def load_resolved(self, *, asset_id: str, project_id: str, processing_generation: str | None = None) -> list[dict[str, Any]]:
+        generation_filter = " AND ATTRIBUTES:verification_generation::STRING=?" if processing_generation else ''
+        rows = self._session.sql(f"SELECT ATTRIBUTES FROM {self._references_table} WHERE SQL_ASSET_ID=? AND PROJECT_ID=?{generation_filter}",
+            [asset_id, project_id] + ([processing_generation] if processing_generation else [])).collect()
+        result = []
+        for row in rows:
+            value = row['ATTRIBUTES']
+            value = json.loads(value) if isinstance(value, str) else value
+            if isinstance(value, dict):
+                result.append(value)
+        return result
+
+    def store_resolved(self, *, asset_id: str, project_id: str, items: list[dict[str, Any]], processing_generation: str | None = None, publication_owner: dict | None = None) -> None:
+        """Replace one processing snapshot's progress atomically."""
+        generation_filter = " AND COALESCE(ATTRIBUTES:verification_generation::STRING,'')=?"
+        self._session.sql("BEGIN TRANSACTION").collect()
+        try:
+            if processing_generation:
+                if not publication_owner:
+                    raise RuntimeError('Durable reference publication requires its worker lease')
+                from app.core.sql_upload_jobs import SqlUploadJobs
+                SqlUploadJobs(self._session,self._settings).lock_publication(publication_owner)
+            self._session.sql(
+                f"DELETE FROM {self._references_table} WHERE SQL_ASSET_ID = ? AND PROJECT_ID = ?{generation_filter}",
+                [asset_id, project_id, processing_generation or ''],
+            ).collect()
+            self._persist_many(asset_id=asset_id, project_id=project_id, items=items)
+            self._session.sql("COMMIT").collect()
+        except Exception:
+            self._session.sql("ROLLBACK").collect()
+            raise
 
     def _catalog(self, identifiers: list[str] | None = None) -> list[dict[str, Any]]:
         identifiers = identifiers or []
@@ -243,6 +275,7 @@ class FIRAssetTableResolver:
         payload = [
             {
                 **item,
+                "reference_id": f"asset_ref_{uuid.uuid4().hex[:20]}",
                 "asset_id": asset_id,
                 "project_id": project_id,
             }
@@ -263,7 +296,8 @@ class FIRAssetTableResolver:
                     value:semantic_table_view_id::STRING AS SEMANTIC_TABLE_VIEW_ID,
                     value:semantic_status::STRING AS SEMANTIC_STATUS,
                     value:resolution_method::STRING AS RESOLUTION_METHOD,
-                    value:resolution_confidence::FLOAT AS RESOLUTION_CONFIDENCE
+                    value:resolution_confidence::FLOAT AS RESOLUTION_CONFIDENCE,
+                    value AS ATTRIBUTES
                 FROM TABLE(FLATTEN(INPUT => PARSE_JSON(?)))
             ) source
             ON target.REFERENCE_ID = source.REFERENCE_ID
@@ -278,6 +312,6 @@ class FIRAssetTableResolver:
                 source.RESOLUTION_STATUS, source.RESOLVED_FQN,
                 source.CANDIDATE_FQNS, source.SEMANTIC_TABLE_VIEW_ID,
                 source.SEMANTIC_STATUS, source.RESOLUTION_METHOD,
-                source.RESOLUTION_CONFIDENCE, PARSE_JSON('{{}}')
+                source.RESOLUTION_CONFIDENCE, source.ATTRIBUTES
             )
         """, [json.dumps(payload, default=str)]).collect()

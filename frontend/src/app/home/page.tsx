@@ -45,7 +45,7 @@ export default function HomePage() {
   useEffect(() => {
     let cancelled = false;
     authService
-      .getSession()
+      .getSession(true)
       .then(() => {
         if (!cancelled) {
           router.replace("/dashboard");

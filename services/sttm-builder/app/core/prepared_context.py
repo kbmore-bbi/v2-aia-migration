@@ -5,6 +5,7 @@ import json
 import logging
 import threading
 import time
+from copy import deepcopy
 from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
@@ -29,6 +30,10 @@ _CACHE: dict[str, tuple[float, PreparedWorkspaceContextResponse]] = {}
 _HYDRATED_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
 _INFLIGHT: dict[str, threading.Event] = {}
 _FIR_EPOCH_CACHE: dict[str, tuple[float, str]] = {}
+_SEMANTIC_SELECTION_CACHE: dict[str, tuple[float, Any]] = {}
+_SEMANTIC_SELECTION_GENERATION = 0
+_SEMANTIC_SELECTION_LOCK = threading.RLock()
+_SEMANTIC_BUILD_LOCKS = tuple(threading.Lock() for _ in range(32))
 
 
 def merge_workspace_overlay(
@@ -44,7 +49,8 @@ def merge_workspace_overlay(
         if value is None:
             return {}
         if hasattr(value, "model_dump"):
-            return value.model_dump(mode="python", exclude_none=True)
+            # Omitted fields retain the baseline; explicit null clears it.
+            return value.model_dump(mode="python", exclude_unset=True)
         if isinstance(value, Mapping):
             return dict(value)
         return {}
@@ -69,10 +75,14 @@ def merge_workspace_overlay(
 
 
 def invalidate_prepared_workspace_context_cache() -> None:
+    global _SEMANTIC_SELECTION_GENERATION
     with _CACHE_LOCK:
         _CACHE.clear()
         _HYDRATED_CACHE.clear()
         _FIR_EPOCH_CACHE.clear()
+    with _SEMANTIC_SELECTION_LOCK:
+        _SEMANTIC_SELECTION_GENERATION += 1
+        _SEMANTIC_SELECTION_CACHE.clear()
 
 
 class PreparedWorkspaceContextService:
@@ -119,13 +129,9 @@ class PreparedWorkspaceContextService:
             "source_set_hash": workspace.source_set_hash,
             "derived_set_hash": workspace.derived_set_hash,
             "selected_columns": workspace.selected_columns_by_table,
+            "driving_relation_id": workspace.driving_relation_id,
             "derived_sources": [
-                {
-                    "id": item.id,
-                    "sql_hash": item.sql_hash,
-                    "selected_columns": item.selected_columns_by_table,
-                    "lineage": item.lineage,
-                }
+                item.model_dump(mode="json", exclude_none=True)
                 for item in workspace.derived_sources
             ],
             "relationships": workspace.relationships,
@@ -298,6 +304,9 @@ class PreparedWorkspaceContextService:
             )
             workspace_payload = request.workspace.model_dump(mode="json")
             workspace_payload["conversation_history"] = []
+            workspace_payload["assistant_memory"] = None
+            workspace_payload["auto_map_outcome"] = None
+            workspace_payload["_prepared_semantic_context"] = result._semantic_context
             result.cache_persisted = self._persist(
                 result,
                 workspace=workspace_payload,
@@ -360,6 +369,8 @@ class PreparedWorkspaceContextService:
         workspace = request.workspace
 
         semantic_request = SemanticContextRefreshRequest(
+            project_id=workspace.project_id,
+            workspace_derived_sources=workspace.derived_sources,
             selected_source_tables=workspace.source_tables,
             selected_derived_sources=workspace.selected_derived_source_ids(),
             target_table=workspace.target_table,
@@ -387,7 +398,7 @@ class PreparedWorkspaceContextService:
             semantic_started = time.perf_counter()
             try:
                 refresh = self._semantic_refresh or self._semantic_service.refresh_bundle
-                return refresh(semantic_request), None, (
+                return self._reuse_semantic_selection(semantic_request, request.semantic_registry_version, refresh), None, (
                     time.perf_counter() - semantic_started
                 ) * 1000
             except Exception as exc:
@@ -467,7 +478,7 @@ class PreparedWorkspaceContextService:
             else "failed"
         )
         now = datetime.now(timezone.utc)
-        return PreparedWorkspaceContextResponse(
+        response = PreparedWorkspaceContextResponse(
             workspace_context_id=workspace_context_id,
             workspace_context_hash=workspace_context_hash,
             workspace_version=workspace.context_version,
@@ -494,6 +505,40 @@ class PreparedWorkspaceContextService:
             created_at=now,
             updated_at=now,
         )
+        response._semantic_context = [
+            item.model_dump(mode="json") if hasattr(item, "model_dump") else item
+            for item in (getattr(semantic, "semantic_context", None) or [])
+        ]
+        return response
+
+    def _reuse_semantic_selection(self, request: SemanticContextRefreshRequest, registry_version: str | None, refresh):
+        """Mapping-row/FIR changes do not change the semantic input identity."""
+        from app.core.semantic_context import semantic_cache_generation
+        registry_generation = semantic_cache_generation()
+        with _SEMANTIC_SELECTION_LOCK:
+            local_generation = _SEMANTIC_SELECTION_GENERATION
+        identity = request.model_dump(mode="json", exclude={"force"})
+        identity["registry_version"] = registry_version
+        identity['invalidation_generation'] = [registry_generation, local_generation]
+        key = f"{self._access_fingerprint}:" + hashlib.sha256(json.dumps(identity, sort_keys=True, default=str).encode()).hexdigest()
+        build_lock = _SEMANTIC_BUILD_LOCKS[int(hashlib.sha256(key.encode()).hexdigest()[:8], 16) % len(_SEMANTIC_BUILD_LOCKS)]
+        with build_lock:
+            now = time.monotonic()
+            with _SEMANTIC_SELECTION_LOCK:
+                cached = _SEMANTIC_SELECTION_CACHE.get(key)
+            # Persisted derived IDs require service-level revision resolution.
+            can_reuse = not request.selected_derived_sources or bool(request.workspace_derived_sources)
+            if can_reuse and not request.force and cached and now - cached[0] <= self._settings.prepared_context_l1_idle_seconds:
+                increment("prepared_context.semantic.selection_hit")
+                return deepcopy(cached[1])
+            result = refresh(request)
+            with _SEMANTIC_SELECTION_LOCK:
+                if len(_SEMANTIC_SELECTION_CACHE) >= 128:
+                    oldest = min(_SEMANTIC_SELECTION_CACHE, key=lambda item: _SEMANTIC_SELECTION_CACHE[item][0])
+                    _SEMANTIC_SELECTION_CACHE.pop(oldest, None)
+                if local_generation == _SEMANTIC_SELECTION_GENERATION and registry_generation == semantic_cache_generation() and getattr(result, 'status', 'ready') not in {'partial','failed'}:
+                    _SEMANTIC_SELECTION_CACHE[key] = (time.monotonic(), deepcopy(result))
+            return result
 
     def get(
         self, workspace_context_id: str

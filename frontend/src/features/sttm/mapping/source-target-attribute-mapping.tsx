@@ -4,12 +4,14 @@ import { AiaText } from '@/components/ui/aia-text';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { CheckRoundedIcon, CloseRoundedIcon, DeleteOutlinedIcon, FileUploadOutlinedIcon, UndoRoundedIcon } from '@/utils/icons';
 import { TOUR_TARGETS } from '@/features/tour/constants/tour-targets';
+import { useAiChatLayout } from '@/features/ai-agent/ai-chat-layout-context';
 import { useTour } from '@/features/tour/engine/tour-context';
 
 import { useSttmBuilderContext } from '@/features/sttm/context/sttm-builder-context';
 import type { MappingMode } from '@/features/sttm/types/sttm.types';
 import {
   buildSourceColumnOptions,
+  manualSourceScopeWarning,
   formatSqlType,
   generateMappingDescription,
   parseSourceColumns,
@@ -106,6 +108,13 @@ const DIRECT_LIKE_MAPPING_TYPES = new Set([
   MAPPING_TYPE_LOWER,
   MAPPING_TYPE_TRIM,
 ]);
+
+const AUTO_MAP_NOTICE_HIDE_MS = 8000;
+const AUTO_MAP_NOTICE_DOT_COLOR: Record<string, string> = {
+  success: '#4ade80',
+  warning: '#fbbf24',
+  error: '#f87171',
+};
 
 const MAPPING_TYPE_OPTIONS = [
   { label: 'Attribute', value: MAPPING_TYPE_ATTRIBUTE },
@@ -323,6 +332,7 @@ const scrollableHeaderCellSx = {
 } as const;
 
 const SourceTargetAttributeMapping = () => {
+  const { openChat, setPanelView } = useAiChatLayout();
   const {
     mappings,
     selectedMappingIds,
@@ -336,11 +346,15 @@ const SourceTargetAttributeMapping = () => {
     setPreProcessModalOpen,
     mappingLoading,
     autoMapStatusMessage,
+    autoMapCompletionNotice,
+    dismissAutoMapCompletionNotice,
     autoMapProcessingIds,
     autoMapGroupingEnabled,
     pendingManualEditSnapshots,
     sourceAttributeGroups,
     derivedSources,
+    drivingTableId,
+    relationships,
     fullData,
     activeProjectId,
     activeProjectName,
@@ -349,6 +363,13 @@ const SourceTargetAttributeMapping = () => {
     getWorkspaceSnapshot,
   } = useSttmBuilderContext();
   const { notifyTourContextChanged } = useTour();
+  // The completion result stays in the Auto-map status block; only a clean
+  // success hides itself, results needing review wait to be dismissed.
+  useEffect(() => {
+    if (autoMapCompletionNotice?.severity !== 'success') return undefined;
+    const timer = window.setTimeout(dismissAutoMapCompletionNotice, AUTO_MAP_NOTICE_HIDE_MS);
+    return () => window.clearTimeout(timer);
+  }, [autoMapCompletionNotice, dismissAutoMapCompletionNotice]);
 
   const [columnFilters, setColumnFilters] = useState<MappingColumnFilters>(EMPTY_COLUMN_FILTERS);
   const [page, setPage] = useState(0);
@@ -357,6 +378,8 @@ const SourceTargetAttributeMapping = () => {
     Record<ConfidenceGroupId, boolean>
   >(DEFAULT_EXPANDED_CONFIDENCE_GROUPS);
   const [applicableRecommendations, setApplicableRecommendations] = useState<ApplicableRecommendation[]>([]);
+  const [recommendationsUnavailable, setRecommendationsUnavailable] = useState(false);
+  const [recommendationRetry, setRecommendationRetry] = useState(0);
   const [recommendationUndoByRow, setRecommendationUndoByRow] = useState<Record<string, {
     sourceColumn: string | null;
     sourceColumns: string[];
@@ -369,6 +392,7 @@ const SourceTargetAttributeMapping = () => {
   const [recommendationActionErrors, setRecommendationActionErrors] = useState<Record<string, string>>({});
   const [directPickerMappingId, setDirectPickerMappingId] = useState<string | null>(null);
   const [saveConfirmOpen, setSaveConfirmOpen] = useState(false);
+  const [savingMappingCount, setSavingMappingCount] = useState(0);
   const [cancelConfirmOpen, setCancelConfirmOpen] = useState(false);
   const [isSavingManualEdits, setIsSavingManualEdits] = useState(false);
   const {
@@ -398,6 +422,8 @@ const SourceTargetAttributeMapping = () => {
     [pendingManualEditSnapshots],
   );
   const hasUnsavedManualEdits = dirtyMappingIds.length > 0;
+  const manualSaveMappingCount = isSavingManualEdits || !dirtyMappingIds.length
+    ? savingMappingCount : dirtyMappingIds.length;
 
   const showConfidenceColumn = useMemo(
     () =>
@@ -420,7 +446,8 @@ const SourceTargetAttributeMapping = () => {
     );
 
   const sortedMappings = mappings;
-  const sourceColumnOptions = buildSourceColumnOptions(sourceAttributeGroups, derivedSources);
+  const { sources: sourceRelations } = useSttmBuilderContext();
+  const sourceColumnOptions = buildSourceColumnOptions(sourceAttributeGroups, derivedSources, sourceRelations);
   const projectAttributesForActiveProject = useMemo(
     () => filterAttributesForProject(projectAttributes, activeProjectId),
     [projectAttributes, activeProjectId],
@@ -526,7 +553,8 @@ const SourceTargetAttributeMapping = () => {
   }, [cancelPendingManualMappingEdits, clearUndoStack]);
 
   const handleConfirmSaveManualEdits = useCallback(async () => {
-    if (!hasUnsavedManualEdits || isSavingManualEdits) return;
+    if ((!hasUnsavedManualEdits && !saveConfirmOpen) || isSavingManualEdits) return;
+    setSavingMappingCount(dirtyMappingIds.length || savingMappingCount);
     setIsSavingManualEdits(true);
     try {
       commitPendingManualMappingEdits();
@@ -534,6 +562,9 @@ const SourceTargetAttributeMapping = () => {
       clearUndoStack();
       setSaveConfirmOpen(false);
       setCancelConfirmOpen(false);
+    } catch (error) {
+      // The provider displays the save error; keep this dialog open for retry.
+      console.warn('Unable to save manual mapping edits.', error);
     } finally {
       setIsSavingManualEdits(false);
     }
@@ -543,6 +574,9 @@ const SourceTargetAttributeMapping = () => {
     flushWorkspace,
     hasUnsavedManualEdits,
     isSavingManualEdits,
+    saveConfirmOpen,
+    dirtyMappingIds.length,
+    savingMappingCount,
   ]);
 
   const filteredMappings = useMemo(() => {
@@ -742,8 +776,16 @@ const SourceTargetAttributeMapping = () => {
     [paginatedBodyItems],
   );
 
+  // Depend on target identity, not row object churn from Auto-map/progress.
+  const recommendationTargetsKey = JSON.stringify(paginatedMappings.map((row) => row.targetColumn));
   useEffect(() => {
-    if (!activeProjectId || !activeSttmId || !paginatedMappings.length) {
+    setApplicableRecommendations([]);
+    setRecommendationsUnavailable(false);
+  }, [activeProjectId, activeSttmId]);
+
+  useEffect(() => {
+    const targetColumns: string[] = JSON.parse(recommendationTargetsKey);
+    if (!activeProjectId || !activeSttmId || !targetColumns.length) {
       return;
     }
     const controller = new AbortController();
@@ -751,16 +793,18 @@ const SourceTargetAttributeMapping = () => {
       projectId: activeProjectId,
       sttmId: activeSttmId,
       workflowStage: 'mapping',
-      targetColumns: paginatedMappings.map((row) => row.targetColumn),
-      limit: Math.min(200, paginatedMappings.length * 3),
+      targetColumns,
+      limit: Math.min(200, targetColumns.length * 3),
       signal: controller.signal,
-    }).then(setApplicableRecommendations).catch((error: unknown) => {
-      if (!(error instanceof DOMException && error.name === 'AbortError')) {
-        setApplicableRecommendations([]);
-      }
+    }).then((items) => {
+      if (controller.signal.aborted) return;
+      setApplicableRecommendations(items);
+      setRecommendationsUnavailable(false);
+    }).catch(() => {
+      if (!controller.signal.aborted) setRecommendationsUnavailable(true);
     });
     return () => controller.abort();
-  }, [activeProjectId, activeSttmId, paginatedMappings]);
+  }, [activeProjectId, activeSttmId, recommendationTargetsKey, recommendationRetry]);
 
   const firCandidatesByTarget = useMemo(() => {
     const result = new Map<string, FIRMappingCandidate[]>();
@@ -833,6 +877,12 @@ const SourceTargetAttributeMapping = () => {
         overflow: 'hidden',
       }}
     >
+      {recommendationsUnavailable && (
+        <AiaBox role="status" sx={{ display: 'flex', alignItems: 'center', gap: 1, px: 1 }}>
+          <AiaText>Optional recommendations are unavailable. Mapping and saving remain available.</AiaText>
+          <AiaButton size="small" onClick={() => setRecommendationRetry((value) => value + 1)}>Retry recommendations</AiaButton>
+        </AiaBox>
+      )}
       {(selectedMappingIds.length > 0 || canUndo || hasUnsavedManualEdits) && (
       <AiaBox data-tour={TOUR_TARGETS.sttmRowSelectionBar} sx={MAPPING_SELECTION_BAR_SX}>
         <AiaBox sx={{ display: 'flex', alignItems: 'center', gap: 1.25, minWidth: 0 }}>
@@ -1036,7 +1086,6 @@ const SourceTargetAttributeMapping = () => {
                 />
               </MappingResizableHeaderCell>
               <MappingResizableHeaderCell
-                data-tour={TOUR_TARGETS.sttmTransformRuleColumn}
                 width={columnWidths.preProcessRule}
                 minWidth={MAPPING_COLUMN_MIN_WIDTH.preProcessRule}
                 resizeKey="preProcessRule"
@@ -1048,6 +1097,7 @@ const SourceTargetAttributeMapping = () => {
               >
                 <MappingHeaderSearchLabel
                   title="Transform Rule"
+                  data-tour={TOUR_TARGETS.sttmTransformRuleColumn}
                   value={columnFilters.preProcessRule}
                   mode="select"
                   options={MAPPING_TYPE_FILTER_OPTIONS}
@@ -1056,7 +1106,6 @@ const SourceTargetAttributeMapping = () => {
                 />
               </MappingResizableHeaderCell>
               <MappingResizableHeaderCell
-                data-tour={TOUR_TARGETS.sttmSourceColumn}
                 width={columnWidths.sourceColumn}
                 minWidth={MAPPING_COLUMN_MIN_WIDTH.sourceColumn}
                 resizeKey="sourceColumn"
@@ -1068,6 +1117,7 @@ const SourceTargetAttributeMapping = () => {
               >
                 <MappingHeaderSearchLabel
                   title="Source Column"
+                  data-tour={TOUR_TARGETS.sttmSourceColumn}
                   value={columnFilters.sourceColumn}
                   onChange={(value) => updateColumnFilter('sourceColumn', value)}
                 />
@@ -1313,6 +1363,8 @@ const SourceTargetAttributeMapping = () => {
                       setPreProcessModalOpen(true, row.id);
                     }}
                     onDirectSourcePick={() => setDirectPickerMappingId(row.id)}
+                    scopeWarning={row.mappingMode !== 'constant' && row.mappingMode !== 'attribute' && row.sourceColumn
+                      ? manualSourceScopeWarning(row.sourceColumn, drivingTableId, derivedSources, relationships) : null}
                     onAttributeChange={(nextAttributeName) => {
                       if ((row.attributeName ?? '') === (nextAttributeName ?? '')) {
                         return;
@@ -1651,6 +1703,52 @@ const SourceTargetAttributeMapping = () => {
         </AiaBox>
       )}
 
+      {!mappingLoading && autoMapCompletionNotice && (
+        <AiaBox
+          role="status"
+          sx={{
+            position: 'absolute',
+            top: 12,
+            right: 16,
+            maxWidth: 360,
+            pl: 1.5,
+            pr: 0.5,
+            py: 0.5,
+            bgcolor: 'rgba(15,23,42,0.92)',
+            display: 'flex',
+            alignItems: 'center',
+            gap: 1,
+            zIndex: 5,
+            borderRadius: '12px',
+            boxShadow: '0 12px 28px rgba(15,23,42,0.18)',
+          }}
+        >
+          <AiaBox
+            component="span"
+            sx={{
+              width: 8,
+              height: 8,
+              borderRadius: '999px',
+              flexShrink: 0,
+              bgcolor: AUTO_MAP_NOTICE_DOT_COLOR[autoMapCompletionNotice.severity] ?? '#93c5fd',
+            }}
+          />
+          <AiaText sx={{ fontSize: '0.8rem', color: '#e2e8f0', fontWeight: 600 }}>
+            {autoMapCompletionNotice.message}
+          </AiaText>
+          {!!autoMapCompletionNotice.reviewCount && <AiaButton size="small" sx={{ color: '#93c5fd', flexShrink: 0 }}
+            onClick={() => { setPanelView('chat'); openChat(); }}>Review proposals</AiaButton>}
+          <AiaIconButton
+            size="small"
+            aria-label="Dismiss auto-map status"
+            onClick={dismissAutoMapCompletionNotice}
+            sx={{ color: '#94a3b8' }}
+          >
+            <CloseRoundedIcon sx={{ fontSize: 16 }} />
+          </AiaIconButton>
+        </AiaBox>
+      )}
+
       <DirectSourcePickerModal
         open={Boolean(directPickerMapping)}
         onClose={() => setDirectPickerMappingId(null)}
@@ -1660,6 +1758,8 @@ const SourceTargetAttributeMapping = () => {
         sourceDatabases={fullData?.sources ?? []}
         sourceAttributeGroups={sourceAttributeGroups}
         derivedSources={derivedSources}
+        drivingId={drivingTableId}
+        relationships={relationships}
         onApply={({ sourceColumn, sourceType }) => {
           if (!directPickerMapping) return;
           const nextColumns = parseSourceColumns(sourceColumn);
@@ -1710,7 +1810,8 @@ const SourceTargetAttributeMapping = () => {
       <MappingChangeConfirmDialog
         open={saveConfirmOpen}
         title="Save manual mappings?"
-        targetColumn={`${dirtyMappingIds.length} mapping${dirtyMappingIds.length === 1 ? '' : 's'}`}
+        busy={isSavingManualEdits}
+        targetColumn={`${manualSaveMappingCount} mapping${manualSaveMappingCount === 1 ? '' : 's'}`}
         leadIn="will be saved."
         actionDescription="This persists your edits, marks mapped rows as Manual in high confidence, and clears auto-map confidence percentages for those rows."
         confirmLabel="Save"

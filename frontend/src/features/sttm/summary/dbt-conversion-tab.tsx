@@ -17,6 +17,7 @@ import SourceRoundedIcon from "@mui/icons-material/SourceRounded";
 
 import { SqlEditorSurface } from "@/components/sql/sql-editor-surface";
 import { useSttmBuilderContext } from "@/features/sttm/context/sttm-builder-context";
+import { joinConnectorPayload } from "@/features/sttm/source-target/join-predicate";
 import { TOUR_TARGETS } from "@/features/tour/constants/tour-targets";
 import type {
   DbtConversionRequest,
@@ -154,6 +155,7 @@ function buildSelectedColumnsByTable(
 function mapSummaryMappings(
   mappings: Array<{
     targetColumn: string;
+    targetSqlName?: string;
     targetType: string;
     sourceColumn: string | null;
     sourceColumns?: string[];
@@ -169,6 +171,7 @@ function mapSummaryMappings(
 ): MappingSqlMappingItem[] {
   return mappings.map((mapping) => ({
     target_column: mapping.targetColumn,
+          target_sql_name: mapping.targetSqlName,
     target_type: mapping.targetType || null,
     source_column: mapping.sourceColumn ?? null,
     source_columns: mapping.sourceColumns ?? [],
@@ -195,16 +198,19 @@ type DbtConversionRequestBuilderParams = {
     joinType?: string;
     source?: string | null;
     locked?: boolean;
+    sqlPredicate?: string;
     conditions?: Array<{
       leftColumn?: string;
       rightColumn?: string;
       operator?: string;
+      connector?: "AND" | "OR";
     }>;
   }>;
   derivedSources: Array<{ isSelected?: boolean; id: string }>;
   sourceAttributeGroups: Array<{ qualifiedName: string; columns: Array<{ name?: string }> }>;
   mappings: Array<{
     targetColumn: string;
+    targetSqlName?: string;
     targetType: string;
     sourceColumn: string | null;
     sourceColumns?: string[];
@@ -258,7 +264,7 @@ export function buildDbtConversionRequestPayload(
     .filter((table): table is TableRef => Boolean(table));
 
   const relationshipPayload = relationships
-    .filter((join) => join.leftTableId && join.rightTableId && join.conditions?.length)
+    .filter((join) => join.leftTableId && join.rightTableId && (join.conditions?.length || join.sqlPredicate))
     .map((join) => {
       const leftTable = toTableRef(String(join.leftTableId));
       const rightTable = toTableRef(String(join.rightTableId));
@@ -270,12 +276,14 @@ export function buildDbtConversionRequestPayload(
         join_type: join.joinType ?? "INNER",
         source: join.source ?? "USER_DEFINED",
         locked: join.locked ?? false,
-        conditions: (join.conditions ?? [])
+        sql_predicate: join.sqlPredicate || null,
+        conditions: (join.sqlPredicate ? [] : join.conditions ?? [])
           .filter((condition) => condition.leftColumn && condition.rightColumn)
           .map((condition) => ({
             left_column: String(condition.leftColumn),
             right_column: String(condition.rightColumn),
             operator: condition.operator ?? "=",
+            ...joinConnectorPayload(condition.connector),
           })),
       };
     })
@@ -713,6 +721,7 @@ export function DbtConversionTab({
   }, [fileEntries, selectedFileId]);
 
   useEffect(() => {
+    if (!active) return;
     const payload = requestPayloadRef.current;
     if (!payload || !requestSignature) return;
     if (!validatedSql.trim() || payload.mappings.length === 0) return;
@@ -1004,7 +1013,7 @@ export function DbtConversionTab({
         reason: "component_detached",
       });
     };
-  }, [requestSignature, retryNonce, validatedSql]);
+  }, [active, requestSignature, retryNonce, validatedSql]);
 
   return (
     <AiaBox

@@ -1103,12 +1103,20 @@
 }
 
 .join-modal {
+  display: flex;
+  flex-direction: column;
+  max-height: calc(100dvh - 32px);
   background: white;
   width: 920px;
   max-width: 92vw;
   border-radius: 16px;
   box-shadow: 0 20px 25px -5px rgba(0,0,0,0.1), 0 10px 10px -5px rgba(0,0,0,0.04);
   overflow: hidden;
+}
+
+.join-modal > :first-child,
+.join-modal > :last-child {
+  flex-shrink: 0;
 }
 
 .join-modal__header {

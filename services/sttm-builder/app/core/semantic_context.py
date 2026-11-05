@@ -13,9 +13,12 @@ from snowflake.snowpark import Session
 import yaml
 
 from app.core.config import Settings
+from app.core.join_connector import join_connector
 from app.core.exceptions import SemanticAssetNotFoundError, SemanticRelationshipInvalidError
 from app.core.datahub import DataHubAdapter
 from app.core.derived_source import DerivedSourceService
+from app.core.workspace_derived_sources import derived_revision_fingerprint, resolve_derived_closure
+from app.core.derived_semantic_lineage import inherit_derived_semantics
 from app.core.semantic_model import SemanticModelService
 from app.core.snowflake_agent import SnowflakeAgentClient
 from app.core.table_selection import TableSelectionService
@@ -49,6 +52,12 @@ _BUNDLE_CACHE_LOCK = threading.Lock()
 _BUNDLE_CACHE: dict[str, tuple[float, SemanticContextBundleResponse]] = {}
 _BUNDLE_RECORD_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
 _BUNDLE_INFLIGHT: dict[str, threading.Event] = {}
+_SEMANTIC_CACHE_GENERATION = 0
+
+
+def semantic_cache_generation() -> int:
+    with _BUNDLE_CACHE_LOCK:
+        return _SEMANTIC_CACHE_GENERATION
 
 
 def _strip_identifier_quotes(value: str) -> str:
@@ -73,7 +82,9 @@ def _normalize_logical_names(node: Any) -> None:
 
 def invalidate_semantic_bundle_cache() -> None:
     """Invalidate prepared bundles after workspace semantic inputs mutate."""
+    global _SEMANTIC_CACHE_GENERATION
     with _BUNDLE_CACHE_LOCK:
+        _SEMANTIC_CACHE_GENERATION += 1
         _BUNDLE_CACHE.clear()
         _BUNDLE_RECORD_CACHE.clear()
 
@@ -112,7 +123,6 @@ class SemanticContextService:
         self._derived_source_service = derived_source_service
         self._datahub = datahub_adapter or DataHubAdapter(settings)
         self._bundle_table = settings.qualify_table_name(settings.snowflake_semantic_bundles_table)
-        self._overrides_table = settings.qualify_table_name(settings.snowflake_semantic_overrides_table)
         self._projection_table = settings.qualify_table_name(settings.snowflake_semantic_projections_table)
         self._bundle_versions_table = settings.qualify_metadata_object_name(
             "TBL_SEMANTIC_BUNDLE_VERSIONS"
@@ -167,6 +177,9 @@ class SemanticContextService:
         # scheduled pipeline. Request paths are deliberately read-only: they
         # resolve the canonical registry and compose an Analyst model in memory.
         normalized = request.model_copy(update={"requested_level": SemanticLevel.FULL_REGISTRY})
+        derived_records = resolve_derived_closure(normalized.selected_derived_sources, normalized.workspace_derived_sources,
+            self._derived_source_service.get_sources_by_ids, normalized.project_id)
+        derived_revision = derived_revision_fingerprint(derived_records) if derived_records else None
         selected_sources = _dedupe_tables(normalized.selected_source_tables)
         selection_key = self._bundle_selection_key(
             selected_source_tables=selected_sources,
@@ -174,6 +187,7 @@ class SemanticContextService:
             target_table=normalized.target_table,
             selected_columns_by_table=normalized.selected_columns_by_table,
             relationships=_normalize_relationships(normalized.relationships),
+            derived_revision=derived_revision,
         )
         cache_key = f"{self._access_fingerprint}:{selection_key}"
         if not normalized.force:
@@ -212,7 +226,7 @@ class SemanticContextService:
                 return cached
 
         try:
-            result = self._resolve_registry_bundle(normalized)
+            result = self._resolve_registry_bundle(normalized, resolved_derived_records=derived_records)
             result.cache_hit = False
             result.cache_status = "miss"
             result.cache_source = "fresh"
@@ -225,6 +239,49 @@ class SemanticContextService:
                     event = _BUNDLE_INFLIGHT.pop(cache_key, None)
                     if event is not None:
                         event.set()
+
+    def materialize_analyst_bundle_view(
+        self, *, bundle_id: str, bundle_hash: str, schema_fqn: str,
+    ) -> str:
+        """Materialize an exact registry bundle, without changing any agent or grants."""
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_$]*\.[A-Za-z_][A-Za-z0-9_$]*", schema_fqn):
+            raise ValueError("AGENT_BUNDLE_VIEW_SCHEMA must be an unquoted DATABASE.SCHEMA")
+        bundle = self.get_bundle(bundle_id=bundle_id)
+        if not bundle or not bundle_hash or bundle.get("bundle_hash") != bundle_hash:
+            raise ValueError("Prepared semantic bundle changed; prepare the workspace again")
+        source_yaml = bundle.get("semantic_model_yaml")
+        if not isinstance(source_yaml, str) or not source_yaml.strip():
+            raise ValueError("The prepared bundle has no semantic YAML to materialize")
+        document = yaml.safe_load(source_yaml)
+        if not isinstance(document, dict) or not document.get("tables"):
+            raise ValueError("The prepared semantic bundle has no tables")
+        document.pop("name", None)
+        content_hash = hashlib.sha256(json.dumps(
+            document, sort_keys=True, ensure_ascii=False, separators=(",", ":"),
+        ).encode("utf-8")).hexdigest()
+        # Scope the immutable name to caller and exact content. Two SPCS instances
+        # can create the same definition, but cannot replace a different bundle.
+        view_name = f"SV_STTM_{self._access_fingerprint[:16]}_{content_hash}".upper()
+        document["name"] = view_name
+        view_fqn = f"{schema_fqn.upper()}.{view_name}"
+        rendered = yaml.safe_dump(document, sort_keys=False, allow_unicode=True)
+        self._session.sql(
+            "CALL SYSTEM$CREATE_SEMANTIC_VIEW_FROM_YAML(?, ?, TRUE)",
+            params=[schema_fqn, rendered],
+        ).collect()
+        rows = self._session.sql(
+            f"SHOW SEMANTIC VIEWS LIKE '{view_name}' IN SCHEMA {schema_fqn}"
+        ).collect()
+        exact_match = any(
+            str((row.as_dict() if hasattr(row, "as_dict") else row).get("name", "")).upper() == view_name
+            for row in rows
+        )
+        if not exact_match:
+            self._session.sql(
+                "CALL SYSTEM$CREATE_SEMANTIC_VIEW_FROM_YAML(?, ?, FALSE)",
+                params=[schema_fqn, rendered],
+            ).collect()
+        return view_fqn
 
     @staticmethod
     def _cached_bundle(cache_key: str) -> SemanticContextBundleResponse | None:
@@ -274,14 +331,24 @@ class SemanticContextService:
     def _resolve_registry_bundle(
         self,
         request: SemanticContextRefreshRequest,
+        *,
+        resolved_derived_records: list[Any] | None = None,
     ) -> SemanticContextBundleResponse:
         resolve_started = time.perf_counter()
         stage_timings_ms: dict[str, float] = {}
         notes: list[str] = []
         selected_source_tables = _dedupe_tables(request.selected_source_tables)
         selected_derived_ids = sorted({value for value in request.selected_derived_sources if value})
+        derived_records = resolved_derived_records if resolved_derived_records is not None else resolve_derived_closure(
+            selected_derived_ids, request.workspace_derived_sources,
+            self._derived_source_service.get_sources_by_ids, request.project_id)
+        derived_revision = derived_revision_fingerprint(derived_records) if derived_records else None
         normalized_relationships = _normalize_relationships(request.relationships)
         all_tables = list(selected_source_tables)
+        for derived in derived_records:
+            for table in derived.base_source_tables or derived.source_tables:
+                if all(table.qualified_name != selected.qualified_name for selected in all_tables):
+                    all_tables.append(table)
         if request.target_table and all(
             table.qualified_name.upper() != request.target_table.qualified_name.upper()
             for table in all_tables
@@ -294,6 +361,7 @@ class SemanticContextService:
             target_table=request.target_table,
             selected_columns_by_table=request.selected_columns_by_table,
             relationships=normalized_relationships,
+            derived_revision=derived_revision,
         )
         bundle_hash = self._bundle_hash(
             selected_source_tables=selected_source_tables,
@@ -304,10 +372,7 @@ class SemanticContextService:
         )
         bundle_id = f"sem_{hashlib.sha256(selection_key.encode('utf-8')).hexdigest()[:16]}"
         stage_started = time.perf_counter()
-        derived_records = self._derived_source_service.get_sources_by_ids(selected_derived_ids)
         stage_timings_ms["derived_source_retrieval"] = (time.perf_counter() - stage_started) * 1000
-        derived_semantic_warnings = self._derived_semantic_coverage_warnings(derived_records)
-        notes.extend(derived_semantic_warnings)
         bundle_label = self._bundle_label(
             selected_source_tables=selected_source_tables,
             derived_records=derived_records,
@@ -315,6 +380,9 @@ class SemanticContextService:
         )
         stage_started = time.perf_counter()
         records = self._semantic_model_service.get_table_records(self._session, all_tables)
+        derived_records = inherit_derived_semantics(derived_records, records)
+        derived_semantic_warnings = self._derived_semantic_coverage_warnings(derived_records)
+        notes.extend(derived_semantic_warnings)
         stage_timings_ms["native_yaml_retrieval"] = (time.perf_counter() - stage_started) * 1000
         asset_versions = []
         for record in records:
@@ -329,7 +397,8 @@ class SemanticContextService:
                 ),
             })
         versioned_hash_input = json.dumps(
-            {"selection_hash": bundle_hash, "asset_versions": sorted(asset_versions, key=lambda item: item["fqn"])},
+            {"selection_hash": bundle_hash, "derived_revision": derived_revision,
+             "asset_versions": sorted(asset_versions, key=lambda item: item["fqn"])},
             sort_keys=True,
             separators=(",", ":"),
         )
@@ -446,6 +515,7 @@ class SemanticContextService:
             derived_records=derived_records,
             relationships=bundle_relationships,
             requested_level=achieved_level,
+            canonical_records=records,
         )
         lineage = [self._lineage_from_record(record) for record in derived_records]
         # DataHub enrichment is intentionally outside the interactive request
@@ -557,6 +627,9 @@ class SemanticContextService:
             reading_instructions=reading_instructions,
         )
         bundle_artifact = response.model_dump(mode="json")
+        from app.core.automap_semantic_catalog import build_catalog
+        bundle_artifact["semantic_column_catalog"] = build_catalog(
+            bundle_artifact.get("semantic_context") or [], bundle_hash=bundle_hash)
         curation_overlay = self._active_curation_overlay(bundle_id)
         if curation_overlay:
             bundle_artifact.update(curation_overlay)
@@ -1171,20 +1244,6 @@ class SemanticContextService:
                 )
                 """
             ).collect()
-            self._session.sql(
-                f"""
-                CREATE TABLE IF NOT EXISTS {self._overrides_table} (
-                    OVERRIDE_ID STRING,
-                    SEMANTIC_BUNDLE_ID STRING,
-                    OBJECT_SCOPE STRING,
-                    OBJECT_KEY STRING,
-                    OVERRIDE_TYPE STRING,
-                    OVERRIDE_VALUE VARIANT,
-                    CREATED_AT TIMESTAMP_NTZ DEFAULT CURRENT_TIMESTAMP(),
-                    UPDATED_AT TIMESTAMP_NTZ DEFAULT CURRENT_TIMESTAMP()
-                )
-                """
-            ).collect()
         except Exception as exc:
             logger.warning("Semantic bundle storage setup skipped: %s", exc)
             raise
@@ -1434,11 +1493,16 @@ class SemanticContextService:
         derived_records: list[Any],
         relationships: list[dict[str, Any]],
         requested_level: SemanticLevel,
+        canonical_records: list[dict[str, Any]] | None = None,
     ) -> list[SemanticContextItem]:
-        table_records = self._semantic_model_service.get_table_records(
-            self._session,
-            selected_source_tables,
-        )
+        # Reuse the read-only snapshot used for bundle versions and composition.
+        # An explicit empty snapshot is authoritative; only legacy callers fetch.
+        table_records = canonical_records
+        if table_records is None:
+            table_records = self._semantic_model_service.get_table_records(
+                self._session,
+                selected_source_tables,
+            )
         table_records_by_name = {
             f"{record['database']}.{record['schema_name']}.{record['table_name']}".upper(): record
             for record in table_records
@@ -1553,6 +1617,9 @@ class SemanticContextService:
             return {
                 "name": attribute.get("name"),
                 "data_type": attribute.get("data_type"),
+                "description": attribute.get("description"),
+                "provenance": attribute.get("provenance") or "column_view",
+                "sample_values": (attribute.get("sample_values") or [])[:5],
                 "summary": attribute.get("summary") or attribute.get("description"),
                 "business_meaning": attribute.get("business_meaning"),
                 "semantic_role": attribute.get("semantic_role"),
@@ -2962,10 +3029,14 @@ class SemanticContextService:
     ) -> list[dict[str, Any]]:
         semantic_model = table_record["semantic_model"] if table_record else {}
         if isinstance(semantic_model, dict):
+            from app.core.automap_semantic_catalog import hydrate_registry_yaml
+            semantic_model = hydrate_registry_yaml(semantic_model, table_name=table.table)
+        if isinstance(semantic_model, dict):
             attribute_rows = semantic_model.get("attributes")
             if isinstance(attribute_rows, list) and attribute_rows:
                 return [
                     {
+                        "provenance": item.get("provenance") or "column_view",
                         "name": str(item.get("name") or ""),
                         "data_type": str(item.get("data_type") or "VARCHAR"),
                         "description": item.get("description") or item.get("summary"),
@@ -3027,6 +3098,7 @@ class SemanticContextService:
             {
                 "name": column.column_name,
                 "data_type": column.data_type,
+                "provenance": "name_only",
                 "description": column.column_name,
                 "summary": column.column_name,
                 "business_meaning": None,
@@ -3085,6 +3157,7 @@ class SemanticContextService:
         target_table: TableRef | None,
         selected_columns_by_table: dict[str, list[str]] | None = None,
         relationships: list[dict[str, Any]] | None = None,
+        derived_revision: str | None = None,
     ) -> str:
         payload = {
             "source_tables": sorted(table.qualified_name for table in selected_source_tables),
@@ -3096,6 +3169,8 @@ class SemanticContextService:
                 for key, values in sorted((selected_columns_by_table or {}).items())
             },
         }
+        if derived_revision:
+            payload["derived_revision"] = derived_revision
         return json.dumps(payload, sort_keys=True, separators=(",", ":"))
 
     def _build_reading_instructions(
@@ -3615,6 +3690,35 @@ class SemanticContextService:
         return f"bundle {bundle_id}"
 
 
+def _relationship_conditions(conditions: Any) -> list[dict[str, str]]:
+    rows = [
+        item for item in conditions or []
+        if isinstance(item, dict) and item.get("left_column") and item.get("right_column")
+    ]
+    rendered: list[dict[str, str]] = []
+    has_or = False
+    for index, item in enumerate(rows):
+        entry = {
+            "left_column": str(item.get("left_column") or ""),
+            "right_column": str(item.get("right_column") or ""),
+            "operator": str(item.get("operator") or "="),
+        }
+        if join_connector(item.get("connector"), applies=index > 0) == "OR":
+            has_or = True
+            entry["connector"] = "OR"
+        rendered.append(entry)
+    if has_or:
+        return rendered
+    return sorted(
+        rendered,
+        key=lambda item: (
+            item.get("left_column", ""),
+            item.get("right_column", ""),
+            item.get("operator", "="),
+        ),
+    )
+
+
 def _normalize_relationships(relationships: list[dict[str, Any]]) -> list[dict[str, Any]]:
     normalized = []
     for relationship in relationships:
@@ -3630,22 +3734,7 @@ def _normalize_relationships(relationships: list[dict[str, Any]]) -> list[dict[s
                 "join_type": _normalize_join_type(relationship.get("join_type")),
                 "source": relationship.get("source"),
                 "locked": relationship.get("locked", False),
-                "conditions": sorted(
-                    [
-                        {
-                            "left_column": str(item.get("left_column") or ""),
-                            "right_column": str(item.get("right_column") or ""),
-                            "operator": str(item.get("operator") or "="),
-                        }
-                        for item in (relationship.get("conditions") or [])
-                        if item.get("left_column") and item.get("right_column")
-                    ],
-                    key=lambda item: (
-                        item.get("left_column", ""),
-                        item.get("right_column", ""),
-                        item.get("operator", "="),
-                    ),
-                ),
+                "conditions": _relationship_conditions(relationship.get("conditions")),
             }
         )
     return sorted(
@@ -3668,15 +3757,7 @@ def _canonical_relationships_for_hash(relationships: list[dict[str, Any]]) -> li
 
         left_name = left_ref.qualified_name
         right_name = right_ref.qualified_name
-        conditions = [
-            {
-                "left_column": str(item.get("left_column") or ""),
-                "right_column": str(item.get("right_column") or ""),
-                "operator": str(item.get("operator") or "="),
-            }
-            for item in (relationship.get("conditions") or [])
-            if item.get("left_column") and item.get("right_column")
-        ]
+        conditions = _relationship_conditions(relationship.get("conditions"))
         if not conditions:
             continue
 
@@ -3687,16 +3768,18 @@ def _canonical_relationships_for_hash(relationships: list[dict[str, Any]]) -> li
                     "left_column": item["right_column"],
                     "right_column": item["left_column"],
                     "operator": item["operator"],
+                    **({"connector": item["connector"]} if "connector" in item else {}),
                 }
                 for item in conditions
             ]
 
+        has_or = any("connector" in item for item in conditions)
         canonical.append(
             {
                 "left_table": left_name,
                 "right_table": right_name,
                 "join_type": _normalize_join_type(relationship.get("join_type")),
-                "conditions": sorted(
+                "conditions": conditions if has_or else sorted(
                     conditions,
                     key=lambda item: (
                         item["left_column"],

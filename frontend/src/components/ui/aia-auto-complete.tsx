@@ -133,7 +133,7 @@ const AiaAutocomplete = ({
     [multiple, onChange, value, currentSingleValue],
   );
 
-  
+
   const hasBadges = useMemo(
     () => options.some((option) => !!option.badge),
     [options],

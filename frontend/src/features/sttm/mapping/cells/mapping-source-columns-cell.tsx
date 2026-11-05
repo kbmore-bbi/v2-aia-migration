@@ -65,6 +65,7 @@ type MappingSourceColumnsCellProps = {
   isLoadingAttributeOptions?: boolean;
   onPreProcess?: () => void;
   onDirectSourcePick?: () => void;
+  scopeWarning?: string | null;
   disabled?: boolean;
   width?: number | string;
   minWidth?: number | string;
@@ -189,6 +190,7 @@ export const MappingSourceColumnsCell = ({
   isLoadingAttributeOptions = false,
   onPreProcess,
   onDirectSourcePick,
+  scopeWarning,
   disabled = false,
   width,
   minWidth,
@@ -403,6 +405,9 @@ export const MappingSourceColumnsCell = ({
             </span>
           </AiaTooltip>
         </AiaBox>
+        {scopeWarning ? <AiaTooltip title={scopeWarning} arrow>
+          <AiaText role="status" sx={{fontSize:'0.72rem', overflowWrap:'anywhere'}}>Outside source scope — review binding</AiaText>
+        </AiaTooltip> : null}
         {(visibleFirCandidates.length || visibleCandidates.length) ? (
           <AiaBox sx={{ display: 'grid', gap: 0.5 }}>
             <AiaButton

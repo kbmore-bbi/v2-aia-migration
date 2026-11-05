@@ -1,4 +1,6 @@
 from collections.abc import Generator
+from contextlib import contextmanager
+from threading import BoundedSemaphore
 import logging
 import time
 from typing import Annotated, Optional
@@ -16,6 +18,8 @@ from app.core.snowflake import (
     SnowflakeSessionLeasePool,
     get_oauth_cached_client,
     get_local_cached_client,
+    get_local_transaction_pool,
+    caller_write_lease,
     using_local_dev_auth,
 )
 from app.core.snowflake_agent import SnowflakeAgentClient
@@ -142,6 +146,13 @@ def _get_snowflake_client_for_workload(
     user_token = _request_user_token(request, settings)
     effective_role = role or _default_role_for_principal(request, settings)
     started = time.perf_counter()
+    if getattr(settings, "snowflake_write_lease_pool_v1", False):
+        # This generic dependency includes reads with persistence side effects,
+        # streaming agents and arbitrary execution. Isolate them, but do not
+        # reuse their potentially stateful sessions across requests.
+        with caller_write_lease(settings, user_token, effective_role, workload) as client:
+            yield client
+        return
     logger.info(
         "Opening Snowflake session for %s with role=%s workload=%s local_dev=%s",
         request.url.path,
@@ -204,6 +215,30 @@ def get_snowflake_client(
         role=role,
         workload=WarehouseWorkload.CONTROL,
     )
+
+
+def get_upload_snowflake_client(
+    request: Request,
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> Generator[SnowflakeClient, None, None]:
+    """Exclusive caller session for atomic asset and durable-work persistence."""
+    token = _request_user_token(request, settings)
+    role = _default_role_for_principal(request, settings)
+    if getattr(settings, "snowflake_write_lease_pool_v1", False):
+        # Upload paths can create objects and invoke enrichment: disposable.
+        with caller_write_lease(settings, token, role) as client:
+            yield client
+        return
+    if using_local_dev_auth(settings, token):
+        with get_local_transaction_pool(settings, role, purpose="upload").lease() as client:
+            yield client
+        return
+    client = SnowflakeClient(settings=settings, user_token=token, role=role,
+                             workload=WarehouseWorkload.CONTROL)
+    try:
+        yield client
+    finally:
+        client.close()
 
 
 def get_agent_snowflake_client(
@@ -482,10 +517,124 @@ def get_project_service(
     )
 
 
-def get_recommendation_action_service(
+def get_transactional_project_service(
+    request: Request,
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> Generator[ProjectService, None, None]:
+    # Reuse local SSO sessions only under an exclusive lease, never the shared
+    # CONTROL metadata cache. The lease remains held through background work.
+    token = _request_user_token(request, settings)
+    role = _default_role_for_principal(request, settings)
+    if getattr(settings, "snowflake_write_lease_pool_v1", False):
+        # Only the audited autosave capture is state-neutral. Publication and
+        # template operations may execute DDL and must remain disposable.
+        reusable = request.url.path.rstrip('/').endswith('/autosave')
+        with caller_write_lease(settings, token, role, reusable=reusable) as client:
+            yield ProjectService(session=client.session, settings=settings,
+                memory_service=ConversationMemoryService(client.session, settings))
+        return
+    if getattr(settings, "local_dev_auth_enabled", False) and not token.strip():
+        with get_local_transaction_pool(settings, role).lease() as client:
+            yield ProjectService(session=client.session, settings=settings,
+                memory_service=ConversationMemoryService(client.session, settings))
+        return
+    started = time.monotonic()
+    request_id = getattr(request.state, "trace_id", None) or request.headers.get("x-request-id")
+    # A transaction cannot share a cached session with concurrent request DML.
+    # Keep exactly the caller's token/role; never switch to service-owner access.
+    client = SnowflakeClient(
+        settings=settings,
+        user_token=token,
+        role=role,
+        workload=WarehouseWorkload.CONTROL,
+    )
+    acquired = time.monotonic()
+    logging.getLogger("uvicorn.error").info("Transaction session acquired request_id=%s setup_ms=%.1f", request_id, (acquired - started) * 1000)
+    try:
+        yield ProjectService(
+            session=client.session, settings=settings,
+            memory_service=ConversationMemoryService(client.session, settings),
+        )
+    finally:
+        cleanup = time.monotonic()
+        try:
+            client.close()
+        finally:
+            logging.getLogger("uvicorn.error").info("Transaction session released request_id=%s work_ms=%.1f cleanup_ms=%.1f",
+                        request_id, (cleanup - acquired) * 1000, (time.monotonic() - cleanup) * 1000)
+
+
+# All caller scopes share a bounded background budget; foreground saves do not.
+_BACKGROUND_SESSION_LIMIT = BoundedSemaphore(2)
+
+
+def get_background_session_lease(request: Request, settings: Annotated[Settings, Depends(get_settings)]):
+    token = _request_user_token(request, settings)
+    role = _default_role_for_principal(request, settings)
+
+    @contextmanager
+    def lease():
+        started = time.monotonic()
+        # BackgroundTasks runs in the threadpool. Waiting here is backpressure,
+        # not a failed foreground save; the committed outbox remains recoverable.
+        _BACKGROUND_SESSION_LIMIT.acquire()
+        client = None
+        try:
+            client = SnowflakeClient(settings=settings, user_token=token, role=role,
+                                     workload=WarehouseWorkload.CONTROL)
+            logger.info("Background session acquired wait_ms=%.1f", (time.monotonic() - started) * 1000)
+            yield client
+        finally:
+            try:
+                if client is not None:
+                    client.close()
+            finally:
+                _BACKGROUND_SESSION_LIMIT.release()
+                logger.info("Background session released elapsed_ms=%.1f", (time.monotonic() - started) * 1000)
+
+    return lease
+
+
+def get_postsave_projection_runner(
+    request: Request,
+    settings: Annotated[Settings, Depends(get_settings)],
+):
+    # Capture only caller credentials; background work must acquire its own
+    # session after the foreground transaction has released its lease.
+    session_lease = get_background_session_lease(request, settings)
+
+    def run(**kwargs):
+        try:
+            with session_lease() as client:
+                service = ProjectService(session=client.session, settings=settings,
+                    memory_service=ConversationMemoryService(client.session, settings))
+                return service.process_postsave_jobs(**kwargs)
+        except Exception:
+            # Capture already committed its durable outbox. Do not misreport
+            # a saved snapshot as failed when a projection can be retried.
+            logger.exception("Post-save background projection deferred; durable job retained")
+
+    return run
+
+
+def get_recommendation_read_service(
     client: Annotated[SnowflakeClient, Depends(get_snowflake_client)],
     settings: Annotated[Settings, Depends(get_settings)],
     project_service: Annotated[ProjectService, Depends(get_project_service)],
+    conversation_memory: Annotated[ConversationMemoryService, Depends(get_conversation_memory_service)],
+) -> RecommendationActionService:
+    # Listing only describes records; it must not authenticate a transaction
+    # session and an EXECUTION session for mutations the user has not requested.
+    return RecommendationActionService(
+        session=client.session, settings=settings,
+        project_service=project_service, memory_service=conversation_memory,
+    )
+
+
+def get_recommendation_action_service(
+    client: Annotated[SnowflakeClient, Depends(get_snowflake_client)],
+    settings: Annotated[Settings, Depends(get_settings)],
+    project_service: Annotated[ProjectService, Depends(get_transactional_project_service)],
     conversation_memory: Annotated[
         ConversationMemoryService, Depends(get_conversation_memory_service)
     ],

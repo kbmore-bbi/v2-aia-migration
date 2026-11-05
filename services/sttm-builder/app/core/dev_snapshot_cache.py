@@ -8,7 +8,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from starlette.datastructures import Headers
+from starlette.datastructures import Headers, QueryParams
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 logger = logging.getLogger(__name__)
@@ -75,6 +75,19 @@ class DevSnapshotCacheMiddleware:
         path = str(scope.get("path", ""))
         if not self._eligible(method, path):
             await self.app(scope, receive, send)
+            return
+
+        force_refresh = QueryParams(scope.get("query_string", b"")).get("force_refresh", "").lower()
+        if force_refresh in {"1", "true", "yes", "on"}:
+            if self.mode == "replay":
+                # Replay-only development must not unexpectedly access Snowflake.
+                body = json.dumps({"detail": "Fresh data is unavailable in development replay-only mode."}).encode()
+                await send({"type": "http.response.start", "status": 503, "headers": [(b"content-type", b"application/json")]})
+                await send({"type": "http.response.body", "body": body})
+            else:
+                # Bypass both reading and recording: a force-refresh URL is not
+                # an immutable fixture and may be reopened after another save.
+                await self.app(scope, receive, send)
             return
 
         messages: list[Message] = []

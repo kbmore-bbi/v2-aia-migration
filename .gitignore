@@ -18,6 +18,12 @@ __pycache__/
 !CLIENT_SPCS_DEPLOYMENT.md
 !SPCS_WORKBENCH_INTEGRATION_PROGRESS.md
 !docs/payload-standard.md
+!docs/automap-context-rollout.md
+!docs/assistant-context-continuity.md
+!docs/workbench-context-deployment-parity.md
+!docs/automap-scoped-retrieval.md
+!docs/workbench-handoff-20261015.md
+!docs/automap-reconciliation-20261016.md
 !infra/snowflake/skills/**/*.md
 node_modules/
 frontend/node_modules/
@@ -31,6 +37,11 @@ artifacts/
 release/
 .dev-cache/
 
+# Generated deploy artifacts (rendered specs / release bundles per run)
+artifacts/client-spcs/*.yaml
+release-packages/
+DELTA-INSTALL.txt
+
 # Snowflake deploy envs
 infra/snowflake/env/*.env
 infra/snowflake/env/*.backup*
@@ -43,3 +54,5 @@ release-packages/
 artifacts/client-spcs/*.yaml
 DELTA-INSTALL.txt
 tmp_*.sql
+cortex_project/
+deploy_log*.txt

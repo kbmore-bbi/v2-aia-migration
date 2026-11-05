@@ -30,8 +30,10 @@ import {
   formatSqlType,
   generateMappingDescription,
   getDerivedDisplayColumns,
+  derivedColumnReference,
   parseSourceColumns,
 } from './mapping-utils';
+import { sqlIdentifierParts } from '@/features/sttm/shared/sql-identifiers';
 import { relationAliasFor } from './relation-alias';
 import {
   sttmSidebarBodyTextSx,
@@ -82,6 +84,7 @@ function schemaCategory(qualifiedName: string) {
 
 type PreProcessColumnGroup = ColumnGroup & {
   matchNames?: string[];
+  derivedSource?: DerivedSource;
 };
 
 const CTE_SECTION_LABEL = 'CTE Sources';
@@ -144,9 +147,10 @@ function buildDerivedColumnGroups(derivedSources: DerivedSource[]): PreProcessCo
     .map((source) => {
       const normalize = (value: string | null | undefined) =>
         String(value ?? '').trim().replace(/\s+/g, '_');
-      const alias = normalize(source.alias || source.sourceName || source.id);
+      const alias = relationAliasFor(source.id, source.sourceName);
       return {
         table: alias,
+        derivedSource: source,
         qualifiedName: `CTE.CTE.${alias}`,
         columns: derivedColumnsForPicker(source),
         matchNames: [
@@ -160,11 +164,13 @@ function buildDerivedColumnGroups(derivedSources: DerivedSource[]): PreProcessCo
 }
 
 function sourceColumnMatches(item: string, group: PreProcessColumnGroup, columnName: string) {
-  const parts = item.trim().toLowerCase().split('.');
-  if (parts.length < 2 || parts[parts.length - 1] !== columnName.toLowerCase()) return false;
-  const relation = parts[parts.length - 2];
+  const parts = sqlIdentifierParts(item);
+  const expected = group.derivedSource ? sqlIdentifierParts(derivedColumnReference(group.derivedSource, columnName)).at(-1)
+    : columnName.toUpperCase();
+  if (parts.length < 2 || parts[parts.length - 1] !== expected) return false;
+  const qualifier = JSON.stringify(parts.slice(0, -1));
   return [group.table, ...(group.matchNames ?? [])].some(
-    (name) => name.toLowerCase() === relation,
+    name => JSON.stringify(sqlIdentifierParts(name)) === qualifier,
   );
 }
 
@@ -397,7 +403,8 @@ export default function PreProcessModal() {
     columnName: string,
     checked?: boolean,
   ) => {
-    const fullValue = `${tableAlias(group.table)}.${columnName}`;
+    const fullValue = group.derivedSource ? derivedColumnReference(group.derivedSource, columnName)
+      : `${tableAlias(group.table)}.${columnName}`;
     const isCurrentlySelected = selectedColumns.some((item) =>
       sourceColumnMatches(item, group, columnName),
     );
@@ -841,27 +848,27 @@ export default function PreProcessModal() {
                     { kind: 'derived', label: CTE_SECTION_LABEL },
                     ...(activeProjectId ? [{ kind: 'firm' as const, label: 'Firm Values' }] : []),
                   ]}
-                />
-              </AiaBox>
+            />
+          </AiaBox>
               <SttmSidebarCollapseFooter
                 collapsed
                 centered
                 height={FOOTER_ROW_HEIGHT}
                 expandLabel="Expand source sidebar"
                 onToggle={() => setSourceSidebarCollapsed(false)}
-              />
+                                />
             </AiaBox>
           ) : null}
           {/* Hidden rather than unmounted while collapsed, so search and expanded tables are kept. */}
-          <AiaBox
-            sx={{
+                                <AiaBox
+                                  sx={{
               display: sourceSidebarCollapsed ? 'none' : 'flex',
               flexDirection: 'column',
-              flex: 1,
-              minWidth: 0,
+                                    flex: 1,
+                                    minWidth: 0,
               minHeight: 0,
-            }}
-          >
+                                  }}
+                                >
           <AiaBox sx={{ flex: 1, minHeight: 0, overflow: 'hidden', display: 'flex', flexDirection: 'column' }}>
             <ResizableSidebarSections
               // Only Source Tables starts open in this popup.
@@ -879,8 +886,8 @@ export default function PreProcessModal() {
                           <AiaBox key={schema} sx={{ mb: 1 }}>
                             <AiaText sx={sectionCategorySx}>{schema}</AiaText>
                             {groups.map((group) => renderColumnGroup(group, false))}
-                          </AiaBox>
-                        ))}
+              </AiaBox>
+            ))}
                         {filteredSourceSchemas.length === 0
                           ? renderSectionEmpty(
                               physicalColumnGroups.length === 0
@@ -952,10 +959,10 @@ export default function PreProcessModal() {
               onMouseDown={(event) => {
                 event.preventDefault();
                 sourceSidebarResizeRef.current = { startX: event.clientX, startWidth: sourceSidebarWidth };
-              }}
+                }}
             />
-          )}
-        </AiaBox>
+            )}
+          </AiaBox>
 
         <AiaBox sx={{ flex: 1, minWidth: 0, minHeight: 0, display: 'flex', flexDirection: 'column' }}>
         <AiaBox

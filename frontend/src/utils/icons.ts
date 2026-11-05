@@ -32,6 +32,7 @@ import CloseIcon from '@mui/icons-material/Close';
 import CloseRoundedIcon from '@mui/icons-material/CloseRounded';
 import CodeRoundedIcon from '@mui/icons-material/CodeRounded';
 import ContentCopyRoundedIcon from '@mui/icons-material/ContentCopyRounded';
+import WrapTextRoundedIcon from '@mui/icons-material/WrapTextRounded';
 import CreateNewFolderOutlinedIcon from '@mui/icons-material/CreateNewFolderOutlined';
 import DarkModeRoundedIcon from '@mui/icons-material/DarkModeRounded';
 import DashboardRoundedIcon from '@mui/icons-material/DashboardRounded';
@@ -155,6 +156,7 @@ export {
   CloseRoundedIcon,
   CodeRoundedIcon,
   ContentCopyRoundedIcon,
+  WrapTextRoundedIcon,
   CreateNewFolderOutlinedIcon,
   DarkModeRoundedIcon,
   DashboardRoundedIcon,

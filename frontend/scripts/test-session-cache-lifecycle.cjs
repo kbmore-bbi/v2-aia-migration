@@ -1,0 +1,55 @@
+const assert=require('node:assert/strict'),fs=require('fs'),path=require('path'),ts=require('typescript'),Module=require('module');
+const modules=new Map(),values=new Map();let now=1000000,calls=[],getHandler,postHandler;
+const realNow=Date.now;Date.now=()=>now;
+global.window={sessionStorage:{getItem:k=>values.get(k)??null,setItem:(k,v)=>values.set(k,v),removeItem:k=>values.delete(k),get length(){return values.size},key:i=>[...values.keys()][i]}};
+function load(rel){const file=path.resolve(__dirname,'../src',rel);if(modules.has(file))return modules.get(file).exports;const m=new Module(file,module);modules.set(file,m);m.require=name=>{
+ if(name==='@/api/axiosInstance')return {getApiData:async(url)=>{calls.push(url);return getHandler(url)},postEnvelopeData:async(url,body)=>postHandler(url,body),buildApiEnvelope:(_,data)=>({data})};
+ if(name==='@/api/routes')return {API_ROUTES:{auth:{session:'/session'},projects:{summary:'/summary',list:'/projects'},sttms:{get:id=>`/sttm/${id}`,autosave:id=>`/autosave/${id}`}}};
+ if(name==='@/services/authService')return {getAuthenticatedReadScope:()=>scope.cacheScope()};
+ if(name.startsWith('@/'))return load(name.slice(2)+'.ts');return require(name);
+};m._compile(ts.transpileModule(fs.readFileSync(file,'utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}}).outputText,file);return m.exports;}
+const scope=load('services/session-cache-scope.ts'),service=load('services/projectService.ts');
+const deferred=()=>{let resolve;const promise=new Promise(r=>resolve=r);return {promise,resolve}};
+(async()=>{
+ scope.setCacheIdentity('alice:ADMIN');getHandler=()=>({projects:[],sttms:[]});
+ const summary=await service.getAllProjectsSummary();assert.equal(calls.length,1);
+ now+=6*60*1000;const refresh=deferred();getHandler=()=>refresh.promise;
+ assert.equal(await service.getAllProjectsSummary(),summary,'stale data must return before refresh finishes');assert.equal(calls.length,2);
+ const updated={projects:[{project_id:'p'}],sttms:[]};refresh.resolve(updated);await new Promise(setImmediate);assert.equal(service.getCachedProjectsSummary(),updated);
+ getHandler=()=>({sttm:{sttm_id:'m',last_snapshot_id:'s'},latest_snapshot:{},sources:[],mapping_rows:[]});
+ const detail=await service.getSttm('m');let entries=[...values].filter(([key])=>key.includes('sttm:detail'));
+ assert.equal(JSON.parse(entries[0][1]).expiresAt,now+5*60*1000);
+ now+=24*60*60*1000;const before=calls.length;assert.equal(await service.getSttm('m'),detail);assert.equal(calls.length,before,'opened mapping survives cache age');
+ const saveStorage=window.sessionStorage.setItem;window.sessionStorage.setItem=()=>{throw new Error('quota')};
+ getHandler=url=>({sttm:{sttm_id:url,last_snapshot_id:`snapshot:${url}`},latest_snapshot:{},sources:[],mapping_rows:[]});
+ for(let index=0;index<55;index++)await service.getSttm(`opened-${index}`);
+ const loadedCount=calls.length;await service.getSttm('opened-0');assert.equal(calls.length,loadedCount,'opening many mappings must not evict earlier loaded details');
+ window.sessionStorage.setItem=saveStorage;
+ service.invalidateProjectMetadataCache();
+ const row={sttm_id:'m',project_id:'p',has_unpublished_draft:true,mapping_count:1,mapped_count:1,coverage_percent:100,last_snapshot_id:'s'};
+ const sibling={...row,sttm_id:'n'};
+ const original={projects:[{project_id:'p',total_mappings:2,mapped_count:2,coverage_percent:100}],sttms:[row,sibling]};
+ getHandler=()=>original;await service.getAllProjectsSummary();
+ postHandler=()=>({snapshot_id:'saved',has_unpublished_draft:true});
+ await service.autosaveSttm('m',{workspace_snapshot:{mapping_rows:[{status:'MAPPED',expression:'changed'}]}});
+ assert.equal(service.getCachedProjectsSummary(),original,'expression-only autosave preserves summary identity');
+ await service.autosaveSttm('m',{workspace_snapshot:{mapping_rows:[{status:'UNMAPPED'}]}});
+ const changedSummary=service.getCachedProjectsSummary();assert.equal(changedSummary.sttms[1],sibling);assert.equal(changedSummary.sttms[0].mapped_count,0);assert.equal(changedSummary.projects[0].mapped_count,1);
+ const otherRead=deferred();getHandler=()=>otherRead.promise;const unrelated=service.getSttm('concurrent-other');
+ await service.autosaveSttm('m',{workspace_snapshot:{mapping_rows:[{status:'UNMAPPED'}]}});
+ otherRead.resolve({sttm:{sttm_id:'concurrent-other',last_snapshot_id:'other'},latest_snapshot:{},sources:[],mapping_rows:[]});
+ await unrelated; // An autosave must not invalidate a different mapping's read.
+ const late=deferred();getHandler=()=>late.promise;const request=service.getSttm('late');scope.setCacheIdentity('bob:VIEWER');late.resolve(detail);await assert.rejects(request,/Session changed/);assert.equal(service.getCachedProjectsSummary(),null);
+ getHandler=()=>({projects:[{project_id:'bob'}],sttms:[]});assert.equal((await service.getAllProjectsSummary()).projects[0].project_id,'bob');
+ scope.setCacheIdentity(null);assert.equal(service.getCachedProjectsSummary(),null);assert.equal(values.size,0);
+ const localValues=new Map();let reloads=0;
+ window.localStorage={getItem:k=>localValues.get(k)??null,setItem:(k,v)=>localValues.set(k,v),removeItem:k=>localValues.delete(k)};
+ window.location={reload:()=>reloads++};
+ const auth=load('services/authService.ts');
+ let role='ROLE_ONE';getHandler=()=>({user_id:7,app_persona:'VIEWER',snowflake_role:role,email:'user@example.test'});
+ await auth.authService.getSession();localValues.set('sttm-builder-session-v4','old-role-draft');
+ role='ROLE_TWO';await auth.authService.getSession(true);
+ assert.equal(reloads,1);assert.ok(scope.cacheScope().includes('ROLE_TWO'));assert.ok(!localValues.has('sttm-builder-session-v4'));
+ auth.clearBrowserWorkbenchSession();assert.equal(scope.cacheScope(),null);
+ console.log('Session caches: immediate stale display, background refresh, detail retention, correct TTL, identity fencing and logout purge pass.');
+})().catch(e=>{console.error(e);process.exitCode=1}).finally(()=>Date.now=realNow);

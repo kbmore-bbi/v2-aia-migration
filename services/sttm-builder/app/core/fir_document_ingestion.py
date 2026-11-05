@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+
+from app.core.config import Settings, get_settings
 from typing import Any
 
 from app.core.excel_parser import ParsedExcelMapping
@@ -45,6 +48,15 @@ def split_table_values(raw_values: list[str]) -> list[str]:
     return normalized_values
 
 
+def upload_asset_id(content: bytes, project_id: str) -> str:
+    """Identical documents are idempotent within, not across, project scopes."""
+    project = str(project_id).strip()
+    if not project:
+        raise ValueError("An upload requires a project identity")
+    identity = json.dumps([project, hashlib.sha256(content).hexdigest()], separators=(",", ":"))
+    return hashlib.sha256(identity.encode("utf-8")).hexdigest()[:32]
+
+
 def store_sql_asset(
     session: Any,
     asset_id: str,
@@ -53,8 +65,11 @@ def store_sql_asset(
     project_id: str,
     parsed: ParsedSqlDocument,
     workspace_context: dict[str, Any] | None = None,
+    *,
+    settings: Settings | None = None,
 ) -> None:
     """Store uploaded SQL as authoritative historical FIR evidence."""
+    table = (settings or get_settings()).qualify_metadata_object_name("TBL_WORKBENCH_CLIENT_SQL_ASSETS")
     attributes_payload = parsed.to_dict()
     if workspace_context:
         attributes_payload["workspace_context"] = workspace_context
@@ -72,8 +87,8 @@ def store_sql_asset(
     }
     attributes = json.dumps(attributes_payload)
     session.sql(
-        """
-        MERGE INTO TBL_WORKBENCH_CLIENT_SQL_ASSETS target
+        f"""
+        MERGE INTO {table} target
         USING (SELECT ? AS SQL_ASSET_ID) source
         ON target.SQL_ASSET_ID = source.SQL_ASSET_ID
         WHEN NOT MATCHED THEN INSERT (
@@ -102,8 +117,11 @@ def store_excel_asset(
     filename: str,
     parsed: ParsedExcelMapping,
     project_id: str,
+    *,
+    settings: Settings | None = None,
 ) -> None:
     """Store an Excel or CSV mapping as authoritative historical FIR evidence."""
+    table = (settings or get_settings()).qualify_metadata_object_name("TBL_WORKBENCH_CLIENT_SQL_ASSETS")
     attributes_payload = parsed.to_dict()
     is_csv = filename.lower().endswith(".csv")
     attributes_payload["fir_evidence"] = {
@@ -128,8 +146,8 @@ def store_excel_asset(
     }
     attributes = json.dumps(attributes_payload)
     session.sql(
-        """
-        MERGE INTO TBL_WORKBENCH_CLIENT_SQL_ASSETS target
+        f"""
+        MERGE INTO {table} target
         USING (SELECT ? AS SQL_ASSET_ID) source
         ON target.SQL_ASSET_ID = source.SQL_ASSET_ID
         WHEN NOT MATCHED THEN INSERT (
@@ -161,8 +179,11 @@ def enqueue_fir_document_event(
     event_type: str = "document.uploaded",
     priority: bool = False,
     workspace_context: dict[str, Any] | None = None,
+    settings: Settings | None = None,
+    processing_generation: str | None = None,
 ) -> None:
     """Queue an uploaded document for the offline FIR pipeline."""
+    table = (settings or get_settings()).qualify_metadata_object_name("TBL_WORKBENCH_FIR_EVENTS")
     unresolved = [
         item for item in references if item.get("resolution_status") != "resolved"
     ]
@@ -176,17 +197,22 @@ def enqueue_fir_document_event(
             "deferred_for_resolution" if unresolved else "ready_for_enrichment"
         ),
     }
-    session.sql(
-        """
-        INSERT INTO TBL_WORKBENCH_FIR_EVENTS (
-            EVENT_ID, EVENT_TYPE, PAGE, SURFACE, ENTITY_TYPE, ENTITY_IDS,
-            EVENT_PAYLOAD, MILESTONE
-        ) SELECT UUID_STRING(), ?, 'upload', 'DOCUMENT', 'sql_asset',
-                 PARSE_JSON(?), PARSE_JSON(?), 'document_resolved'
-        """,
-        [
-            event_type,
-            json.dumps([asset_id]),
-            json.dumps(payload),
-        ],
-    ).collect()
+    if processing_generation:
+        payload['processing_generation'] = processing_generation
+        event_id = 'upload_' + hashlib.sha256(json.dumps([project_id, asset_id,
+            processing_generation, event_type], separators=(',', ':')).encode()).hexdigest()[:40]
+        session.sql(f"""MERGE INTO {table} target USING (SELECT ? EVENT_ID) source
+            ON target.EVENT_ID=source.EVENT_ID WHEN NOT MATCHED THEN INSERT (
+              EVENT_ID,EVENT_TYPE,PAGE,SURFACE,ENTITY_TYPE,ENTITY_IDS,EVENT_PAYLOAD,MILESTONE)
+            VALUES(source.EVENT_ID,?,'upload','DOCUMENT','sql_asset',PARSE_JSON(?),PARSE_JSON(?),'document_resolved')""",
+            [event_id,event_type,json.dumps([asset_id]),json.dumps(payload)]).collect()
+    else:
+        session.sql(
+            f"""
+            INSERT INTO {table} (
+                EVENT_ID, EVENT_TYPE, PAGE, SURFACE, ENTITY_TYPE, ENTITY_IDS,
+                EVENT_PAYLOAD, MILESTONE
+            ) SELECT UUID_STRING(), ?, 'upload', 'DOCUMENT', 'sql_asset',
+                     PARSE_JSON(?), PARSE_JSON(?), 'document_resolved'
+            """, [event_type,json.dumps([asset_id]),json.dumps(payload)],
+        ).collect()

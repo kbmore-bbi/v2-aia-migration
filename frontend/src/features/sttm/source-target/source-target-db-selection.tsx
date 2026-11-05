@@ -1,16 +1,20 @@
 "use client";
-import { AiaBox, AiaButton, AiaCircularProgress, AiaCollapse, AiaIconButton, AiaTooltip } from '@/components/ui';
+import { AiaBox, AiaButton, AiaCircularProgress, AiaCollapse, AiaIconButton, AiaSelect, AiaTooltip } from '@/components/ui';
 import { AiaText } from '@/components/ui/aia-text';
-import { useState } from "react";
+import { useEffect, useState } from "react";
+import { listProjects, type ProjectRecord } from "@/services/projectService";
+import ContentCopyOutlinedIcon from "@mui/icons-material/ContentCopyOutlined";
 import {
   EditOutlinedIcon,
   KeyboardArrowDownRoundedIcon,
   KeyboardArrowRightRoundedIcon,
   TableChartOutlinedIcon,
 } from '@/utils/icons';
-import { BODY_SX, TYPOGRAPHY_TOKENS } from "@/config/typography-tokens";
+import { BODY_SX, SECONDARY_TEXT_SX, TYPOGRAPHY_TOKENS } from "@/config/typography-tokens";
 import { HierarchyIcon } from '@/features/sttm/shared/hierarchy-icons';
 
+import { AiaCheckbox } from "@/components/ui/aia-checkbox";
+import { getDerivedSourceCounts } from "./derived-source-counts";
 import { AiaSearchbox } from "@/components/ui/aia-searchbox";
 import { useSttmBuilderContext } from "@/features/sttm/context/sttm-builder-context";
 import { ResizableSidebarSections } from "@/features/sttm/layout/resizable-sidebar-sections";
@@ -108,21 +112,34 @@ export default function DataSelectionPanel() {
   const {
     fullData,
     derivedSources,
+    activeProjectId,
+    toggleDerivedSource,
     updateDerivedSource,
     loadState,
     errorState,
     reloadInitialData,
     loadSchemas,
     selectSchema,
+    addDerivedSource,
   } = useSttmBuilderContext();
 
   const { setCollapsed, collapsed } = useSidebarSlot();
   const [sourceSearchText, setSourceSearchText] = useState("");
   const [targetSearchText, setTargetSearchText] = useState("");
   const [derivedSearchText, setDerivedSearchText] = useState("");
+  const [cteProject, setCteProject] = useState("all");
+  const [cteProjects, setCteProjects] = useState<ProjectRecord[]>([]);
+  useEffect(() => {
+    let current = true;
+    void listProjects().then((projects) => {
+      if (current) setCteProjects(projects);
+    }).catch(() => { /* CTEs remain browsable by project ID if names are unavailable. */ });
+    return () => { current = false; };
+  }, [activeProjectId]);
   const [expandedDbs, setExpandedDbs] = useState<Record<string, boolean>>({});
   const [expandedSchemas, setExpandedSchemas] = useState<Record<string, boolean>>({});
   const [editingDerivedSource, setEditingDerivedSource] = useState<DerivedSource | null>(null);
+  const [duplicatingDerivedSource, setDuplicatingDerivedSource] = useState<DerivedSource | null>(null);
 
   if (loadState.initial === "loading") {
     return (
@@ -274,6 +291,7 @@ export default function DataSelectionPanel() {
           draggable={!isTablesLoading}
           onDragStart={(event) => {
             writeWorkspaceDragPayload(event.dataTransfer, {
+              side: type,
               items: [{ kind: "schema", dbId, schemaId: schema.schemaId }],
             });
           }}
@@ -322,21 +340,21 @@ export default function DataSelectionPanel() {
           />
 
           <SidebarNameTooltip title={schema.schemaName}>
-            <AiaText
-              sx={{
-                ...sttmSidebarBodyTextSx,
-                flex: 1,
-                fontWeight: 400,
-                color: schema.isSelected
-                  ? "var(--color-primary-save)"
-                  : "var(--color-text)",
-                whiteSpace: "nowrap",
-                overflow: "hidden",
-                textOverflow: "ellipsis",
-              }}
-            >
-              {schema.schemaName}
-            </AiaText>
+          <AiaText
+            sx={{
+              ...sttmSidebarBodyTextSx,
+              flex: 1,
+              fontWeight: 400,
+              color: schema.isSelected
+                ? "var(--color-primary-save)"
+                : "var(--color-text)",
+              whiteSpace: "nowrap",
+              overflow: "hidden",
+              textOverflow: "ellipsis",
+            }}
+          >
+            {schema.schemaName}
+          </AiaText>
           </SidebarNameTooltip>
 
           {isTablesLoading ? (
@@ -386,6 +404,7 @@ export default function DataSelectionPanel() {
                   draggable
                   onDragStart={(event) => {
                     writeWorkspaceDragPayload(event.dataTransfer, {
+                      side: type,
                       items: [{ kind: "table", tableId: table.tableId }],
                     });
                   }}
@@ -404,16 +423,16 @@ export default function DataSelectionPanel() {
                 >
                   <HierarchyIcon level="table" sx={sttmSidebarHierarchyIconSx} />
                   <SidebarNameTooltip title={table.tableName}>
-                    <AiaText
-                      sx={{
-                        ...sttmSidebarBodyTextSx,
-                        whiteSpace: "nowrap",
-                        overflow: "hidden",
-                        textOverflow: "ellipsis",
-                      }}
-                    >
-                      {table.tableName}
-                    </AiaText>
+                  <AiaText
+                    sx={{
+                      ...sttmSidebarBodyTextSx,
+                      whiteSpace: "nowrap",
+                      overflow: "hidden",
+                      textOverflow: "ellipsis",
+                    }}
+                  >
+                    {table.tableName}
+                  </AiaText>
                   </SidebarNameTooltip>
                 </AiaBox>
               ))
@@ -463,6 +482,7 @@ export default function DataSelectionPanel() {
               draggable={!isSchemasLoading}
               onDragStart={(event) => {
                 writeWorkspaceDragPayload(event.dataTransfer, {
+                  side: type,
                   items: [{ kind: "database", dbId: db.dbId }],
                 });
               }}
@@ -506,18 +526,18 @@ export default function DataSelectionPanel() {
               />
 
               <SidebarNameTooltip title={db.dbName}>
-                <AiaText
-                  sx={{
-                    ...sttmSidebarBodyTextSx,
-                    flex: 1,
-                    fontWeight: 400,
-                    whiteSpace: "nowrap",
-                    overflow: "hidden",
-                    textOverflow: "ellipsis",
-                  }}
-                >
-                  {db.dbName}
-                </AiaText>
+              <AiaText
+                sx={{
+                  ...sttmSidebarBodyTextSx,
+                  flex: 1,
+                  fontWeight: 400,
+                  whiteSpace: "nowrap",
+                  overflow: "hidden",
+                  textOverflow: "ellipsis",
+                }}
+              >
+                {db.dbName}
+              </AiaText>
               </SidebarNameTooltip>
 
               {isSchemasLoading ? <AiaCircularProgress size={18} /> : null}
@@ -589,6 +609,7 @@ export default function DataSelectionPanel() {
   };
 
   const visibleDerivedSources = derivedSources.filter((source) => {
+    if (cteProject !== "all" && (source.projectId || "shared") !== cteProject) return false;
     if (!derivedSearchText.trim()) {
       return true;
     }
@@ -600,17 +621,36 @@ export default function DataSelectionPanel() {
 
   const renderDerivedSourcesContent = () => (
     <AiaBox sx={{ py: 0.5, px: 0.5, width: "100%", minWidth: 0, boxSizing: "border-box" }}>
+      <AiaBox sx={{ ...STICKY_SEARCH_SX, px: 1, pb: 1 }}>
+        <AiaSelect
+          label="Project"
+          value={cteProject}
+          onChange={(value) => setCteProject(String(value))}
+          fullWidth
+          size="small"
+          options={[
+            { value: "all", label: "All projects" },
+            { value: "shared", label: "Shared CTEs" },
+            ...Array.from(new Set([
+              ...cteProjects.map((project) => project.project_id),
+              ...derivedSources.flatMap((source) => source.projectId ? [source.projectId] : []),
+            ])).map((id) => ({
+              value: id,
+              label: cteProjects.find((project) => project.project_id === id)?.project_name
+                ?? (id === activeProjectId ? "Current project" : id),
+            })).sort((a, b) => a.label.localeCompare(b.label)),
+          ]}
+        />
+        <AiaSearchbox
+          value={derivedSearchText}
+          onChange={setDerivedSearchText}
+          placeholder="Search CTEs..."
+          sx={{ ...sttmSidebarSearchboxSx, mt: 1 }}
+          inputSx={sttmSidebarSearchInputSx}
+        />
+      </AiaBox>
       {derivedSources.length ? (
         <>
-          <AiaBox sx={{ ...STICKY_SEARCH_SX, px: 1, pb: 1 }}>
-            <AiaSearchbox
-              value={derivedSearchText}
-              onChange={setDerivedSearchText}
-              placeholder="Search CTEs..."
-              sx={sttmSidebarSearchboxSx}
-              inputSx={sttmSidebarSearchInputSx}
-            />
-          </AiaBox>
           <AiaText
             sx={{
               ...sttmSidebarBodyTextMutedSx,
@@ -628,11 +668,12 @@ export default function DataSelectionPanel() {
                 py: 0.5,
               }}
             >
-              No CTEs match &quot;{derivedSearchText.trim()}&quot;.
+              No CTEs match this project and search.
             </AiaText>
           ) : null}
           {visibleDerivedSources.map((source) => {
             const inWorkspace = !!source.isSelected;
+            const { sourceTableCount, outputColumnCount, selectedColumnCount } = getDerivedSourceCounts(source);
 
             return (
               <AiaBox
@@ -665,6 +706,12 @@ export default function DataSelectionPanel() {
                   "&:active": { cursor: "grabbing" },
                 }}
               >
+                <AiaCheckbox
+                  checked={inWorkspace}
+                  checkHandler={() => toggleDerivedSource(source.id)}
+                  uncheckedColor="var(--aia-primary-bg-color)"
+                  checkedColor="var(--aia-primary-bg-color)"
+                />
                 <TableChartOutlinedIcon
                   sx={{
                     ...sttmSidebarHierarchyIconSx,
@@ -684,8 +731,36 @@ export default function DataSelectionPanel() {
                   >
                     {source.sourceName}
                   </AiaText>
+                  <AiaText sx={{ ...SECONDARY_TEXT_SX, display: "block" }}>
+                    {cteProjects.find((project) => project.project_id === source.projectId)?.project_name
+                      ?? (source.projectId === activeProjectId ? "Current project" : source.projectId || "Shared CTE")}
+                  </AiaText>
+                  <AiaText sx={{ ...SECONDARY_TEXT_SX, display: "block", mt: 0 }}>
+                    {sourceTableCount} source tables · {outputColumnCount || selectedColumnCount} columns
+                  </AiaText>
+                  {inWorkspace ? (
+                    <AiaText sx={{ ...SECONDARY_TEXT_SX, display: "block", mt: 0 }}>
+                      In CTE Sources
+                    </AiaText>
+                  ) : null}
                 </AiaBox>
 
+                <AiaIconButton
+                  size="small"
+                  aria-label={`Duplicate ${source.sourceName}`}
+                  title="Duplicate CTE"
+                  draggable={false}
+                  onMouseDown={(event) => { event.stopPropagation(); event.preventDefault(); }}
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    event.preventDefault();
+                    setDuplicatingDerivedSource(source);
+                  }}
+                  onDragStart={(event) => { event.stopPropagation(); event.preventDefault(); }}
+                  sx={{ flexShrink: 0, width: 28, height: 28, color: "#64748b" }}
+                >
+                  <ContentCopyOutlinedIcon sx={{ fontSize: 16 }} />
+                </AiaIconButton>
                 <AiaIconButton
                   size="small"
                   aria-label={`Edit ${source.sourceName}`}
@@ -698,7 +773,11 @@ export default function DataSelectionPanel() {
                   onClick={(event) => {
                     event.stopPropagation();
                     event.preventDefault();
-                    setEditingDerivedSource(source);
+                    if (source.projectId && source.projectId !== activeProjectId) {
+                      setDuplicatingDerivedSource(source);
+                    } else {
+                      setEditingDerivedSource(source);
+                    }
                   }}
                   onDragStart={(event) => {
                     event.stopPropagation();
@@ -815,12 +894,15 @@ export default function DataSelectionPanel() {
       />
 
       <AddDerivedModal
-        isOpen={editingDerivedSource !== null}
-        editingSource={editingDerivedSource}
-        onClose={() => setEditingDerivedSource(null)}
+        isOpen={editingDerivedSource !== null || duplicatingDerivedSource !== null}
+        editingSource={editingDerivedSource ?? duplicatingDerivedSource}
+        duplicateMode={duplicatingDerivedSource !== null}
+        onClose={() => { setEditingDerivedSource(null); setDuplicatingDerivedSource(null); }}
         onConfirm={(source) => {
-          updateDerivedSource(source);
+          if (source.id === editingDerivedSource?.id && !duplicatingDerivedSource) updateDerivedSource(source);
+          else addDerivedSource(source);
           setEditingDerivedSource(null);
+          setDuplicatingDerivedSource(null);
         }}
       />
     </AiaBox>

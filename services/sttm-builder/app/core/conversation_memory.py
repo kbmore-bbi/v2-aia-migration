@@ -921,38 +921,54 @@ class ConversationMemoryService:
         user_id: str | None,
     ) -> str:
         self.ensure_storage_exists()
-        feedback_id = f"feedback_{uuid.uuid4().hex[:16]}"
+        identity = json.dumps(
+            {
+                "conversation_id": conversation_id,
+                "user_id": user_id,
+                "feedback": feedback.model_dump(mode="json"),
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+            default=str,
+        )
+        feedback_id = "feedback_" + hashlib.sha256(identity.encode("utf-8")).hexdigest()[:32]
         self._session.sql(
             f"""
-            INSERT INTO {self._feedback_table} (
+            MERGE INTO {self._feedback_table} target
+            USING (SELECT
+                ? AS FEEDBACK_ID, ? AS REQUEST_ID, ? AS TARGET_REQUEST_ID,
+                ? AS CONVERSATION_ID, ? AS SIGNAL_ID, ? AS FEEDBACK_TYPE,
+                ? AS CATEGORY, ? AS OPTION_SELECTED, ? AS RATING, ? AS COMMENT,
+                ? AS ENTITY_TYPE, ? AS ENTITY_ID, PARSE_JSON(?) AS SELECTION_CONTEXT,
+                ? AS USER_ID, ? AS CONTEXT_KEY, ? AS QUESTION_ID, ? AS INFERENCE_ID,
+                ? AS AGENT_RECOMMENDATION_ID, ? AS SNAPSHOT_ID,
+                PARSE_JSON(?) AS CORRECTION_PAYLOAD
+            ) source
+            ON target.FEEDBACK_ID = source.FEEDBACK_ID
+            WHEN NOT MATCHED THEN INSERT (
                 FEEDBACK_ID, REQUEST_ID, TARGET_REQUEST_ID, CONVERSATION_ID, SIGNAL_ID,
                 FEEDBACK_TYPE, CATEGORY, OPTION_SELECTED, RATING, COMMENT, ENTITY_TYPE,
                 ENTITY_ID, SELECTION_CONTEXT, USER_ID
                 , CONTEXT_KEY, QUESTION_ID, INFERENCE_ID, AGENT_RECOMMENDATION_ID,
                   SNAPSHOT_ID, CORRECTION_PAYLOAD
+            ) VALUES (
+                source.FEEDBACK_ID, source.REQUEST_ID, source.TARGET_REQUEST_ID, source.CONVERSATION_ID, source.SIGNAL_ID,
+                source.FEEDBACK_TYPE, source.CATEGORY, source.OPTION_SELECTED, source.RATING, source.COMMENT, source.ENTITY_TYPE,
+                source.ENTITY_ID, source.SELECTION_CONTEXT, source.USER_ID, source.CONTEXT_KEY, source.QUESTION_ID,
+                source.INFERENCE_ID, source.AGENT_RECOMMENDATION_ID, source.SNAPSHOT_ID, source.CORRECTION_PAYLOAD
             )
-            SELECT
-                {self._quote_literal(feedback_id)},
-                {self._quote_literal(request_id or "")},
-                {self._quote_literal(feedback.target_request_id or "")},
-                {self._quote_literal(conversation_id)},
-                {self._quote_literal(feedback.signal_id or "")},
-                {self._quote_literal(feedback.feedback_type)},
-                {self._quote_literal(feedback.category)},
-                {self._quote_literal(feedback.option_selected or "")},
-                {str(feedback.rating) if feedback.rating is not None else 'NULL'},
-                {self._quote_literal(feedback.comment or "")},
-                {self._quote_literal(feedback.entity_type or "")},
-                {self._quote_literal(feedback.entity_id or "")},
-                PARSE_JSON({self._json_literal(feedback.selection_context or {})}),
-                {self._quote_literal(user_id or "")},
-                {self._quote_literal(feedback.context_key or "")},
-                {self._quote_literal(feedback.question_id or "")},
-                {self._quote_literal(feedback.inference_id or "")},
-                {self._quote_literal(feedback.agent_recommendation_id or "")},
-                {self._quote_literal(feedback.snapshot_id or "")},
-                PARSE_JSON({self._json_literal(feedback.correction_payload or {})})
-            """
+            """,
+            params=[
+                feedback_id, request_id or "", feedback.target_request_id or "",
+                conversation_id, feedback.signal_id or "", feedback.feedback_type,
+                feedback.category, feedback.option_selected or "", feedback.rating,
+                feedback.comment or "", feedback.entity_type or "", feedback.entity_id or "",
+                json.dumps(feedback.selection_context or {}, default=str, allow_nan=False),
+                user_id or "", feedback.context_key or "", feedback.question_id or "",
+                feedback.inference_id or "", feedback.agent_recommendation_id or "",
+                feedback.snapshot_id or "",
+                json.dumps(feedback.correction_payload or {}, default=str, allow_nan=False),
+            ],
         ).collect()
         return feedback_id
 
@@ -1257,11 +1273,10 @@ class ConversationMemoryService:
     ) -> str:
         self.ensure_storage_exists()
         idempotency_key = str(request_id or "").strip()
+        from app.core.learning_evidence import durable_event_id
+
         event_id = (
-            "event_"
-            + hashlib.sha256(
-                f"{event_type}:{idempotency_key}".encode("utf-8")
-            ).hexdigest()[:20]
+            durable_event_id(event_type, idempotency_key)
             if idempotency_key
             else f"event_{uuid.uuid4().hex[:20]}"
         )
@@ -1427,8 +1442,9 @@ class ConversationMemoryService:
                 confidence=params.get("confidence", 0.7),
                 entity_type=params.get("entity_type"),
                 entity_ids=params.get("entity_ids"),
-                attributes=params,
-                status="active",
+                attributes={**params, **{key: context[key] for key in ("project_id", "context_key", "target_table")
+                                        if context.get(key)}, "status": "active"},
+                source="template",
                 user_id=user_id,
             )
         elif action_type == "create_global_semantic_learning":
@@ -1439,8 +1455,8 @@ class ConversationMemoryService:
                 confidence=params.get("confidence", 0.8),
                 entity_type="global",
                 entity_ids=None,
-                attributes={**params, "scope": "global"},
-                status="active",
+                attributes={**params, "scope": "global", "status": "active"},
+                source="template",
                 user_id=user_id,
             )
         elif action_type == "boost_similar_patterns":
@@ -1608,6 +1624,7 @@ class ConversationMemoryService:
     ) -> str:
         self.ensure_storage_exists()
         snapshot_id = f"snapshot_{uuid.uuid4().hex[:20]}"
+        snapshot_payload["snapshot_id"] = snapshot_id
         snapshot_json = json.dumps(snapshot_payload, default=str, allow_nan=False)
         parsed_mapping_json = json.dumps(
             snapshot_payload.get("parsed_mapping_model") or {},
@@ -1690,7 +1707,14 @@ class ConversationMemoryService:
         source_artifact_ids: list[str] | None = None,
         access_fingerprint: str | None = None,
         keywords: list[str] | None = None,
+        artifact_id: str | None = None,
     ) -> str:
+        """Store an agent artifact.
+
+        A caller that already handed ``artifact_id`` to the client (the chat stream
+        does, so it can write after responding) skips content-hash reuse: the id must
+        exist exactly as given.
+        """
         self.ensure_storage_exists()
         normalized_payload = self._normalize_json_value(payload)
         serialized = json.dumps(
@@ -1702,7 +1726,7 @@ class ConversationMemoryService:
         ).encode("utf-8")
         content_hash = hashlib.sha256(serialized).hexdigest()
         owner_scope = access_fingerprint or created_by or ""
-        existing = self._session.sql(
+        existing = [] if artifact_id else self._session.sql(
             f"""
             SELECT ARTIFACT_ID
             FROM {self._agent_artifacts_table}
@@ -1718,7 +1742,7 @@ class ConversationMemoryService:
             data = row.as_dict() if hasattr(row, "as_dict") else dict(row)
             return str(data.get("ARTIFACT_ID") or data.get("artifact_id"))
 
-        artifact_id = f"artifact_{uuid.uuid4().hex[:20]}"
+        artifact_id = artifact_id or f"artifact_{uuid.uuid4().hex[:20]}"
         stage_path = ""
         compressed_size = len(serialized)
         stored_payload: dict[str, Any] = normalized_payload
@@ -3111,6 +3135,18 @@ Generated SQL: {(generated_sql or '')[:2000]}
                         '\nDocument type: derived_source',
                         '\nDerived source id: ', COALESCE(DERIVED_SOURCE_ID, ''),
                         '\nDerived source: ', COALESCE(DERIVED_SOURCE_NAME, ''),
+                        '\nVersion: ', COALESCE(TO_VARCHAR(SEMANTIC_PROJECTION:versioning:version), '1'),
+                        '\nProject id: ', COALESCE(SEMANTIC_PROJECTION:versioning:project_id::STRING, ''),
+                        '\nPurpose: ', COALESCE(PURPOSE, ''),
+                        '\nDescription: ', COALESCE(
+                            NULLIF(BUSINESS_DESCRIPTION, ''),
+                            SEMANTIC_PROJECTION:description::STRING,
+                            ''
+                        ),
+                        '\nOutput columns: ', COALESCE(
+                            ARRAY_TO_STRING(TRANSFORM(OUTPUT_COLUMNS, c VARIANT -> c:name::STRING), ', '),
+                            ''
+                        ),
                         '\nDriving table: ', COALESCE(DRIVING_TABLE, ''),
                         '\nSQL: ', COALESCE(SQL_TEXT, ''),
                         '\nSource tables: ', COALESCE(TO_VARCHAR(SOURCE_TABLES), '[]'),
@@ -3121,9 +3157,16 @@ Generated SQL: {(generated_sql or '')[:2000]}
                     NULL,
                     NULL,
                     COALESCE(UPSTREAM_HASH, MD5(COALESCE(SQL_TEXT, ''))),
-                    OBJECT_CONSTRUCT('source_tables', SOURCE_TABLES, 'lineage_depth', LINEAGE_DEPTH),
+                    OBJECT_CONSTRUCT(
+                        'source_tables', SOURCE_TABLES,
+                        'lineage_depth', LINEAGE_DEPTH,
+                        'project_id', SEMANTIC_PROJECTION:versioning:project_id::STRING,
+                        'version', SEMANTIC_PROJECTION:versioning:version
+                    ),
                     UPDATED_AT
                 FROM {self._derived_sources_table}
+                WHERE IS_ACTIVE = TRUE
+                  AND COALESCE(SEMANTIC_PROJECTION:versioning:is_latest::BOOLEAN, TRUE)
                 """
             ).collect()
 
@@ -3660,6 +3703,22 @@ Generated SQL: {(generated_sql or '')[:2000]}
                 f"r.STTM_ID = {self._quote_literal(sttm_id)})"
             )
         identity_filter = "\n".join(identity_filter_parts)
+        # Recommendations generated for another target must never surface just
+        # because the source tables overlap; source-only knowledge has no target.
+        target_guard = (
+            "AND (COALESCE(r.TARGET_FQN, '') = '' OR "
+            f"UPPER(r.TARGET_FQN) = {self._quote_literal(target_table.strip().upper())})"
+            if target_table and target_table.strip()
+            else ""
+        )
+        # Old, never-validated rows describe a workspace that has moved on.
+        max_age_days = int(getattr(self._settings, "fir_recommendation_max_age_days", 30))
+        freshness_guard = (
+            f"AND (r.CREATED_AT >= DATEADD('day', -{max_age_days}, CURRENT_TIMESTAMP()) "
+            "OR LOWER(COALESCE(r.VALIDATION_STATUS, '')) IN ('validated', 'promoted', 'approved'))"
+            if max_age_days > 0
+            else ""
+        )
 
         milestone_aliases = {
             "project_created": ("project_created", "on_project_create"),
@@ -3733,6 +3792,9 @@ Generated SQL: {(generated_sql or '')[:2000]}
             literals = ", ".join(self._quote_literal(value) for value in milestone_aliases)
             trigger_scope = f"AND (MILESTONE IN ({literals}) OR TRIGGER_TYPE IN ({literals}))"
 
+        # The QUALIFY keeps the best row per recommendation group across every
+        # match tier; keeping only the single best tier let one stale
+        # exact-context row hide all other relevant recommendations.
         def _query(
             match_predicate: str,
             *,
@@ -3795,9 +3857,14 @@ Generated SQL: {(generated_sql or '')[:2000]}
                   AND TARGET_AGENT = {self._quote_literal(target_agent)}
                   {type_filter}
                   {identity_filter}
+                  {target_guard}
+                  {freshness_guard}
                   {match_predicate}
                   {trigger_scope if scoped else ""}
-                QUALIFY MATCH_PRIORITY = MIN(MATCH_PRIORITY) OVER ()
+                QUALIFY ROW_NUMBER() OVER (
+                    PARTITION BY COALESCE(GROUP_KEY, AGENT_RECOMMENDATION_ID)
+                    ORDER BY MATCH_PRIORITY, CREATED_AT DESC
+                ) = 1
                 ORDER BY MATCH_PRIORITY, {question_priority}, RECOMMENDATION_PRIORITY DESC,
                          CONFIDENCE DESC, CREATED_AT DESC
                 LIMIT {max(1, limit)}

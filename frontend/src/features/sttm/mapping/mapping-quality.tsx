@@ -6,6 +6,7 @@ import { AiaText } from '@/components/ui/aia-text';
 import { useMemo, useState, type ReactNode } from "react";
 
 import { useSttmBuilderContext } from "@/features/sttm/context/sttm-builder-context";
+import { formatSqlForDisplay } from "@/components/sql/format-sql";
 
 const TOKEN_RE =
   /('(?:\\.|[^'])*')|\b(INSERT|INTO|SELECT|FROM|AS|WHERE|AND|OR|NOT|NULL|INNER|LEFT|RIGHT|FULL|JOIN|ON)\b/gi;
@@ -63,7 +64,7 @@ function highlightSqlLine(line: string): ReactNode {
 }
 
 function SqlHighlightedBlock({ sql }: { sql: string }) {
-  const lines = sql.split("\n");
+  const lines = formatSqlForDisplay(sql).split("\n");
   return (
     <AiaBox
       component="pre"
@@ -114,11 +115,6 @@ export default function MappingQualityPanel({
     );
   }, [targets, targetAttributeGroup]);
 
-  const insertColumnName = useMemo(() => {
-    const first = targetAttributeGroup?.columns?.find((c) => c.name)?.name;
-    return (typeof first === "string" && first.trim()) || "ORDER_ID";
-  }, [targetAttributeGroup]);
-
   const generatedSql = useMemo(() => {
     const targetQualified = selectedTargetQualifiedName?.trim() ?? "TARGET_TABLE";
     const today = new Date().toISOString().slice(0, 10);
@@ -131,7 +127,7 @@ export default function MappingQualityPanel({
     const selectColumns = mappings
       .filter((m) => m.status === "MAPPED")
       .map((m) => {
-        let expr = m.expression || m.sourceColumn || "NULL";
+        const expr = m.expression || m.sourceColumn || "NULL";
         return `  ${expr.padEnd(30)} AS ${m.targetColumn}`;
       })
       .join(",\n");

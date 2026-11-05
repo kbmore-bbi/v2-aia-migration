@@ -22,7 +22,7 @@ from app.core.bundle_curation import BundleCurationError, BundleCurationService
 from app.core.config import Settings
 from app.core.derived_source import DerivedSourceService
 from app.core.fir_asset_resolver import FIRAssetTableResolver
-from app.core.fir_document_ingestion import enqueue_fir_document_event, store_sql_asset
+from app.core.fir_document_ingestion import enqueue_fir_document_event, store_sql_asset, upload_asset_id
 from app.core.semantic_context import SemanticContextService
 from app.core.semantic_model import SemanticModelService
 from app.core.snowflake import get_local_cached_client
@@ -104,7 +104,7 @@ def upload(
         raise ValueError(f"SQL file not found or not a .sql file: {path}")
     content = path.read_bytes()
     sql_text = content.decode("utf-8", errors="replace")
-    asset_id = hashlib.sha256(content).hexdigest()[:32]
+    asset_id = upload_asset_id(content, project_id)
     parsed = bind_sql_document_context(
         parse_sql_document(sql_text),
         workspace_target=None,
@@ -143,6 +143,7 @@ def upload(
         project_id,
         parsed,
         workspace_context=workspace_context,
+        settings=settings,
     )
     references = FIRAssetTableResolver(session, settings).resolve_and_store(
         asset_id=asset_id,
@@ -213,6 +214,7 @@ def upload(
         event_type="document.sql_upload",
         priority=True,
         workspace_context=workspace_context,
+        settings=settings,
     )
     patterns = TargetMappingPatternService(session, settings)
     extracted = patterns.extract_document_patterns(

@@ -76,6 +76,7 @@ class ConversationArtifact(BaseModel):
     source_ids: list[str] = Field(default_factory=list)
     quick_replies: list[str] = Field(default_factory=list)
     review_recorded: bool = False
+    learning_status: str | None = None
     handoff_operation: str | None = None
     handoff_request_id: str | None = None
     handoff_summary: str | None = None
@@ -99,6 +100,9 @@ class MappingIntent(BaseModel):
     lifecycle: Literal["new", "update", "unknown"] = "unknown"
     target_outcome: str | None = None
     domain_hints: list[str] = Field(default_factory=list)
+    # Recorded when the mapping is created; learning ranks patterns by them.
+    source_system_key: str | None = None
+    logical_target_key: str | None = None
     source: str = "user"
     confidence: float | None = None
     updated_at: str | None = None

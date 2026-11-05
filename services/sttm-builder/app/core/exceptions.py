@@ -101,6 +101,18 @@ class ContextPrecedentUnavailableError(InfrastructureError):
     status_code = 503
 
 
+class ConflictError(AppError):
+    """The request conflicts with the current state of a resource."""
+    code = ErrorCode.CONFLICT
+    status_code = 409
+
+
+class DerivedSourceNameConflictError(ConflictError):
+    """A different derived source already uses this name in the project."""
+
+    code = ErrorCode.DERIVED_SOURCE_NAME_CONFLICT
+
+
 # ---------------------------------------------------------------------------
 # Validation
 # ---------------------------------------------------------------------------

@@ -68,7 +68,10 @@ def test_agent_and_promotion_stages_emit_run_telemetry() -> None:
     assert "ALTER SESSION SET QUERY_TAG" in agent
     assert "INPUT_TOKENS" in agent and "OUTPUT_TOKENS" in agent
     assert "PATTERNS_PROMOTED" in queue
-    assert "RESULT_VALIDATION_STATUS = 'PROMOTED'" in queue
+    assert "PATTERNS_PROMOTED = NULL" in queue
+    assert "RESULT_VALIDATION_STATUS = 'SEARCH_VISIBILITY_UNVERIFIED'" in queue
+    assert "RESULT:OBSERVABILITY_RUN_ID::STRING" in queue
+    assert "METRICS.GET('PATTERNS_ENRICHED') OR TARGET_ROW_COUNT" not in agent
     assert "TBL_FIR_RUN_OBSERVABILITY" in grants
     assert "VW_FIR_RUN_OPERATIONS" in grants
     assert "VW_FIR_OPERATIONAL_ALERTS" in grants
@@ -116,4 +119,11 @@ def test_semantic_change_streams_use_raw_metadata_registry_tables() -> None:
     )
     assert "VW_FIR_STREAM_HEALTH" in streams
     assert "HAS_PENDING_DATA" in streams
+    assert "INFORMATION_SCHEMA.STREAMS" not in streams
+    assert "ACCOUNT_USAGE.STREAMS" not in streams
+    assert "NULL::BOOLEAN AS STALE" in streams
+    assert "NULL::TIMESTAMP_LTZ AS STALE_AFTER" in streams
+    assert "NULL::NUMBER AS HOURS_UNTIL_STALE" in streams
+    assert "FROM PENDING;" in streams
+    assert "USE SHOW STREAMS IN SCHEMA" in streams
     assert "DROP STREAM IF EXISTS __STTM_METADATA_NAMESPACE__.STM_FIR_INFERENCES" in streams

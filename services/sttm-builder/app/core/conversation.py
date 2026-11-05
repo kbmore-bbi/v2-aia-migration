@@ -13,6 +13,7 @@ from app.core.exceptions import SnowflakeAgentError, SnowflakeQueryError
 from app.core.learning_retrieval import LearningRetrievalService
 from app.core.sttm_builder import STTMBuilderService
 from app.core.sttm_builder import (
+    _StructuredAnswerDeltaFilter,
     _extract_stream_message_text,
     _extract_stream_response_payload,
     _extract_stream_status,
@@ -213,13 +214,8 @@ class ConversationService:
                     feedback=feedback,
                     user_id=req.actor.user_id if req.actor else None,
                 )
-                self._memory.sync_rag_documents(
-                    include_conversation_docs=False,
-                    include_feedback_docs=True,
-                    include_recommendation_docs=False,
-                    include_semantic_docs=False,
-                    include_relationship_docs=False,
-                )
+                # The committed feedback row is captured by the existing FIR
+                # feedback stream. Index refresh is not part of capture success.
             return self._finalize_conversation_response(
                 req,
                 decision,
@@ -227,10 +223,11 @@ class ConversationService:
                 status=ConversationStatus.COMPLETED,
                 intent_class=ConversationIntentClass.FEEDBACK_CAPTURE,
                 agent=None,
-                message="Feedback recorded for review.",
+                message="Feedback recorded for review. Learning processing is pending.",
                 artifact=ConversationArtifact(
                     conversation_id=conversation_id,
                     review_recorded=True,
+                    learning_status="pending",
                     raw_feedback=(payload.get("data") or {}).get("feedback"),
                 ),
                 citations=[],
@@ -509,6 +506,8 @@ class ConversationService:
             )
             raw_payload: dict[str, Any] | None = None
             text_parts: list[str] = []
+            # The agent answers with a JSON envelope; stream only its data.message.
+            visible_text = _StructuredAnswerDeltaFilter()
             yield emit(
                 "status",
                 {
@@ -538,7 +537,9 @@ class ConversationService:
                     delta = _extract_stream_text_delta(event_name, payload_item)
                     if delta:
                         text_parts.append(delta)
-                        yield emit("delta", {"text": delta})
+                        visible_delta = visible_text.push(delta)
+                        if visible_delta:
+                            yield emit("delta", {"text": visible_delta})
                     suggestions = _extract_stream_suggestions(payload_item)
                     if suggestions:
                         yield emit("suggestions", {"items": suggestions})

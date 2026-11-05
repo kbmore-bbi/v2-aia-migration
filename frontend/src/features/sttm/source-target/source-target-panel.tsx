@@ -1,4 +1,5 @@
 "use client";
+import { sttmSelectTablesTitleSx } from '@/features/sttm/layout/sttm-sidebar-text-styles';
 import { AiaBox, AiaButton, AiaStack } from '@/components/ui';
 import { AiaText } from '@/components/ui/aia-text';
 import React from "react";
@@ -8,7 +9,6 @@ import DerivedWorkspaceList from "./derived-workspace-list";
 import { AddIcon } from '@/utils/icons';
 import { SttmSidebarSectionIcon } from '@/features/sttm/layout/sttm-sidebar-icons';
 import { CAPTION_SX, textStyleCssVars, TYPOGRAPHY_TOKENS } from '@/config/typography-tokens';
-import { sttmSelectTablesTitleSx } from '@/features/sttm/layout/sttm-sidebar-text-styles';
 
 import { useSttmBuilderContext } from "@/features/sttm/context/sttm-builder-context";
 import { AiaSearchbox } from "@/components/ui/aia-searchbox";
@@ -237,7 +237,7 @@ export default function SourceTargetPanel({ type }: { type: "source" | "target" 
     }
 
     const payload = parseWorkspaceDragPayload(event.dataTransfer);
-    if (!payload) return;
+    if (!payload || payload.side !== type) return;
     const tableIds = resolveDraggedTableIds(payload.items);
     if (type === "target") {
       const firstTarget = tableIds[0];
@@ -330,7 +330,7 @@ export default function SourceTargetPanel({ type }: { type: "source" | "target" 
           </AiaBox>
           <AiaText
             sx={{
-              ...textStyleCssVars("cardTitle"),
+              ...sttmSelectTablesTitleSx,
               textTransform: "capitalize",
               ...sttmSelectTablesTitleSx,
             }}

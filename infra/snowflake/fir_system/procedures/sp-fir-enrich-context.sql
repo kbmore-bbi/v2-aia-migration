@@ -12,6 +12,7 @@ AS
 $$
 import json
 import hashlib
+import time
 import uuid
 from datetime import datetime
 
@@ -61,12 +62,16 @@ def _rows(session, query, params=None):
 
 
 def _consume_trigger_stream(session):
-    marker = f"TMP_FIR_STREAM_{uuid.uuid4().hex[:12].upper()}"
+    """Advance the trigger stream; the procedure reads TBL_AGENT_FIR_360 itself.
+
+    Owner's-rights procedures may not use session-scoped temp tables, so the
+    previous consumer always failed silently and the stream went stale.
+    """
     try:
-        session.sql(f"CREATE TEMP TABLE {marker} (ROW_COUNT NUMBER)").collect()
         session.sql(
-            f"INSERT INTO {marker} "
-            f"SELECT COUNT(*) FROM {NS}.STM_FIR_360_CHANGES"
+            f"INSERT INTO {NS}.TBL_FIR_STREAM_DRAIN "
+            f"SELECT 'STM_FIR_360_CHANGES', CURRENT_TIMESTAMP() "
+            f"FROM {NS}.STM_FIR_360_CHANGES WHERE 0 = 1"
         ).collect()
     except Exception:
         # Direct/manual calls remain valid when the stream is not deployed yet.
@@ -276,9 +281,13 @@ def _readable_evidence(
     return list(dict.fromkeys(evidence_ids))
 
 
-def _semantic_evidence(session, table_fqns):
+def _semantic_evidence(session, table_fqns, cache=None):
+    cache = {} if cache is None else cache
     evidence = []
     for table_fqn in sorted(set(value for value in table_fqns if value)):
+        if table_fqn in cache:
+            evidence.append(cache[table_fqn])
+            continue
         table_rows = _rows(session, f"""
             SELECT * FROM {SEM_TABLE_SOURCE}
             WHERE UPPER(COALESCE(FQN, CONCAT_WS('.', DATABASE_NAME, SCHEMA_NAME, TABLE_NAME))) = ?
@@ -303,18 +312,28 @@ def _semantic_evidence(session, table_fqns):
             ORDER BY VERSION_NUMBER DESC, UPDATED_AT DESC
             LIMIT 1
         """, [table_fqn])
-        evidence.append({
+        cache[table_fqn] = {
             "table_fqn": table_fqn,
             "table_semantic": table_rows[0] if table_rows else None,
             "column_semantics": column_rows,
             "native_semantic_view": native_rows[0] if native_rows else None,
             "curated_semantic": curated_rows[0] if curated_rows else None,
             "semantic_ready": bool(table_rows),
-        })
+        }
+        evidence.append(cache[table_fqn])
     return evidence
 
 
+# Not-ready records wait this long before another attempt; retrying every run
+# kept the same backlog at the front of the queue and starved new events.
+_RETRY_AFTER_HOURS = 6
+# Stop well before the task's 1800 s statement timeout; the rest is picked up
+# on the next run instead of the whole run being cancelled.
+_TIME_BUDGET_SECONDS = 900
+
+
 def enrich_context(session, batch_size=100):
+    started = time.monotonic()
     _consume_trigger_stream(session)
     pending = _rows(session, f"""
         SELECT f.FIR_RECORD_ID, f.FIR_RECORD_KEY, f.PROJECT_ID, f.STTM_ID, f.CONTEXT_KEY,
@@ -336,6 +355,8 @@ def enrich_context(session, batch_size=100):
                         0
                     ) = 0
                 )
+                AND COALESCE(e.UPDATED_AT, f.UPDATED_AT)
+                    < DATEADD('hour', -{_RETRY_AFTER_HOURS}, CURRENT_TIMESTAMP())
               )
            OR EXISTS (
                 SELECT 1
@@ -343,18 +364,45 @@ def enrich_context(session, batch_size=100):
                 WHERE r.FIR_RECORD_ID = f.FIR_RECORD_ID
                   AND r.STATUS = 'active'
                   AND COALESCE(ARRAY_SIZE(r.EVIDENCE_IDS), 0) = 0
+                  AND r.UPDATED_AT < DATEADD('hour', -{_RETRY_AFTER_HOURS}, CURRENT_TIMESTAMP())
               )
            OR (
                 e.EVIDENCE_CONTEXT_ID IS NOT NULL
                 AND COALESCE(e.EVIDENCE_PAYLOAD:inference_ready::BOOLEAN, FALSE) = FALSE
-                AND e.UPDATED_AT < DATEADD('minute', -5, CURRENT_TIMESTAMP())
+                AND e.UPDATED_AT < DATEADD('hour', -{_RETRY_AFTER_HOURS}, CURRENT_TIMESTAMP())
               )
-        ORDER BY f.CREATED_AT
+        -- Never-enriched records first, then newest, so fresh activity is
+        -- reflected in the next recommendations instead of queueing behind
+        -- an old backlog.
+        ORDER BY IFF(f.EVIDENCE_CONTEXT_ID IS NULL, 0, 1), f.CREATED_AT DESC
         LIMIT ?
     """, [batch_size])
+    # Record-independent context is loaded once per run, not once per record.
+    prior_candidates = _rows(session, f"""
+        SELECT INFERENCE_ID, INFERENCE_GOAL_ID, SUBJECT_KEY, STRUCTURED_ANSWER,
+               CONFIDENCE, CONFIDENCE_BAND, VALIDATION_STATUS, EVIDENCE_IDS,
+               CONTEXT_KEY, PROJECT_ID, STTM_ID
+        FROM {NS}.TBL_WORKBENCH_INFERENCES
+        WHERE STATUS = 'active'
+          AND COALESCE(CONFIDENCE, 0) >= 0.55
+        ORDER BY UPDATED_AT DESC LIMIT 500
+    """)
+    goals = _rows(session, f"""
+        SELECT INFERENCE_GOAL_ID, NAME, SUBJECT_TYPE, TRIGGER_MILESTONES,
+               GOAL_OWNER, CATEGORY, RESPONSE_STORAGE, OUTPUT_TARGETS,
+               VERSION
+        FROM {NS}.TBL_FIR_INFERENCE_GOALS
+        WHERE STATUS = 'active' AND VERSION = '2.1'
+    """)
+    semantic_cache = {}
+    feature_cache = {}
     enriched = 0
+    deferred = 0
     failures = []
     for record in pending:
+        if time.monotonic() - started > _TIME_BUDGET_SECONDS:
+            deferred = len(pending) - enriched - len(failures)
+            break
         try:
             payload = _json(record.get("FEEDBACK_PAYLOAD"), {})
             context_key = str(record.get("CONTEXT_KEY") or payload.get("context_key") or record["FIR_RECORD_KEY"])
@@ -379,7 +427,13 @@ def enrich_context(session, batch_size=100):
             asset_references = _rows(session, f"""
                 SELECT * FROM {NS}.TBL_FIR_ASSET_TABLE_REFERENCES
                 WHERE ? <> '' AND SQL_ASSET_ID = ?
-            """, [asset_id, asset_id])
+                  AND COALESCE(ATTRIBUTES:verification_generation::STRING,'') = COALESCE(NULLIF(?,''),(
+                    SELECT PROCESSING_ID FROM {NS}.TBL_SQL_UPLOAD_REQUESTS
+                    WHERE RESULT_PAYLOAD:asset_id::STRING = ?
+                      AND REQUEST_PAYLOAD:reuse_request_id IS NULL
+                    ORDER BY CREATED_AT DESC LIMIT 1
+                  ),'')
+            """, [asset_id, asset_id, str(payload.get('processing_generation') or ''), asset_id])
             asset_rows = _rows(session, f"""
                 SELECT SQL_ASSET_ID, PROJECT_ID, TITLE, SQL_KIND, DIALECT,
                        DESCRIPTION, TAGS, ATTRIBUTES,
@@ -407,7 +461,7 @@ def enrich_context(session, batch_size=100):
             if not target_table and document_targets:
                 target_table = document_targets[0]
             all_tables = list(dict.fromkeys(value for value in [*source_tables, target_table] if value))
-            semantic = _semantic_evidence(session, all_tables)
+            semantic = _semantic_evidence(session, all_tables, semantic_cache)
             derived = []
             for derived_id in derived_ids:
                 derived.extend(_rows(session, f"""
@@ -419,17 +473,13 @@ def enrich_context(session, batch_size=100):
             for table_fqn in all_tables:
                 if not table_fqn:
                     continue
-                freshness.extend(_rows(session, f"SELECT * FROM {NS}.TBL_FIR_FRESHNESS_FEATURES WHERE TABLE_FQN = ?", [table_fqn]))
-                profiles.extend(_rows(session, f"SELECT * FROM {NS}.TBL_FIR_PROFILE_FEATURES WHERE TABLE_FQN = ?", [table_fqn]))
-            prior_candidates = _rows(session, f"""
-                SELECT INFERENCE_ID, INFERENCE_GOAL_ID, SUBJECT_KEY, STRUCTURED_ANSWER,
-                       CONFIDENCE, CONFIDENCE_BAND, VALIDATION_STATUS, EVIDENCE_IDS,
-                       CONTEXT_KEY, PROJECT_ID, STTM_ID
-                FROM {NS}.TBL_WORKBENCH_INFERENCES
-                WHERE STATUS = 'active'
-                  AND COALESCE(CONFIDENCE, 0) >= 0.55
-                ORDER BY UPDATED_AT DESC LIMIT 500
-            """)
+                if table_fqn not in feature_cache:
+                    feature_cache[table_fqn] = (
+                        _rows(session, f"SELECT * FROM {NS}.TBL_FIR_FRESHNESS_FEATURES WHERE TABLE_FQN = ?", [table_fqn]),
+                        _rows(session, f"SELECT * FROM {NS}.TBL_FIR_PROFILE_FEATURES WHERE TABLE_FQN = ?", [table_fqn]),
+                    )
+                freshness.extend(feature_cache[table_fqn][0])
+                profiles.extend(feature_cache[table_fqn][1])
             project_id = str(record.get("PROJECT_ID") or "")
             sttm_id = str(record.get("STTM_ID") or "")
             subject_prefixes = [value.upper() for value in all_tables if value]
@@ -456,13 +506,6 @@ def enrich_context(session, batch_size=100):
                 FROM {NS}.TBL_FIR_RECOMMENDATION_OUTCOMES
                 WHERE CONTEXT_KEY = ? ORDER BY CREATED_AT DESC LIMIT 100
             """, [context_key])
-            goals = _rows(session, f"""
-                SELECT INFERENCE_GOAL_ID, NAME, SUBJECT_TYPE, TRIGGER_MILESTONES,
-                       GOAL_OWNER, CATEGORY, RESPONSE_STORAGE, OUTPUT_TARGETS,
-                       VERSION
-                FROM {NS}.TBL_FIR_INFERENCE_GOALS
-                WHERE STATUS = 'active' AND VERSION = '2.1'
-            """)
             requires_semantics = bool(all_tables) or bool(asset_id) or record.get("SOURCE_TYPE") == "document_upload"
             semantics_ready = (not requires_semantics) or (
                 bool(semantic) and all(item.get("semantic_ready") for item in semantic)
@@ -597,7 +640,9 @@ def enrich_context(session, batch_size=100):
         "status": "success" if not failures else "partial",
         "pending_count": len(pending),
         "enriched_count": enriched,
+        "deferred_count": deferred,
         "failures": failures,
+        "elapsed_seconds": round(time.monotonic() - started, 1),
         "processed_at": datetime.utcnow().isoformat(),
     }
 $$;

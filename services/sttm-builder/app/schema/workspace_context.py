@@ -5,7 +5,7 @@ import json
 from datetime import datetime
 from typing import Any, Literal
 
-from pydantic import AliasChoices, BaseModel, Field, field_validator, model_validator
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from app.schema.common import TableRef
 
@@ -135,14 +135,25 @@ class WorkspaceBrowsingContext(BaseModel):
 
 
 class WorkspaceDerivedSourceRef(BaseModel):
+    # Workspace-owned derived sources (for example CTEs imported from SQL) have
+    # no catalog record; their SQL, inputs, and columns live only here.
+    model_config = ConfigDict(extra="allow")
+
     id: str
     name: str | None = None
+    is_selected: bool = True
     sql_hash: str | None = None
+    sql_text: str | None = None
+    table_ids: list[str] = Field(default_factory=list)
+    base_source_tables: list[dict[str, Any]] = Field(default_factory=list)
+    output_columns: list[dict[str, Any]] = Field(default_factory=list)
     selected_columns_by_table: dict[str, list[str]] = Field(default_factory=dict)
     lineage: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class WorkspaceMappingRow(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
     id: str
     target_column: str
     target_type: str | None = None
@@ -171,6 +182,7 @@ class WorkspaceMappingRow(BaseModel):
 
 
 class WorkspaceFilterState(BaseModel):
+    query_modifiers: dict[str, str] = Field(default_factory=dict)
     filter_sql: str | None = None
     base_query_sql: str | None = None
     group_by_sql: str | None = None
@@ -233,7 +245,13 @@ class WorkbenchContextSnapshotV1(BaseModel):
     mapping_lifecycle: str | None = None
     business_goal: str | None = None
     source_tables: list[TableRef] = Field(default_factory=list)
+    # Source identifiers that could not be qualified yet. They are kept so a
+    # reload never silently drops a source the user still has to resolve.
+    unresolved_source_tables: list[str] = Field(default_factory=list)
     driving_table: TableRef | None = None
+    # Relation identity of the driving relation; covers derived sources, which
+    # have no physical TableRef.
+    driving_relation_id: str | None = None
     target_table: TableRef | None = None
     selected_columns_by_table: dict[str, list[str]] = Field(default_factory=dict)
     derived_sources: list[WorkspaceDerivedSourceRef] = Field(default_factory=list)
@@ -248,18 +266,27 @@ class WorkbenchContextSnapshotV1(BaseModel):
     # separate immutable snapshot artifacts. mapping_sql remains as a legacy
     # alias for clients that have not moved to raw_mapping_sql yet.
     raw_mapping_sql: str | None = None
+    # Semantic key of the workspace the authored SQL was written against. The
+    # authored SQL is authoritative only while the workspace still matches it.
+    authored_sql_semantic_key: str | None = None
     parsed_mapping_model: dict[str, Any] | None = None
     mapping_sql: str | None = None
     mapping_preview_sql: str | None = None
     mapping_sql_variant: str | None = None
     compiled_mapping_sql: str | None = None
     compiled_mapping_preview_sql: str | None = None
+    compiled_mapping_script_sql: str | None = None
+    compiled_mapping_ready: bool = False
     compiled_mapping_context_hash: str | None = None
+    compiled_mapping_semantic_context: list[dict[str, Any]] | None = None
     semantic: WorkspaceSemanticRef = Field(default_factory=WorkspaceSemanticRef)
     semantic_bundle: WorkspaceSemanticBundleRef | None = None
     mapping_artifacts: list[dict[str, Any]] = Field(default_factory=list)
     validation_history: list[dict[str, Any]] = Field(default_factory=list)
     conversation_history: list[dict[str, str]] = Field(default_factory=list)
+    auto_map_outcome: dict[str, Any] | None = None
+    assistant_memory: dict[str, Any] | None = None
+    context_dependency_hash: str | None = None
     source_set_hash: str = ""
     derived_set_hash: str = ""
 
@@ -269,13 +296,13 @@ class WorkbenchContextSnapshotV1(BaseModel):
         if not isinstance(value, dict):
             return value
         normalized = dict(value)
-        normalized.setdefault("source_tables", normalized.get("selected_source_tables") or [])
-        normalized.setdefault("target_table", normalized.get("selected_target_table"))
-        normalized.setdefault("driving_table", normalized.get("selected_driving_table"))
-        normalized.setdefault("derived_sources", normalized.get("selected_derived_sources") or [])
-        normalized.setdefault("semantic", normalized.get("semantic_ref") or {})
-        normalized.setdefault("raw_mapping_sql", normalized.get("mapping_sql"))
-        normalized.setdefault("mapping_sql", normalized.get("raw_mapping_sql"))
+        for key, legacy in (
+            ("source_tables", "selected_source_tables"), ("target_table", "selected_target_table"),
+            ("driving_table", "selected_driving_table"), ("derived_sources", "selected_derived_sources"),
+            ("semantic", "semantic_ref"), ("raw_mapping_sql", "mapping_sql"), ("mapping_sql", "raw_mapping_sql"),
+        ):
+            if key not in normalized and legacy in normalized:
+                normalized[key] = normalized[legacy]
         derived_sources: list[dict[str, Any]] = []
         for item in normalized.get("derived_sources") or []:
             if isinstance(item, str):
@@ -284,7 +311,8 @@ class WorkbenchContextSnapshotV1(BaseModel):
                 item_id = item.get("id") or item.get("derived_source_id")
                 if item_id:
                     derived_sources.append({**item, "id": item_id})
-        normalized["derived_sources"] = derived_sources
+        if "derived_sources" in normalized:
+            normalized["derived_sources"] = derived_sources
         return normalized
 
     @model_validator(mode="after")
@@ -353,7 +381,7 @@ class WorkbenchContextSnapshotV1(BaseModel):
         return self
 
     def selected_derived_source_ids(self) -> list[str]:
-        return [item.id for item in self.derived_sources]
+        return [item.id for item in self.derived_sources if item.is_selected]
 
 
 class WorkbenchContextSnapshotV2(WorkbenchContextSnapshotV1):

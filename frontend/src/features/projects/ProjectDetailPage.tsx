@@ -14,6 +14,7 @@ import { AiaSearchbox } from "@/components/ui/aia-searchbox";
 import { useAppDispatch, useAppSelector } from "@/store/hooks";
 import {
   getAllProjectsSummary,
+  subscribeProjectMetadata,
   type ProjectRecord,
   type STTMRecord,
 } from "@/services/projectService";
@@ -190,6 +191,7 @@ export default function ProjectDetailPage({ projectId }: ProjectDetailPageProps)
       setIsLoading(false);
     }
 
+    const unsubscribe = subscribeProjectMetadata(() => { void loadData().catch(() => {}); });
     loadData().catch((error) => {
       if (process.env.NODE_ENV === "development") {
         console.warn("Failed to load project data.", error);
@@ -200,7 +202,7 @@ export default function ProjectDetailPage({ projectId }: ProjectDetailPageProps)
     });
 
     return () => {
-      cancelled = true;
+      cancelled = true; unsubscribe();
     };
   }, [projectId]);
 

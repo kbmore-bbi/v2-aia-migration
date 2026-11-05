@@ -17,6 +17,8 @@ class _Query:
         self._statement = statement
 
     def collect(self):
+        if "ORDINAL, PATTERN_ID FROM" in self._statement:
+            return [_Row({"PATTERN_ID": "canonical_1", "ORDINAL":0})]
         if "SELECT LEARNING_JOB_ID, ASSET_ID" in self._statement:
             return [
                 _Row(
@@ -39,11 +41,15 @@ class _Session:
     def __init__(self) -> None:
         self.statements: list[str] = []
         self.job_ids: list[str] = []
+        self.work_batches = []
 
-    def sql(self, statement: str):
+    def sql(self, statement: str, params=None):
         self.statements.append(statement)
+        if 'AS WORK_ITEM_TYPE' in statement and params:
+            import json
+            self.work_batches.extend(json.loads(params[0]))
         marker = "AS LEARNING_JOB_ID"
-        if marker in statement and "MERGE INTO" in statement:
+        if marker in statement and "MERGE INTO" in statement and "TBL_FIR_LEARNING_JOBS" in statement:
             prefix = statement.split(marker, 1)[0]
             self.job_ids.append(prefix.rsplit("'", 2)[1])
         return _Query(self, statement)
@@ -85,11 +91,34 @@ def test_identical_asset_and_extraction_reuses_learning_job() -> None:
         for statement in session.statements
         if "TBL_FIR_LEARNING_JOBS" in statement
         and "SELECT LEARNING_JOB_ID, ASSET_ID" not in statement
+        and not statement.startswith("UPDATE")
     )
-    assert any(
-        "'agent_semantic_enrichment' AS WORK_ITEM_TYPE" in statement
-        for statement in session.statements
-    )
+    assert "'initializing', 'target_row_extraction'" in session.statements[1]
+    activation = next(index for index, sql in enumerate(session.statements) if sql.startswith("UPDATE"))
+    assert activation == 3  # Canonical read, job, one bound work-item batch, activation.
+    assert "STATUS = 'initializing'" in session.statements[activation]
+    assert any(item['WORK_ITEM_TYPE'] == 'agent_semantic_enrichment' for item in session.work_batches)
+
+
+def test_queue_uses_persisted_id_instead_of_transient_extracted_id():
+    session = _Session()
+    service = TargetMappingPatternService(session, Settings())
+    service.create_learning_job(asset_id="asset", project_id="project", patterns=[_pattern()])
+    payloads = [item['PAYLOAD'] for item in session.work_batches if item['WORK_ITEM_TYPE']=='semantic_enrichment']
+    assert payloads == [{'pattern_id': 'canonical_1', 'content_hash': 'pattern-content-hash'}]
+    assert sum('AS WORK_ITEM_TYPE' in sql for sql in session.statements) == 1
+
+
+def test_missing_canonical_pattern_does_not_enqueue_orphan_work():
+    from unittest.mock import Mock
+    import pytest
+    session = Mock()
+    session.sql.return_value.collect.return_value = []
+    service = TargetMappingPatternService(session, Settings())
+    with pytest.raises(ValueError, match="persisted canonical"):
+        service.create_learning_job(asset_id="asset", project_id="project", patterns=[_pattern()])
+    assert session.sql.call_count == 1
+    assert session.sql.call_args.args[0].startswith("SELECT")
 
 
 def test_retry_classifier_only_retries_transient_failures() -> None:
@@ -102,3 +131,28 @@ def test_retry_classifier_only_retries_transient_failures() -> None:
     assert not TargetMappingPatternService._is_transient_failure(
         ValueError("Target mapping pattern is invalid")
     )
+
+
+def test_processing_generations_separate_failed_reuploads_but_resume_same_run():
+    session=_Session(); service=TargetMappingPatternService(session,Settings())
+    def job(generation):
+        return service.create_learning_job(asset_id='asset',project_id='project',patterns=[_pattern()],
+            processing_generation=generation).learning_job_id
+    assert job('old-failed-request')!=job('new-explicit-request')
+    assert job('new-explicit-request')==job('new-explicit-request')
+
+
+def test_canonical_hydration_batches_48_rows_without_relaxing_scope():
+    from types import SimpleNamespace
+    statements=[]
+    def sql(statement,params=None):
+        statements.append((statement,params))
+        return SimpleNamespace(collect=lambda:[{'ORDINAL':index,'PATTERN_ID':f'canonical_{index}'}for index in range(48)])
+    service=TargetMappingPatternService(SimpleNamespace(sql=sql),Settings())
+    rows=[_pattern().model_copy(update={'pattern_id':f'p{index}','content_hash':f'h{index}'})for index in range(48)]
+    resolved=service._persisted_job_patterns(rows)
+    assert len(resolved)==48 and len(statements)==1
+    query,params=statements[0]
+    assert len(params)==48*9 and query.count("SUPERSEDED_BY IS NULL")==48
+    assert query.count("COALESCE(PROJECT_ID,'') = ?")==48
+    assert query.count('QUALIFY ROW_NUMBER()')==48

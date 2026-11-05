@@ -1,7 +1,7 @@
 import logging
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import StreamingResponse
 
 from app.auth.dependencies import get_current_principal
@@ -26,6 +26,7 @@ from app.schema.workbench import WorkbenchInfoResponse
 from app.schema.workspace_context import WorkbenchContextSnapshotV1
 from app.schema.sttm_builder import (
     STTMBuilderEnvelopeRequest,
+    SemanticContextItem,
     STTMBuilderRequest,
     STTMBuilderResponse,
     normalize_sttm_builder_invoke_body,
@@ -44,13 +45,22 @@ def _hydrate_prepared_workspace(
         return body
     hydrated = prepared_service.hydrate(context_id)
     if not hydrated:
-        return body
+        if body.context.workspace_context and body.context.workspace_context.source_tables:
+            return body.model_copy(update={"context": body.context.model_copy(update={
+                "workspace_context_id": None, "workspace_context_hash": None,
+                "prepared_context_hash": None, "learning_context": None,
+                "learning_context_id": None, "learning_context_hash": None,
+            })})
+        raise HTTPException(status_code=409, detail="Prepared context is unavailable. Refresh workspace context and retry.")
     prepared = hydrated["prepared"]
     if (
         body.context.workspace_context_hash
         and body.context.workspace_context_hash != prepared.workspace_context_hash
     ):
-        return body
+        raise HTTPException(status_code=409, detail="Prepared context version mismatch. Refresh workspace context and retry.")
+    baseline = WorkbenchContextSnapshotV1.model_validate(hydrated["workspace"])
+    if (baseline.project_id, baseline.sttm_id) != (body.context.project_id, body.context.sttm_id):
+        raise HTTPException(status_code=409, detail="Prepared context belongs to a different workspace.")
     merged_workspace = merge_workspace_overlay(
         hydrated["workspace"],
         body.context.workspace_context,
@@ -66,6 +76,27 @@ def _hydrate_prepared_workspace(
         "learning_context": hydrated.get("learning_context"),
         "prepared_context_hash": prepared.workspace_context_hash,
     }
+    # Full snapshots may repeat unchanged inputs; compare normalized values,
+    # not field presence. Explicit clears still invalidate prepared semantics.
+    semantic_fields = {
+        "source_tables", "target_table", "derived_sources", "relationships",
+        "selected_columns_by_table", "filters", "relation_graph",
+        "driving_table", "driving_relation_id",
+    }
+    changed_workspace = any(
+        getattr(typed_workspace, field) != getattr(baseline, field)
+        for field in semantic_fields
+    )
+    saved_semantics = hydrated["workspace"].get("_prepared_semantic_context") or []
+    if not changed_workspace and not body.context.semantic_context and saved_semantics:
+        updates["semantic_context"] = [SemanticContextItem.model_validate(item) for item in saved_semantics]
+    if changed_workspace:
+        # Keep the old workspace only as a structural baseline, not as current
+        # semantic/evidence provenance. Live fields and a fresh resolve win.
+        for key in ("semantic_bundle_id", "semantic_bundle_hash", "learning_context_id", "learning_context_hash"):
+            updates[key] = getattr(body.context, key)
+        updates["prepared_context_hash"] = None
+        updates["learning_context"] = None
     return body.model_copy(
         update={"context": body.context.model_copy(update=updates)}
     )
@@ -171,6 +202,10 @@ def invoke_stream(
 ) -> StreamingResponse:
     if isinstance(body, STTMBuilderEnvelopeRequest):
         body = _hydrate_prepared_workspace(body, prepared_service)
+    principal = get_current_principal(request)
+    body = service.restore_auto_map_outcome(
+        normalize_sttm_builder_invoke_body(body), owner=str(getattr(principal, "snowflake_user", None) or getattr(principal, "user_id", None) or ""),
+    )
     normalized, decision = _apply_sttm_preflight(request, body)
     if auto_mapping_proxy.should_delegate(normalized):
         return StreamingResponse(
