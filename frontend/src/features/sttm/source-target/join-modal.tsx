@@ -210,6 +210,9 @@ interface JoinModalProps {
   allowSqlPredicate?: boolean;
   previewRelations?: Array<{ identity: string; alias: string; displaySeed?: string | null }>;
   onConfirm: (join: JoinConfig) => void;
+  requireJoinTypeSelection?: boolean;
+  reviewTarget?: string;
+  reviewPurpose?: string;
 }
 
 export function JoinModal(props: JoinModalProps) {
@@ -230,10 +233,13 @@ function JoinModalContent({
   allowSqlPredicate = false,
   previewRelations = [],
   onConfirm,
+  requireJoinTypeSelection = false,
+  reviewTarget,
+  reviewPurpose,
 }: JoinModalProps) {
   // New joins default to LEFT JOIN; editing keeps the join's own type.
-  const [joinType, setJoinType] = useState<"INNER" | "LEFT" | "RIGHT" | "FULL">(
-    editingJoin?.joinType ?? "LEFT"
+  const [joinType, setJoinType] = useState<"INNER" | "LEFT" | "RIGHT" | "FULL" | "">(
+    editingJoin?.joinType ?? (requireJoinTypeSelection ? "" : "LEFT")
   );
 
   // New joins start from the driving table on the left (unless it is already the right table).
@@ -344,7 +350,7 @@ function JoinModalContent({
   const grouped = activeRows ? joinTermsHaveGroup(activeRows) : false;
 
   const handleConfirm = () => {
-    if (!leftTableId || !rightTableId) return;
+    if (!leftTableId || !rightTableId || !joinType) return;
     if (predicateMode ? !storedPredicate : !joinTermsHaveComparison(rows)) return;
     const flatRows = (activeRows ?? []).filter((row) => !row.children && row.leftColumn && row.operator && row.rightColumn);
 
@@ -374,7 +380,7 @@ function JoinModalContent({
   };
 
   const isFormValid =
-    !!leftTableId &&
+    !!joinType && !!leftTableId &&
     !!rightTableId &&
     (predicateMode ? Boolean(storedPredicate) : joinTermsHaveComparison(rows));
 
@@ -498,6 +504,12 @@ function JoinModalContent({
                 >
                   Establish Join
                 </AiaText>
+                {reviewTarget ? <AiaText sx={{...textStyleCssVars("body"),mt:1,overflowWrap:'anywhere'}}>
+                  <strong>Review relationship for {reviewTarget}</strong><br />{reviewPurpose}
+                </AiaText> : null}
+                {requireJoinTypeSelection && !joinType ? <AiaText sx={textStyleCssVars("body")}>
+                  Select a join type. The evidence did not establish one; complete any missing tables and matching keys before saving.
+                </AiaText> : null}
                 <AiaText
                   sx={{
                     ...textStyleCssVars("secondaryText"),
@@ -719,7 +731,7 @@ function JoinModalContent({
             customBorderColor="var(--aia-primary-bg-color)"
             customHoverBackgroundColor="var(--aia-primary-bg-hover-color)"
           >
-            {editingJoin
+            {reviewTarget ? "Save reviewed join" : editingJoin
               ? confirmAddsJoin
                 ? "Update and Add Join"
                 : "Update Join"

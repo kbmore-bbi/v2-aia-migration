@@ -28,18 +28,43 @@ const helperNames = ['autoMapTargetBindingId', 'autoMapCompletionCounts', 'autoM
   'parseEmbeddedAgentEnvelope', 'extractJsonObjectCandidate', 'looksLikeEmbeddedAgentEnvelope', 'extractWarningMessages',
   'resolveAgentResponseParts', 'getStructuredAgentResult', 'buildPendingAiMappingReviews', 'buildPendingAiMappingReviewRows',
   'extractAutoMappingReview', 'formatAutoMappingReview'];
+const pureModules = new Map();
+function loadPure(file) {
+  if(pureModules.has(file))return pureModules.get(file).exports;
+  const loaded=new Module(file,module);pureModules.set(file,loaded);
+  loaded.require=request=>{
+    if(request.startsWith('@/')||request.startsWith('.')){
+      let target=request.startsWith('@/')?path.join(root,request.slice(2)):path.resolve(path.dirname(file),request);
+      if(!path.extname(target))target+='.ts';
+      return loadPure(target);
+    }
+    return require(request);
+  };
+  loaded._compile(ts.transpileModule(fs.readFileSync(file,'utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2020}}).outputText,file);
+  return loaded.exports;
+}
+const sheetModule={exports:loadPure(path.join(root,'features/sttm/mapping/sheet-candidates.ts'))};
+const reviewHelpers=loadPure(path.join(root,'features/sttm/mapping/mapping-review-model.ts'));
+const reviewSummary=loadPure(path.join(root,'features/sttm/mapping/mapping-review-summary.ts'));
+const selectionHelpers=loadPure(path.join(root,'features/sttm/shared/sttm-selection-utils.ts'));
+const selectedSources=state=>selectionHelpers.resolveSelectedSourceTables({...state,sources:state.sources??[],sourceDatabases:state.sourceDatabases??[]});
 const helpers = compile(`${functions(slice, helperNames)}; return {${helperNames.join(',')}};`, {
+  ...sheetModule.exports, ...reviewHelpers, ...reviewSummary, ...loadPure(path.join(root,'features/sttm/shared/row-validation-state.ts')), ...loadPure(path.join(root,'features/sttm/shared/validation-context.ts')), resolveSelectedSourceTables:selectedSources,
   sha256: require('@noble/hashes/sha256').sha256,
   isValuePlaceholder: value => typeof value === 'string' && /^\$\w+$/.test(value),
 });
+Object.assign(helpers,reviewHelpers,reviewSummary,loadPure(path.join(root,'features/sttm/shared/row-validation-state.ts')),loadPure(path.join(root,'features/sttm/shared/validation-context.ts')),{resolveSelectedSourceTables:selectedSources});
 const blank = (id = 'NAME') => ({id, targetColumn: id, targetType: 'VARCHAR', status: 'UNMAPPED',
   sourceColumn: null, expression: null, rule: 'Select...', mappingMode: 'source'});
-const imported = () => ({...blank(), status: 'MAPPED', sourceColumn: 'src.Name', sourceColumns: ['src.Name'],
+const imported = () => {const row={...blank(), status: 'MAPPED', sourceColumn: 'src.Name', sourceColumns: ['src.Name'],
   expression: "COALESCE(src.Name, 'MiXeD ''literal''')", rule: 'Custom', sourceDependencies: ['D.S.SOURCE'],
-  description: 'Imported rule', targetOrdinal: 3});
-const stateFor = (...rows) => ({mappings: rows, mappingSuggestions: [], pendingManualEditSnapshots: {},
+  description: 'Imported rule', targetOrdinal: 3};row.validation=helpers.validatedRow(row,helpers.selectionValidationSignature({activeProjectId:'project',activeSttmId:'one'}));return row;};
+const stateFor = (...rows) => {
+ const state={mappings: rows, mappingSuggestions: [], pendingManualEditSnapshots: {},
   pendingAiMappingReviews: [], selectedMappingIds: [], targetAttributeGroup: {columns: rows.map(row => ({name: row.targetColumn}))}, autoMapProcessingIds: [], chatMessages: [],
-  assistantUnreadCount: 0, errorState: {}, activeSttmId: 'one', activeProjectId: 'project'});
+  assistantUnreadCount: 0, errorState: {}, activeSttmId: 'one', activeProjectId: 'project'};
+ return state;
+};
 const unresolved = {source_attributes: [], confidence_score: 0, transformation_classification: 'unresolved', unmatched_reason: 'Current output unavailable'};
 const direct = {source_attributes: ['src.NewName'], confidence_score: 0.95, preprocessing_rule_type: 'Direct'};
 const response = (proposal, extra = {}) => ({operation: 'sttm.auto_map', result: {mappings: {NAME: proposal}}, ...extra});
@@ -212,6 +237,7 @@ test('preserved reference scalars never rewrite literal SQL, functions, zero or 
     for (const proposal of [unresolved, direct, {mapping_mode: 'constant', constant_value: expression},
       {...direct, preprocessing_rule_type: 'Custom', preprocessing_rule: "COALESCE(src.Rewritten, 'WRONG')"}]) {
       const original = {...imported(), expression};
+      original.validation=helpers.validatedRow(original,helpers.selectionValidationSignature({activeProjectId:'project',activeSttmId:'one'}));
       const state = stateFor(structuredClone(original));
       state.mappingSql = "WITH src AS (SELECT 'MiXeD' AS Name)\r\nSELECT " + expression + ' AS NAME FROM src;';
       state.rawMappingSql = state.mappingSql;
@@ -240,6 +266,7 @@ test('preserved Values retain exact empty/zero/false bindings and unresolved cus
   for (const constantValue of ['', '0', 'false', 0, false, null, '$AccountID']) {
     const original = {...imported(), mappingMode: 'attribute', attributeName: 'AccountID', constantValue,
       valueBindingIds: ['project:AccountID'], expression: '$AccountID', rule: 'Value'};
+    original.validation=helpers.validatedRow(original,helpers.selectionValidationSignature({activeProjectId:'project',activeSttmId:'one'}));
     const state = stateFor(structuredClone(original));
     begin(state);
     helpers.applyAutoMapResponseToState(state, preservationResponse({
@@ -253,7 +280,7 @@ test('preserved Values retain exact empty/zero/false bindings and unresolved cus
 
 test('unproven pending baseline is retained and replacement proposal requires explicit Apply', () => {
   for (const partial of [false, true]) {
-    const original = {...imported(), status: 'UNMAPPED'};
+    const original = {...imported(), validation:null, status: 'NEEDS_VALIDATION'};
     const state = stateFor(structuredClone(original));
     begin(state);
     const result = preservationResponse(direct, {status: 'pending', partial});
@@ -273,7 +300,7 @@ test('unproven pending baseline is retained and replacement proposal requires ex
 
 test('unproven missing proposals and preserved partial references do not certify pending rows', () => {
   for (const options of [{status: 'pending'}, {status: 'definition_preserved'}, {partial: true}]) {
-    const original = {...imported(), status: 'UNMAPPED'};
+    const original = {...imported(), validation:null, status: 'NEEDS_VALIDATION'};
     const state = stateFor(structuredClone(original));
     begin(state);
     helpers.applyAutoMapResponseToState(state, preservationResponse(unresolved, options));
@@ -283,19 +310,19 @@ test('unproven missing proposals and preserved partial references do not certify
   }
 });
 
-test('server-pending baselines are not certified from a previous MAPPED flag', () => {
+test('server-pending proposals cannot downgrade an unchanged validated baseline', () => {
   const original = imported();
   const state = stateFor(structuredClone(original));
   begin(state);
   helpers.applyAutoMapResponseToState(state, preservationResponse(direct, {status: 'pending'}));
   finish(state);
-  assert.deepEqual(state.mappings[0], {...original, status: 'UNMAPPED'});
+  assert.deepEqual(state.mappings[0], original);
   assert.equal(state.pendingAiMappingReviews.length, 1);
 });
 
 test('terminal diagnostics correct legacy diagnostic-free partials only inside the unchanged run fence', () => {
   for (const guard of ['unchanged', 'manual', 'edit', 'applied', 'other-run', 'other-workspace', 'finished']) {
-    const original = {...imported(), expression: 'src.MISSING', sourceColumn: 'src.MISSING', sourceColumns: ['src.MISSING']};
+    const original = {...imported(), validation:null, expression: 'src.MISSING', sourceColumn: 'src.MISSING', sourceColumns: ['src.MISSING']};
     const state = stateFor(structuredClone(original));
     begin(state);
     const apply = result => reducer(appliedReducer)(state, {payload: {requestId: 'run-one', response: result,
@@ -311,16 +338,16 @@ test('terminal diagnostics correct legacy diagnostic-free partials only inside t
     apply(preservationResponse(unresolved, {status: 'pending'}));
     apply(preservationResponse(unresolved, {status: 'pending'}));
     if (guard === 'unchanged') {
-      assert.equal(state.mappings[0].status, 'UNMAPPED');
+      assert.equal(state.mappings[0].status, 'NEEDS_VALIDATION');
       finish(state);
-      assert.deepEqual(state.mappings[0], {...original, status: 'UNMAPPED'});
+      assert.deepEqual(state.mappings[0], {...original, status: 'NEEDS_VALIDATION'});
     } else assert.deepEqual(state.mappings[0], beforeTerminal, guard);
   }
 });
 
 test('partial and terminal baseline proposals never replace explicit empty, numeric zero or boolean false Values', () => {
   for (const constantValue of ['', 0, false, '0', 'false']) {
-    const original = {...blank(), mappingMode: 'constant', rule: 'VALUE', constantValue};
+    const original = {...blank(), status:'NEEDS_VALIDATION', mappingMode: 'constant', rule: 'VALUE', constantValue};
     const state = stateFor(structuredClone(original));
     begin(state);
     for (const result of [preservationResponse(direct, {status: 'pending'}), preservationResponse(direct, {status: 'pending'})]) {
@@ -354,7 +381,7 @@ test('only listed targets are preserved regardless of checked selection, and new
   helpers.applyAutoMapResponseToState(state, result);
   finish(state);
   assert.deepEqual(state.mappings[0], original);
-  assert.equal(state.mappings[1].status, 'MAPPED');
+  assert.equal(state.mappings[1].status, 'NEEDS_VALIDATION');
   assert.deepEqual(state.selectedMappingIds, ['NEW']);
   assert.deepEqual(state.mappingSuggestions.map(item => item.targetAttribute), ['NEW']);
 });
@@ -421,7 +448,7 @@ test('partial then terminal cannot overwrite a new unsaved edit after a successf
   const edited = structuredClone(state.mappings[0]);
   helpers.applyAutoMapResponseToState(state, response(direct));
   finish(state);
-  assert.deepEqual(state.mappings[0], edited);
+  assert.deepEqual(state.mappings[0], {...edited,status:'NEEDS_VALIDATION'});
 });
 
 test('completion, batch failure and rejection restore only unchanged processing rows', () => {
@@ -547,7 +574,7 @@ test('durable and compatibility requests carry mode, full inventory and selected
     }
     assert.deepEqual(state.selectedMappingIds, []);
     assert.deepEqual(state.mappings[0], {...imported(), manuallySaved: true});
-    assert.equal(state.mappings[1].status, 'MAPPED');
+    assert.equal(state.mappings[1].status, 'NEEDS_VALIDATION');
     assert.equal(state.autoMapOutcome.resolution.execution_status, 'not_validated');
   }
   assert.deepEqual(toEnvelope({interface: 'CHAT'}).meta, {}, 'do not enable Auto-map policy on chat requests');
@@ -570,5 +597,5 @@ if (proxyReplay) {
   process.stdout.write(JSON.stringify({trace, rows: state.mappings, reviews: state.pendingAiMappingReviews,
     suggestions: state.mappingSuggestions}));
 }
-module.exports = {helpers, compile, slice, functions, reducer, pendingReducer, fulfilledReducer, rejectedReducer,
+module.exports = {helpers, loadPure, compile, slice, functions, reducer, pendingReducer, fulfilledReducer, rejectedReducer,
   appliedReducer, startReducer, blank, imported, stateFor, response, direct, unresolved, thunkSource};

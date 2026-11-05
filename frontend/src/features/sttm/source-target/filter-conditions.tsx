@@ -1,8 +1,9 @@
 "use client";
+import { useProjectAttributes } from "../mapping/use-project-attributes";
 import { AiaBox } from '@/components/ui';
 import { AiaText } from '@/components/ui/aia-text';
 
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 
 import type { SxProps, Theme } from "@mui/material/styles";
 import type {
@@ -92,7 +93,7 @@ interface FilterConditionsProps {
   /** Extra styles for the "Filter conditions" title (Select Tables passes its title style). */
   titleSx?: Record<string, string | number>;
   /** Validate and hydrate edited preview SQL back into the visual builder. */
-  onApplySql?: (sql: string) => void | { message?: string } | Promise<void | { message?: string }>;
+  onApplySql?: (sql: string) => void | { message?: string; validationContext?:string } | Promise<void | { message?: string; validationContext?:string }>;
   requireSyncForNext?: boolean;
   previewRevision?: string;
 }
@@ -189,7 +190,11 @@ export function FilterConditions({
   previewRevision = "",
   titleSx,
 }: FilterConditionsProps) {
-  const { setSourcePreviewGate } = useSttmBuilderContext();
+  const { setSourcePreviewGate, sourceValidationSignature, sourceValidation, activeProjectId } = useSttmBuilderContext();
+  const {isLoadingProjectAttributes, projectAttributesError} = useProjectAttributes(activeProjectId);
+  const latestValidationRevision = useRef('');
+  const validationSequence = useRef(0);
+  useEffect(() => () => { validationSequence.current += 1; }, []);
   const cw = { ...DEFAULT_CONTROL_SIZES, ...controlSizes };
 
   const selectDensitySx: SxProps<Theme> = {
@@ -291,7 +296,7 @@ export function FilterConditions({
   const [previewOverrides, setPreviewOverrides] = useState<Partial<Record<"runtime" | "expanded", string>>>({});
   const [isValidatingPreview, setIsValidatingPreview] = useState(false);
   const [isSyncingPreview, setIsSyncingPreview] = useState(false);
-  const [syncApplied, setSyncApplied] = useState(false);
+  const [syncApplied, setSyncApplied] = useState<string | false>(false);
   const previewEditRevision = useRef(0);
   const [validatedGateKey, setValidatedGateKey] = useState<string | null>(null);
   const [previewValidation, setPreviewValidation] = useState<{
@@ -477,6 +482,10 @@ export function FilterConditions({
     return `${header}${indent}(\n${childrenSql}\n${indent})`;
   }, []);
 
+  const filterEditRevision = useRef(0);
+  const queryEditRevision = useRef(0);
+  const emittedFilterRevision = useRef(0);
+  const emittedQueryRevision = useRef(0);
   const onChangeRef = React.useRef(onChange);
   React.useEffect(() => {
     onChangeRef.current = onChange;
@@ -488,6 +497,8 @@ export function FilterConditions({
   }, [onQueryChange]);
 
   React.useEffect(() => {
+    if (emittedFilterRevision.current === filterEditRevision.current) return;
+    emittedFilterRevision.current = filterEditRevision.current;
     const sql = rootGroups.map((g) => generateSQL(g, 0)).join("\n\nAND\n\n");
     onChangeRef.current?.(rootGroups, sql);
   }, [rootGroups, generateSQL]);
@@ -507,6 +518,8 @@ export function FilterConditions({
   );
 
   React.useEffect(() => {
+    if (emittedQueryRevision.current === queryEditRevision.current) return;
+    emittedQueryRevision.current = queryEditRevision.current;
     const whereSql = rootGroups.map((g) => generateSQL(g, 0)).join("\n\nAND\n\n");
     onQueryChangeRef.current?.({
       groups: rootGroups,
@@ -519,6 +532,8 @@ export function FilterConditions({
   }, [generateSQL, groupByItems, groupBySql, orderByItems, orderBySql, rootGroups]);
 
   const setRootGroups = (valOrUpdater: React.SetStateAction<RuleGroup[]>) => {
+    filterEditRevision.current += 1;
+    queryEditRevision.current += 1;
     _setRootGroups(valOrUpdater);
   };
 
@@ -639,6 +654,7 @@ export function FilterConditions({
   };
 
   const handleAddGroupBy = () => {
+    queryEditRevision.current += 1;
     setGroupByItems((prev) => [
       ...prev,
       {
@@ -649,16 +665,19 @@ export function FilterConditions({
   };
 
   const handleUpdateGroupBy = (id: string, field: string) => {
+    queryEditRevision.current += 1;
     setGroupByItems((prev) =>
       prev.map((item) => (item.id === id ? { ...item, field } : item))
     );
   };
 
   const handleDeleteGroupBy = (id: string) => {
+    queryEditRevision.current += 1;
     setGroupByItems((prev) => prev.filter((item) => item.id !== id));
   };
 
   const handleAddOrderBy = () => {
+    queryEditRevision.current += 1;
     setOrderByItems((prev) => [
       ...prev,
       {
@@ -670,12 +689,14 @@ export function FilterConditions({
   };
 
   const handleUpdateOrderBy = (id: string, updates: Partial<OrderByItem>) => {
+    queryEditRevision.current += 1;
     setOrderByItems((prev) =>
       prev.map((item) => (item.id === id ? { ...item, ...updates } : item))
     );
   };
 
   const handleDeleteOrderBy = (id: string) => {
+    queryEditRevision.current += 1;
     setOrderByItems((prev) => prev.filter((item) => item.id !== id));
   };
 
@@ -1034,26 +1055,26 @@ export function FilterConditions({
   const editablePreviewSql = previewOverrides[previewMode] ?? resolvedPreviewSql;
   const hasPreviewOverride = previewOverrides[previewMode] !== undefined;
   const hasPreviewChanges = hasPreviewOverride && editablePreviewSql !== resolvedPreviewSql;
-  const previewGateKey = JSON.stringify([editablePreviewSql, previewRevision]);
+  const previewGateKey = JSON.stringify([editablePreviewSql, previewRevision, sourceValidationSignature]);
+  const validationRevision = JSON.stringify([sourceValidationSignature, previewGateKey]);
+  useLayoutEffect(() => {latestValidationRevision.current = validationRevision;}, [validationRevision]);
   useEffect(() => {
     if (!requireSyncForNext) return;
-    if (syncApplied) {
-      // Applying SQL changes the canvas and often changes its rendered preview.
-      // Bind the successful validation and sync to the resulting canvas revision.
+    if (syncApplied && syncApplied === sourceValidationSignature) {
       setValidatedGateKey(previewGateKey);
-      setSourcePreviewGate({ validated: true, synced: true });
+      setSourcePreviewGate({validated:true,synced:true,contextSignature:sourceValidationSignature,previewKey:previewGateKey,persist:true});
       setSyncApplied(false);
       return;
     }
     if (isSyncingPreview) return;
-    if (requireSyncForNext && validatedGateKey !== previewGateKey) {
-      setSourcePreviewGate({ validated: false, synced: false });
-      if (validatedGateKey !== null) {
-        setValidatedGateKey(null);
-        setPreviewValidation({ type: "error", message: "The query changed. Validate and Sync Up the current SQL before continuing." });
-      }
+    const restored = !isLoadingProjectAttributes && !projectAttributesError && !hasPreviewChanges && sourceValidation?.contextSignature === sourceValidationSignature && sourceValidation.valid && sourceValidation.synced;
+    if (restored) {
+      setValidatedGateKey(previewGateKey);
+      setSourcePreviewGate({validated:true,synced:true,contextSignature:sourceValidationSignature});
+    } else if (validatedGateKey !== previewGateKey || !hasPreviewChanges) {
+      setSourcePreviewGate({validated:false,synced:false,contextSignature:sourceValidationSignature});
     }
-  }, [previewGateKey, requireSyncForNext, setSourcePreviewGate, validatedGateKey, isSyncingPreview, syncApplied]);
+  }, [previewGateKey, requireSyncForNext, setSourcePreviewGate, validatedGateKey, isSyncingPreview, syncApplied, sourceValidationSignature, sourceValidation, hasPreviewChanges, isLoadingProjectAttributes, projectAttributesError]);
 
   const autoPreviewHeight = useMemo(() => {
     const lineCount = editablePreviewSql ? editablePreviewSql.split("\n").length : 1;
@@ -1127,6 +1148,7 @@ export function FilterConditions({
 
   const handlePreviewSqlChange = (nextSql: string) => {
     previewEditRevision.current += 1;
+    if (requireSyncForNext) setSourcePreviewGate({validated:false,synced:false});
     setPreviewOverrides((current) => ({ ...current, [previewMode]: nextSql }));
     setSyncApplied(false);
     setValidatedGateKey(null);
@@ -1136,6 +1158,7 @@ export function FilterConditions({
 
   const handleResetPreviewSql = () => {
     previewEditRevision.current += 1;
+    if (requireSyncForNext) setSourcePreviewGate({validated:false,synced:false});
     setPreviewOverrides((current) => {
       const next = { ...current };
       delete next[previewMode];
@@ -1148,8 +1171,15 @@ export function FilterConditions({
   };
 
   const handleValidatePreviewSql = async (): Promise<boolean> => {
+    const revision = validationRevision;
+    const sequence = ++validationSequence.current;
+    const current = () => sequence === validationSequence.current && latestValidationRevision.current === revision;
     setValidatedGateKey(null);
     if (requireSyncForNext) setSourcePreviewGate({ validated: false, synced: false });
+    if (isLoadingProjectAttributes || projectAttributesError) {
+      setPreviewValidation({type:'error',message:'Wait for the current project Values to load before validating.'});
+      return false;
+    }
     if (!editablePreviewSql.trim()) {
       setPreviewValidation({ type: "error", message: "Enter SQL before validating the query." });
       return false;
@@ -1224,7 +1254,9 @@ export function FilterConditions({
           ),
         filters: rootGroups,
       });
+      if (!current()) return false;
       if (!result.valid) {
+        if (requireSyncForNext) setSourcePreviewGate({validated:false,synced:false,contextSignature:sourceValidationSignature,previewKey:previewGateKey,persist:true});
         setPreviewValidation({
           type: "error",
           message: result.message || "Snowflake did not accept the query.",
@@ -1246,16 +1278,18 @@ export function FilterConditions({
       setValidatedGateKey(previewGateKey);
       // Generated and imported SQL already represent the visual workspace.
       // Only a distinct SQL-editor override needs an explicit Sync Up.
-      if (requireSyncForNext) setSourcePreviewGate({ validated: true, synced: !hasPreviewChanges });
+      if (requireSyncForNext) setSourcePreviewGate({ validated: true, synced: !hasPreviewChanges, contextSignature:sourceValidationSignature,previewKey:previewGateKey,persist:true });
       return true;
     } catch (error) {
+      if (!current()) return false;
+      if (requireSyncForNext) setSourcePreviewGate({validated:false,synced:false,contextSignature:sourceValidationSignature,previewKey:previewGateKey,persist:true});
       setPreviewValidation({
         type: "error",
         message: getApiErrorMessage(error, "Unable to validate the query in Snowflake."),
       });
       return false;
     } finally {
-      setIsValidatingPreview(false);
+      if (sequence === validationSequence.current) setIsValidatingPreview(false);
     }
   };
 
@@ -1281,7 +1315,7 @@ export function FilterConditions({
         return next;
       });
       setPreviewValidation({ type: "success", message: syncResult?.message ?? "Validated SQL is synchronized to the visual builder." });
-      if (requireSyncForNext) setSyncApplied(true);
+      if (requireSyncForNext && syncResult?.validationContext) setSyncApplied(syncResult.validationContext);
     } catch (error) {
       setPreviewValidation({ type: "error", message: getApiErrorMessage(error, "The SQL could not be mapped to the visual builder.") });
     } finally {

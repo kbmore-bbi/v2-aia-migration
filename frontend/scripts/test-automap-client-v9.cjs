@@ -26,7 +26,8 @@ function reevaluation(proposal,{marked=true}={}){
 }
 const originals={source:()=>imported(),emptyConstant:()=>({...blank(),status:'MAPPED',mappingMode:'constant',constantValue:'',rule:'Value'}),
   attribute:()=>({...blank(),status:'MAPPED',mappingMode:'attribute',attributeName:'FirmID',constantValue:'$FirmID',rule:'Value'}),
-  unpublished:()=>({...imported(),status:'UNMAPPED'})};
+  unpublished:()=>({...imported(),validation:null,status:'NEEDS_VALIDATION'})};
+for(const [kind,make] of Object.entries(originals)){originals[kind]=()=>{const value=make();if(value.status==='MAPPED')value.validation=helpers.validatedRow(value,helpers.selectionValidationSignature({activeProjectId:'project'}));return value;};}
 for(const[kind,make]of Object.entries(originals))for(const marked of[true,false])test(`pending reevaluation preserves original ${kind} definition/status (backend marker=${marked})`,()=>{
   const original=make();const state=stateFor(structuredClone(original));begin(state,['NAME']);
   helpers.applyAutoMapResponseToState(state,reevaluation(direct,{marked}));
@@ -47,13 +48,13 @@ for(const kind of['source','emptyConstant','attribute'])test(`failed/unresolved 
   assert.deepEqual(state.mappingSuggestions[0].candidateSourceAttributes,['src.Alternative']);
 });
 test('an invalid non-reevaluated baseline is still not certified by preservation',()=>{
-  const state=stateFor(imported());begin(state,[],{action:'complete'});
+  const state=stateFor({...imported(),validation:null});begin(state,[],{action:'complete'});
   // Explicit preserve-only compatibility operation, not the visible default action.
   const bad=reevaluation(direct);bad.meta.automap_resolution.mode='preserve_and_complete';
   bad.meta.automap_resolution.targets[0].reevaluate=false;
   bad.meta.automap_preserved_targets=['NAME'];
   helpers.applyAutoMapResponseToState(state,bad);
-  assert.equal(state.mappings[0].status,'UNMAPPED');
+  assert.equal(state.mappings[0].status,'NEEDS_VALIDATION');
 });
 test('completion counts distinguish newly applied mappings from unaccepted evidence-review proposals',()=>{
   const state=stateFor(imported(),blank('NEW'),blank('REVIEW'),blank('UNKNOWN'));begin(state,['NAME','NEW','REVIEW','UNKNOWN']);
@@ -62,8 +63,8 @@ test('completion counts distinguish newly applied mappings from unaccepted evide
   result.meta.automap_evidence_review_only_targets=['REVIEW'];
   helpers.applyAutoMapResponseToState(state,result);
   const counts=helpers.autoMapCompletionCounts(state,['NAME','NEW','REVIEW','UNKNOWN'],'run-one',1);
-  assert.deepEqual(counts,{newMappings:1,newProposals:1,replacementProposals:1,preservedDefinitions:1,unresolved:1});
-  assert.match(helpers.autoMapCompletionMessage(4,counts),/1 new mappings, 1 new proposals, 1 replacement proposals/);
+  assert.deepEqual(counts,{newMappings:1,newProposals:1,replacementProposals:1,preservedDefinitions:1,unresolved:2});
+  assert.match(helpers.autoMapCompletionMessage(4,counts),/1 new draft mappings applied, 1 new proposals, 1 replacement proposals/);
 });
 test('completion counts exclude old proposals from a different run or unchecked targets',()=>{
   const state=stateFor(imported(),blank('NEW'));begin(state,['NAME']);

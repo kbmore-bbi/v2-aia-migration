@@ -147,6 +147,9 @@ def transformation_packet(payload: dict[str, Any], *, factor: bool = True) -> di
                        if key not in {"relation_graph", "selected_columns_by_table", "source_tables", "variable_bindings"}},
         "mapping_evidence": evidence, "cte_dependencies": dependencies,
         "workspace_context": deepcopy(context.get("workspace_context") or {})}
+    from app.core.execution_display_names import execution_display_names
+    result["context"]["execution_display_names"] = execution_display_names(context)
+    result["context"]["display_policy"] = "Narrative explanations use display names; executable rules and dependencies retain exact execution references."
     if not factor:
         return result
     from app.core.automap_retrieval import factor_exact_records, factor_exact_text_lines

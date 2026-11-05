@@ -1,6 +1,9 @@
 "use client";
 
-import { AiaBox, AiaStack } from "@/components/ui";
+import { useSttmBuilderContext } from "../sttm/context/sttm-builder-context";
+import { guidanceForRow, reviewCatalog } from "../sttm/mapping/mapping-review-model";
+import { useRowJoinReview } from "../sttm/mapping/use-row-join-review";
+import { AiaBox, AiaStack, AiaButton } from "@/components/ui";
 import { AiaText } from "@/components/ui/aia-text";
 import type { FIRRecommendation } from "@/types/api-contract";
 import { NotificationsNoneRoundedIcon } from "@/utils/icons";
@@ -14,6 +17,11 @@ export function AiChatNotificationsPanel({
   recommendations,
   onSelectRecommendation,
 }: AiChatNotificationsPanelProps) {
+  const {mappings,sources,derivedSources} = useSttmBuilderContext();
+  const openJoinReview = useRowJoinReview();
+  const catalog = reviewCatalog(sources,derivedSources);
+  const joins = mappings.flatMap(row=>guidanceForRow(row).filter(item=>item.kind==='relationship').map(item=>({row,item})));
+  const uniqueJoins = Array.from(new Map(joins.map(entry=>[entry.item.suggestion_id,entry])).values());
   return (
     <AiaBox
       sx={{
@@ -25,7 +33,13 @@ export function AiChatNotificationsPanel({
         py: 1.5,
       }}
     >
-      {recommendations.length === 0 ? (
+      {uniqueJoins.map(({row,item})=><AiaBox key={item.suggestion_id} sx={{border:'1px solid #dbeafe',borderRadius:'8px',p:1.25,mb:1,backgroundColor:'#f8fbff'}}>
+        <AiaText sx={{fontSize:13,fontWeight:700}}>Relationship for {row.targetColumn}</AiaText>
+        <AiaText sx={{fontSize:12.5,mt:.5,overflowWrap:'anywhere'}}>{catalog.display(item.message)}</AiaText>
+        {item.recommendation_status==='saved'?<AiaText sx={{fontSize:12,mt:.5}}>Join saved. {row.status==='MAPPED'?'Mapping validation is current.':'Affected mapping requires revalidation.'}</AiaText>:null}
+        <AiaButton size="small" variant="text" onClick={()=>openJoinReview(row,item)} sx={{fontFamily:'inherit',textTransform:'none',mt:.5}}>Review suggested join</AiaButton>
+      </AiaBox>)}
+      {recommendations.length === 0 && uniqueJoins.length === 0 ? (
         <AiaBox sx={{ py: 7, px: 2, textAlign: "center" }}>
           <NotificationsNoneRoundedIcon sx={{ fontSize: 28, color: "#94a3b8", mb: 1 }} />
           <AiaText sx={{ fontSize: 14, fontWeight: 700, color: "#475569" }}>

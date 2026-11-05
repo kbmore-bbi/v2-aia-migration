@@ -10,7 +10,21 @@ const compiled = ts.transpileModule(fs.readFileSync(filename, 'utf8'), {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
 });
 const loaded = new Module(filename, module);
-loaded.require = require;
+const pureCache = new Map();
+function loadPure(file) {
+  if(pureCache.has(file))return pureCache.get(file).exports;
+  const instance=new Module(file,module);pureCache.set(file,instance);
+  instance.require=name=>{
+    if(name.startsWith('@/')||name.startsWith('.')) {
+      let target=name.startsWith('@/')?path.resolve(__dirname,'../src',name.slice(2)):path.resolve(path.dirname(file),name);
+      if(!path.extname(target))target+='.ts';return loadPure(target);
+    }
+    return require(name);
+  };
+  instance._compile(ts.transpileModule(fs.readFileSync(file,'utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2020}}).outputText,file);
+  return instance.exports;
+}
+loaded.require = name=>name.startsWith('.')?loadPure(path.resolve(path.dirname(filename),name+'.ts')):require(name);
 loaded._compile(compiled.outputText, filename);
 const { selectMappingSqlArtifact, buildMappingCompilerContextHash, normalizeCompilerContextHash, savedCompilerSemanticContext } = loaded.exports;
 const base = { relationGraph: {}, mappings: [], targetTable: 'CRM.HOUSEHOLD', projectId: 'firm-a', firmValues: [{ name: 'FirmID', value: 'A' }] };
@@ -181,7 +195,10 @@ const lifecycleSource = source.statements.filter(node => ts.isFunctionDeclaratio
 const runState = () => ({activeSttmId:'sttm', activeProjectId:'project', pendingManualEditSnapshots:{},
   autoMapRun:{requestId:'run', sttmId:'sttm', projectId:'project', expectedInputs:{}, baseline:{}}});
 const reducerModule = new Module(sliceFile, module);
-reducerModule._compile(ts.transpileModule(`${lifecycleSource}\nmodule.exports = ${rejectionReducer}`, {
+reducerModule.require=name=>name.startsWith('@/')?loadPure(path.resolve(__dirname,'../src',name.slice(2)+'.ts')):require(name);
+reducerModule._compile(ts.transpileModule(`import {rowMappingStatus} from "@/features/sttm/shared/row-validation-state";
+import {selectionValidationSignature} from "@/features/sttm/shared/validation-context";
+${lifecycleSource}\nmodule.exports = ${rejectionReducer}`, {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
 }).outputText, sliceFile);
 const failedState = { ...runState(), mappingLoading: true, autoMapProcessingIds: ['pending'], autoMapStatusMessage: 'Working',
@@ -195,7 +212,10 @@ assert.equal(failedState.errorState.autoMap, 'Context preparation failed');
 console.log('Auto-map rejection state regression passed.');
 
 const fulfilledModule = new Module(sliceFile, module);
-fulfilledModule._compile(ts.transpileModule(`${lifecycleSource}\nmodule.exports = ${fulfilledReducer}`, {
+fulfilledModule.require=reducerModule.require;
+fulfilledModule._compile(ts.transpileModule(`import {rowMappingStatus} from "@/features/sttm/shared/row-validation-state";
+import {selectionValidationSignature} from "@/features/sttm/shared/validation-context";
+${lifecycleSource}\nmodule.exports = ${fulfilledReducer}`, {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
 }).outputText, sliceFile);
 const completedState = { ...runState(), mappingLoading: true, autoMapProcessingIds: ['review'],

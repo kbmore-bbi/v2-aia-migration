@@ -283,6 +283,7 @@ class WorkbenchContextSnapshotV1(BaseModel):
     semantic_bundle: WorkspaceSemanticBundleRef | None = None
     mapping_artifacts: list[dict[str, Any]] = Field(default_factory=list)
     validation_history: list[dict[str, Any]] = Field(default_factory=list)
+    validation_values_signature: str | None = None
     conversation_history: list[dict[str, str]] = Field(default_factory=list)
     auto_map_outcome: dict[str, Any] | None = None
     assistant_memory: dict[str, Any] | None = None

@@ -50,6 +50,7 @@ const originals={
   emptyConstant:()=>({...blank(),status:'MAPPED',mappingMode:'constant',constantValue:'',rule:'Value'}),
   attribute:()=>({...blank(),status:'MAPPED',mappingMode:'attribute',constantValue:'$FirmID',attributeName:'FirmID',valueBindingIds:['firm'],rule:'Value'}),
 };
+for(const [kind,make] of Object.entries(originals)){originals[kind]=()=>{const value=make();value.validation=helpers.validatedRow(value,helpers.selectionValidationSignature({activeProjectId:'project'}));return value;};}
 const unresolved={source_attributes:[],candidate_source_attributes:['src.Possible'],confidence_score:0,
   confidence_reason:'Plausible alternative, not a selected mapping.',transformation_classification:'unresolved',unmatched_reason:'Business rule is missing'};
 for(const [kind,make] of Object.entries(originals))for(const all of [false,true]){

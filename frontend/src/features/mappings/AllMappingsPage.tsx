@@ -109,7 +109,9 @@ function mappingItemFromSttm(
       ? record.description
       : null;
   const createdByName =
-    typeof metadata.actor_user_id === "string" && metadata.actor_user_id.trim()
+    metadata.bootstrap_origin === "project_template" && typeof metadata.created_by_name === "string" && metadata.created_by_name.trim()
+      ? metadata.created_by_name.trim()
+      : typeof metadata.actor_user_id === "string" && metadata.actor_user_id.trim()
       ? metadata.actor_user_id
       : typeof metadata.created_by === "string" && metadata.created_by.trim()
         ? metadata.created_by

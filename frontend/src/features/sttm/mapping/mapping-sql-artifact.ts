@@ -1,3 +1,4 @@
+import { completeMappingDefinition } from "../shared/row-validation-state";
 import { sha256 } from "@noble/hashes/sha256";
 import type { MappingState } from "@/features/sttm/types/sttm.types";
 import type { SemanticContextItem } from "@/types/api-contract";
@@ -80,7 +81,7 @@ export function buildMappingCompilerContextHash(
     semanticContext: input.semanticContext,
     relationGraph: input.relationGraph,
     mappings: input.mappings
-      .filter((mapping) => mapping.status === "MAPPED")
+      .filter(completeMappingDefinition)
       .map((mapping) => ({
         targetColumn: mapping.targetColumn,
         targetType: mapping.targetType,

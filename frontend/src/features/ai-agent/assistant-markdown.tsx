@@ -1,5 +1,6 @@
 'use client';
 
+import Link from 'next/link';
 import React, { useCallback, useState } from 'react';
 import ReactMarkdown, { type Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
@@ -165,7 +166,12 @@ const COMPONENTS: Components = {
   strong: ({ children }) => <AiaBox component="strong" sx={{ fontWeight: 800, color: '#0f172a' }}>{children}</AiaBox>,
   // The default URL transform blanks unsafe schemes; show those as plain text.
   a: ({ href, children }) =>
-    href ? (
+    href && /^\/sttm\/builder\/[^/?#]+\/mapping\?/.test(href) ? (
+      <Link href={href} onClick={() => {
+        const params = new URL(href, window.location.origin).searchParams;
+        window.dispatchEvent(new CustomEvent('sttm:review-row', {detail:{mappingId:params.get('reviewRow'),section:params.get('reviewSection')}}));
+      }} style={{color:'#1d4ed8',textDecoration:'underline'}}>{children}</Link>
+    ) : href ? (
       <AiaBox component="a" href={href} target="_blank" rel="noopener noreferrer" sx={{ color: '#1d4ed8', textDecoration: 'underline' }}>
         {children}
       </AiaBox>

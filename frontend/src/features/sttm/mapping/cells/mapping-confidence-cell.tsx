@@ -12,7 +12,7 @@ import { getConfidenceGroup, normalizeConfidencePercent } from '../mapping-confi
 
 type MappingConfidenceCellProps = {
   confidenceScore?: number | null;
-  status?: 'MAPPED' | 'UNMAPPED' | 'PROCESSING';
+  status?: import('../../types/sttm.types').MappingStatus;
   reason?: string | null;
   businessMeaning?: string | null;
   manuallyEditedAfterAutoMap?: boolean;

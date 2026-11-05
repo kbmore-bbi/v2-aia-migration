@@ -27,6 +27,7 @@ type JoinDefinitionsModalProps = {
   joins: JoinConfig[];
   tables: TableMeta[];
   recommendations?: JoinConfig[];
+  showRecommendations?: boolean;
   recommendationsLoading?: boolean;
   recommendationsError?: string;
   onRetryRecommendations?: () => void;
@@ -471,6 +472,7 @@ export function JoinDefinitionsModal({
   joins,
   tables,
   recommendations = [],
+  showRecommendations = true,
   recommendationsLoading = false,
   recommendationsError,
   onRetryRecommendations,
@@ -484,7 +486,8 @@ export function JoinDefinitionsModal({
   drivingTableId,
 }: JoinDefinitionsModalProps) {
   const { startTour } = useTour();
-  const [activeTab, setActiveTab] = useState<JoinDefinitionsTab>("driving");
+  const [selectedTab, setActiveTab] = useState<JoinDefinitionsTab>("driving");
+  const activeTab = !showRecommendations && selectedTab === "recommendations" ? "joins" : selectedTab;
   const [selectedJoinType, setSelectedJoinType] = useState<JoinType | "ALL">("ALL");
   const [pendingDeleteJoinId, setPendingDeleteJoinId] = useState<string | null>(null);
 
@@ -708,7 +711,7 @@ export function JoinDefinitionsModal({
             >
               Additional Joins ({otherJoins.length})
             </AiaButton>
-            <AiaButton
+            {showRecommendations ? <AiaButton
               variant="text"
               size="medium"
               onClick={() => setActiveTab("recommendations")}
@@ -716,7 +719,7 @@ export function JoinDefinitionsModal({
               sx={tabButtonSx(activeTab === "recommendations")}
             >
               AI Recommendations ({visibleRecommendations.length})
-            </AiaButton>
+            </AiaButton> : null}
           </AiaBox>
         </AiaBox>
 

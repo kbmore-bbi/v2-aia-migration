@@ -525,6 +525,11 @@ def service(agent):
     instance = STTMBuilderService.__new__(STTMBuilderService)
     instance._agent = agent
     instance._source_mapping_agent_name = "AGT_SOURCE_MAPPING"
+    def explain_only(query):
+        # Final sheet candidates now pass the SQL compilation gate as well.
+        assert query.startswith("EXPLAIN USING TEXT ")
+        return SimpleNamespace(collect=lambda: [])
+    instance._query_session = SimpleNamespace(sql=explain_only)
     instance._settings = Settings(_env_file=None, AUTOMAP_CONTEXT_RETRIEVAL_V1=True, AUTOMAP_CONTEXT_MAX_READS=6,
                                   AGENT_OUTBOUND_MESSAGE_MAX_CHARS=60000, AGENT_OUTBOUND_MESSAGE_MAX_BYTES=65536)
     instance._model_guard = SimpleNamespace(assert_model_target_allowed=lambda **kwargs: None)

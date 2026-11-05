@@ -51,6 +51,8 @@ function formatDirectLikeSourceDisplay(
 }
 
 type MappingSourceColumnsCellProps = {
+  children?: React.ReactNode;
+  displayText?: (text: string) => string;
   mappingType: SourceMappingType;
   value: string | null;
   sourceColumns?: string[] | null;
@@ -178,6 +180,8 @@ export function formatCustomSourceColumnsLabel(
 
 export const MappingSourceColumnsCell = ({
   mappingType,
+  children,
+  displayText,
   value,
   sourceColumns,
   firmValueNames = [],
@@ -212,12 +216,13 @@ export const MappingSourceColumnsCell = ({
     .slice(0, 3);
   const candidateLabels = compactCandidateLabels(visibleCandidates);
   const visibleFirCandidates = firCandidates.slice(0, 3);
-  const customSourceParts = formatCustomSourceColumnsParts(value, sourceColumns, firmValueNames);
+  const friendlySources = displayText ? [...resolveCustomSourceColumns(value, sourceColumns).map(displayText), ...firmValueNames] : [];
+  const customSourceParts = friendlySources.length ? {firstName:friendlySources[0],othersCount:friendlySources.length-1} : formatCustomSourceColumnsParts(value, sourceColumns, firmValueNames);
   const plainTextValue = formatCustomSourceColumnsLabel(value, sourceColumns, firmValueNames);
-  const customSourceTooltip = customSourceNames(value, sourceColumns, firmValueNames).join(', ');
+  const customSourceTooltip = (friendlySources.length ? friendlySources : customSourceNames(value, sourceColumns, firmValueNames)).join(', ');
   const showCustomPlaceholder = !customSourceParts;
   const directColumnName = value?.trim() ? columnLeafName(value.trim()) : '';
-  const directDisplayValue = formatDirectLikeSourceDisplay(mappingType, directColumnName);
+  const directDisplayValue = displayText && value ? displayText(value) : formatDirectLikeSourceDisplay(mappingType, directColumnName);
   const showDirectPlaceholder = !directColumnName;
 
   if (mappingType === 'custom') {
@@ -246,6 +251,7 @@ export const MappingSourceColumnsCell = ({
                 flex: 1,
                 minWidth: 0,
                 ...MAPPING_TABLE_BODY_TEXT_SX,
+                ...(displayText && value ? {fontFamily:'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace'} : {}),
                 color: plainTextValue ? undefined : '#94a3b8',
                 lineHeight: 1.45,
                 textAlign: 'left',
@@ -303,6 +309,7 @@ export const MappingSourceColumnsCell = ({
             </span>
           </AiaTooltip>
         </AiaBox>
+        {children}
       </AiaTableCellPrimitive>
     );
   }
@@ -345,6 +352,7 @@ export const MappingSourceColumnsCell = ({
             }}
           />
         </AiaBox>
+        {children}
       </AiaTableCellPrimitive>
     );
   }
@@ -369,6 +377,7 @@ export const MappingSourceColumnsCell = ({
               flex: 1,
               minWidth: 0,
               ...MAPPING_TABLE_BODY_TEXT_SX,
+              ...(displayText && value ? {fontFamily:'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace'} : {}),
               color: directDisplayValue ? undefined : '#94a3b8',
               lineHeight: 1.45,
               textAlign: 'left',
@@ -381,7 +390,8 @@ export const MappingSourceColumnsCell = ({
                 : {
                     maxHeight: '100%',
                     overflow: 'hidden',
-                    whiteSpace: 'nowrap',
+                    whiteSpace: 'normal',
+                    overflowWrap: 'anywhere',
                     textOverflow: 'ellipsis',
                   }),
             }}
@@ -551,6 +561,7 @@ export const MappingSourceColumnsCell = ({
           </AiaBox>
         ) : null}
       </AiaBox>
+      {children}
     </AiaTableCellPrimitive>
   );
 };

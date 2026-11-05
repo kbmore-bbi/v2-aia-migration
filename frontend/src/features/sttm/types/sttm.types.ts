@@ -1,6 +1,8 @@
 
 import type { UserSession } from "@/types/user";
 import type {
+  AutoMapCandidate,
+  AutoMapSuggestion,
   AssistantInferenceRecord,
   AssistantPreferenceState,
   AssistantSignal,
@@ -440,7 +442,7 @@ export type SttmBuilderContextValue = {
 
   // Actions — AI
   autoMapAdvancedEnabled?: boolean;
-  runAutoMap: (options?: { action?: "complete" | "retry_unresolved" | "reeval_all" }) => void;
+  runAutoMap: (options?: { action?: "complete" | "retry_unresolved" | "reeval_all"; mappingIds?: string[] }) => void;
   dismissAutoMapCompletionNotice: () => void;
   sendChatMessage: (message: string) => void;
   setActiveProjectIdentity: (payload: {
@@ -503,7 +505,9 @@ export type SttmBuilderContextValue = {
   sourceFilterGroups: RuleGroup[];
   sourceQuerySql: string;
   sourcePreviewGate: { validated: boolean; synced: boolean };
-  setSourcePreviewGate: (gate: { validated: boolean; synced: boolean }) => void;
+  sourceValidationSignature: string;
+  sourceValidation: import("../shared/validation-context").SourceValidation | null;
+  setSourcePreviewGate: (gate: { validated: boolean; synced: boolean; contextSignature?:string; previewKey?:string; persist?:boolean }) => void;
   sourceGroupBySql: string;
   sourceOrderBySql: string;
   sourceQueryModifiers?: Record<string, string>;
@@ -544,6 +548,10 @@ export type SttmBuilderContextValue = {
     updates: Partial<MappingState>,
     options?: { skipDirtyTracking?: boolean },
   ) => void;
+  selectSheetCandidate: (mappingId: string, candidateId: string, confirm?: boolean, validateOnly?: boolean) => Promise<void>;
+  undoSheetSuggestion: (mappingId: string) => void;
+  selectJoinReviewSources: (ids: string[]) => void;
+  saveReviewedJoin: (join: JoinConfig & {recommendationId?:string}) => void;
   cancelPendingManualMappingEdits: () => void;
   commitPendingManualMappingEdits: () => void;
   toggleMappingSelection: (id: string) => void;
@@ -557,6 +565,8 @@ export type SttmBuilderContextValue = {
   setCompiledMappingResult: (payload: {
     scriptSql?: string | null;
     ready?: boolean;
+    validatedRows?: Array<{id:string;definitionSignature:string}>;
+    validationContext?: string;
     generatedSql: string;
     previewSql: string;
     contextHash: string;
@@ -600,10 +610,16 @@ export type ParsedSqlWorkspaceApplyPayload = {
   sql: string;
 };
 
-export type MappingStatus = "MAPPED" | "UNMAPPED" | "PROCESSING";
+export type MappingStatus = "MAPPED" | "UNMAPPED" | "PROCESSING" | "NEEDS_VALIDATION" | "VALIDATION_FAILED";
 export type MappingRuleType = "Direct" | "Select..." | "Custom" | string;
 
 export interface MappingState {
+  validation?: import("../shared/row-validation-state").RowValidation | null;
+  aiCandidates?: AutoMapCandidate[];
+  aiSuggestions?: AutoMapSuggestion[];
+  selectedAiCandidateId?: string | null;
+  aiReviewStatus?: "unreviewed" | "confirmed" | "edited" | null;
+  aiUndoSnapshot?: Partial<MappingState> | null;
   targetSqlName?: string;
   learningOrigin?: { kind: "assistant_apply"; requestId: string | null; artifactType: string | null } | null;
   id: string;

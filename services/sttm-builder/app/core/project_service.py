@@ -1290,6 +1290,7 @@ class ProjectService:
                         user_id=user_id,
                         session_id=None,
                         thread_id=None,
+                        display_name=display_name,
                         emit_fir=False,
                     )
                 )
@@ -1722,6 +1723,7 @@ class ProjectService:
         session_id: str | None,
         thread_id: str | None,
         emit_fir: bool = True,
+        display_name: str | None = None,
     ) -> STTMRecord:
         if payload.precedent_links:
             # Validate before inserting so a missing migration cannot leave an
@@ -1750,6 +1752,8 @@ class ProjectService:
             "mapping_name": sttm_name,
             "mapping_description": payload.description or "",
         }
+        if display_name and payload.metadata.get("bootstrap_origin") == "project_template":
+            sttm_metadata["created_by_name"] = display_name.strip()
         is_historical_import = str(payload.metadata.get("source") or "").lower() == "historical_import"
         snapshot_json = json.dumps(
             self._normalize_json_value(snapshot), default=str, allow_nan=False
@@ -2007,6 +2011,44 @@ class ProjectService:
             ).collect()
         return self.list_mapping_links(sttm_id)
 
+    def _with_template_creator_names(self, mappings: list[STTMRecord]) -> list[STTMRecord]:
+        pending = {
+            str(item.metadata.get("actor_user_id") or "").strip()
+            for item in mappings
+            if item.metadata.get("bootstrap_origin") == "project_template"
+            and not str(item.metadata.get("created_by_name") or "").strip()
+            and str(item.metadata.get("actor_user_id") or "").strip().lstrip("+-").isdigit()
+        }
+        if not pending:
+            return mappings
+        table = getattr(self._settings, "qualified_users_table", None)
+        if not table:
+            return mappings
+        try:
+            columns = self._table_columns(table)
+            display_columns = [column for column in ("DISPLAY_NAME", "SNOWFLAKE_USER", "USERNAME", "USER_NAME") if column in columns]
+            if "USER_ID" not in columns or not display_columns:
+                return mappings
+            names = [f"NULLIF(TRIM(TO_VARCHAR({column})), '')" for column in display_columns]
+            display_sql = names[0] if len(names) == 1 else f"COALESCE({', '.join(names)})"
+            rows = self._session.sql(
+                f"SELECT TO_VARCHAR(USER_ID) AS CREATOR_ID, {display_sql} AS CREATOR_NAME "
+                f"FROM {table} WHERE TO_VARCHAR(USER_ID) IN ({', '.join('?' for _ in pending)})",
+                params=sorted(pending),
+            ).collect()
+            resolved = {str(row.as_dict().get("CREATOR_ID") or ""): str(row.as_dict().get("CREATOR_NAME") or "").strip() for row in rows}
+        except Exception as exc:
+            logger.debug("Template creator display names unavailable: %s", exc)
+            return mappings
+        result = []
+        for item in mappings:
+            name = resolved.get(str(item.metadata.get("actor_user_id") or "").strip())
+            if (name and item.metadata.get("bootstrap_origin") == "project_template"
+                    and not str(item.metadata.get("created_by_name") or "").strip()):
+                item = item.model_copy(update={"metadata": {**item.metadata, "created_by_name": name}})
+            result.append(item)
+        return result
+
     def list_sttms(self, project_id: str) -> list[STTMRecord]:
         self.ensure_storage_exists()
         order_by = self._order_by_expr(
@@ -2024,13 +2066,14 @@ class ProjectService:
             """
         ).collect()
         counts = self._mapping_counts_by_sttm()
-        return [self._sttm_from_row(row.as_dict(), mapping_counts=counts.get(str(row.as_dict().get("STTM_ID")), {})) for row in rows]
+        return self._with_template_creator_names([self._sttm_from_row(row.as_dict(), mapping_counts=counts.get(str(row.as_dict().get("STTM_ID")), {})) for row in rows])
 
     def list_all_projects_summary(self) -> tuple[list[ProjectRecord], list[STTMRecord]]:
-        """Return all projects and all STTMs in 2 queries instead of N+1.
+        """Return all projects and STTMs without per-mapping queries.
 
         Query 1: all projects with per-project STTM lifecycle counts.
         Query 2: all STTMs with per-STTM mapping row counts.
+        Older template creator names use one optional batched profile lookup.
 
         The frontend is responsible for grouping STTMs under their project.
         """
@@ -2059,7 +2102,7 @@ class ProjectService:
             self._sttm_from_row(row.as_dict(), mapping_counts=counts.get(str(row.as_dict().get("STTM_ID")), {}))
             for row in rows
         ]
-        return projects, sttms
+        return projects, self._with_template_creator_names(sttms)
 
     def get_sttm_record(self, sttm_id: str, *, include_counts: bool = True) -> STTMRecord | None:
         self.ensure_storage_exists()
@@ -2073,7 +2116,7 @@ class ProjectService:
         if not rows:
             return None
         counts = self._mapping_counts_by_sttm().get(sttm_id, {}) if include_counts else {}
-        return self._sttm_from_row(rows[0].as_dict(), mapping_counts=counts)
+        return self._with_template_creator_names([self._sttm_from_row(rows[0].as_dict(), mapping_counts=counts)])[0]
 
     def get_sttm_detail(
         self,
@@ -3502,6 +3545,12 @@ class ProjectService:
                         "confidence": item.get("confidence"),
                         "confidence_reason": item.get("confidence_reason") or "",
                         "alternatives": item.get("alternatives") or [],
+                        "ai_candidates": item.get("ai_candidates") or [],
+                        "ai_suggestions": item.get("ai_suggestions") or [],
+                        "validation": item.get("validation"),
+                        "selected_ai_candidate_id": item.get("selected_ai_candidate_id"),
+                        "ai_review_status": item.get("ai_review_status"),
+                        "ai_undo_snapshot": item.get("ai_undo_snapshot"),
                         "agent_artifact_id": item.get("agent_artifact_id") or "",
                         "semantic_bundle_id": semantic_bundle_id or "",
                         "semantic_bundle_hash": semantic_bundle_hash or "",
@@ -3588,6 +3637,12 @@ class ProjectService:
                         "confidence": item.get("confidence"),
                         "confidence_reason": item.get("confidence_reason") or "",
                         "alternatives": item.get("alternatives") or [],
+                        "ai_candidates": item.get("ai_candidates") or [],
+                        "ai_suggestions": item.get("ai_suggestions") or [],
+                        "validation": item.get("validation"),
+                        "selected_ai_candidate_id": item.get("selected_ai_candidate_id"),
+                        "ai_review_status": item.get("ai_review_status"),
+                        "ai_undo_snapshot": item.get("ai_undo_snapshot"),
                         "agent_artifact_id": item.get("agent_artifact_id") or "",
                         "semantic_bundle_id": semantic_bundle_id or "",
                         "semantic_bundle_hash": semantic_bundle_hash or "",
@@ -4403,6 +4458,12 @@ class ProjectService:
                         "confidence": condition.get("confidence"),
                         "confidence_reason": condition.get("confidence_reason"),
                         "alternatives": condition.get("alternatives") if isinstance(condition.get("alternatives"), list) else [],
+                        "ai_candidates": condition.get("ai_candidates") or [],
+                        "ai_suggestions": condition.get("ai_suggestions") or [],
+                        "validation": condition.get("validation"),
+                        "selected_ai_candidate_id": condition.get("selected_ai_candidate_id"),
+                        "ai_review_status": condition.get("ai_review_status"),
+                        "ai_undo_snapshot": condition.get("ai_undo_snapshot"),
                         "agent_artifact_id": condition.get("agent_artifact_id"),
                         "semantic_bundle_id": condition.get("semantic_bundle_id"),
                         "semantic_bundle_hash": condition.get("semantic_bundle_hash"),

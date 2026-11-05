@@ -72,6 +72,9 @@ import {
   useConfirmMappedRowChange,
 } from './use-confirm-mapped-row-change';
 import { useMappingUndo } from './use-mapping-undo';
+import { MappingRowCandidates } from "./mapping-row-candidates";
+import { reviewCatalog } from './mapping-review-model';
+import { useSearchParams } from 'next/navigation';
 import DirectSourcePickerModal from './direct-source-picker-modal';
 
 const MAPPING_ACTION_OUTLINED_BUTTON_SX = {
@@ -222,6 +225,8 @@ const STATUS_FILTER_OPTIONS = [
   { label: 'All', value: '' },
   { label: 'Mapped', value: 'MAPPED' },
   { label: 'Unmapped', value: 'UNMAPPED' },
+  { label: 'Needs validation', value: 'NEEDS_VALIDATION' },
+  { label: 'Validation failed', value: 'VALIDATION_FAILED' },
 ];
 
 const headerCellSx = MAPPING_TABLE_HEADER_CELL_SX;
@@ -335,6 +340,7 @@ const SourceTargetAttributeMapping = () => {
   const { openChat, setPanelView } = useAiChatLayout();
   const {
     mappings,
+    sources,
     selectedMappingIds,
     toggleMappingSelection,
     selectAllMappings,
@@ -363,6 +369,22 @@ const SourceTargetAttributeMapping = () => {
     getWorkspaceSnapshot,
   } = useSttmBuilderContext();
   const { notifyTourContextChanged } = useTour();
+  const reviewNames = useMemo(() => reviewCatalog(sources, derivedSources), [sources, derivedSources]);
+  const reviewSearch = useSearchParams();
+  const [reviewFocus, setReviewFocus] = useState<{mappingId: string; section: string; nonce: number} | null>(null);
+  const reviewScrollDone = useRef<number | null>(null);
+  useEffect(() => {
+    const focus = (event?: Event) => {
+      const detail = (event as CustomEvent)?.detail;
+      const mappingId = detail?.mappingId ?? reviewSearch.get('reviewRow');
+      if (!mappingId || !mappings.some(row => row.id === mappingId)) return;
+      setReviewFocus({mappingId, section: detail?.section ?? reviewSearch.get('reviewSection') ?? 'candidates', nonce: Date.now()});
+      setExpandedConfidenceGroups({high:true,medium:true,low:true});
+    };
+    focus(); window.addEventListener('sttm:review-row',focus);
+    return () => window.removeEventListener('sttm:review-row',focus);
+  }, [reviewSearch, mappings.length]);
+
   // The completion result stays in the Auto-map status block; only a clean
   // success hides itself, results needing review wait to be dismissed.
   useEffect(() => {
@@ -383,7 +405,7 @@ const SourceTargetAttributeMapping = () => {
   const [recommendationUndoByRow, setRecommendationUndoByRow] = useState<Record<string, {
     sourceColumn: string | null;
     sourceColumns: string[];
-    status: "MAPPED" | "UNMAPPED" | "PROCESSING";
+    status: import("../types/sttm.types").MappingStatus;
     confidenceScore: number | null;
     confidenceReason: string | null;
     manuallyEditedAfterAutoMap?: boolean;
@@ -584,6 +606,7 @@ const SourceTargetAttributeMapping = () => {
       String(value ?? '').toLowerCase().includes(query.trim().toLowerCase());
 
     return sortedMappings.filter((row) => {
+      if (row.id === reviewFocus?.mappingId) return true;
       const previewType = formatSqlType(row.sourceType ?? row.targetType ?? undefined);
       const sourceColumns =
         row.sourceColumns && row.sourceColumns.length
@@ -630,7 +653,7 @@ const SourceTargetAttributeMapping = () => {
       }
       return true;
     });
-  }, [columnFilters, sortedMappings]);
+  }, [columnFilters, sortedMappings, reviewFocus]);
 
   useEffect(() => {
     if (selectedMappingIds.length > 0) {
@@ -767,6 +790,19 @@ const SourceTargetAttributeMapping = () => {
     expandableRowsForDisplay.length,
     maxPage,
   ]);
+
+  useEffect(() => {
+    if (!reviewFocus || reviewScrollDone.current === reviewFocus.nonce) return;
+    const index = expandableRowsForDisplay.findIndex(row => row.id === reviewFocus.mappingId);
+    if (index < 0) return;
+    const destination = Math.floor(index / rowsPerPage);
+    if (page !== destination) { setPage(destination); return; }
+    const frame = requestAnimationFrame(() => {
+      const element = document.getElementById(`mapping-row-${reviewFocus.mappingId}`);
+      if (element) { element.scrollIntoView({block:'center',behavior:'smooth'}); reviewScrollDone.current = reviewFocus.nonce; }
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [reviewFocus, expandableRowsForDisplay, rowsPerPage, page, paginatedBodyItems]);
 
   const paginatedMappings = useMemo(
     () =>
@@ -1283,7 +1319,8 @@ const SourceTargetAttributeMapping = () => {
               return (
                 <AiaTableRowPrimitive
                   key={row.id}
-                  sx={MAPPING_TABLE_ROW_SX}
+                  id={`mapping-row-${row.id}`}
+                  sx={{...MAPPING_TABLE_ROW_SX, ...(reviewFocus?.mappingId === row.id ? {outline:'2px solid #93c5fd',outlineOffset:-2} : {})}}
                 >
                   <AiaCheckboxCell
                     checked={isSelected}
@@ -1542,20 +1579,23 @@ const SourceTargetAttributeMapping = () => {
                     }}
                     width={columnWidths.sourceColumn}
                     minWidth={MAPPING_COLUMN_MIN_WIDTH.sourceColumn}
-                    confidenceReason={row.confidenceReason}
-                    businessMeaning={row.description ?? row.nlRule ?? null}
+                    confidenceReason={reviewNames.display(row.confidenceReason ?? '')}
+                    businessMeaning={reviewNames.display(row.description ?? row.nlRule ?? '')}
                     candidateSourceColumns={row.candidateSourceColumns}
                     sx={scrollableBodyCellSx}
-                  />
+                    displayText={row.mappingMode === 'constant' || row.mappingMode === 'attribute' ? undefined : reviewNames.display}
+                  >
+                    <MappingRowCandidates row={row} />
+                  </MappingSourceColumnsCell>
 
                   {showConfidenceColumn ? (
                     <MappingConfidenceCell
                       confidenceScore={row.confidenceScore}
                       status={row.status}
-                      reason={row.confidenceReason}
-                      businessMeaning={row.description ?? row.nlRule ?? null}
+                      reason={reviewNames.display(row.confidenceReason ?? '')}
+                      businessMeaning={reviewNames.display(row.description ?? row.nlRule ?? '')}
                       manuallyEditedAfterAutoMap={Boolean(row.manuallyEditedAfterAutoMap)}
-                      manuallySaved={Boolean(row.manuallySaved)}
+                      manuallySaved={Boolean(row.manuallySaved && !row.aiCandidates?.length)}
                       width={columnWidths.confidence}
                       minWidth={MAPPING_COLUMN_MIN_WIDTH.confidence}
                       sx={scrollableBodyCellSx}
@@ -1606,6 +1646,7 @@ const SourceTargetAttributeMapping = () => {
 
                   <MappingStatusCell
                     status={isProcessing ? 'PROCESSING' : row.status}
+                    details={row.status === 'VALIDATION_FAILED' ? row.validation?.error || 'The current mapping has a blocking validation error.' : row.status === 'NEEDS_VALIDATION' ? 'The definition is incomplete or needs validation against the current sources, joins and Values.' : undefined}
                     align="left"
                     width={columnWidths.status}
                     minWidth={MAPPING_COLUMN_MIN_WIDTH.status}

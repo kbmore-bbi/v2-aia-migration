@@ -1003,14 +1003,14 @@ def test_invalid_baseline_real_proxy_partial_then_terminal_reducer(monkeypatch, 
     if legacy_partial:
         partials[0].meta.pop("automap_resolution", None)
     original, replay = replay_proxy_in_frontend(req, partials, terminal)
-    assert replay["rows"] == [{**original[0], "status": "UNMAPPED"}, original[1]]
-    assert replay["trace"][-1][0]["status"] == "UNMAPPED"
+    assert replay["rows"] == [{**row, "status": "NEEDS_VALIDATION"} for row in original]
+    assert replay["trace"][-1][0]["status"] == "NEEDS_VALIDATION"
     assert not replay["reviews"]
     assert terminal.data.status == STTMStatus.NEEDS_INPUT
     assert terminal.meta["auto_mapping_review"]["unresolved_count"] == 1
     assert terminal.meta["automap_resolution"]["execution_status"] == "blocked"
     if not legacy_partial:
-        assert replay["trace"][0][0]["status"] == "UNMAPPED"
+        assert replay["trace"][0][0]["status"] == "NEEDS_VALIDATION"
         diagnostics = partials[0].meta["automap_resolution"]
         assert diagnostics["targets"] == terminal.meta["automap_resolution"]["targets"][:1]
         assert diagnostics["mode"] == "preserve_and_complete"
@@ -1083,11 +1083,11 @@ def test_authored_rule_presence_not_validity_controls_baseline_and_actual_apply(
     for index, row in enumerate(replay["rows"]):
         target = f"COL_{index}"
         if target in retained:
-            expected = {**original[index], "status": "UNMAPPED"} if target in pending else original[index]
+            expected = {**original[index], "status": "NEEDS_VALIDATION"}
             assert row == expected
             assert all(snapshot[index]["rule"] == original[index]["rule"] for snapshot in replay["trace"])
         elif target in pending:
-            assert row["status"] == "MAPPED"
+            assert row["status"] == "NEEDS_VALIDATION"
             assert row["sourceColumn"] == f"DB.SRC.SOURCE.{target}"
             assert row["rule"] == "Direct"
     assert req.model_dump(mode="json") == before

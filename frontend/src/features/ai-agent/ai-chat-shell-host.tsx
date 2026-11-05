@@ -14,6 +14,7 @@ import {
 import { useAiChatLayout } from '@/features/ai-agent/ai-chat-layout-context';
 import AIAgentPanel from '@/features/ai-agent/ai-agent-panel';
 import { AiChatHistoryPanel } from '@/features/ai-agent/ai-chat-history-panel';
+import { guidanceForRow } from '../sttm/mapping/mapping-review-model';
 import { AiChatNotificationsPanel } from '@/features/ai-agent/ai-chat-notifications-panel';
 import { AiChatSidebarHeader } from '@/features/ai-agent/ai-chat-sidebar-header';
 import { useSttmBuilderContext } from '@/features/sttm/context/sttm-builder-context';
@@ -53,7 +54,8 @@ export function AiChatRailTab() {
         beginRailTouchDrag,
         resolvedRecommendationIds,
     } = useAiChatLayout();
-    const { firRecommendations, firPrimaryQuestion } = useSttmBuilderContext();
+    const { firRecommendations, firPrimaryQuestion, mappings } = useSttmBuilderContext();
+    const rowJoinRecommendationCount = new Set(mappings.flatMap(row=>guidanceForRow(row).filter(item=>item.kind==='relationship').map(item=>item.suggestion_id))).size;
     const [railHovered, setRailHovered] = useState(false);
     const isRailExpanded = railHovered;
     const notificationCount = useMemo(() => {
@@ -188,7 +190,8 @@ export function AiChatSidebarPanel() {
         toggleFullscreen,
         beginSidebarResize,
     } = useAiChatLayout();
-    const { firRecommendations, firPrimaryQuestion } = useSttmBuilderContext();
+    const { firRecommendations, firPrimaryQuestion, mappings } = useSttmBuilderContext();
+    const rowJoinRecommendationCount = new Set(mappings.flatMap(row=>guidanceForRow(row).filter(item=>item.kind==='relationship').map(item=>item.suggestion_id))).size;
     const openRecommendations = useMemo(() => {
         const byId = new Map(
             firRecommendations
@@ -256,7 +259,7 @@ export function AiChatSidebarPanel() {
                     onShowNotifications={handleShowNotifications}
                     onBackToChat={() => setPanelView('chat')}
                     onClose={closeChat}
-                    notificationCount={openRecommendations.length}
+                    notificationCount={openRecommendations.length + rowJoinRecommendationCount}
                     historySearch={historySearch}
                     onHistorySearchChange={setHistorySearch}
                 />

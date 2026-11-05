@@ -195,3 +195,96 @@ def test_json_contract_restricts_approved_tables_and_columns() -> None:
         "NAME",
     ]
     assert columns["HOUSEHOLD"][0]["semantic_role"] == "primary_key"
+
+
+def test_all_ten_template_mappings_receive_the_authenticated_creator_display_name():
+    service = _service()
+    targets = [ProjectTemplateTarget(logical_target_key=f"CRM.TARGET_{index}", table_name=f"TARGET_{index}",
+        physical_fqn=f"CLIENT_DB.TARGETS.TARGET_{index}", columns=[{"name": "ID", "type": "NUMBER"}], column_count=1)
+        for index in range(10)]
+    template = _template().model_copy(update={"target_schema": "TARGETS", "available_targets": targets})
+    service.get_project_templates = lambda **kwargs: [template]
+    service.list_projects = lambda: []
+    service.create_project = lambda payload, **kwargs: ProjectRecord(project_id="project", project_name=payload.project_name, metadata=payload.metadata)
+    creators = []
+    def create(project_id, payload, **kwargs):
+        creators.append((kwargs["user_id"], kwargs["display_name"]))
+        return STTMRecord(sttm_id=str(len(creators)), project_id=project_id, sttm_name=payload.sttm_name, metadata=payload.metadata)
+    service.create_sttm = create
+    result = service.create_project_from_template(ProjectCreateFromTemplateRequest(project_name="All targets",
+        source_system_key="REDTAIL", target_database="CLIENT_DB", target_schema="TARGETS", idempotency_key="all-ten-targets"),
+        user_id="42", display_name="Ankur Sharma")
+    assert len(result.mappings) == 10
+    assert creators == [("42", "Ankur Sharma")] * 10
+
+
+def test_template_mapping_persists_display_name_without_replacing_numeric_actor_identity():
+    import json
+    from app.schema.project import STTMCreateRequest
+    service = _service()
+    service._settings = SimpleNamespace(snowflake_sttm_table="DB.META.STTMS")
+    service._qualified_name = lambda name: name
+    service._validate_project_value_bindings = lambda *args: None
+    service._actor_column_values = lambda table, actor: {"ACTOR_USER_ID": service._quote_literal(actor)}
+    service._order_by_expr = lambda *args: "STTM_ID"
+    written = {}
+    service._insert_existing_columns_bound = lambda table, values: written.update(values)
+    def sql(statement):
+        metadata = json.loads(written["STTM_METADATA"][1][0])
+        row = {"STTM_ID": "7", "PROJECT_ID": "project", "STTM_NAME": "Redtail → Household", "STTM_METADATA": metadata}
+        return SimpleNamespace(collect=lambda: [SimpleNamespace(as_dict=lambda: row)])
+    service._session = SimpleNamespace(sql=sql)
+    result = service.create_sttm("project", STTMCreateRequest(sttm_name="Redtail → Household", metadata={"bootstrap_origin": "project_template"}),
+        user_id="42", display_name="Ankur Sharma", session_id=None, thread_id=None, emit_fir=False)
+    assert written["ACTOR_USER_ID"] == "'42'"
+    assert result.metadata["actor_user_id"] == "42"
+    assert result.metadata["created_by_name"] == "Ankur Sharma"
+    assert result.sttm_name == "Redtail → Household"
+
+
+def test_legacy_template_creator_lookup_is_batched_and_does_not_relabel_manual_mappings():
+    service = _service()
+    service._settings = SimpleNamespace(qualified_users_table="DB.META.USERS")
+    service._table_columns = lambda table: {"USER_ID", "DISPLAY_NAME", "SNOWFLAKE_USER"}
+    calls = []
+    def sql(statement, params=None):
+        calls.append((statement, params))
+        return SimpleNamespace(collect=lambda: [SimpleNamespace(as_dict=lambda: {"CREATOR_ID": "42", "CREATOR_NAME": "Ankur Sharma"}),
+            SimpleNamespace(as_dict=lambda: {"CREATOR_ID": "84", "CREATOR_NAME": "Another Creator"})])
+    service._session = SimpleNamespace(sql=sql)
+    mappings = [STTMRecord(sttm_id=str(index), project_id="project", metadata={"bootstrap_origin": "project_template", "actor_user_id": "42"}) for index in range(10)]
+    manual = STTMRecord(sttm_id="manual", project_id="project", metadata={"actor_user_id": "42"})
+    known = STTMRecord(sttm_id="known", project_id="project", metadata={"bootstrap_origin": "project_template", "actor_user_id": "42", "created_by_name": "Original name"})
+    another = STTMRecord(sttm_id="another", project_id="project", metadata={"bootstrap_origin": "project_template", "actor_user_id": "84"})
+    before = [item.model_dump() for item in mappings]
+    result = service._with_template_creator_names([*mappings, manual, known, another])
+    assert len(calls) == 1
+    assert calls[0][1] == ["42", "84"]
+    assert "42" not in calls[0][0]
+    assert [item.metadata["created_by_name"] for item in result[:10]] == ["Ankur Sharma"] * 10
+    assert result[-3] is manual and "created_by_name" not in manual.metadata
+    assert result[-2].metadata["created_by_name"] == "Original name"
+    assert result[-1].metadata["created_by_name"] == "Another Creator"
+    assert [item.model_dump() for item in mappings] == before
+
+
+def test_unavailable_optional_creator_profile_does_not_break_mapping_loading():
+    service = _service()
+    service._settings = SimpleNamespace(qualified_users_table="DB.META.USERS")
+    service._table_columns = lambda table: {"USER_ID", "DISPLAY_NAME"}
+    def unavailable(*args, **kwargs):
+        raise RuntimeError("Profile table unavailable")
+    service._session = SimpleNamespace(sql=unavailable)
+    mappings = [STTMRecord(sttm_id="template", project_id="project", metadata={"bootstrap_origin": "project_template", "actor_user_id": "42"})]
+    assert service._with_template_creator_names(mappings) is mappings
+
+
+def test_manual_mapping_creator_is_not_looked_up_or_relabelled():
+    service = _service()
+    def unexpected(*args, **kwargs):
+        raise AssertionError("Manual mappings must not enter the template creator lookup")
+    service._table_columns = unexpected
+    service._session = SimpleNamespace(sql=unexpected)
+    mappings = [STTMRecord(sttm_id="manual", project_id="project", metadata={"actor_user_id": "42"})]
+    assert service._with_template_creator_names(mappings) is mappings
+    assert mappings[0].metadata == {"actor_user_id": "42"}

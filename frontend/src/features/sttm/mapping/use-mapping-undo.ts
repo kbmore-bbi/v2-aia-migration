@@ -14,6 +14,8 @@ type MappingUndoEntry = {
 function cloneMappingState(row: MappingState): MappingState {
   return {
     ...row,
+    aiCandidates: row.aiCandidates ? JSON.parse(JSON.stringify(row.aiCandidates)) : undefined,
+    aiUndoSnapshot: row.aiUndoSnapshot ? JSON.parse(JSON.stringify(row.aiUndoSnapshot)) : null,
     sourceColumns: row.sourceColumns ? [...row.sourceColumns] : undefined,
     candidateSourceColumns: row.candidateSourceColumns
       ? [...row.candidateSourceColumns]

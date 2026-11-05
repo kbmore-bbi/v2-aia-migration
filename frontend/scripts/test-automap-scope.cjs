@@ -101,7 +101,7 @@ test('a second click cannot create another active job',()=>{
 });
 
 function harness({change,valuesChange=false,options,advanced=true}={}){
-  const state={...pending(),sources:[{qualifiedName:'D.S.SOURCE',isSelected:true}],targets:[{qualifiedName:'D.T.TARGET',isSelected:true}],
+  const state={...pending(),sources:[{tableId:'D.S.SOURCE',tableName:'SOURCE',qualifiedName:'D.S.SOURCE',isSelected:true}],targets:[{qualifiedName:'D.T.TARGET',isSelected:true}],
     derivedSources:[],sourceAttributeGroups:[{columns:[{name:'Name'}]}],
     targetAttributeGroup:{qualifiedName:'D.T.TARGET',columns:[{name:'NAME'},{name:'NEW'}]},
     semanticBundleId:'bundle',semanticContextItems:[{}],relationships:[],activeSttmId:'one',activeProjectId:'project'};

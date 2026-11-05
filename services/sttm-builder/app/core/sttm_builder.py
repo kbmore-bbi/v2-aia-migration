@@ -1062,11 +1062,12 @@ class STTMBuilderService:
                 "selective_transformation_stage_ms": round((time.perf_counter() - started) * 1000, 1),
             }}
             response._auto_map_execution = None
-            return response
+            from app.core.automap_row_candidates import validate_row_candidates
+            return await asyncio.to_thread(validate_row_candidates, self, req, response)
         response = await self._repair_direct_source_bindings(
             req, response, governance_decision=governance_decision,
         )
-        if req.meta.get("auto_map_defer_complex_transformation"):
+        if req.meta.get("auto_map_defer_complex_transformation") and not req.meta.get("auto_map_sheet_review_v1"):
             response.meta = {
                 **(response.meta or {}),
                 "auto_mapping_worker": {
@@ -1114,7 +1115,8 @@ class STTMBuilderService:
             },
         }
         response._auto_map_execution = None
-        return response
+        from app.core.automap_row_candidates import validate_row_candidates
+        return await asyncio.to_thread(validate_row_candidates, self, req, response)
 
     def _auto_map_retrieval_enabled(self, req) -> bool:
         from app.core.automap_batch import fast_project_enabled
@@ -5310,6 +5312,13 @@ class STTMBuilderService:
         payload_dict = payload.model_dump(mode="json", exclude_none=True)
         context = payload_dict.get("context")
         if isinstance(context, dict):
+            # Draft review history is persisted by autosave, not model evidence.
+            # Keep the current row definition while avoiding repeated candidate/undo bodies.
+            workspace = context.get("workspace_context")
+            for row in (workspace.get("mapping_rows") or []) if isinstance(workspace, dict) else []:
+                if isinstance(row, dict):
+                    for key in ("ai_candidates", "ai_undo_snapshot"):
+                        row.pop(key, None)
             # This is guidance to the orchestrator, not a backend-selected
             # execution route. AGT_STTM_BUILDER must decide from the requested
             # outcome and available context whether a tool is necessary.
@@ -6781,6 +6790,10 @@ def _normalize_source_mapping_rows(raw_result: dict[str, Any]) -> dict[str, Attr
             confidence_score=max(confidences) if confidences else 0.0,
             confidence_reason=item.get("confidence_reason") or item.get("reason") or item.get("explanation"),
             candidate_source_attributes=candidate_source_attributes,
+            suggestions=item.get("suggestions") or [],
+            candidates=[option for option in item.get("candidates") or []
+                        if isinstance(option, dict) and isinstance(option.get("source_attributes"), list)
+                        and isinstance(option.get("confidence_score"), (int, float))],
             unmatched_reason=item.get("unmatched_reason"),
             preprocessing_rule=_sanitize_attribute_level_rule(item.get("preprocessing_rule") or item.get("rule")),
             preprocessing_rule_type=_sanitize_preprocessing_rule_type(

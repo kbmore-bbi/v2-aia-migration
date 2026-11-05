@@ -26,6 +26,7 @@ import {
 import { CocoSessionClient, type CocoServerMessage, type CocoPermissionRequest, fetchCocoDiagnostics, getDiagnosticsErrorMessage } from '@/services/cocoService';
 import { recommendationService } from "@/services/recommendationService";
 import { AiChatComposer } from "@/features/ai-agent/ai-chat-composer";
+import { reviewCatalog } from '@/features/sttm/mapping/mapping-review-model';
 import { AssistantMarkdown } from "@/features/ai-agent/assistant-markdown";
 import { updateAssistantScroll, type AssistantScrollEvent, type AssistantScrollState } from "@/features/ai-agent/assistant-scroll";
 import { useAiChatLayout } from "@/features/ai-agent/ai-chat-layout-context";
@@ -182,7 +183,11 @@ function MessageContent({ content, formatPlainText = false }: { content: string;
   const normalized = (formatPlainText
     ? formatPlainAssistantMessage(content)
     : formatInterpretationMessage(content)).replace(/\r\n/g, "\n").trim();
-  return <AssistantMarkdown content={normalized} />;
+  const {sources,derivedSources}=useSttmBuilderContext();
+  const catalog=reviewCatalog(sources,derivedSources);
+  // Fenced SQL retains its executable identity and copy behavior. Narrative names are display-only.
+  const friendly=normalized.split(/(```[\s\S]*?```)/g).map(part=>part.startsWith('```')?part:catalog.display(part)).join('');
+  return <AssistantMarkdown content={friendly} />;
 }
 
 function buildSignalUnderstandingText(signal: {

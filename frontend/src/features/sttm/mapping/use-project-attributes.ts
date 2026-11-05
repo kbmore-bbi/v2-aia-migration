@@ -2,6 +2,9 @@
 
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 
+import { useAppDispatch } from '@/store/hooks';
+import { setValidationValuesSignature } from '../store/sttm-builder-slice';
+import { firmValuesSignature } from '../shared/validation-context';
 import { listProjectAttributes } from '@/services/projectService';
 import type { ProjectAttributeRecord } from '@/services/projectService';
 
@@ -12,6 +15,7 @@ import {
 } from './project-attribute-utils';
 
 export function useProjectAttributes(projectId: string | null | undefined) {
+  const dispatch = useAppDispatch();
   const [attributes, setAttributes] = useState<ProjectAttributeRecord[]>([]);
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -37,6 +41,7 @@ export function useProjectAttributes(projectId: string | null | undefined) {
       const records = await listProjectAttributes(normalizedProjectId);
       if (currentProject.current?.trim() !== normalizedProjectId || sequence !== requestSequence.current) return;
       lastSuccessfulRead.current = Date.now();
+      dispatch(setValidationValuesSignature({projectId:normalizedProjectId,signature:firmValuesSignature(records)}));
       setAttributes(
         filterAttributesForProject(
           normalizeProjectAttributeRecords(records, normalizedProjectId),
@@ -53,7 +58,7 @@ export function useProjectAttributes(projectId: string | null | undefined) {
         setLoadedProject(normalizedProjectId);
       }
     }
-  }, [projectId]);
+  }, [projectId,dispatch]);
 
   useEffect(() => {
     setAttributes([]);

@@ -27,7 +27,11 @@ import { useSttmBuilderContext } from '@/features/sttm/context/sttm-builder-cont
 import { joinConnectorPayload } from '@/features/sttm/source-target/join-predicate';
 import { useProjectAttributes } from '@/features/sttm/mapping/use-project-attributes';
 import { buildRelationDisplayAliases, formatRelationDisplayText, splitSourceDisplayLabel } from '@/features/sttm/mapping/relation-alias';
+import { useStore } from 'react-redux';
+import type { RootState } from '@/store/store';
 import { useAppDispatch } from '@/store/hooks';
+import { completeMappingDefinition, rowDefinitionSignature } from '@/features/sttm/shared/row-validation-state';
+import { selectionValidationSignature } from '@/features/sttm/shared/validation-context';
 import { fetchAttributes, setSqlValidatedSignature } from '@/features/sttm/store/sttm-builder-slice';
 import { OPEN_MAPPING_TAB_STORAGE_KEY } from '@/features/sttm/shared/mapping-validation';
 import { useMappingValidationStatus } from '@/features/sttm/shared/use-mapping-validation-status';
@@ -266,6 +270,7 @@ function MappingPageContent() {
   const { setContent, collapsed, setCollapsed, width, setWidth } = useSidebarSlot();
   const resizeStateRef = useRef<{ startX: number; startWidth: number } | null>(null);
   const dispatch = useAppDispatch();
+  const store = useStore<RootState>();
   const lastValidatedReviewContextRef = useRef<string | null>(null);
   const [activeTab, setActiveTab] = useState<MappingTab>('mapping');
   const { notifyTourContextChanged } = useTour();
@@ -816,7 +821,8 @@ function MappingPageContent() {
   const compileCurrentMappingSql = useCallback(async (automatic = false): Promise<MappingSqlCompileResponse | null> => {
     const epoch = autoCompileEpoch.current;
     const sequence = ++compileSequence.current;
-    const activeMappings = mappings.filter((mapping) => mapping.status === 'MAPPED');
+    const validationContext = selectionValidationSignature(store.getState().sttmBuilder);
+    const activeMappings = mappings.filter(completeMappingDefinition);
     if (!activeMappings.length || !compilerRelationGraph.nodes.length) {
       compilerErrorRef.current = 'Map at least one target attribute before compiling SQL.';
       setCompilerError(compilerErrorRef.current);
@@ -840,7 +846,7 @@ function MappingPageContent() {
           attribute_name: mapping.attributeName ?? null,
           expression: mapping.expression,
           rule: mapping.rule,
-          status: mapping.status,
+          status: 'MAPPED' as const,
           nl_rule: mapping.nlRule,
           description: mapping.description,
           source_dependencies: mapping.sourceDependencies ?? mapping.sourceColumns ?? parseSourceColumns(mapping.sourceColumn),
@@ -877,6 +883,8 @@ function MappingPageContent() {
         scriptSql: response.script_sql,
         ready: response.ready,
         contextHash: response.input_hash ?? compilerContextHash,
+        validationContext,
+        validatedRows: activeMappings.map(row=>({id:row.id,definitionSignature:rowDefinitionSignature(row)})),
       });
       if (!response.ready) {
         compilerErrorRef.current = response.warnings.join(' ') || 'Resolve the remaining mapping values before previewing.';
@@ -904,6 +912,7 @@ function MappingPageContent() {
     sourceGroupBySql,
     sourceOrderBySql,
     setCompiledMappingResult,
+    store,
   ]);
 
   useEffect(() => {

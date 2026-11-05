@@ -60,6 +60,12 @@ def test_mapping_replacement_uses_one_delete_and_one_bound_bulk_insert() -> None
                     "target_type": "VARCHAR",
                     "source_columns": ["DB.SRC.CONTACTS.ID"],
                     "status": "mapped",
+                    "validation": {"definitionSignature": "exact-row", "contextSignature": "exact-context", "result": "valid"},
+                    "ai_candidates": [{"candidate_id": "option-1", "confidence_score": .42,
+                        "confidence_reason": "Business evidence", "source_attributes": ["DB.SRC.CONTACTS.ID"],
+                        "validation_status": "valid", "preprocessing_rule_type": "Direct"}],
+                    "selected_ai_candidate_id": "option-1", "ai_review_status": "unreviewed",
+                    "ai_undo_snapshot": {"source_columns": [], "status": "UNMAPPED"},
                 }
             ],
         },
@@ -79,3 +85,30 @@ def test_mapping_replacement_uses_one_delete_and_one_bound_bulk_insert() -> None
     assert persisted[0]["attribute_name"] == "CUSTOMER_ID"
     assert persisted[0]["source_column"] == "DB.SRC.CONTA"
     assert persisted[0]["condition"]["semantic_bundle_hash"] == "hash-1"
+
+    assert persisted[0]["condition"]["ai_candidates"][0]["confidence_reason"] == "Business evidence"
+    assert persisted[0]["condition"]["ai_candidates"][0]["confidence_score"] == .42
+    assert persisted[0]["condition"]["selected_ai_candidate_id"] == "option-1"
+    assert persisted[0]["condition"]["ai_review_status"] == "unreviewed"
+    assert persisted[0]["condition"]["ai_undo_snapshot"]["status"] == "UNMAPPED"
+
+
+    assert persisted[0]["condition"]["validation"] == {"definitionSignature": "exact-row", "contextSignature": "exact-context", "result": "valid"}
+
+
+def test_selection_validation_and_row_proofs_survive_snapshot_model_without_certifying_other_rows() -> None:
+    from app.schema.workspace_context import WorkbenchContextSnapshotV1
+    receipt = {"kind": "source_selection_validation", "contextSignature": "context", "previewKey": "preview", "valid": True, "synced": True}
+    proof = {"definitionSignature": "row", "contextSignature": "context", "result": "valid"}
+    snapshot = WorkbenchContextSnapshotV1.model_validate({
+        "project_id": "project", "validation_values_signature": "values", "validation_history": [receipt],
+        "mapping_rows": [
+            {"id": "known", "target_column": "NAME", "source_columns": ["source.NAME"], "status": "MAPPED", "validation": proof},
+            {"id": "unknown", "target_column": "OTHER", "source_columns": ["source.OTHER"], "status": "NEEDS_VALIDATION"},
+        ],
+    }).model_dump(mode="json")
+    assert snapshot["validation_values_signature"] == "values"
+    assert snapshot["validation_history"] == [receipt]
+    assert snapshot["mapping_rows"][0]["validation"] == proof
+    assert "validation" not in snapshot["mapping_rows"][1]
+    assert snapshot["mapping_rows"][1]["status"] == "NEEDS_VALIDATION"

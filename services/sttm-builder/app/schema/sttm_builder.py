@@ -983,7 +983,7 @@ class STTMBuilderEnvelopeRequest(BaseModel):
 # ---------------------------------------------------------------------------
 
 
-class AttributeMapping(BaseModel):
+class MappingOption(BaseModel):
     source_attributes: list[str] = Field(
         description="Source attributes that map to this target attribute."
     )
@@ -1102,6 +1102,34 @@ class AttributeMapping(BaseModel):
             "complex": "complex",
             "unresolved": "unresolved",
         }.get(token, token)
+
+
+class JoinRecommendation(BaseModel):
+    left_relation_id: str | None = None
+    right_relation_id: str | None = None
+    join_type: Literal["INNER", "LEFT", "RIGHT", "FULL"] | None = None
+    conditions: list[dict[str, str]] = Field(default_factory=list)
+
+
+class MappingSuggestion(BaseModel):
+    suggestion_id: str = ""
+    kind: Literal["relationship", "value", "business_rule", "source_data", "outside_selection", "evidence"] = "evidence"
+    message: str
+    source_references: list[str] = Field(default_factory=list)
+    join_recommendation: JoinRecommendation | None = None
+
+
+class MappingCandidate(MappingOption):
+    candidate_id: str = ""
+    validation_status: Literal["unvalidated", "valid", "invalid"] = "unvalidated"
+    validation_errors: list[str] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
+
+
+class AttributeMapping(MappingOption):
+    candidates: list[MappingCandidate] = Field(default_factory=list, max_length=4)
+    selected_candidate_id: str | None = None
+    suggestions: list[MappingSuggestion] = Field(default_factory=list)
 
 
 class SourceMappingResult(BaseModel):

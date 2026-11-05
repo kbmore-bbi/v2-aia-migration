@@ -1,3 +1,9 @@
+import { selectionValidationSignature, readSourceValidation, firmValuesSignature, type SourceValidation } from "../shared/validation-context";
+import { rowMappingStatus, validatedRow, completeMappingDefinition, hasMappingDefinition } from "../shared/row-validation-state";
+import { definitionKey, previousMappingCandidate, reviewCatalog, concreteCandidate } from "@/features/sttm/mapping/mapping-review-model";
+import { mappingReviewSummary } from "@/features/sttm/mapping/mapping-review-summary";
+import { rankedRowCandidates, candidateRowUpdates, aiUndoSnapshot } from "@/features/sttm/mapping/sheet-candidates";
+import type { AutoMapCandidate, AutoMapSuggestion } from "@/types/api-contract";
 import { sqlTableReference } from '@/features/sttm/shared/sql-identifiers';
 import { sqlIdentifierKey } from '@/features/sttm/shared/sql-identifiers';
 import { sha256 } from "@noble/hashes/sha256";
@@ -1583,7 +1589,8 @@ function extractAutoMappingReview(
   };
 }
 
-export function autoMapCompletionCounts(state: SttmBuilderState, targetNames: string[], requestId: string, unresolved: number) {
+export function autoMapCompletionCounts(state: SttmBuilderState, targetNames: string[], requestId: string, _unresolved: number) {
+  void _unresolved; // Count unresolved rows from the resulting state, not model estimates.
   const run = state.autoMapRun;
   const rows = state.mappings.filter(row => targetNames.some(name => normalizeTargetKey(name) === normalizeTargetKey(row.targetColumn)));
   const pending = state.pendingAiMappingReviews.filter(review => review.autoMapRunId === requestId
@@ -1592,7 +1599,7 @@ export function autoMapCompletionCounts(state: SttmBuilderState, targetNames: st
   return {
     newMappings: rows.filter(row => {
       const baseline = original(row.id);
-      return baseline && !run?.manualEditsDuringRun?.includes(row.id) && !autoMapHasDefinition(baseline) && row.status === "MAPPED"
+      return baseline && !run?.manualEditsDuringRun?.includes(row.id) && !autoMapHasDefinition(baseline) && hasMappingDefinition(row)
         && autoMapInputSignature(row) !== autoMapInputSignature(baseline);
     }).length,
     newProposals: pending.filter(review => !autoMapHasDefinition(original(review.mappingId) ?? {} as MappingState)).length,
@@ -1602,14 +1609,14 @@ export function autoMapCompletionCounts(state: SttmBuilderState, targetNames: st
       return baseline && autoMapHasDefinition(baseline)
         && autoMapInputSignature(row) === autoMapInputSignature(baseline);
     }).length,
-    unresolved,
+    unresolved: rows.filter(row => rowMappingStatus(row, selectionValidationSignature(state)) === "UNMAPPED").length,
   };
 }
 
 export function autoMapCompletionMessage(total: number, counts: {
   newMappings: number; newProposals: number; replacementProposals: number; preservedDefinitions: number; unresolved: number;
 }) {
-  return `Auto-map processed ${total} targets: ${counts.newMappings} new mappings, ${counts.newProposals} new proposals, `
+  return `Auto-map processed ${total} targets: ${counts.newMappings} new draft mappings applied, ${counts.newProposals} new proposals, `
     + `${counts.replacementProposals} replacement proposals awaiting review, ${counts.preservedDefinitions} existing definitions retained, `
     + `${counts.unresolved} unresolved.`;
 }
@@ -1829,6 +1836,8 @@ export type SttmBuilderState = {
   // the backend reported as execution-ready. Publishing requires it to match the current
   // workspace. Persisted through the snapshot's validation_history.
   sqlValidatedSignature: string | null;
+  sourceValidation?: SourceValidation | null;
+  validationValuesSignature?: string | null;
   isPreProcessModalOpen: boolean;
   activeMappingId: string | null;
   pendingAiMappingReviews: PendingAiMappingReview[];
@@ -1920,6 +1929,8 @@ export function snapshotFromState(
     compiledMappingContextHash: state.compiledMappingContextHash,
     semanticContextItems: state.semanticContextItems,
     sqlValidatedSignature: state.sqlValidatedSignature,
+    sourceValidation: state.sourceValidation,
+    validationValuesSignature: state.validationValuesSignature,
     mappingIntent: state.mappingIntent,
     semanticBundleId: options.semanticBundleId ?? state.semanticBundleId,
     semanticBundleLabel: state.semanticBundleLabel,
@@ -2096,6 +2107,8 @@ export type PersistedSttmBuilderSession = {
   compiledMappingPreviewSql: string;
   compiledMappingContextHash: string | null;
   sqlValidatedSignature?: string | null;
+  sourceValidation?: SourceValidation | null;
+  validationValuesSignature?: string | null;
   isPreProcessModalOpen: boolean;
   activeMappingId: string | null;
   pendingAiMappingReviews: PendingAiMappingReview[];
@@ -2129,6 +2142,7 @@ const autoMapBatchApplied = createAction<{
   processedCount: number;
   totalCount: number;
   valuesRevision?: string;
+  validationValuesSignature?: string;
 }>("sttmBuilder/autoMapBatchApplied");
 
 const autoMapBatchFailed = createAction<{
@@ -2437,6 +2451,8 @@ const initialState: SttmBuilderState = {
   compiledMappingPreviewSql: "",
   compiledMappingContextHash: null,
   sqlValidatedSignature: null,
+  sourceValidation: null,
+  validationValuesSignature: null,
   isPreProcessModalOpen: false,
   activeMappingId: null,
   pendingAiMappingReviews: [],
@@ -2477,7 +2493,7 @@ export function autoMapTargetBindingId(table: string, column: string): string {
   return "tgt_" + autoMapRevisionHash(JSON.stringify([parts(table),leaf[0]])).slice(0,32);
 }
 
-export type AutoMapOptions = { action?: "complete" | "retry_unresolved" | "reeval_all" };
+export type AutoMapOptions = { action?: "complete" | "retry_unresolved" | "reeval_all"; mappingIds?: string[] };
 
 export function autoMapHasDefinition(row: MappingState): boolean {
   return Boolean(row.sourceColumn || row.sourceColumns?.length || row.expression?.trim()
@@ -2488,7 +2504,7 @@ export function autoMapHasDefinition(row: MappingState): boolean {
 export function autoMapScope(state: SttmBuilderState, options?: AutoMapOptions) {
   const all = (state.targetAttributeGroup?.columns ?? []).filter(column => column.name).map(column => String(column.name));
   const rows = state.mappings ?? [];
-  const ids = options?.action === "reeval_all" || options?.action === "retry_unresolved" ? [] : state.selectedMappingIds ?? [];
+  const ids = options?.action === "reeval_all" || options?.action === "retry_unresolved" ? [] : options?.mappingIds ?? state.selectedMappingIds ?? [];
   if (ids.some(id => !rows.some(row => row.id === id))) throw new Error("Selected targets are stale; select current target rows again.");
   const requested = options?.action === "retry_unresolved"
     ? rows.filter(row => row.transformationClassification === "unresolved" || row.unmatchedReason).map(row => row.targetColumn)
@@ -2571,6 +2587,7 @@ export function autoMapSharedInputs(state: SttmBuilderState): string {
     semanticBundle: state.semanticBundleId, semanticHash: state.semanticBundleHash,
     semanticContext: state.semanticContextItems, semanticLineage: state.semanticLineage,
     learningContextId: state.learningContextId, learningContextHash: state.learningContextHash,
+    values: state.validationValuesSignature,
   });
 }
 
@@ -2642,7 +2659,7 @@ function restoreAutoMapStatus(state: SttmBuilderState, mapping: MappingState, de
     && autoMapInputSignature(mapping) === autoMapInputSignature(baseline);
   if (mapping.status !== "PROCESSING" && !correctUnprovenBaseline) return;
   const baselineStatus = baseline?.status;
-  mapping.status = baselineStatus === "MAPPED" && definitionPreserved !== false ? "MAPPED" : "UNMAPPED";
+  mapping.status = rowMappingStatus({...mapping, status: baselineStatus ?? "UNMAPPED"}, selectionValidationSignature(state));
 }
 
 function isCurrentAutoMapRun(state: SttmBuilderState, requestId: string): boolean {
@@ -2704,6 +2721,8 @@ function applyAutoMapResponseToState(
   const entries = Object.entries(mappings as Record<
     string,
     {
+      candidates?: AutoMapCandidate[];
+      suggestions?: AutoMapSuggestion[];
       source_attributes?: string[];
       confidence_score?: number;
       confidence_reason?: string | null;
@@ -2817,6 +2836,42 @@ function applyAutoMapResponseToState(
     // Model progress cannot erase a saved manual decision or an edit made
     // while this request was running. Suggestions remain available for review.
     if (state.autoMapRun?.targetNames && !state.autoMapRun.targetNames.some(name => normalizeTargetKey(name) === normalizeTargetKey(mapping.targetColumn))) continue;
+    const rowResult = entries.find(([target]) => targetKeyVariants(target).has(normalizeTargetKey(mapping.targetColumn)))?.[1];
+    if (Array.isArray(rowResult?.candidates)
+      && (rowResult.candidates.length > 0 || response.meta?.automap_sheet_candidates_v1 === true)) {
+      const expected = state.autoMapRun?.expectedInputs[mapping.id];
+      if (state.autoMapRun?.manualEditsDuringRun?.includes(mapping.id)
+        || state.pendingManualEditSnapshots[mapping.id]
+        || (expected !== undefined && expected !== autoMapInputSignature(mapping))) continue;
+      const original = state.autoMapRun?.baseline[mapping.id] ?? mapping;
+      const protectedDefinition = Boolean(original.manuallySaved || original.manuallyEditedAfterAutoMap
+        || original.aiReviewStatus === "confirmed" || original.aiReviewStatus === "edited"
+        || (autoMapHasDefinition(original) && original.aiReviewStatus !== "unreviewed"));
+      mapping.aiCandidates = rankedRowCandidates(rowResult.candidates);
+      mapping.aiSuggestions = rowResult.suggestions ?? [];
+      mapping.candidateSourceColumns = [];
+      state.pendingAiMappingReviews = state.pendingAiMappingReviews.filter(review => review.mappingId !== mapping.id);
+      const selected = mapping.aiCandidates.find(candidate => concreteCandidate(candidate) && candidate.validation_status === "valid");
+      if (protectedDefinition) {
+        const diagnostic = preservedDiagnostic(mapping.targetColumn);
+        restoreAutoMapStatus(state, mapping, diagnostic ? diagnostic.status === "definition_preserved" : undefined);
+      } else if (selected) {
+        const undo = mapping.aiUndoSnapshot ?? aiUndoSnapshot(original);
+        Object.assign(mapping, candidateRowUpdates(selected), {aiUndoSnapshot: undo});
+        mapping.validation = validatedRow(mapping, selectionValidationSignature(state));
+      } else {
+        if (hasMappingDefinition(original)) {
+          restoreAutoMapStatus(state, mapping);
+        } else {
+          mapping.selectedAiCandidateId = null;
+          mapping.status = "UNMAPPED";
+          mapping.transformationClassification = "unresolved";
+          mapping.unmatchedReason = rowResult.unmatched_reason || "No candidate passed source, Value and rule validation.";
+        }
+      }
+      if (state.autoMapRun) state.autoMapRun.expectedInputs[mapping.id] = autoMapInputSignature(mapping);
+      continue;
+    }
     const reevaluate = state.autoMapRun?.reevaluateTargets?.some(name => normalizeTargetKey(name) === normalizeTargetKey(mapping.targetColumn)) || evidenceRequiresReview(mapping.targetColumn);
     if (isPreserved(mapping.targetColumn) || reevaluate) {
       // Reference AttributeMapping values cannot represent the authored query.
@@ -3470,6 +3525,7 @@ export const runAutoMap = createAsyncThunk(
       const autoMapRequest = {
         interface: "AUTO_MAP" as const,
         meta: {
+          auto_map_sheet_review_v1: true,
           auto_map_resolution_mode: scope.mode,
           ...(selectedTargetTable ? {auto_map_target_bindings: Object.fromEntries(enrichedTargetAttributes.map(attribute =>
             [attribute.target_attribute, autoMapTargetBindingId(selectedTargetTable.qualifiedName,attribute.target_attribute)]))} : {}),
@@ -3563,6 +3619,7 @@ export const runAutoMap = createAsyncThunk(
             requestId,
             response,
             valuesRevision: autoMapRevisionHash(valuesSignature),
+            validationValuesSignature: firmValuesSignature(projectAttributes),
             completedMappingIds: targetNames
               .map((target) => mappingIdsByTarget.get(normalizeTargetKey(target)))
               .filter((value): value is string => Boolean(value)),
@@ -3731,6 +3788,7 @@ export const runAutoMap = createAsyncThunk(
         completion: autoMapCompletionCounts(latestState, scope.names, requestId, unresolvedCount),
         processedCount,
         autoMapOutcome,
+        sheetReviewV1: true,
         totalCount: targetAttributes.length,
         failedTargets:
           autoMappingReviewHolder.current?.recommendations
@@ -3751,6 +3809,64 @@ export const runAutoMap = createAsyncThunk(
     }
   },
   { condition: (_options, { getState }) => !(getState() as {sttmBuilder: SttmBuilderState}).sttmBuilder.mappingLoading },
+);
+
+/** Validate a complete replacement before changing any draft row. */
+export const selectSheetCandidate = createAsyncThunk(
+  "sttmBuilder/selectSheetCandidate",
+  async (options: { mappingId: string; candidateId: string; confirm?: boolean; validateOnly?: boolean }, {getState, dispatch}) => {
+    const state = (getState() as {sttmBuilder: SttmBuilderState}).sttmBuilder;
+    if (state.mappingLoading) throw new Error("Wait for Auto-map to finish before reviewing candidates.");
+    const row = state.mappings.find(item => item.id === options.mappingId);
+    const candidate = row?.aiCandidates?.find(item => item.candidate_id === options.candidateId)
+      ?? (row && options.candidateId === "__current_definition__" && options.validateOnly ? previousMappingCandidate(row) : null);
+    if (!row || !candidate || !concreteCandidate(candidate) || (candidate.validation_status !== "valid" && !options.validateOnly)) throw new Error("Revalidate this candidate before using it.");
+    const signature = autoMapInputSignature(row);
+    const shared = autoMapSharedInputs(state);
+    const catalog = reviewCatalog(resolveSelectedSourceTables(state),state.derivedSources);
+    const validatesCurrent = options.validateOnly && (options.candidateId === "__current_definition__" || definitionKey(row,catalog) === definitionKey(candidate,catalog));
+    const proposed = validatesCurrent ? {...row} : {...row, ...candidateRowUpdates(candidate)};
+    const values = state.activeProjectId ? await listProjectAttributes(state.activeProjectId) : [];
+    const invalidate = (reason: string) => {
+      const now = (getState() as {sttmBuilder: SttmBuilderState}).sttmBuilder;
+      if (now.activeProjectId === state.activeProjectId && now.activeSttmId === state.activeSttmId) {
+        dispatch(sheetCandidateInvalidated({...options, signature, shared, reason}));
+      }
+    };
+    let result;
+    try {
+      result = await dbService.compileMappingSql({
+        project_id: state.activeProjectId,
+        relation_graph: buildRelationGraph(resolveSelectedSourceTables(state), state.derivedSources,
+          state.relationships, [proposed], values, state.sourceQueryModifiers),
+        driving_relation_id: state.drivingTableId,
+        mappings: [{target_column: row.targetColumn, target_type: row.targetType,
+          source_columns: proposed.sourceColumns, source_dependencies: proposed.sourceDependencies,
+          mapping_mode: proposed.mappingMode, constant_value: proposed.constantValue,
+          attribute_name: proposed.attributeName, value_binding_ids: proposed.valueBindingIds,
+          expression: proposed.expression, rule: proposed.rule, status: "MAPPED"}],
+        validate_with_explain: true, allow_unresolved_placeholders: false,
+      });
+    } catch (cause) {
+      const status = (cause as {response?: {status?: number}})?.response?.status;
+      if (status === 400 || status === 422) invalidate("The candidate failed source, Value or SQL validation.");
+      throw cause;
+    }
+    if (!result.valid || !result.ready || result.unresolved_placeholders.length) {
+      const reason = result.warnings.join(" ") || "The candidate failed validation against the current mapping.";
+      invalidate(reason);
+      throw new Error(reason);
+    }
+    const current = (getState() as {sttmBuilder: SttmBuilderState}).sttmBuilder;
+    const currentRow = current.mappings.find(item => item.id === row.id);
+    if (!currentRow || current.activeProjectId !== state.activeProjectId || current.activeSttmId !== state.activeSttmId
+      || current.mappingLoading || autoMapInputSignature(currentRow) !== signature || autoMapSharedInputs(current) !== shared
+      || JSON.stringify(currentRow.aiCandidates) !== JSON.stringify(row.aiCandidates)) {
+      throw new Error("Mapping inputs changed during validation. Review the current row and try again.");
+    }
+    if (options.validateOnly) dispatch(sheetCandidateRevalidated({...options, signature, shared, valuesSignature:firmValuesSignature(values)}));
+    else dispatch(sheetCandidateValidated({...options, signature, shared, valuesSignature:firmValuesSignature(values)}));
+  },
 );
 
 /** Send chat message to agent. */
@@ -4391,6 +4507,8 @@ export const openSttmFromBackend = createAsyncThunk(
 function cloneMappingSnapshot(mapping: MappingState): MappingState {
   return {
     ...mapping,
+    aiCandidates: mapping.aiCandidates ? JSON.parse(JSON.stringify(mapping.aiCandidates)) : undefined,
+    aiUndoSnapshot: mapping.aiUndoSnapshot ? JSON.parse(JSON.stringify(mapping.aiUndoSnapshot)) : null,
     sourceColumns: mapping.sourceColumns ? [...mapping.sourceColumns] : undefined,
     candidateSourceColumns: mapping.candidateSourceColumns
       ? [...mapping.candidateSourceColumns]
@@ -5142,6 +5260,8 @@ export const sttmBuilderSlice = createSlice({
       state.compiledMappingPreviewSql = action.payload.compiledMappingPreviewSql ?? "";
       state.compiledMappingContextHash = action.payload.compiledMappingContextHash ?? null;
       state.sqlValidatedSignature = action.payload.sqlValidatedSignature ?? null;
+      state.sourceValidation = action.payload.sourceValidation ?? null;
+      state.validationValuesSignature = action.payload.validationValuesSignature ?? null;
       state.isPreProcessModalOpen = action.payload.isPreProcessModalOpen;
       state.activeMappingId = action.payload.activeMappingId;
       state.pendingAiMappingReviews = action.payload.pendingAiMappingReviews;
@@ -5205,7 +5325,132 @@ export const sttmBuilderSlice = createSlice({
       });
     },
 
+    setSourceValidation: (state, action: PayloadAction<SourceValidation>) => {
+      if (action.payload.contextSignature === selectionValidationSignature(state)) state.sourceValidation = action.payload;
+    },
+    setValidationValuesSignature: (state, action: PayloadAction<{projectId:string;signature:string}>) => {
+      if (state.activeProjectId === action.payload.projectId) state.validationValuesSignature = action.payload.signature;
+    },
     // UI Mapping Reducers
+    saveReviewedJoin: (state, action: PayloadAction<JoinConfig & {recommendationId?:string}>) => {
+      const {recommendationId, ...definition} = action.payload;
+      const join = {...definition, reviewRequired:false};
+      const ids = new Set([join.leftTableId,join.rightTableId]);
+      const known = state.sourceDatabases.flatMap(db=>db.schemas.flatMap(schema=>schema.tables));
+      for (const table of [...known,...state.sources]) if (ids.has(table.tableId)) {
+        table.isSelected = true;
+        if (!state.sources.some(item=>item.tableId===table.tableId)) state.sources.push({...table});
+      }
+      for (const derived of state.derivedSources) if (ids.has(derived.id)) derived.isSelected = true;
+      for (const row of state.mappings) for (const suggestion of row.aiSuggestions??[]) {
+        if (recommendationId && suggestion.suggestion_id === recommendationId) suggestion.recommendation_status = 'saved';
+      }
+      const index = state.relationships.findIndex(item => item.id === join.id);
+      if (index < 0) state.relationships.push(join);
+      else state.relationships[index] = join;
+      // Retain authored SQL/filters and every pending mapping edit. The changed
+      // graph must be explicitly recompiled, never silently rewritten or run.
+      state.semanticDependencySignature = undefined;
+      state.compiledMappingReady = false;
+      state.compiledMappingContextHash = null;
+    },
+    selectJoinReviewSources: (state, action: PayloadAction<string[]>) => {
+      const ids = new Set(action.payload);
+      const known = state.sourceDatabases.flatMap(db => db.schemas.flatMap(schema => schema.tables));
+      for (const table of [...known, ...state.sources]) if (ids.has(table.tableId)) {
+        table.isSelected = true;
+        if (!state.sources.some(source => source.tableId === table.tableId)) state.sources.push({...table});
+      }
+      state.semanticDependencySignature = undefined;
+      state.compiledMappingReady = false;
+      state.compiledMappingContextHash = null;
+    },
+    sheetCandidateRevalidated: (state, action: PayloadAction<{mappingId: string; candidateId: string; signature: string; shared: string; valuesSignature?:string}>) => {
+      const row = state.mappings.find(item => item.id === action.payload.mappingId);
+      const option = row?.aiCandidates?.find(item => item.candidate_id === action.payload.candidateId)
+        ?? (row && action.payload.candidateId === "__current_definition__" ? previousMappingCandidate(row) : null);
+      if (!row || !option || state.mappingLoading || autoMapInputSignature(row) !== action.payload.signature
+        || autoMapSharedInputs(state) !== action.payload.shared) return;
+      if (action.payload.valuesSignature) state.validationValuesSignature = action.payload.valuesSignature;
+      option.validation_status = "valid";
+      option.validation_errors = [];
+      const catalog = reviewCatalog(resolveSelectedSourceTables(state), state.derivedSources);
+      if (definitionKey(row, catalog) === definitionKey(option, catalog)) {
+        row.status = "MAPPED";
+        row.validation = validatedRow(row, selectionValidationSignature(state));
+        row.transformationClassification = option.transformation_classification ?? null;
+        if (action.payload.candidateId !== "__current_definition__") {
+          row.selectedAiCandidateId = option.candidate_id;
+          row.aiReviewStatus = row.aiReviewStatus ?? "unreviewed";
+        }
+        row.unmatchedReason = null;
+      }
+    },
+    sheetCandidateInvalidated: (state, action: PayloadAction<{mappingId: string; candidateId: string; signature: string; shared: string; reason: string}>) => {
+      const row = state.mappings.find(item => item.id === action.payload.mappingId);
+      const candidate = row?.aiCandidates?.find(item => item.candidate_id === action.payload.candidateId);
+      if (!row || (!candidate && action.payload.candidateId !== "__current_definition__") || state.mappingLoading || autoMapInputSignature(row) !== action.payload.signature
+        || autoMapSharedInputs(state) !== action.payload.shared) return;
+      if (candidate) {
+        candidate.validation_status = "invalid";
+        candidate.validation_errors = [action.payload.reason];
+      }
+      const catalog = reviewCatalog(resolveSelectedSourceTables(state), state.derivedSources);
+      if (action.payload.candidateId === "__current_definition__" || (candidate && row.selectedAiCandidateId === candidate.candidate_id && definitionKey(row,catalog) === definitionKey(candidate,catalog))) {
+        row.status = "VALIDATION_FAILED";
+        row.validation = validatedRow(row, selectionValidationSignature(state), "failed", action.payload.reason);
+        row.transformationClassification = "unresolved";
+        row.unmatchedReason = action.payload.reason;
+        state.compiledMappingReady = false;
+        state.compiledMappingContextHash = null;
+      }
+    },
+    sheetCandidateValidated: (state, action: PayloadAction<{mappingId: string; candidateId: string; confirm?: boolean; signature: string; shared: string; valuesSignature?:string}>) => {
+      const row = state.mappings.find(item => item.id === action.payload.mappingId);
+      const candidate = row?.aiCandidates?.find(item => item.candidate_id === action.payload.candidateId);
+      if (!row || !candidate || candidate.validation_status !== "valid" || state.mappingLoading
+        || autoMapInputSignature(row) !== action.payload.signature || autoMapSharedInputs(state) !== action.payload.shared) return;
+      if (action.payload.valuesSignature) state.validationValuesSignature = action.payload.valuesSignature;
+      const before = autoMapInputSignature(row);
+      const catalog = reviewCatalog(resolveSelectedSourceTables(state), state.derivedSources);
+      const sameDefinition = definitionKey(row, catalog) === definitionKey(candidate, catalog);
+      const undo = sameDefinition ? row.aiUndoSnapshot ?? null : aiUndoSnapshot(row);
+      const previous = sameDefinition ? null : previousMappingCandidate(row);
+      const identities = new Set([definitionKey(candidate, catalog)]);
+      const alternatives = [previous, ...(row.aiCandidates ?? [])].filter((option): option is AutoMapCandidate => {
+        if (!option || !concreteCandidate(option)) return false;
+        const key = definitionKey(option, catalog);
+        if (identities.has(key)) return false;
+        identities.add(key); return true;
+      }).slice(0, 3);
+      row.aiCandidates = [candidate, ...alternatives];
+      // A validated candidate is a saved draft choice, never a publish action.
+      delete state.pendingManualEditSnapshots[row.id];
+      state.autoMapBlockedByManualEdits = Object.keys(state.pendingManualEditSnapshots).length > 0;
+      state.pendingAiMappingReviews = state.pendingAiMappingReviews.filter(review => review.mappingId !== row.id);
+      Object.assign(row, candidateRowUpdates(candidate), {aiUndoSnapshot: undo,
+        aiReviewStatus: action.payload.confirm ? "confirmed" : "unreviewed"});
+      row.validation = validatedRow(row, selectionValidationSignature(state));
+      if (autoMapInputSignature(row) !== before || candidate.value_binding_ids?.length || candidate.mapping_mode === "attribute") {
+        state.compiledMappingReady = false;
+        state.compiledMappingContextHash = null;
+      }
+    },
+    undoSheetSuggestion: (state, action: PayloadAction<string>) => {
+      const row = state.mappings.find(item => item.id === action.payload);
+      if (!row?.aiUndoSnapshot || state.mappingLoading) return;
+      const snapshot = row.aiUndoSnapshot;
+      const candidates = row.aiCandidates;
+      // A validated candidate is a saved draft choice, never a publish action.
+      delete state.pendingManualEditSnapshots[row.id];
+      state.autoMapBlockedByManualEdits = Object.keys(state.pendingManualEditSnapshots).length > 0;
+      state.pendingAiMappingReviews = state.pendingAiMappingReviews.filter(review => review.mappingId !== row.id);
+      Object.assign(row, snapshot, {aiCandidates: candidates, aiUndoSnapshot: null,
+        selectedAiCandidateId: snapshot.selectedAiCandidateId ?? null,
+        aiReviewStatus: snapshot.aiReviewStatus ?? null});
+      state.compiledMappingReady = false;
+      state.compiledMappingContextHash = null;
+    },
     loadMappingWorkspaceSnapshot: (
       state,
       action: PayloadAction<MappingWorkspaceSnapshot>,
@@ -5279,6 +5524,10 @@ export const sttmBuilderSlice = createSlice({
       }
 
       Object.assign(mapping, action.payload.updates);
+      if (!action.payload.options?.skipDirtyTracking && mapping.aiCandidates?.length) {
+        mapping.aiReviewStatus = "edited";
+        mapping.selectedAiCandidateId = null;
+      }
     },
     cancelPendingManualMappingEdits: (state) => {
       Object.entries(state.pendingManualEditSnapshots).forEach(([id, snapshot]) => {
@@ -5297,9 +5546,12 @@ export const sttmBuilderSlice = createSlice({
         const mapping = state.mappings.find((item) => item.id === id);
         if (!mapping) return;
         if (mapping.status === 'MAPPED') {
-          mapping.confidenceScore = null;
-          mapping.confidenceReason = 'Manually mapped and saved by the user.';
+          if (!mapping.aiCandidates?.length) {
+            mapping.confidenceScore = null;
+            mapping.confidenceReason = 'Manually mapped and saved by the user.';
+          }
           mapping.manuallySaved = true;
+          if (mapping.aiCandidates?.length) mapping.aiReviewStatus = "confirmed";
           mapping.manuallyEditedAfterAutoMap = false;
         } else {
           mapping.confidenceScore = null;
@@ -5393,6 +5645,8 @@ export const sttmBuilderSlice = createSlice({
         mapping.attributeName = null;
         mapping.rule = "Direct";
         mapping.status = "UNMAPPED";
+        mapping.selectedAiCandidateId = null;
+        mapping.aiReviewStatus = mapping.aiCandidates?.length ? "edited" : null;
         // Keep confidence / group position until the user Saves or Cancels.
         mapping.confidenceScore = preservedConfidenceScore;
         mapping.confidenceReason = preservedConfidenceReason;
@@ -5467,6 +5721,8 @@ export const sttmBuilderSlice = createSlice({
         contextHash: string;
         scriptSql?: string | null;
         ready?: boolean;
+        validatedRows?: Array<{id:string;definitionSignature:string}>;
+        validationContext?: string;
       }>,
     ) => {
       state.compiledMappingSql = action.payload.generatedSql;
@@ -5474,6 +5730,14 @@ export const sttmBuilderSlice = createSlice({
       state.compiledMappingReady = action.payload.ready ?? false;
       state.compiledMappingPreviewSql = action.payload.previewSql;
       state.compiledMappingContextHash = action.payload.contextHash;
+      if (action.payload.ready && action.payload.validationContext === selectionValidationSignature(state)) {
+        for (const proof of action.payload.validatedRows ?? []) {
+          const row = state.mappings.find(item => item.id === proof.id);
+          if (!row) continue;
+          const validation = validatedRow(row, action.payload.validationContext);
+          if (completeMappingDefinition(row) && proof.definitionSignature === validation.definitionSignature) row.validation = validation;
+        }
+      }
     },
     setSqlValidatedSignature: (state, action: PayloadAction<string | null>) => {
       state.sqlValidatedSignature = action.payload;
@@ -6011,10 +6275,15 @@ export const sttmBuilderSlice = createSlice({
       })
       .addCase(autoMapBatchApplied, (state, action) => {
         if (action.payload.requestId && !isCurrentAutoMapRun(state, action.payload.requestId)) return;
+        if (!autoMapInputsMatch(state)) return;
         state.autoMapProcessingIds = state.autoMapProcessingIds.filter(
           (id) => !action.payload.completedMappingIds.includes(id),
         );
         if (state.autoMapRun) state.autoMapRun.valuesRevision = action.payload.valuesRevision;
+        if (action.payload.validationValuesSignature) {
+          state.validationValuesSignature = action.payload.validationValuesSignature;
+          if (state.autoMapRun) state.autoMapRun.sharedInputs = autoMapSharedInputs(state);
+        }
         applyAutoMapResponseToState(state, action.payload.response);
         // Enable grouping as soon as auto-map results land, even if the thunk
         // later rejects during post-processing.
@@ -6073,6 +6342,8 @@ export const sttmBuilderSlice = createSlice({
           restoreAutoMapStatus(state, mapping);
         }
         const nativeDelivery = state.autoMapRun?.deliveryTrace;
+        const reviewedTargetNames = state.autoMapRun?.targetNames ?? [];
+        const reviewedBaseline = state.autoMapRun?.baseline ?? {};
         state.autoMapRun = null;
         // Keep grouping on whenever auto-map produced confidence scores, even if
         // the thunk returned an empty payload after streaming batch updates.
@@ -6086,7 +6357,15 @@ export const sttmBuilderSlice = createSlice({
           (action.payload.failedTargets.length > 0
             ? `Auto-map finished with ${action.payload.failedTargets.length} issue(s).`
             : null);
-        if (action.payload.reviewSummary) {
+        for (const row of state.mappings) row.status = rowMappingStatus(row, selectionValidationSignature(state));
+        const sheetRows = state.mappings.filter(row => reviewedTargetNames.some(name => normalizeTargetKey(name) === normalizeTargetKey(row.targetColumn)));
+        const sheetReview = action.payload.sheetReviewV1 || sheetRows.some(row => row.aiCandidates?.length);
+        if (sheetReview) {
+          state.chatMessages.push({id: createChatMessageId(), role: "assistant",
+            content: mappingReviewSummary(sheetRows, reviewedBaseline, resolveSelectedSourceTables(state), state.derivedSources, state.activeSttmId),
+            status: "completed"});
+          state.assistantUnreadCount += 1;
+        } else if (action.payload.reviewSummary) {
           state.chatMessages.push({
             id: createChatMessageId(),
             role: "assistant",
@@ -6493,6 +6772,8 @@ export const sttmBuilderSlice = createSlice({
         state.compiledMappingScriptSql = "";
         state.compiledMappingReady = false;
         state.sqlValidatedSignature = null;
+        state.sourceValidation = null;
+        state.validationValuesSignature = null;
         state.activeSnapshotId = null;
         state.semanticBundleId = null;
         state.semanticBundleHash = null;
@@ -6784,7 +7065,7 @@ export const sttmBuilderSlice = createSlice({
                     legacyAliasRewrites,
                   ) || null,
             rule: ruleRaw as MappingRuleType,
-            status: (wasMapped ? 'MAPPED' : 'UNMAPPED') as MappingStatus,
+            status: (wasMapped ? 'MAPPED' : statusRaw === 'VALIDATION_FAILED' ? 'VALIDATION_FAILED' : statusRaw === 'NEEDS_VALIDATION' ? 'NEEDS_VALIDATION' : 'UNMAPPED') as MappingStatus,
             nlRule: (row.natural_language_rule ?? row.NATURAL_LANGUAGE_RULE ?? null) as string | null,
             loadOrder: row.load_order != null ? String(row.load_order) : row.LOAD_ORDER != null ? String(row.LOAD_ORDER) : null,
             description: (row.description ?? row.DESCRIPTION ?? null) as string | null,
@@ -6836,7 +7117,7 @@ export const sttmBuilderSlice = createSlice({
         state.sourceFilterSql = String(filters.filter_sql ?? "");
         const savedSourceQuerySql = String(filters.base_query_sql ?? "");
         const normalizedSavedQuery = savedSourceQuerySql.toUpperCase();
-        const sourceQueryMatchesWorkspace = !savedSourceQuerySql.trim() || rawSources.some((ref) => {
+        const sourceQueryMatchesWorkspace = !savedSourceQuerySql.trim() || snapshotDerivedSources.length > 0 || rawSources.some((ref) => {
           const qualified = `${ref.database}.${ref.schema}.${ref.table}`.toUpperCase();
           const schemaQualified = `${ref.schema}.${ref.table}`.toUpperCase();
           return normalizedSavedQuery.includes(qualified)
@@ -6882,6 +7163,8 @@ export const sttmBuilderSlice = createSlice({
           ? normalizeCompilerContextHash(String(snapshot?.compiled_mapping_context_hash ?? ""))
           : null;
         state.sqlValidatedSignature = readValidatedSignature(snapshot?.validation_history);
+        state.sourceValidation = readSourceValidation(snapshot?.validation_history);
+        state.validationValuesSignature = typeof snapshot?.validation_values_signature === "string" ? snapshot.validation_values_signature : null;
 
         const mappingIntent = snapshot?.mapping_intent;
         state.mappingIntent = mappingIntent && typeof mappingIntent === "object"
@@ -7078,11 +7361,17 @@ export const sttmBuilderSlice = createSlice({
         state.openSttmErrorMessage = String(action.payload ?? 'Failed to load STTM.');
         state.openSttmTargetPage = null;
         state.openSttmRequestId = null;
+      })
+      .addMatcher((action) => action.type.startsWith('sttmBuilder/'), (state) => {
+        const context = selectionValidationSignature(state);
+        for (const row of state.mappings) row.status = rowMappingStatus(row, context);
       });
   },
 });
 
 export const {
+  setSourceValidation,
+  setValidationValuesSignature,
   clearAssistantSignalsForContext,
   assistantStreamStarted,
   assistantStreamDelta,
@@ -7124,6 +7413,12 @@ export const {
   resetBuilderForNewMapping,
   setActiveProjectIdentity,
   clearOpenSttmNavigation,
+  sheetCandidateValidated,
+  sheetCandidateRevalidated,
+  selectJoinReviewSources,
+  saveReviewedJoin,
+  sheetCandidateInvalidated,
+  undoSheetSuggestion,
   initializeMappings,
   ensureTargetMappings,
   updateMapping,

@@ -6,7 +6,8 @@ const Module = require('node:module');
 function compile(filename, source) {
   const loaded = new Module(filename, module);
   loaded.require = name => name.startsWith('@/')
-    ? load(path.resolve(__dirname, `../src/${name.slice(2)}.ts`)) : require(name);
+    ? load(path.resolve(__dirname, `../src/${name.slice(2)}.ts`)) : name.startsWith('.') ? load(path.resolve(path.dirname(filename), name+'.ts')) : require(name);
+  if(filename.endsWith('sttm-builder-slice.ts'))source='import {rowMappingStatus} from "@/features/sttm/shared/row-validation-state";\nimport {selectionValidationSignature} from "@/features/sttm/shared/validation-context";\n'+source;
   loaded._compile(ts.transpileModule(source, {compilerOptions: {
     module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020,
   }}).outputText, filename);
@@ -28,6 +29,7 @@ assert.equal(missingTargetMappings([blank('"name"')], [blank('NAME')]).length, 1
 assert.equal(missingTargetMappings([blank('NAME', 'VALUE')], [blank('VALUE')])[0].id, 'VALUE:missing:1');
 assert.deepEqual(savedMappingEvidence({unmatched_reason:'exact reason', used_learning_ids:['learn'],
   candidate_source_attributes:['cte."Name"']}), {
+  aiCandidates:[], aiSuggestions:[], selectedAiCandidateId:null, aiReviewStatus:null, aiUndoSnapshot:null, validation:null,
   unmatchedReason:'exact reason', usedLearningIds:['learn'], candidateSourceColumns:['cte."Name"'],
   usedInferenceIds:[], usedRecommendationIds:[],
 });

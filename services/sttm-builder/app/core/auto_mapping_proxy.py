@@ -1892,7 +1892,10 @@ class AutoMappingProxyClient:
                 continue
             if batch_index >= 0:
                 resumed_responses[batch_index] = partial_response
-        precedent_response = None if self._settings.automap_context_retrieval_v1 else self._exact_precedent_response(req)
+        # Sheet review requires individually validated complete options from the
+        # worker; a historical scalar shortcut is not that response contract.
+        precedent_response = None if (self._settings.automap_context_retrieval_v1
+            or req.meta.get("auto_map_sheet_review_v1")) else self._exact_precedent_response(req)
         if precedent_response is not None:
             self._demote_undefined_firm_values(precedent_response, req=req)
             if 0 in resumed_responses:

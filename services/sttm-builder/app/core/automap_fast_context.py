@@ -838,11 +838,35 @@ class FastContextPlan(AdmissionContext):
             "is supported, return unresolved with verified alternatives for UI review. Do not invent a source or "
             "raise confidence merely to fill a target. Do not discard plausible alternatives solely because "
             "you cannot yet choose among them.")
+        packet["instructions"] += (
+            " For each target return candidates: up to three genuine alternatives plus the current selected complete mapping option, including "
+            "the selected option, ranked by confidence. Each option must carry its own source_attributes, "
+            "mapping_mode, confidence_score, confidence_reason, preprocessing_rule, preprocessing_rule_type, "
+            "source_dependencies, value_binding_ids, attribute_name, constant_value and transformation_classification. "
+            "Supply complete SQL for rule alternatives. Do not copy the selected score or rule onto an alternative. "
+            "Return fewer options when fewer are supported; never fabricate alternatives. "
+            "Do not claim validation_status: the server validates every option independently. "
+            "The strongest valid option fills an editable draft, including low confidence suggestions; it is not published.")
+        from app.core.execution_display_names import execution_display_names
+        packet["context"]["execution_display_names"] = execution_display_names(self.store.original.get("context") or {})
+        packet["instructions"] += (
+            " Separate suggestions (kind, message, source_references, optional join_recommendation) from candidates. "
+            "Candidates are complete mapping definitions, never an empty 0%-Direct option. Guidance about null coverage, "
+            "missing lookups, missing Values or insufficient evidence belongs in suggestions. Join recommendations may "
+            "name known relation IDs; supply keys and join type only when established by the provided relationship evidence. "
+            "Warnings must be specific to this target; never copy another target's warning. "
+            "Use execution_display_names only for narrative display. Keep structured outputs precisely bound to execution aliases.")
         packet["response_schema_example"] = {"agent": "AGT_SOURCE_MAPPING", "data": {"result": {"mappings": {
             "<requested_target>": {"source_attributes": ["<copy an exact selectable_sources[].source_ref>"],
                 "candidate_source_attributes": ["<optional alternative exact selectable source_ref; strongest first>"], "confidence_score": 0.8,
                 "confidence_reason": "Explain supporting evidence and any uncertainty",
                 "transformation_classification": "direct"}}}}}
+        option_example = packet["response_schema_example"]["data"]["result"]["mappings"]["<requested_target>"]
+        option_example["candidates"] = [{key: value for key, value in option_example.items() if key != "candidate_source_attributes"} | {
+            "mapping_mode": "source", "preprocessing_rule": None, "preprocessing_rule_type": "Direct",
+            "source_dependencies": ["<copy an exact selectable source_ref>"], "value_binding_ids": [],
+            "constant_value": None, "attribute_name": None,
+        }]
         packet["instructions"] += (" source_attributes and candidate_source_attributes must be arrays of strings "
             "copied verbatim from selectable_sources[].source_ref. Never return source objects, table/column dictionaries, or record IDs.")
         if targets is not None:

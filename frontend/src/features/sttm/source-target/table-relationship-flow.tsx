@@ -1,5 +1,11 @@
 "use client";
+import { useStore } from "react-redux";
+import type { RootState } from "@/store/store";
+import { selectionValidationSignature } from "../shared/validation-context";
 import { sttmSelectTablesTitleSx } from '@/features/sttm/layout/sttm-sidebar-text-styles';
+import { useRouter, useSearchParams } from 'next/navigation';
+import { JOIN_REVIEW_KEY, joinReviewDraft, readJoinReview, rowReviewUrl, type JoinReviewIntent } from '../mapping/review-navigation';
+import { reviewCatalog } from '../mapping/mapping-review-model';
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   AllInclusiveIcon,
@@ -13,7 +19,6 @@ import { AIA_RESIZE_HANDLE_THICKNESS } from '@/components/ui/aia-resize-handle';
 import { AiaButton } from '@/components/ui/aia-button';
 import { AiaChip } from '@/components/ui/aia-chip';
 import { AiaText } from '@/components/ui/aia-text';
-import { textStyleCssVars } from '@/config/typography-tokens';
 import {
   MarkerType,
   type Connection,
@@ -242,6 +247,12 @@ export default function SttmTableRelationshipFlow({
   allowDerivedEditing = true,
   emptyStateText = "Select one or more tables from Source selection. They will appear here so you can define joins and relationships.",
 }: TableRelationshipFlowProps) {
+  const reviewRouter = useRouter();
+  const reviewSearch = useSearchParams();
+  const isRowJoinReview = !tables && !onJoinsChange && reviewSearch.get('joinReview') === '1';
+  const [rowJoinIntent, setRowJoinIntent] = useState<JoinReviewIntent | null>(null);
+  const openedRowJoinIntent = useRef<string | null>(null);
+  const savedRowJoinIntent = useRef<string | null>(null);
   const {
     fullData,
     sources,
@@ -267,6 +278,8 @@ export default function SttmTableRelationshipFlow({
     refreshAssistantSignals,
     applyParsedSqlWorkspace,
     activeSttmId,
+    activeProjectId,
+    saveReviewedJoin,
   } = useSttmBuilderContext();
 
   const [editingDerivedSource, setEditingDerivedSource] = useState<DerivedSource | null>(null);
@@ -467,7 +480,9 @@ export default function SttmTableRelationshipFlow({
     });
   }, [contextTables, tables]);
 
+  const sourceStore = useStore<RootState>();
   const handleApplyPreviewSql = useCallback(async (sqlText: string) => {
+    const inputSignature = selectionValidationSignature(sourceStore.getState().sttmBuilder);
     if (tables || onJoinsChange) {
       throw new Error("SQL-to-UI sync is only available in the main source-selection workspace.");
     }
@@ -477,7 +492,7 @@ export default function SttmTableRelationshipFlow({
         relation_id: source.id, alias: relationAliasFor(source.id, source.sourceName), sql_text: source.sqlText,
       })),
     });
-    if (sequence !== sourceApplySequence.current || activeSttmId !== sourceApplyMapping.current) {
+    if (sequence !== sourceApplySequence.current || activeSttmId !== sourceApplyMapping.current || selectionValidationSignature(sourceStore.getState().sttmBuilder) !== inputSignature) {
       throw new Error("The workspace changed while SQL was being parsed. No changes were applied.");
     }
     const parsed = response.data;
@@ -494,11 +509,13 @@ export default function SttmTableRelationshipFlow({
       import_preview: {sql: sqlText, table_references: references}}, {existingDerivedSources: derivedSources});
     applyParsedSqlWorkspace({...workspace, preserveMappingRows: true, sourceQuerySql: sqlText});
     return {
+      validationContext: selectionValidationSignature(sourceStore.getState().sttmBuilder),
       message: `Applied ${workspace.sourceTableFqns.length} sources, ${workspace.derivedSources.length} CTEs and ${workspace.relationships.length} outer joins. CTE-internal predicates remain in their own scopes.`,
     };
   }, [
     activeSttmId,
     applyParsedSqlWorkspace,
+    sourceStore,
     allPhysicalTables,
     derivedSources,
     onJoinsChange,
@@ -519,13 +536,15 @@ export default function SttmTableRelationshipFlow({
   );
 
   useEffect(() => {
+    if (isRowJoinReview) return;
     if (!effectiveDrivingTableId || !currentJoins.some((join) => join.rightTableId === effectiveDrivingTableId)) {
       return;
     }
     setJoinState(currentJoins.map((join) => orientJoinToDrivingLeft(join, effectiveDrivingTableId)));
-  }, [currentJoins, effectiveDrivingTableId, setJoinState]);
+  }, [currentJoins, effectiveDrivingTableId, setJoinState, isRowJoinReview]);
 
   useEffect(() => {
+    if (isRowJoinReview) return;
     const ids = new Set(activeTables.map((table) => table.id));
     const filterJoins = (prev: JoinConfig[]) =>
       prev.filter(
@@ -548,7 +567,22 @@ export default function SttmTableRelationshipFlow({
     if (filtered.length !== currentJoins.length) {
       setRelationships(filtered);
     }
-  }, [activeTables, currentJoins, onJoinsChange, setRelationships]);
+  }, [activeTables, currentJoins, onJoinsChange, setRelationships, isRowJoinReview]);
+
+  useEffect(() => {
+    if (!isRowJoinReview) return;
+    const intent = readJoinReview(window.sessionStorage, activeProjectId, activeSttmId);
+    if (!intent || intent.status !== 'pending' || openedRowJoinIntent.current === intent.id) return;
+    // Restore the external navigation intent after the canvas has mounted.
+    const timer = window.setTimeout(() => {
+      if (openedRowJoinIntent.current === intent.id) return;
+      openedRowJoinIntent.current = intent.id;
+      setRowJoinIntent(intent);
+      setEditingJoin(joinReviewDraft(intent, sqlCatalogTables.map(table => String(table.id)), currentJoins));
+      setIsJoinModalOpen(true);
+    }, 0);
+    return () => window.clearTimeout(timer);
+  }, [isRowJoinReview, activeProjectId, activeSttmId, activeTables, currentJoins, sqlCatalogTables]);
 
   const inspectedTable = useMemo(
     () => activeTables.find((table) => table.id === inspectedTableId) ?? null,
@@ -969,7 +1003,14 @@ export default function SttmTableRelationshipFlow({
     ? `-- Derived source ${unresolvedDerived.sourceName} needs SQL or a physical view before validation.`
     : expandedPreview?.sql ?? relationshipQueryPreviewSql;
 
+  const projectionRevision = JSON.stringify([activeTables.map(table=>table.id), currentJoins.map(join=>({left:join.leftTableId,right:join.rightTableId,type:join.joinType,conditions:join.conditions,predicate:join.sqlPredicate})), effectiveDrivingTableId,
+    derivedSources.filter(source=>source.isSelected).map(source=>({id:source.id,sql:source.sqlText,view:source.physicalViewName})),sourceQueryModifiers]);
+  const lastProjectionRevision = useRef(projectionRevision);
   useEffect(() => {
+    const changed = lastProjectionRevision.current !== projectionRevision;
+    lastProjectionRevision.current = projectionRevision;
+    // Mounting, inspecting, and returning from Mapping do not author new SQL.
+    if (isRowJoinReview || !changed) return;
     if (queryPreviewSql === sourceQuerySql) {
       return;
     }
@@ -989,6 +1030,8 @@ export default function SttmTableRelationshipFlow({
     sourceGroupBySql,
     sourceOrderBySql,
     sourceQuerySql,
+    projectionRevision,
+    isRowJoinReview,
   ]);
 
   // SQL uploads and "Validate & Run" on directly-edited preview SQL only ever
@@ -1000,6 +1043,7 @@ export default function SttmTableRelationshipFlow({
   // user has already built or cleared.
   const lastHydratedFilterSqlRef = useRef<string | null>(null);
   useEffect(() => {
+    if (isRowJoinReview) return;
     const trimmedFilterSql = sourceFilterSql.trim();
     if (!trimmedFilterSql || sourceFilterGroups.length > 0) {
       lastHydratedFilterSqlRef.current = trimmedFilterSql || null;
@@ -1016,11 +1060,13 @@ export default function SttmTableRelationshipFlow({
     setSourceFilterConditions({
       sql: sourceFilterSql,
       groups: hydrated.filterGroups,
-      baseSql: queryPreviewSql,
+      baseSql: sourceQuerySql || queryPreviewSql,
       groupBySql: sourceGroupBySql,
       orderBySql: sourceOrderBySql,
     });
   }, [
+    isRowJoinReview,
+    sourceQuerySql,
     allPhysicalTables,
     queryPreviewSql,
     setSourceFilterConditions,
@@ -1218,6 +1264,7 @@ export default function SttmTableRelationshipFlow({
       ) : null}
 
       <JoinDefinitionsModal
+        showRecommendations={Boolean(tables || onJoinsChange)}
         isOpen={isJoinDefinitionsOpen}
         onClose={() => {
           setIsJoinDefinitionsOpen(false);
@@ -1262,17 +1309,24 @@ export default function SttmTableRelationshipFlow({
       />
 
       <JoinModal
+        requireJoinTypeSelection={Boolean(rowJoinIntent)}
+        reviewTarget={rowJoinIntent?.targetColumn}
+        reviewPurpose={rowJoinIntent ? reviewCatalog(sources,derivedSources).display(rowJoinIntent.purpose) : undefined}
         isOpen={isJoinModalOpen}
         onClose={() => {
           setIsJoinModalOpen(false);
           setEditingJoin(null);
+          if (rowJoinIntent && savedRowJoinIntent.current !== rowJoinIntent.id) {
+            window.sessionStorage.removeItem(JOIN_REVIEW_KEY);
+            reviewRouter.push(rowReviewUrl(rowJoinIntent.base,rowJoinIntent.mappingId,'suggestions'));
+          }
         }}
-        onBack={() => {
+        onBack={rowJoinIntent ? undefined : () => {
           setIsJoinModalOpen(false);
           setEditingJoin(null);
           setIsJoinDefinitionsOpen(true);
         }}
-        tables={activeTables}
+        tables={rowJoinIntent ? sqlCatalogTables : activeTables}
         drivingTableIdOverride={effectiveDrivingTableId}
         editingJoin={editingJoin}
         previewRelations={previewRelations}
@@ -1282,7 +1336,11 @@ export default function SttmTableRelationshipFlow({
           && !currentJoins.some((item) => item.id === editingJoin.id)
         }
         onConfirm={(join: JoinConfig) => {
-            setJoinState((prev) => {
+            if (rowJoinIntent) {
+              savedRowJoinIntent.current = rowJoinIntent.id;
+              saveReviewedJoin({...join,recommendationId:rowJoinIntent.suggestionId});
+            }
+            else setJoinState((prev) => {
               const updated = {...join, reviewRequired: false, source: join.source ?? "USER_DEFINED" as const};
               if (prev.some((item) => item.id === join.id)) return prev.map((item) => item.id === join.id ? updated : item);
               const next = prev;
@@ -1296,6 +1354,10 @@ export default function SttmTableRelationshipFlow({
               ];
             });
             window.setTimeout(() => refreshAssistantSignals("join_completed"), 0);
+            if (rowJoinIntent) {
+              window.sessionStorage.setItem(JOIN_REVIEW_KEY,JSON.stringify({...rowJoinIntent,status:'saved'}));
+              reviewRouter.push(`${rowReviewUrl(rowJoinIntent.base,rowJoinIntent.mappingId,'suggestions')}&joinReviewed=1`);
+            }
           }}
         />
 

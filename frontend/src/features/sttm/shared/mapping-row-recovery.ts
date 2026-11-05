@@ -1,3 +1,4 @@
+import type { AutoMapCandidate, AutoMapSuggestion } from "@/types/api-contract";
 import type { MappingState } from '@/features/sttm/types/sttm.types';
 import { sqlIdentifierSuffixMatches } from '@/features/sttm/shared/sql-identifiers';
 
@@ -26,6 +27,14 @@ export function savedMappingEvidence(row: Record<string, unknown>) {
     return Array.isArray(value) ? value.map(String) : [];
   };
   return {
+    aiCandidates: (Array.isArray(row.ai_candidates) ? row.ai_candidates : []) as AutoMapCandidate[],
+    aiSuggestions: (Array.isArray(row.ai_suggestions) ? row.ai_suggestions : []) as AutoMapSuggestion[],
+    selectedAiCandidateId: typeof row.selected_ai_candidate_id === "string" ? row.selected_ai_candidate_id : null,
+    aiReviewStatus: (["unreviewed", "confirmed", "edited"].includes(String(row.ai_review_status))
+      ? row.ai_review_status : null) as MappingState["aiReviewStatus"],
+    validation: row.validation && typeof row.validation === "object" ? row.validation as MappingState["validation"] : null,
+    aiUndoSnapshot: row.ai_undo_snapshot && typeof row.ai_undo_snapshot === "object"
+      ? row.ai_undo_snapshot as Partial<MappingState> : null,
     unmatchedReason: (row.unmatched_reason ?? row.UNMATCHED_REASON ?? null) as string | null,
     candidateSourceColumns: strings('candidate_source_attributes', 'CANDIDATE_SOURCE_ATTRIBUTES'),
     usedInferenceIds: strings('used_inference_ids', 'USED_INFERENCE_IDS'),

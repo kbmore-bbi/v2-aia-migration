@@ -1,4 +1,7 @@
 "use client";
+import { selectionValidationSignature } from "../shared/validation-context";
+import { setSourceValidation } from "../store/sttm-builder-slice";
+import { selectSheetCandidate as selectSheetCandidateThunk, undoSheetSuggestion as undoSheetSuggestionAction, selectJoinReviewSources as selectJoinReviewSourcesAction, saveReviewedJoin as saveReviewedJoinAction } from "@/features/sttm/store/sttm-builder-slice";
 
 import { createContext, useContext, useEffect, useMemo, useRef, useState, useCallback } from "react";
 import { usePathname } from "next/navigation";
@@ -358,6 +361,12 @@ function criticalWorkspaceFingerprint(state: SttmBuilderState): string {
   return JSON.stringify({
     semantics: semanticWorkspaceFingerprint(state),
     outcome: state.autoMapOutcome ?? null,
+    sourceValidation: state.sourceValidation,
+    validationValuesSignature: state.validationValuesSignature,
+    rowValidations: state.mappings.map(row=>({id:row.id,validation:row.validation})),
+    // Review data is durable without changing SQL or forcing semantic preparation.
+    candidateReviews: state.mappings.filter(row => row.aiCandidates?.length || row.aiSuggestions?.length || row.aiReviewStatus || row.aiUndoSnapshot).map(row => ({id: row.id, candidates: row.aiCandidates,
+      suggestions: row.aiSuggestions, selected: row.selectedAiCandidateId, review: row.aiReviewStatus, undo: row.aiUndoSnapshot})),
     conversationId: state.agentLogicalConversationId,
     // This triggers snapshot persistence, not semantic context preparation.
     // The backend's semantic equality guard keeps publication status intact.
@@ -430,6 +439,8 @@ function persistedWorkspaceSession(state: SttmBuilderState) {
     compiledMappingPreviewSql: state.compiledMappingPreviewSql,
     compiledMappingContextHash: state.compiledMappingContextHash,
     sqlValidatedSignature: state.sqlValidatedSignature,
+    sourceValidation: state.sourceValidation,
+    validationValuesSignature: state.validationValuesSignature,
     isPreProcessModalOpen: state.isPreProcessModalOpen,
     compiledMappingScriptSql: state.compiledMappingScriptSql,
     compiledMappingReady: state.compiledMappingReady,
@@ -478,10 +489,19 @@ export function SttmBuilderProvider({
     return () => { current = false; };
   }, [state.activeProjectId]);
   const [sessionHydrated, setSessionHydrated] = useState(false);
-  const [sourcePreviewGate, setSourcePreviewGate] = useState({ validated: false, synced: false });
-  useEffect(() => {
-    setSourcePreviewGate({ validated: false, synced: false });
-  }, [state.activeProjectId, state.activeSttmId]);
+  const sourceValidationSignature = useMemo(() => selectionValidationSignature(state), [state]);
+  const [editorGate, setEditorGate] = useState<{contextSignature:string;validated:boolean;synced:boolean}|null>(null);
+  const storedSourceValidation = state.sourceValidation ?? null;
+  const sourcePreviewGate = editorGate?.contextSignature === sourceValidationSignature ? editorGate : {
+    validated: storedSourceValidation?.contextSignature === sourceValidationSignature && storedSourceValidation.valid,
+    synced: storedSourceValidation?.contextSignature === sourceValidationSignature && storedSourceValidation.synced,
+  };
+  const setSourcePreviewGate = useCallback((gate: {validated:boolean;synced:boolean;contextSignature?:string;previewKey?:string;persist?:boolean}) => {
+    const signature = selectionValidationSignature(store.getState().sttmBuilder);
+    if (gate.contextSignature && gate.contextSignature !== signature) return;
+    setEditorGate({contextSignature:signature,validated:gate.validated,synced:gate.synced});
+    if (gate.persist) dispatch(setSourceValidation({contextSignature:signature,previewKey:gate.previewKey ?? '',valid:gate.validated,synced:gate.synced}));
+  }, [dispatch,store]);
   // Held here rather than in the slice so it is never persisted with the
   // workspace, and outlives the mapping page if the user navigates away.
   const [autoMapCompletionNotice, setAutoMapCompletionNotice] =
@@ -2045,6 +2065,8 @@ export function SttmBuilderProvider({
       sourceFilterGroups: state.sourceFilterGroups,
       sourceQuerySql: state.sourceQuerySql,
       sourcePreviewGate,
+      sourceValidationSignature,
+      sourceValidation: storedSourceValidation,
       setSourcePreviewGate,
       sourceGroupBySql: state.sourceGroupBySql,
       sourceOrderBySql: state.sourceOrderBySql,
@@ -2082,6 +2104,12 @@ export function SttmBuilderProvider({
       ensureTargetMappings: (mappings) => dispatch(ensureTargetMappingsAction(mappings)),
       updateMapping: (id, updates, options) =>
         dispatch(updateMappingAction({ id, updates, options })),
+      selectSheetCandidate: async (mappingId, candidateId, confirm, validateOnly) => {
+        await dispatch(selectSheetCandidateThunk({mappingId, candidateId, confirm, validateOnly})).unwrap();
+      },
+      saveReviewedJoin: (join) => { dispatch(saveReviewedJoinAction(join)); },
+      selectJoinReviewSources: (ids) => { dispatch(selectJoinReviewSourcesAction(ids)); },
+      undoSheetSuggestion: (mappingId) => { dispatch(undoSheetSuggestionAction(mappingId)); },
       cancelPendingManualMappingEdits: () => dispatch(cancelPendingManualMappingEditsAction()),
       commitPendingManualMappingEdits: () => dispatch(commitPendingManualMappingEditsAction()),
       toggleMappingSelection: (id) => dispatch(toggleMappingSelectionAction({ id })),
@@ -2098,6 +2126,9 @@ export function SttmBuilderProvider({
   }, [
     state,
     sourcePreviewGate,
+    sourceValidationSignature,
+    storedSourceValidation,
+    setSourcePreviewGate,
     dispatch,
     currentAssistantPage,
     currentAssistantSurface,

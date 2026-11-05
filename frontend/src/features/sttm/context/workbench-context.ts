@@ -79,6 +79,8 @@ export type WorkbenchSnapshotInput = {
   compiledMappingContextHash?: string | null;
   semanticContextItems?: SemanticContextItem[] | null;
   sqlValidatedSignature?: string | null;
+  sourceValidation?: import("../shared/validation-context").SourceValidation | null;
+  validationValuesSignature?: string | null;
   mappingIntent?: MappingIntent | null;
   semanticBundleId?: string | null;
   semanticBundleHash?: string | null;
@@ -392,6 +394,12 @@ export function buildWorkbenchContextSnapshot(
       confidence_reason: mapping.confidenceReason,
       unmatched_reason: mapping.unmatchedReason ?? null,
       candidate_source_attributes: mapping.candidateSourceColumns ?? [],
+      ai_candidates: mapping.aiCandidates ?? [],
+      ai_suggestions: mapping.aiSuggestions ?? [],
+      selected_ai_candidate_id: mapping.selectedAiCandidateId ?? null,
+      ai_review_status: mapping.aiReviewStatus ?? null,
+      ai_undo_snapshot: mapping.aiUndoSnapshot ?? null,
+      validation: mapping.validation ?? null,
       target_ordinal: mapping.targetOrdinal ?? targetOrdinal,
       manually_saved: mapping.manuallySaved ?? false,
       learning_origin: mapping.learningOrigin ?? null,
@@ -445,12 +453,15 @@ export function buildWorkbenchContextSnapshot(
     mapping_artifacts: input.mappingArtifacts ?? [],
     auto_map_outcome: input.autoMapOutcome ?? null,
     assistant_memory: input.assistantMemory ?? null,
-    validation_history:
-      input.validationHistory
+    validation_values_signature: input.validationValuesSignature ?? null,
+    validation_history: [
+      ...(input.sourceValidation ? [{kind:"source_selection_validation", ...input.sourceValidation}] : []),
+      ...(input.validationHistory
       ?? (input.sqlValidatedSignature
         // valid: true marks a passed Compile & Validate (not a failure event).
         ? [{ kind: MAPPING_SQL_VALIDATION_KIND, signature: input.sqlValidatedSignature, valid: true }]
-        : []),
+        : [])),
+    ],
     conversation_history: (input.conversationHistory ?? [])
       .filter((message) => !message.isStreaming && message.status !== "failed" && message.content.trim())
       .slice(-30)

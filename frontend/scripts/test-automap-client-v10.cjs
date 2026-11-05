@@ -17,10 +17,11 @@ const originals=()=>[imported(),{...blank('CONST'),status:'MAPPED',mappingMode:'
 function harness({checked=[],options,advanced=true,unresolved=false,partial=true,edit,originalStatus='MAPPED'}={}){
   const authored=originals().map(row=>({...row,status:originalStatus}));
   const state={...stateFor(...authored.map(row=>structuredClone(row)),...Array.from({length:34},(_,i)=>blank('COL_'+i))),
-    sources:[{qualifiedName:'D.S.SOURCE',isSelected:true}],targets:[{qualifiedName:'D.T.TARGET',isSelected:true}],
+    sources:[{tableId:'source',tableName:'SOURCE',qualifiedName:'D.S.SOURCE',isSelected:true}],targets:[{qualifiedName:'D.T.TARGET',isSelected:true}],
     derivedSources:[],sourceAttributeGroups:[{columns:[{name:'NewName'}]}],relationships:[],
     semanticBundleId:'bundle',semanticContextItems:[{}]};
-  state.targetAttributeGroup.qualifiedName='D.T.TARGET';state.selectedMappingIds=checked;
+  state.targetAttributeGroup.qualifiedName='D.T.TARGET';state.selectedMappingIds=checked;state.validationValuesSignature=helpers.firmValuesSignature(values);
+  for(const row of authored){row.validation=originalStatus==='MAPPED'?helpers.validatedRow(row,helpers.selectionValidationSignature(state)):null;Object.assign(state.mappings.find(item=>item.id===row.id),{validation:row.validation});}
   state.semanticDependencySignature=helpers.autoMapSourceInputs(state);
   reducer(h.pendingReducer)(state,{meta:{requestId:'run-one',arg:options}});
   const capturedRun=structuredClone(state.autoMapRun);const requests=[];let lastResponse;
@@ -75,7 +76,8 @@ for(const partial of[false,true])test(`no-checkbox default sends explicit all-ta
   assert.equal(req.meta.auto_map_reevaluate_targets,undefined);
   assert.deepEqual(t.capturedRun.reevaluateTargets,['NAME','CONST','ATTRIBUTE']);
   for(let i=0;i<3;i++)assert.deepEqual(t.state.mappings[i],t.authored[i]);
-  assert.equal(t.state.mappings.filter(row=>row.status==='MAPPED').length,37);
+  assert.equal(t.state.mappings.filter(row=>row.status==='MAPPED').length,3);
+  assert.equal(t.state.mappings.filter(row=>row.status==='NEEDS_VALIDATION').length,34);
   assert.equal(t.state.pendingAiMappingReviews.length,3);
   assert.deepEqual(result.completion,{newMappings:34,newProposals:0,replacementProposals:3,preservedDefinitions:3,unresolved:0});
 });
@@ -90,12 +92,12 @@ test('default unresolved reevaluation preserves source/empty-constant/project-at
   const t=harness({unresolved:true});const result=await t.run();assert.equal(result.error,undefined);
   for(let i=0;i<3;i++)assert.deepEqual(t.state.mappings[i],t.authored[i]);
   await accept(t.state,true);assert.equal(t.state.pendingAiMappingReviews.length,0);
-  assert.equal(result.completion.unresolved,3);
+  assert.equal(result.completion.unresolved,0);
   for(const original of t.authored)assert.deepEqual(t.state.mappingSuggestions.find(row=>row.targetAttribute===original.targetColumn).candidateSourceAttributes,['src.Alternative']);
 });
 test('default reevaluation does not certify originally unproven definitions',async()=>{
   const t=harness({originalStatus:'UNMAPPED'});await t.run();
-  for(let i=0;i<3;i++)assert.deepEqual(t.state.mappings[i],t.authored[i]);
+  for(let i=0;i<3;i++)assert.deepEqual(t.state.mappings[i],{...t.authored[i],status:'NEEDS_VALIDATION'});
   assert.equal(t.state.pendingAiMappingReviews.length,3);
 });
 test('pending diagnostics without a reevaluate marker cannot downgrade a default-run baseline',()=>{
@@ -111,7 +113,7 @@ test('edits saved during default all-target reevaluation remain protected from l
     update(state,{payload:{id:'NAME',updates:{expression:'src.UserSaved',status:'MAPPED'}}});
     reducer(reducers.commitPendingManualMappingEdits)(state,{});
   }});const result=await t.run();assert.equal(result.error,undefined);
-  assert.equal(t.state.mappings[0].expression,'src.UserSaved');assert.equal(t.state.mappings[0].status,'MAPPED');
+  assert.equal(t.state.mappings[0].expression,'src.UserSaved');assert.equal(t.state.mappings[0].status,'NEEDS_VALIDATION');
   assert.equal(t.state.pendingAiMappingReviews.length,2);await accept(t.state,true);
   assert.equal(t.state.mappings[0].expression,'src.UserSaved');
 });
@@ -124,7 +126,7 @@ test('checked existing and empty rows retain exactly checked scope',async()=>{
   const t=harness({checked:['NAME','COL_0']});const result=await t.run();assert.equal(result.error,undefined);
   const req=t.requests[0];assert.deepEqual(req.attributes.map(a=>a.target_attribute),['NAME','COL_0']);
   assert.equal(req.meta.auto_map_resolution_mode,'reeval_selected');assert.deepEqual(req.meta.auto_map_reevaluate_targets,['NAME']);
-  assert.equal(t.state.pendingAiMappingReviews.length,1);assert.equal(t.state.mappings.find(row=>row.id==='COL_0').status,'MAPPED');
+  assert.equal(t.state.pendingAiMappingReviews.length,1);assert.equal(t.state.mappings.find(row=>row.id==='COL_0').status,'NEEDS_VALIDATION');
   assert.deepEqual(t.state.mappings[1],t.authored[1]);assert.equal(t.state.mappings.find(row=>row.id==='COL_1').status,'UNMAPPED');
 });
 test('explicit preserve-only compatibility operation remains separate from default reevaluation',()=>{

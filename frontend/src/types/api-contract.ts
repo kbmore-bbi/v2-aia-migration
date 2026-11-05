@@ -343,6 +343,7 @@ export type WorkbenchContextSnapshotV2 = {
   active_mapping_row_id?: string | null;
   mapping_artifacts?: Array<Record<string, unknown>>;
   validation_history?: Array<Record<string, unknown>>;
+  validation_values_signature?: string | null;
   conversation_history?: Array<{
     role: "user" | "assistant";
     content: string;
@@ -360,7 +361,7 @@ export type STTMBuilderRequestData = {
   message?: string | null;
 };
 
-export type AttributeMapping = {
+export type MappingOption = {
   source_attributes: string[];
   confidence_score: number;
   confidence_reason?: string | null;
@@ -384,6 +385,33 @@ export type AttributeMapping = {
   pattern_decision?: "accept_exact_precedent" | "adapt_pattern" | "override_pattern" | "unresolved" | null;
   precedent_mapping_id?: string | null;
   override_evidence?: string[];
+};
+
+export type AutoMapCandidate = Omit<MappingOption, "confidence_score"> & {
+  confidence_score: number | null;
+  previously_applied?: boolean;
+  origin?: "manual" | "ai";
+  candidate_id: string;
+  validation_status: "unvalidated" | "valid" | "invalid";
+  validation_errors: string[];
+  warnings: string[];
+};
+
+export type AutoMapSuggestion = {
+  recommendation_status?: "pending" | "saved";
+  suggestion_id: string;
+  kind: "relationship" | "value" | "business_rule" | "source_data" | "outside_selection" | "evidence";
+  message: string;
+  source_references: string[];
+  join_recommendation?: {left_relation_id?: string | null; right_relation_id?: string | null;
+    join_type?: "INNER" | "LEFT" | "RIGHT" | "FULL" | null;
+    conditions?: Array<{left_column?: string; right_column?: string; operator?: string; connector?: string}>} | null;
+};
+
+export type AttributeMapping = MappingOption & {
+  candidates?: AutoMapCandidate[];
+  selected_candidate_id?: string | null;
+  suggestions?: AutoMapSuggestion[];
 };
 
 export type SourceMappingResult = {
