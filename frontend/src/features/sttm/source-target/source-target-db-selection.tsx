@@ -1,7 +1,8 @@
 "use client";
-import { AiaBox, AiaButton, AiaCircularProgress, AiaCollapse, AiaIconButton, AiaTooltip } from '@/components/ui';
+import { AiaBox, AiaButton, AiaCircularProgress, AiaCollapse, AiaIconButton, AiaSelect, AiaTooltip } from '@/components/ui';
 import { AiaText } from '@/components/ui/aia-text';
-import { useState } from "react";
+import { useEffect, useState } from "react";
+import { listProjects, type ProjectRecord } from "@/services/projectService";
 import ContentCopyOutlinedIcon from "@mui/icons-material/ContentCopyOutlined";
 import {
   EditOutlinedIcon,
@@ -126,6 +127,15 @@ export default function DataSelectionPanel() {
   const [sourceSearchText, setSourceSearchText] = useState("");
   const [targetSearchText, setTargetSearchText] = useState("");
   const [derivedSearchText, setDerivedSearchText] = useState("");
+  const [cteProject, setCteProject] = useState("all");
+  const [cteProjects, setCteProjects] = useState<ProjectRecord[]>([]);
+  useEffect(() => {
+    let current = true;
+    void listProjects().then((projects) => {
+      if (current) setCteProjects(projects);
+    }).catch(() => { /* CTEs remain browsable by project ID if names are unavailable. */ });
+    return () => { current = false; };
+  }, [activeProjectId]);
   const [expandedDbs, setExpandedDbs] = useState<Record<string, boolean>>({});
   const [expandedSchemas, setExpandedSchemas] = useState<Record<string, boolean>>({});
   const [editingDerivedSource, setEditingDerivedSource] = useState<DerivedSource | null>(null);
@@ -599,7 +609,7 @@ export default function DataSelectionPanel() {
   };
 
   const visibleDerivedSources = derivedSources.filter((source) => {
-    if (source.projectId && activeProjectId && source.projectId !== activeProjectId) return false;
+    if (cteProject !== "all" && (source.projectId || "shared") !== cteProject) return false;
     if (!derivedSearchText.trim()) {
       return true;
     }
@@ -611,17 +621,36 @@ export default function DataSelectionPanel() {
 
   const renderDerivedSourcesContent = () => (
     <AiaBox sx={{ py: 0.5, px: 0.5, width: "100%", minWidth: 0, boxSizing: "border-box" }}>
+      <AiaBox sx={{ ...STICKY_SEARCH_SX, px: 1, pb: 1 }}>
+        <AiaSelect
+          label="Project"
+          value={cteProject}
+          onChange={(value) => setCteProject(String(value))}
+          fullWidth
+          size="small"
+          options={[
+            { value: "all", label: "All projects" },
+            { value: "shared", label: "Shared CTEs" },
+            ...Array.from(new Set([
+              ...cteProjects.map((project) => project.project_id),
+              ...derivedSources.flatMap((source) => source.projectId ? [source.projectId] : []),
+            ])).map((id) => ({
+              value: id,
+              label: cteProjects.find((project) => project.project_id === id)?.project_name
+                ?? (id === activeProjectId ? "Current project" : id),
+            })).sort((a, b) => a.label.localeCompare(b.label)),
+          ]}
+        />
+        <AiaSearchbox
+          value={derivedSearchText}
+          onChange={setDerivedSearchText}
+          placeholder="Search CTEs..."
+          sx={{ ...sttmSidebarSearchboxSx, mt: 1 }}
+          inputSx={sttmSidebarSearchInputSx}
+        />
+      </AiaBox>
       {derivedSources.length ? (
         <>
-          <AiaBox sx={{ ...STICKY_SEARCH_SX, px: 1, pb: 1 }}>
-            <AiaSearchbox
-              value={derivedSearchText}
-              onChange={setDerivedSearchText}
-              placeholder="Search CTEs..."
-              sx={sttmSidebarSearchboxSx}
-              inputSx={sttmSidebarSearchInputSx}
-            />
-          </AiaBox>
           <AiaText
             sx={{
               ...sttmSidebarBodyTextMutedSx,
@@ -639,7 +668,7 @@ export default function DataSelectionPanel() {
                 py: 0.5,
               }}
             >
-              No CTEs match &quot;{derivedSearchText.trim()}&quot;.
+              No CTEs match this project and search.
             </AiaText>
           ) : null}
           {visibleDerivedSources.map((source) => {
@@ -702,6 +731,10 @@ export default function DataSelectionPanel() {
                   >
                     {source.sourceName}
                   </AiaText>
+                  <AiaText sx={{ ...SECONDARY_TEXT_SX, display: "block" }}>
+                    {cteProjects.find((project) => project.project_id === source.projectId)?.project_name
+                      ?? (source.projectId === activeProjectId ? "Current project" : source.projectId || "Shared CTE")}
+                  </AiaText>
                   <AiaText sx={{ ...SECONDARY_TEXT_SX, display: "block", mt: 0 }}>
                     {sourceTableCount} source tables · {outputColumnCount || selectedColumnCount} columns
                   </AiaText>
@@ -740,7 +773,11 @@ export default function DataSelectionPanel() {
                   onClick={(event) => {
                     event.stopPropagation();
                     event.preventDefault();
-                    setEditingDerivedSource(source);
+                    if (source.projectId && source.projectId !== activeProjectId) {
+                      setDuplicatingDerivedSource(source);
+                    } else {
+                      setEditingDerivedSource(source);
+                    }
                   }}
                   onDragStart={(event) => {
                     event.stopPropagation();

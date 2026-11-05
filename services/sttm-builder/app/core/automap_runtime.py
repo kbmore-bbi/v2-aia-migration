@@ -725,22 +725,24 @@ def reconcile_parallel_runtime(bundle: ParallelRuntimeBundle, *, permit: Permit,
             else ReconciliationStatus.REJECTED, evidence_ref, terminal)
 
 
-def build_parallel_runtime(service, *, req, decision, store, deadline):
+def build_parallel_runtime(service, *, req, decision, store, deadline, fast=False):
     """Factory used by invoke_batch; request/model fields never select resources."""
     settings = service._settings
     if getattr(settings, "automap_parallel_context_v1", False) is not True:
         raise RuntimeConfigurationError("Parallel Auto-map is disabled")
-    settings.validate_parallel_automap()
+    if not fast:
+        settings.validate_parallel_automap()
     if type(deadline) not in (int, float) or not math.isfinite(deadline) or deadline <= time.monotonic():
         raise RuntimeConfigurationError("A live finite parallel deadline is required")
     if not isinstance(service._agent, SnowflakeAgentClient):
         raise RuntimeConfigurationError("Existing same-caller SnowflakeAgentClient required")
     service._model_guard.assert_model_target_allowed(operation=req.operation.value, target="agent", decision=decision)
-    agent = _fqn(getattr(settings, "automap_parallel_test_agent", None), "AUTOMAP_PARALLEL_TEST_AGENT")
+    agent = (_fqn(service._source_mapping_agent_name, "source mapping agent") if fast else
+             _fqn(getattr(settings, "automap_parallel_test_agent", None), "AUTOMAP_PARALLEL_TEST_AGENT"))
     permit_table = _fqn(getattr(settings, "automap_parallel_permit_table_fqn", None), "AUTOMAP_PARALLEL_PERMIT_TABLE_FQN")
     archive_table = _fqn(getattr(settings, "automap_parallel_archive_table_fqn", None), "AUTOMAP_PARALLEL_ARCHIVE_TABLE_FQN")
     metadata = _fqn(f"{settings.resolved_metadata_database}.{settings.resolved_metadata_schema}.OBJECT", "metadata namespace").rsplit(".", 1)[0]
-    if (agent != metadata + ".AGT_AUTOMAP_SCAN_DEV_TEST"
+    if ((not fast and agent != metadata + ".AGT_AUTOMAP_SCAN_DEV_TEST")
             or any(name.rsplit(".", 1)[0] != metadata for name in (permit_table, archive_table))
             or len({agent, permit_table, archive_table}) != 3):
         raise RuntimeConfigurationError("Only isolated AGT_AUTOMAP_SCAN_DEV_TEST and distinct metadata tables are approved")
@@ -794,44 +796,35 @@ def build_parallel_runtime(service, *, req, decision, store, deadline):
 
 
 def build_fast_model_runtime(service, req, decision, store, deadline):
-    """Final mapping on the existing source agent, with no scan/reducer dispatch.
-
-    Reuse the parallel factory's checked caller, settings, independent sessions,
-    archive and global pool. Its isolated test-agent checks remain unchanged, but
-    that backend is never invoked here. The service attribute is authoritative;
-    neither a request nor model output may choose an agent or another namespace.
-    deadline is the caller's absolute model cutoff, including its existing reserve.
-    """
-    from app.core.automap_fast_transport import FastModelRuntime
-
+    """Use trusted same-caller agents without constructing a scan runtime."""
+    from app.core.automap_fast_transport import FastSessionModelRuntime
     settings = service._settings
-    source_agent = _fqn(getattr(service, "_source_mapping_agent_name", None), "source mapping agent")
-    metadata = _fqn(f"{settings.resolved_metadata_database}.{settings.resolved_metadata_schema}.OBJECT",
-                    "metadata namespace").rsplit(".", 1)[0]
-    if source_agent != metadata + ".AGT_SOURCE_MAPPING":
-        raise RuntimeConfigurationError("Fast mapping requires the existing metadata AGT_SOURCE_MAPPING")
-    capacity = _integer(getattr(settings, "automap_parallel_pool_capacity", None),
-                        "AUTOMAP_PARALLEL_POOL_CAPACITY", maximum=32)
-    if capacity != 4:
-        raise RuntimeConfigurationError("Fast mapping requires the provisioned four-permit global pool")
-    bundle = build_parallel_runtime(service, req=req, decision=decision, store=store, deadline=deadline)
-    from app.core.automap_input_budget import input_limits
-    # Final decision/rule inputs have their own allowance. Scan, provider output
-    # and recovery payload limits remain at their existing sizes.
-    bundle = replace(bundle, limits=replace(bundle.limits, selection_budget=MessageBudget(*input_limits(settings))))
-    backend = SnowflakeScanTransport(agent_client=service._agent,
-        http_client=bundle.backend._http_client,
-        config=ScanTransportConfig(agent=source_agent, max_response_bytes=120_000),
-        admission=bundle.admission)
-    specialist = None
+    if not math.isfinite(deadline) or deadline <= time.monotonic():
+        raise RuntimeConfigurationError("A live finite Auto-map deadline is required")
+    if not isinstance(service._agent, SnowflakeAgentClient):
+        raise RuntimeConfigurationError("Existing authenticated SnowflakeAgentClient required")
+    metadata = f"{settings.resolved_metadata_database}.{settings.resolved_metadata_schema}"
+    if _fqn(service._source_mapping_agent_name, "source agent") != metadata + ".AGT_SOURCE_MAPPING":
+        raise RuntimeConfigurationError("Auto-map requires metadata AGT_SOURCE_MAPPING")
     configured = getattr(service, "_transformation_agent_name", None)
-    if configured:
-        agent = _fqn(configured, "transformation rule agent")
-        if agent != metadata + ".AGT_TRANSFORMATION_RULE":
-            raise RuntimeConfigurationError("Fast rules require the existing metadata AGT_TRANSFORMATION_RULE")
+    if configured and _fqn(configured, "rule agent") != metadata + ".AGT_TRANSFORMATION_RULE":
+        raise RuntimeConfigurationError("Auto-map requires metadata AGT_TRANSFORMATION_RULE")
+    if service._agent._auth_mode not in {"oauth_bearer", "snowflake_token"} or not service._agent._token:
+        raise RuntimeConfigurationError("Auto-map requires authenticated caller credentials")
+    service._model_guard.assert_model_target_allowed(operation=req.operation.value, target="agent", decision=decision)
+    if getattr(settings, "automap_parallel_context_v1", False) and not getattr(settings, "automap_local_sso_enabled", False):
+        # Opt-in durable admission reuses the existing provisioned tables; no scan is dispatched.
+        from app.core.automap_fast_transport import FastModelRuntime
+        from app.core.automap_input_budget import input_limits
+        bundle = build_parallel_runtime(service, req=req, decision=decision, store=store, deadline=deadline, fast=True)
+        bundle = replace(bundle, limits=replace(bundle.limits, selection_budget=MessageBudget(*input_limits(settings))))
+        backend = SnowflakeScanTransport(agent_client=service._agent,
+            http_client=bundle.backend._http_client,
+            config=ScanTransportConfig(agent=service._source_mapping_agent_name, max_response_bytes=120_000), admission=bundle.admission)
         specialist = SnowflakeScanTransport(agent_client=service._agent,
             http_client=bundle.backend._http_client,
-            config=ScanTransportConfig(agent=agent, max_response_bytes=120_000),
-            admission=bundle.admission)
-    return FastModelRuntime(bundle=replace(bundle, backend=backend), service=service,
-        req=req, decision=decision, store=store, deadline=deadline, specialist_backend=specialist)
+            config=ScanTransportConfig(agent=configured, max_response_bytes=120_000), admission=bundle.admission) if configured else None
+        return FastModelRuntime(bundle=replace(bundle, backend=backend), service=service,
+            req=req, decision=decision, store=store, deadline=deadline, specialist_backend=specialist)
+    return FastSessionModelRuntime(service=service, req=req, decision=decision, store=store,
+        deadline=min(deadline, time.monotonic() + getattr(settings, "automap_fast_batch_seconds", 60)))

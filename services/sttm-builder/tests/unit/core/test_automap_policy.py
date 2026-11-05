@@ -59,7 +59,7 @@ def test_unlinked_route_uses_search_and_semantics_preserve_constraints():
                 "relationships": [{"validated": False}], "statistics": {"row_count": 123},
                 "expression": "COALESCE(a.X, $FirmID)", "sample_values": ["private"]}
     result = semantic_projection(original)
-    assert "statistics" not in result and "sample_values" not in result
+    assert "statistics" not in result and result["sample_values"] == ["private"]
     assert result["relationships"] == [{"validated": False}]
     assert result["expression"] == original["expression"]
     assert original["sample_values"] == ["private"]

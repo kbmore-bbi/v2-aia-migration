@@ -42,7 +42,7 @@ _INTERFACE_TO_OPERATION = {
 }
 
 
-_PRECEDENT_DECISIONS = {"accept_precedent", "override_precedent", "unresolved"}
+_PRECEDENT_DECISIONS = {"followed", "adapted", "rejected", "accept_precedent", "override_precedent", "unresolved"}
 _PATTERN_DECISIONS = {"accept_exact_precedent", "adapt_pattern", "override_pattern", "unresolved"}
 
 
@@ -1035,8 +1035,12 @@ class AttributeMapping(BaseModel):
     transformation_classification: Literal[
         "value", "direct", "reused", "simple_multi_source", "complex", "unresolved"
     ] | None = None
+    decision_basis: dict[str, Any] = Field(default_factory=dict)
+    rule_intent: dict[str, Any] | None = None
+    admitted_source_attributes: list[str] = Field(default_factory=list)
+    precedent_reason: str | None = None
     precedent_decision: Literal[
-        "accept_precedent", "override_precedent", "unresolved"
+        "followed", "adapted", "rejected", "accept_precedent", "override_precedent", "unresolved"
     ] | None = None
     pattern_decision: Literal[
         "accept_exact_precedent", "adapt_pattern", "override_pattern", "unresolved"
@@ -1120,8 +1124,12 @@ class TransformationRule(BaseModel):
     pattern_decision: Literal[
         "accept_exact_precedent", "adapt_pattern", "override_pattern", "unresolved"
     ] | None = None
+    decision_basis: dict[str, Any] = Field(default_factory=dict)
+    rule_intent: dict[str, Any] | None = None
+    admitted_source_attributes: list[str] = Field(default_factory=list)
+    precedent_reason: str | None = None
     precedent_decision: Literal[
-        "accept_precedent", "override_precedent", "unresolved"
+        "followed", "adapted", "rejected", "accept_precedent", "override_precedent", "unresolved"
     ] | None = None
     source_dependencies: list[str] = Field(default_factory=list)
     value_binding_ids: list[str] = Field(default_factory=list)

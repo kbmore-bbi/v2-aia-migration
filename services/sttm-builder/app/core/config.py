@@ -791,46 +791,20 @@ class Settings(BaseSettings):
             raise ValueError("AUTOMAP_FAST_PATH_V1 requires explicit AUTOMAP_FAST_PROJECT_IDS")
         return self
 
-    automap_native_tools_v1: bool = Field(default=False, alias="AUTOMAP_NATIVE_TOOLS_V1")
-    automap_native_project_ids: str = Field(default="501", alias="AUTOMAP_NATIVE_PROJECT_IDS")
-    automap_native_source_spec_sha256: str = Field(default="", alias="AUTOMAP_NATIVE_SOURCE_SPEC_SHA256")
-    automap_native_rule_spec_sha256: str = Field(default="", alias="AUTOMAP_NATIVE_RULE_SPEC_SHA256")
-    automap_native_permit_table_fqn: str = Field(default="", alias="AUTOMAP_NATIVE_PERMIT_TABLE_FQN")
-    automap_native_archive_table_fqn: str = Field(default="", alias="AUTOMAP_NATIVE_ARCHIVE_TABLE_FQN")
-    automap_native_account_namespace: str = Field(default="", alias="AUTOMAP_NATIVE_ACCOUNT_NAMESPACE")
-    automap_native_pool_epoch: str = Field(default="", alias="AUTOMAP_NATIVE_POOL_EPOCH")
-    automap_native_pool_capacity: int = Field(default=0,ge=0,le=32,alias="AUTOMAP_NATIVE_POOL_CAPACITY")
-    automap_native_batch_count: int = Field(default=4, ge=1, le=32, alias="AUTOMAP_NATIVE_BATCH_COUNT")
-    automap_native_max_tool_calls: int = Field(default=64, ge=8, le=128, alias="AUTOMAP_NATIVE_MAX_TOOL_CALLS")
-    automap_native_window_tool_calls: int = Field(default=32, ge=4, le=64, alias="AUTOMAP_NATIVE_WINDOW_TOOL_CALLS")
-    automap_native_max_windows: int = Field(default=2, ge=1, le=3, alias="AUTOMAP_NATIVE_MAX_WINDOWS")
+    automap_local_request_specs: bool = Field(default=False, alias="AUTOMAP_LOCAL_REQUEST_SPECS")
+    automap_local_sso_enabled: bool = Field(default=False, alias="AUTOMAP_LOCAL_SSO_ENABLED")
+    automap_fast_batch_targets: int = Field(default=4, ge=1, le=8, alias="AUTOMAP_FAST_BATCH_TARGETS")
+    automap_fast_max_in_flight: int = Field(default=8, ge=1, le=32, alias="AUTOMAP_FAST_MAX_IN_FLIGHT")
+    automap_fast_batch_seconds: int = Field(default=60, ge=10, le=180, alias="AUTOMAP_FAST_BATCH_SECONDS")
+    automap_fast_job_seconds: int = Field(default=180, ge=60, le=600, alias="AUTOMAP_FAST_JOB_SECONDS")
 
     @model_validator(mode="after")
-    def validate_native_automap(self):
-        if self.automap_native_tools_v1:
-            self.validate_fast_project_ids(self.automap_native_project_ids)
-            if not self.automap_native_project_ids:
-                raise ValueError("Native Auto-map requires explicit project scope")
-            if not self.automap_fast_path_v1:
-                raise ValueError("Native Auto-map requires the prepared handoff")
-            if self.automap_native_pool_capacity:
-                namespace=self.resolved_metadata_database+'.'+self.resolved_metadata_schema+'.'
-                for name in ('automap_native_permit_table_fqn','automap_native_archive_table_fqn'):
-                    if not getattr(self,name).startswith(namespace)or not re.fullmatch(r'[A-Z_][A-Z0-9_$]*(?:\.[A-Z_][A-Z0-9_$]*){2}',getattr(self,name)):
-                        raise ValueError("Native pool/archive resources must be explicit metadata FQNs")
-                if self.automap_native_permit_table_fqn==self.automap_native_archive_table_fqn:
-                    raise ValueError("Native pool and archive must be distinct")
-                if not re.fullmatch(r'[A-Z0-9_]+\.[A-Z0-9_]+',self.automap_native_account_namespace):
-                    raise ValueError("Native pool requires canonical ORG.ACCOUNT")
-                if str(UUID(self.automap_native_pool_epoch))!=self.automap_native_pool_epoch:
-                    raise ValueError("Native pool requires a canonical UUID epoch")
-            elif not self.automap_parallel_context_v1:
-                raise ValueError("Native Auto-map requires explicit durable admission")
-            if not set(self.automap_native_project_ids.split(',')) <= set(self.automap_fast_project_ids.split(',')):
-                raise ValueError("Native projects must be enabled for the prepared handoff")
-            for value in (self.automap_native_source_spec_sha256,self.automap_native_rule_spec_sha256):
-                if not re.fullmatch('[0-9a-f]{64}',value):
-                    raise ValueError("Native agent specifications require pinned SHA256 values")
+    def validate_local_automap(self):
+        if self.automap_local_request_specs and not self.automap_local_sso_enabled:
+            raise ValueError("Local request specs require explicit DEV-only local Auto-map authentication")
+        if self.automap_local_sso_enabled:
+            from app.core.automap_local_session import validate_local_settings
+            validate_local_settings(self)
         return self
 
     automap_parallel_context_v1: bool = Field(default=False, alias="AUTOMAP_PARALLEL_CONTEXT_V1")
@@ -882,8 +856,8 @@ class Settings(BaseSettings):
     automap_context_max_operations: int = Field(default=256, ge=1, le=1024, alias="AUTOMAP_CONTEXT_MAX_OPERATIONS")
     automap_context_max_reads: int = Field(default=24, ge=1, le=64, alias="AUTOMAP_CONTEXT_MAX_READS")
     automap_context_target_seconds: int = Field(default=240, ge=30, le=600, alias="AUTOMAP_CONTEXT_TARGET_SECONDS")
-    automap_learning_initial_limit: int = Field(default=1, ge=1, le=1, alias="AUTOMAP_LEARNING_INITIAL_LIMIT")
-    automap_learning_active_limit: int = Field(default=2, ge=1, le=2, alias="AUTOMAP_LEARNING_ACTIVE_LIMIT")
+    automap_learning_initial_limit: int = Field(default=4, ge=1, le=4, alias="AUTOMAP_LEARNING_INITIAL_LIMIT")
+    automap_learning_active_limit: int = Field(default=4, ge=1, le=4, alias="AUTOMAP_LEARNING_ACTIVE_LIMIT")
     automap_search_more_rounds: int = Field(default=2, ge=0, le=2, alias="AUTOMAP_SEARCH_MORE_ROUNDS")
     automap_learning_max_chars: int = Field(default=12000, ge=1024, le=30000, alias="AUTOMAP_LEARNING_MAX_CHARS")
     fir_canonical_history_v1: bool = Field(default=False, alias="FIR_CANONICAL_HISTORY_V1")

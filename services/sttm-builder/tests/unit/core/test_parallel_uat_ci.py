@@ -129,9 +129,9 @@ def test_checked_in_profile_matches_real_validator_and_four_slot_contract(host_s
     assert values['AUTOMAP_CONTEXT_BATCH_COUNT'] == '4'
     assert values['AUTOMAP_FAST_PATH_V1'] == validated['AUTOMAP_FAST_PATH_V1'] == 'true'
     assert values['AUTOMAP_FAST_PROJECT_IDS'] == validated['AUTOMAP_FAST_PROJECT_IDS'] == '501'
-    assert values['AUTOMAP_FAST_CANARY_REVISION'] == 'uat-fast-501-v2-input180k'
+    assert values['AUTOMAP_FAST_CANARY_REVISION'] == 'uat-source-mapping-v3'
     assert validated['AUTOMAP_PARALLEL_CONTEXT_V1'] == 'true'
-    assert values['AUTO_MAPPING_PROXY_MAX_IN_FLIGHT'] == values['AUTO_MAPPING_WORKER_MAX_CONCURRENCY'] == '5'
+    assert values['AUTO_MAPPING_PROXY_MAX_IN_FLIGHT'] == values['AUTO_MAPPING_WORKER_MAX_CONCURRENCY'] == '8'
     assert values['AUTOMAP_PARALLEL_MAX_CALLS'] == '32'
     assert values['AUTOMAP_PARALLEL_MAX_REDUCTION_ROUNDS'] == '16'
     assert validated['SNOWFLAKE_WRITE_LEASE_POOL_V1'] == 'true'
@@ -168,7 +168,7 @@ def test_checked_in_profile_renders_both_services_without_losing_recovery(name):
     containers = yaml.safe_load(rendered)['spec']['containers']
     actual = containers[0]['env']
     assert actual['AUTOMAP_PARALLEL_POOL_CAPACITY'] == actual['AUTOMAP_PARALLEL_MAX_WORKERS'] == '4'
-    assert actual['AUTO_MAPPING_PROXY_MAX_IN_FLIGHT'] == '5'
+    assert actual['AUTO_MAPPING_PROXY_MAX_IN_FLIGHT'] == '8'
     assert actual['AUTOMAP_PARALLEL_CONTEXT_V1'] == 'true'
     assert 'SNOWFLAKE_ACCOUNT' not in actual
     assert '${' not in rendered
@@ -359,7 +359,7 @@ def test_actual_deploy_step_always_applies_profile_and_preserves_recovery(tmp_pa
         for key, value in profile_settings.items():
             assert backend['env'][key] == (str(value).lower() if isinstance(value, bool) else str(value))
         assert rendered_canary_receipt(backend['env']) == {
-            'revision': 'uat-fast-501-v2-input180k', 'image_version': 'offline-test',
+            'revision': 'uat-source-mapping-v3', 'image_version': 'offline-test',
             'enabled': True, 'project_ids': '501', 'eligible_501': True, 'eligible_502': False,
         }
         assert backend['env']['AUTO_MAP_PIPELINE_V2'] == 'false'
@@ -395,7 +395,7 @@ def test_actual_deploy_fast_canary_and_rollback_change_only_three_env_fields(tmp
     baseline = {}
     fast_fields = {'AUTOMAP_FAST_PATH_V1', 'AUTOMAP_FAST_PROJECT_IDS', 'AUTOMAP_FAST_CANARY_REVISION'}
     for variant, overrides, expected in [
-        ('on', None, (True, '501', 'uat-fast-501-v2-input180k')),
+        ('on', None, (True, '501', 'uat-source-mapping-v3')),
         ('off', {'AUTOMAP_FAST_PATH_V1': False, 'AUTOMAP_FAST_PROJECT_IDS': '501',
                  'AUTOMAP_FAST_CANARY_REVISION': 'rollback-501'}, (False, '501', 'rollback-501')),
         ('defaults', {}, (False, '', '')),

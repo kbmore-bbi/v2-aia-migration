@@ -919,6 +919,26 @@ class TargetMappingPatternService:
         ).collect()
         return corrected
 
+    def supersede_published_patterns(self, *, sttm_id, publication_version_id):
+        """Idempotently supersede different recipes for this STTM/target publication."""
+        self._session.sql(f"""
+            UPDATE {self._patterns_table} old
+            SET SUPERSEDED_BY = current.PATTERN_ID, STATUS = 'inactive', UPDATED_AT = CURRENT_TIMESTAMP()
+            FROM (
+                SELECT PATTERN_ID, STTM_ID, TARGET_COLUMN, PATTERN_PAYLOAD
+                FROM {self._patterns_table}
+                WHERE TO_VARCHAR(STTM_ID) = ? AND VALIDATION_STATUS = 'published'
+                  AND PATTERN_PAYLOAD:provenance:publication_version_id::STRING = ?
+                  AND STATUS = 'active' AND SUPERSEDED_BY IS NULL
+                QUALIFY ROW_NUMBER() OVER (PARTITION BY STTM_ID, TARGET_COLUMN ORDER BY UPDATED_AT DESC, PATTERN_ID) = 1
+            ) current
+            WHERE old.STTM_ID = current.STTM_ID AND UPPER(old.TARGET_COLUMN) = UPPER(current.TARGET_COLUMN)
+              AND old.PATTERN_ID <> current.PATTERN_ID AND old.SUPERSEDED_BY IS NULL
+              AND old.VALIDATION_STATUS = 'published'
+              AND TRY_TO_NUMBER(old.PATTERN_PAYLOAD:provenance:publication_version_id::STRING) < TRY_TO_NUMBER(?)
+              AND COALESCE(old.PATTERN_PAYLOAD:mapping_recipe::STRING, '') <> COALESCE(current.PATTERN_PAYLOAD:mapping_recipe::STRING, '')
+        """, params=[str(sttm_id), str(publication_version_id), str(publication_version_id)]).collect()
+
     def _persisted_job_patterns(self, patterns: list[TargetMappingPatternV2]) -> list[TargetMappingPatternV2]:
         """Resolve the actual MERGE winners before constructing foreign work IDs."""
         resolved: dict[str, TargetMappingPatternV2] = {}
@@ -1874,6 +1894,7 @@ class TargetMappingPatternService:
         per_column_limit: int = 4,
         additional_pattern_ids: list[str] | None = None,
         discovered_only: bool = False,
+        eligible_pattern_ids: list[str] | None = None,
         hard_positive_limit: bool = False,
         diagnostics: dict[str, Any] | None = None,
     ) -> list[TargetMappingPatternCandidate]:
@@ -1900,6 +1921,7 @@ class TargetMappingPatternService:
                     limit=max(len(page) * per_column_limit, 20), per_column_limit=per_column_limit,
                     additional_pattern_ids=additional_pattern_ids,
                     discovered_only=discovered_only,
+                    eligible_pattern_ids=eligible_pattern_ids,
                     hard_positive_limit=hard_positive_limit,
                     diagnostics=diagnostics,
                 ):
@@ -1925,6 +1947,12 @@ class TargetMappingPatternService:
                 return []
             predicates.append(f"PATTERN_ID IN ({','.join('?' for _ in identifiers)})")
             query_params = identifiers
+        if eligible_pattern_ids is not None:
+            if not eligible_pattern_ids:
+                return []
+            identifiers = sorted(set(eligible_pattern_ids))
+            predicates.append(f"PATTERN_ID IN ({','.join('?' for _ in identifiers)})")
+            query_params = [*(query_params or []), *identifiers]
         if self._settings.automap_hybrid_context_v1 is True:
             predicates.extend([
                 "VALIDATION_STATUS IN ('accepted', 'validated', 'published')",
@@ -2248,11 +2276,24 @@ class TargetMappingPatternService:
         if discovered_only:
             for identifier in sorted(set(additional_pattern_ids or []) - fetched_ids):
                 excluded(identifier, None, "canonical_read", "not_returned_by_canonical_filters")
+        def scope_priority(item):
+            pattern = item.pattern
+            return (0 if pattern.project_id == project_id else
+                    1 if str(pattern.project_id) in {str(value) for value in linked} else
+                    2 if current_vendor and str(pattern.source_system_profile.get("vendor_family") or "").upper() == current_vendor else 3)
+        def publication_recency(item):
+            from datetime import datetime, timezone
+            value = item.pattern.provenance.get("published_at") or item.pattern.provenance.get("validated_at")
+            try:
+                return -datetime.fromisoformat(str(value).replace("Z", "+00:00")).replace(tzinfo=timezone.utc).timestamp()
+            except (ValueError, TypeError):
+                return 0
         result.sort(key=lambda item: (
             item.decision == "unresolved",
             item.pattern.provenance.get("evidence_class") != "explicit_user_correction",
             item.pattern.validation_status != "published",
-            item.compatibility_tier, -item.pattern.confidence, item.pattern.pattern_id,
+            scope_priority(item), item.compatibility_tier, publication_recency(item),
+            -item.pattern.support_count, -item.pattern.confidence, item.pattern.pattern_id,
         ))
         counts: dict[str, int] = {}
         selected = []

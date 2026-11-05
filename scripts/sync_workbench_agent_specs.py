@@ -40,6 +40,7 @@ def main() -> None:
     parser.add_argument("--namespace", required=True)
     parser.add_argument("--output-dir", type=Path, help="New local directory for this reviewable read-only preparation")
     parser.add_argument("--apply", action="store_true")
+    parser.add_argument("--allow-runtime-changes", action="store_true", help="Include reviewed template model and orchestration budget changes")
     parser.add_argument("--agents", nargs="+", choices=["AGT_SOURCE_MAPPING", "AGT_STTM_BUILDER", "AGT_TRANSFORMATION_RULE", "AGT_FIR_SYSTEM"])
     parser.add_argument("--publish", action="store_true", help="Publish an already-saved approved spec after exact LIVE export verification")
     parser.add_argument("--live-versions-export", type=Path)
@@ -89,13 +90,19 @@ def main() -> None:
         merged = {**original, "instructions": {
             **original.get("instructions", {}), **template["instructions"],
         }}
+        if args.allow_runtime_changes:
+            for field in ("models", "orchestration"):
+                if field in template:
+                    merged[field] = template[field]
+        runtime_diff = {field: {"before": original.get(field), "after": merged.get(field)}
+                        for field in ("models", "orchestration") if original.get(field) != merged.get(field)}
         for field, value in original.items():
-            if field != "instructions" and merged[field] != value:
+            if field != "instructions" and field not in runtime_diff and merged[field] != value:
                 raise RuntimeError(f"Unexpected change to {field}")
         content = yaml.safe_dump(merged, allow_unicode=True, sort_keys=False)
         prepared = artifacts / f"{name}.prepared.yaml"
         prepared.write_text(content, encoding="utf-8")
-        inventory.append({"agent": fqn, "before_sha256": hashlib.sha256(json.dumps(original, sort_keys=True).encode()).hexdigest(),
+        inventory.append({"agent": fqn, "runtime_diff": runtime_diff, "before_sha256": hashlib.sha256(json.dumps(original, sort_keys=True).encode()).hexdigest(),
                           "prepared_sha256": hashlib.sha256(json.dumps(merged, sort_keys=True).encode()).hexdigest(),
                           "changes": [f"instructions.{key}" for key, value in merged["instructions"].items()
                                       if value != original.get("instructions", {}).get(key)],

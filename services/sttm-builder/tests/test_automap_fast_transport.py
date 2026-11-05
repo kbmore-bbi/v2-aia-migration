@@ -173,19 +173,19 @@ def test_exact_single_post_source_agent_and_archive_before_consumer(harness):
     assert all(session.closed for session in harness.clients)
 
 
-def test_source_and_specialist_consume_one_shared_call_budget(harness):
+def test_source_and_specialist_have_separate_v3_call_caps(harness):
     harness.service._settings.automap_parallel_max_calls = 8
     model = build(harness)
     model.run(MESSAGES, 1)
-    for index in range(2, 9):
+    for index in range(2, 4):
         model.run(MESSAGES, index, stage="transformation_rule")
     with pytest.raises(ValueError, match="call budget"):
-        model.run(MESSAGES, 9, stage="transformation_rule")
-    assert len(harness.state.models) == 8
+        model.run(MESSAGES, 4, stage="transformation_rule")
+    assert len(harness.state.models) == 3
     assert all(slot["STATE"] == "FREE" for slot in harness.database.slots)
     archived = [value for value in values(harness) if value.get("protocol") == "automap_fast_model_request_v1"]
     assert len({value["job_id"] for value in archived}) == 1
-    assert sum(value["agent_fqn"] == "DB.META.AGT_TRANSFORMATION_RULE" for value in archived) == 7
+    assert sum(value["agent_fqn"] == "DB.META.AGT_TRANSFORMATION_RULE" for value in archived) == 2
 
 
 def test_malformed_mapping_json_is_terminal_new_operation_not_http_retry(harness):
@@ -252,22 +252,21 @@ def test_wrong_or_untrusted_agent_denied_before_io(harness, agent):
     assert not harness.wire and not harness.database.log
 
 
-@pytest.mark.parametrize("capacity", [0, 2, 5, 8, True])
-def test_requires_exact_configured_four_permits(harness, capacity):
+@pytest.mark.parametrize("capacity", [0, True])
+def test_rejects_invalid_provisioned_capacity(harness, capacity):
     harness.service._settings.automap_parallel_pool_capacity = capacity
     with pytest.raises(runtime.RuntimeConfigurationError):
         build(harness)
     assert not harness.wire and not harness.database.claims
 
 
-def test_disabled_and_existing_test_agent_validation_are_not_bypassed(harness):
-    harness.service._settings.automap_parallel_context_v1 = False
-    with pytest.raises(runtime.RuntimeConfigurationError):
-        build(harness)
-    harness.service._settings.automap_parallel_context_v1 = True
-    harness.service._settings.automap_parallel_test_agent = SOURCE
-    with pytest.raises(runtime.RuntimeConfigurationError):
-        build(harness)
+@pytest.mark.parametrize("capacity", [2, 5, 8])
+def test_configurable_durable_capacity_does_not_dispatch_scan_agent(harness, capacity):
+    harness.service._settings.automap_parallel_pool_capacity = capacity
+    harness.service._settings.automap_parallel_test_agent = None
+    model = build(harness)
+    assert model.bundle.admission.store.capacity == capacity
+    assert model.bundle.backend._config.agent == SOURCE
     assert not harness.wire
 
 

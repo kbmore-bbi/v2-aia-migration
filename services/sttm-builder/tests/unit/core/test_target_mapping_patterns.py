@@ -132,6 +132,7 @@ def test_published_row_contracts_survive_capture_and_support_compatible_reuse(mo
     snapshot = {
         "snapshot_id": "published-snapshot", "_publication_capture": {"id": "capture"},
         "raw_mapping_sql": sql, "project_description": "Captured project purpose",
+        "source_system_key": "HUBSPOT", "logical_target_table_key": "CRM.HOUSEHOLD",
         "target_table": {"database": "D", "schema": "S", "table": "T"},
         "source_tables": [{"database": "D", "schema": "S", "table": "A"}],
         "relation_graph": {"nodes": [{"alias": "a", "table": {"database": "D", "schema": "S", "table": "A"},
@@ -146,6 +147,8 @@ def test_published_row_contracts_survive_capture_and_support_compatible_reuse(mo
         strict=True, publication_version_id="7") == 2
     pattern = captured[0]
     assert pattern.source_system_profile["project_context"]["project_description"] == "Captured project purpose"
+    assert pattern.source_system_profile["vendor_family"] == "HUBSPOT"
+    assert pattern.target_contract["logical_target_key"] == "CRM.HOUSEHOLD"
     assert pattern.source_system_profile["source_columns"][0]["grain"] == "One customer"
     assert pattern.source_system_profile["source_columns"][0]["type"] == "TEXT"
     assert pattern.provenance["publication_version_id"] == "7"

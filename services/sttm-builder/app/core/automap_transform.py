@@ -27,18 +27,22 @@ def expression_within_selection(payload: dict[str, Any], selected: Any, rule: An
         return owners[0], name
 
     try:
-        allowed = {identity(value) for value in [*selected.source_attributes, *selected.source_dependencies]}
+        allowed = {identity(value) for value in [*selected.source_attributes, *selected.source_dependencies,
+                  *getattr(selected, "admitted_source_attributes", [])]}
         actual = {identity(column.sql(dialect="snowflake")) for column in
                   parse_one(rule.rule, read="snowflake").find_all(exp.Column)}
         returned = {identity(value) for value in rule.source_dependencies}
         bindings = (payload.get("context") or {}).get("relation_graph", {}).get("value_bindings") or []
         allowed_values = {str(binding.get("value")).upper() for binding in bindings
-                          if binding.get("binding_id") in selected.value_binding_ids
-                          or binding.get("value") in selected.value_binding_ids}
+                          if binding.get("resolved_value") is not None}
         actual_values = {value.upper() for value in MappingSqlService._placeholders_in_sql(rule.rule)}
+        returned_values = {str(binding.get("value")).upper() for binding in bindings
+                           if binding.get("binding_id") in rule.value_binding_ids or binding.get("value") in rule.value_binding_ids}
         return (actual <= allowed and returned <= allowed
-                and set(rule.value_binding_ids) <= set(selected.value_binding_ids)
-                and actual_values <= allowed_values)
+                and set(rule.value_binding_ids) <= {str(binding.get("binding_id")) for binding in bindings} | allowed_values
+                and actual_values <= allowed_values and actual_values <= returned_values | {
+                    str(binding.get("value")).upper() for binding in bindings
+                    if binding.get("binding_id") in selected.value_binding_ids or binding.get("value") in selected.value_binding_ids})
     except (ValueError, TypeError):
         return False
 
@@ -54,8 +58,7 @@ def transformation_packet(payload: dict[str, Any], *, factor: bool = True) -> di
         used_ids = set(mapping.get("used_learning_ids") or [])
         recipes = [scoped_record(item, target) for item in
                    (context.get("learning_context") or {}).get("target_mapping_patterns", [])
-                   if target.upper() in _targets(item)
-                   and str((item.get("pattern") or item).get("pattern_id")) in used_ids]
+                   if target.upper() in _targets(item)]
         if recipes:
             store.evidence[target]["canonical_target_mapping_patterns"] = recipes
         # These records are populated only from the owning batch's canonical
@@ -72,7 +75,8 @@ def transformation_packet(payload: dict[str, Any], *, factor: bool = True) -> di
     for attribute in payload["data"].get("attributes") or []:
         target = target_name(attribute["target_attribute"])
         mapping = attribute.get("selected_mapping") or {}
-        for reference in [*(mapping.get("source_attributes") or []), *(mapping.get("source_dependencies") or [])]:
+        for reference in [*(mapping.get("source_attributes") or []), *(mapping.get("source_dependencies") or []),
+                          *(mapping.get("admitted_source_attributes") or [])]:
             relation, column = reference_parts(reference)
             owners = store._relations(relation)
             if len(owners) != 1:
@@ -116,7 +120,7 @@ def transformation_packet(payload: dict[str, Any], *, factor: bool = True) -> di
         # All graph identities and connecting edges stay present, but unrelated
         # outputs/descriptions are not part of the transformation task.
         projected = {key: deepcopy(value) for key, value in node.items()
-                     if key not in {"sql_text", "column_semantics", "output_columns"}}
+                     if key not in {"output_columns"} and (key not in {"sql_text", "column_semantics"} or columns)}
         projected["output_columns"] = [deepcopy(column) for column in node.get("output_columns") or []
                                        if column.get("name") in columns]
         nodes.append(projected)
@@ -134,14 +138,15 @@ def transformation_packet(payload: dict[str, Any], *, factor: bool = True) -> di
         "relation_graph": {"nodes": nodes, "edges": deepcopy(graph.get("edges") or []),
                            "value_bindings": [{key: deepcopy(value) for key, value in binding.items() if key != "resolved_value"}
                                               for binding in graph.get("value_bindings") or []
-                                              if binding.get("binding_id") in selected_values or binding.get("value") in selected_values],
+                                              if binding.get("resolved_value") is not None],
                            "query_modifiers": deepcopy(graph.get("query_modifiers") or {})},
         "source_semantics": semantics, "target_semantics": target_semantics,
         "relation_contracts": {relation: deepcopy(store.contracts.get(relation, []))
                                for relation in [*selected_columns, store.target_table]},
         "population": {key: deepcopy(value) for key, value in store.dependencies.get("workspace", {}).items()
                        if key not in {"relation_graph", "selected_columns_by_table", "source_tables", "variable_bindings"}},
-        "mapping_evidence": evidence, "cte_dependencies": dependencies}
+        "mapping_evidence": evidence, "cte_dependencies": dependencies,
+        "workspace_context": deepcopy(context.get("workspace_context") or {})}
     if not factor:
         return result
     from app.core.automap_retrieval import factor_exact_records, factor_exact_text_lines

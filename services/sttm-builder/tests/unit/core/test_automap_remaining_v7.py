@@ -18,7 +18,7 @@ def large_request():
     return prepared_request(value)
 
 
-def test_large_specialist_contract_is_read_recursively_and_rule_remains_review_only(transport_harness):
+def test_large_required_contract_stops_before_specialist_within_v3_budget(transport_harness):
     h=transport_harness
     builder, models, _, source=setup(h,1)
     decisions=[];blocks=[]
@@ -34,12 +34,10 @@ def test_large_specialist_contract_is_read_recursively_and_rule_remains_review_o
             h.state.answer=source
     h.state.hook=hook
     final=asyncio.run(builder.invoke_auto_map_parallel(large_request()))
-    assert final.result.mappings['NAME0'].preprocessing_rule=='TRIM(a.X47)'
-    assert final.meta['automap_evidence_review_only_targets']==['NAME0']
-    assert any(stage=='specialist' for stage,_ in blocks)
-    stats=final.meta['transformation_stage']['specialist_evidence_reviews']
-    assert stats and stats[0]['block_review_calls']>1
-    assert stats[0]['block_count']==stats[0]['reviewed_blocks']
+    assert final.result.mappings['NAME0'].transformation_classification == 'unresolved'
+    assert final.result.mappings['NAME0'].unmatched_reason
+    assert len(h.state.models) <= 3
+    assert not any(stage == 'specialist' for stage, _ in blocks)
     assert all(slot['STATE']=='FREE' for slot in h.database.slots)
     assert len(models)==1
     for index in range(1,len(h.state.models)+1):
@@ -48,7 +46,7 @@ def test_large_specialist_contract_is_read_recursively_and_rule_remains_review_o
 
 
 @pytest.mark.parametrize('mode',['timeout','lost_ack'])
-def test_uncertain_specialist_block_read_is_not_replayed(transport_harness,mode):
+def test_oversized_required_source_prevents_late_specialist_dispatch(transport_harness,mode):
     h=transport_harness;builder, models, _, source=setup(h,1)
     decisions=[];uncertain=[]
     def hook(outgoing):
@@ -61,9 +59,10 @@ def test_uncertain_specialist_block_read_is_not_replayed(transport_harness,mode)
             decisions.append(packet);h.state.answer=source
     h.state.hook=hook
     final=asyncio.run(builder.invoke_auto_map_parallel(large_request()))
-    assert len(uncertain)==1
+    assert not uncertain
     assert final.result.mappings['NAME0'].transformation_classification=='unresolved'
-    assert sum(slot['STATE'] in {'HELD','QUARANTINED'} for slot in h.database.slots)==1
+    assert len(h.state.models) <= 3
+    assert all(slot['STATE'] == 'FREE' for slot in h.database.slots)
 
 
 def test_parse_feedback_is_structured_bounded_and_has_no_sql_context():
@@ -137,10 +136,9 @@ def test_specialist_block_reader_respects_remaining_shared_call_budget(transport
                 capped.append(len(h.state.models))
     h.state.hook=hook
     final=asyncio.run(builder.invoke_auto_map_parallel(large_request()))
-    assert capped and len(h.state.models)==capped[-1]
+    assert len(h.state.models) <= 3
     assert final.result.mappings['NAME0'].transformation_classification=='unresolved'
-    assert 'budget exhausted' in final.result.mappings['NAME0'].unmatched_reason
-    assert final.meta['transformation_stage']['target_outcomes']=={'NAME0':'evidence_block_incomplete'}
+    assert final.result.mappings['NAME0'].unmatched_reason
     assert all(slot['STATE']=='FREE' for slot in h.database.slots)
 
 

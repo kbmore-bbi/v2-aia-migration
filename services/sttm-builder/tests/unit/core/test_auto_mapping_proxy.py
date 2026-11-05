@@ -313,7 +313,7 @@ def test_retrieval_caps_actual_dispatch_and_preserves_four_batches(monkeypatch, 
     assert list(response.result.mappings) == [f"COL_{index}" for index in range(37)]
     assert max_active == expected_limit
     assert active == 0
-    assert response.meta["auto_mapping_dispatch"]["max_in_flight"] == min(5, configured_limit)
+    assert response.meta["auto_mapping_dispatch"]["max_in_flight"] == configured_limit
     assert response.meta["auto_mapping_dispatch"]["failed_batches"] == []
 
 

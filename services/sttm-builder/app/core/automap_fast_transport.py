@@ -59,11 +59,12 @@ class FastModelRuntime:
         self._output_budget = MessageBudget(min(OUTPUT_HARD_LIMIT, self._budget.max_chars),
                                            min(OUTPUT_HARD_LIMIT, self._budget.max_bytes))
         from app.core.automap_fast_context import MAX_FAST_MODEL_CALLS
-        self._max_calls = min(MAX_FAST_MODEL_CALLS, bundle.limits.max_calls)
+        self._max_calls = min(MAX_FAST_MODEL_CALLS + 2, bundle.limits.max_calls)
         self._cancel = bundle.cancellation if bundle.cancellation is not None else Event()
         self._stop = Event()
         self._lock = Lock()
         self._requests = {}
+        self._stage_calls = {"source_mapping": 0, "transformation_rule": 0}
         self._backends = {}
         self._failure_diagnostics = None
         self._snapshot_text = self._archive_text({
@@ -169,6 +170,8 @@ class FastModelRuntime:
             backend = self.bundle.backend if stage == "source_mapping" else self._specialist_backend
             if backend is None:
                 raise ValueError("Governed transformation specialist is unavailable")
+            if self._stage_calls[stage] >= (3 if stage == "source_mapping" else 2):
+                raise ValueError("Auto-map stage call budget exhausted")
             operation = self._operation if stage == "source_mapping" else "sttm.transform"
             if self._stop.is_set():
                 raise ValueError("Fast runtime stopped; transport failures must not be retried")
@@ -192,6 +195,7 @@ class FastModelRuntime:
             request.check_active()
             _request_body(request, new_thread=True)  # Reject history/tools before admission or archive I/O.
             self._requests[call_index] = request
+            self._stage_calls[stage] += 1
             self._backends[call_index] = backend
             if not self._snapshot_committed:
                 self._save_text(self._snapshot_text)
@@ -240,4 +244,94 @@ class FastModelRuntime:
             self._stop.set()
             raise
         finally:
+            self._lock.release()
+
+
+# This limit is per worker process. It does not claim account-wide admission.
+_SESSION_GATES = {}
+_SESSION_GATES_LOCK = Lock()
+
+
+class FastSessionModelRuntime(FastModelRuntime):
+    """Bounded same-caller agent calls independent of the experimental scan pool.
+
+    A transport failure stops this runtime. No automatic replay of uncertain calls.
+    Source decisions have three calls; the rule stage has generation plus one repair.
+    """
+    def __init__(self, *, service, req, decision, store, deadline):
+        from threading import BoundedSemaphore
+        import time
+        self._service, self._decision = service, decision
+        self._operation = req.operation.value
+        self._deadline = deadline
+        self._stop, self._cancel = Event(), Event()
+        self._lock = Lock()
+        self._requests, self._backends = {}, {}
+        self._failure_diagnostics = None
+        self._max_calls = 5
+        self._source_calls = self._rule_calls = 0
+        self._job_id = __import__('uuid').uuid4().hex
+        self._agent = service._agent
+        if getattr(service._settings, 'automap_local_sso_enabled', False):
+            from app.core.automap_local_session import bind_local_agent
+            self._agent = bind_local_agent(service)
+        self._agents = {'source_mapping': service._source_mapping_agent_name,
+                        'transformation_rule': service._transformation_agent_name}
+        from app.core.automap_input_budget import input_limits
+        from app.core.automap_shards import MessageBudget
+        self._budget = MessageBudget(*input_limits(service._settings))
+        capacity = service._settings.automap_fast_max_in_flight
+        key = (self._agent._base_url, capacity)
+        with _SESSION_GATES_LOCK:
+            self._gate = _SESSION_GATES.setdefault(key, BoundedSemaphore(capacity))
+        self.capacity = capacity
+        self.snapshot_archive_ref = store.snapshot_hash
+
+    def run(self, messages, call_index, *, stage='source_mapping'):
+        import time
+        if not self._lock.acquire(blocking=False):
+            raise ValueError('Concurrent calls within one Auto-map batch are forbidden')
+        acquired = False
+        try:
+            self.check_active()
+            if stage not in self._agents or not self._agents[stage]:
+                raise ValueError('Unsupported Auto-map agent stage')
+            if call_index != self.next_call_index:
+                raise ValueError('Auto-map call index must be sequential')
+            if (stage == 'source_mapping' and self._source_calls >= 3
+                    or stage == 'transformation_rule' and self._rule_calls >= 2):
+                raise ValueError('Auto-map stage call budget exhausted')
+            normalized = SnowflakeAgentClient._normalize_messages(deepcopy(messages))
+            wire = _json(normalized)
+            if len(wire) > self._budget.max_chars or len(wire.encode('utf-8')) > self._budget.max_bytes:
+                raise AgentPayloadBudgetError('Complete Auto-map packet exceeds the input budget')
+            operation = self._operation if stage == 'source_mapping' else 'sttm.transform'
+            self._service._model_guard.assert_model_target_allowed(operation=operation, target='agent', decision=self._decision)
+            acquired = self._gate.acquire(timeout=max(0, self._deadline - time.monotonic()))
+            if not acquired:
+                raise TimeoutError('Auto-map in-flight capacity deadline exceeded')
+            self.check_active()
+            self._requests[call_index] = _hash(wire)
+            if stage == 'source_mapping':
+                self._source_calls += 1
+            else:
+                self._rule_calls += 1
+            run_options = {"agent": self._agents[stage]}
+            if getattr(self._service._settings, "automap_local_request_specs", False):
+                from app.core.automap_local_session import local_run_spec
+                run_options = {"run_config": local_run_spec(self._service._settings, stage)}
+            raw, thread, payload = self._agent.run_detailed(normalized,
+                thread_id=None, parent_message_id=None,
+                request_timeout=max(1, self._deadline - time.monotonic()), **run_options)
+            self.check_active()
+            return raw, thread, {**(payload or {}), 'fast_diagnostics': {
+                'call_index': call_index, 'job_id': self._job_id, 'stage': stage,
+                'global_admission': False, 'admission': 'process_semaphore',
+                'pool_capacity': self.capacity, 'request_digest': _hash(wire)}}
+        except BaseException:
+            self._stop.set()
+            raise
+        finally:
+            if acquired:
+                self._gate.release()
             self._lock.release()

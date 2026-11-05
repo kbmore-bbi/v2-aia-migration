@@ -392,6 +392,7 @@ const SourceTargetAttributeMapping = () => {
   const [recommendationActionErrors, setRecommendationActionErrors] = useState<Record<string, string>>({});
   const [directPickerMappingId, setDirectPickerMappingId] = useState<string | null>(null);
   const [saveConfirmOpen, setSaveConfirmOpen] = useState(false);
+  const [savingMappingCount, setSavingMappingCount] = useState(0);
   const [cancelConfirmOpen, setCancelConfirmOpen] = useState(false);
   const [isSavingManualEdits, setIsSavingManualEdits] = useState(false);
   const {
@@ -421,6 +422,8 @@ const SourceTargetAttributeMapping = () => {
     [pendingManualEditSnapshots],
   );
   const hasUnsavedManualEdits = dirtyMappingIds.length > 0;
+  const manualSaveMappingCount = isSavingManualEdits || !dirtyMappingIds.length
+    ? savingMappingCount : dirtyMappingIds.length;
 
   const showConfidenceColumn = useMemo(
     () =>
@@ -551,6 +554,7 @@ const SourceTargetAttributeMapping = () => {
 
   const handleConfirmSaveManualEdits = useCallback(async () => {
     if ((!hasUnsavedManualEdits && !saveConfirmOpen) || isSavingManualEdits) return;
+    setSavingMappingCount(dirtyMappingIds.length || savingMappingCount);
     setIsSavingManualEdits(true);
     try {
       commitPendingManualMappingEdits();
@@ -571,6 +575,8 @@ const SourceTargetAttributeMapping = () => {
     hasUnsavedManualEdits,
     isSavingManualEdits,
     saveConfirmOpen,
+    dirtyMappingIds.length,
+    savingMappingCount,
   ]);
 
   const filteredMappings = useMemo(() => {
@@ -1804,7 +1810,8 @@ const SourceTargetAttributeMapping = () => {
       <MappingChangeConfirmDialog
         open={saveConfirmOpen}
         title="Save manual mappings?"
-        targetColumn={`${dirtyMappingIds.length} mapping${dirtyMappingIds.length === 1 ? '' : 's'}`}
+        busy={isSavingManualEdits}
+        targetColumn={`${manualSaveMappingCount} mapping${manualSaveMappingCount === 1 ? '' : 's'}`}
         leadIn="will be saved."
         actionDescription="This persists your edits, marks mapped rows as Manual in high confidence, and clears auto-map confidence percentages for those rows."
         confirmLabel="Save"

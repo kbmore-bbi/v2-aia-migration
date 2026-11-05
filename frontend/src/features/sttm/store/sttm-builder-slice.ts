@@ -1704,6 +1704,7 @@ function formatAutoMappingReview(review: AutoMapPreservationReview): string {
 export interface CacheMetadata {
   databasesFetchedAt: string | null;
   derivedSourcesFetchedAt: string | null;
+  derivedSourcesScope?: "all";
 }
 
 const CACHE_FRESHNESS_MS = Number.MAX_SAFE_INTEGER; // Retain loaded workspace metadata until explicit invalidation.
@@ -3159,10 +3160,10 @@ export const fetchRelationships = createAsyncThunk(
 
 export const fetchDerivedSources = createAsyncThunk(
   "sttmBuilder/fetchDerivedSources",
-  async (_, { rejectWithValue, getState }) => {
+  async (_, { rejectWithValue }) => {
     try {
-      const { activeProjectId } = (getState() as { sttmBuilder: SttmBuilderState }).sttmBuilder;
-      const rows = await dbService.listDerivedSources(activeProjectId);
+      // The library is shared across mappings; selection remains workspace-local.
+      const rows = await dbService.listDerivedSources();
       return {
         derivedSources: rows.map(
         (row): DerivedSource => {
@@ -3256,7 +3257,8 @@ export const fetchDerivedSources = createAsyncThunk(
     condition: (_, { getState }) => {
       const state = (getState() as { sttmBuilder: SttmBuilderState }).sttmBuilder;
       // Skip if data is fresh (less than 5 minutes old) and we have derived sources
-      if (state.derivedSources.length > 0 && isCacheFresh(state.cacheMetadata.derivedSourcesFetchedAt)) {
+      if (state.cacheMetadata.derivedSourcesScope === "all" && state.derivedSources.length > 0
+          && isCacheFresh(state.cacheMetadata.derivedSourcesFetchedAt)) {
         return false;
       }
       return true;
@@ -5697,6 +5699,7 @@ export const sttmBuilderSlice = createSlice({
         })),
       );
       state.cacheMetadata.derivedSourcesFetchedAt = action.payload.fetchedAt;
+      state.cacheMetadata.derivedSourcesScope = "all";
       state.derivedSources = hydrateDerivedColumns(state.derivedSources, state.sourceAttributeGroups);
     });
 

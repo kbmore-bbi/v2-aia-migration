@@ -12,6 +12,7 @@ type MappingChangeConfirmDialogProps = {
   title?: string;
   leadIn?: string;
   confirmLabel?: string;
+  busy?: boolean;
   onClose: () => void;
   onConfirm: () => void;
 };
@@ -23,6 +24,7 @@ export function MappingChangeConfirmDialog({
   title = 'Change transform rule?',
   leadIn = 'already has Source Column values.',
   confirmLabel = 'Continue',
+  busy = false,
   onClose,
   onConfirm,
 }: MappingChangeConfirmDialogProps) {
@@ -34,8 +36,9 @@ export function MappingChangeConfirmDialog({
     <AiaBox
       role="dialog"
       aria-modal="true"
+      aria-busy={busy}
       aria-label={title}
-      onClick={onClose}
+      onClick={busy ? undefined : onClose}
       sx={{
         position: 'fixed',
         inset: 0,
@@ -81,7 +84,8 @@ export function MappingChangeConfirmDialog({
             {title}
           </AiaText>
           <AiaIconButton
-            onClick={onClose}
+            onClick={busy ? undefined : onClose}
+            disabled={busy}
             aria-label="Close"
             sx={{
               width: 32,
@@ -125,7 +129,8 @@ export function MappingChangeConfirmDialog({
         >
           <AiaButton
             variant="outlined"
-            onClick={onClose}
+            disabled={busy}
+            onClick={busy ? undefined : onClose}
             sx={{
               minWidth: 96,
               height: 38,
@@ -143,6 +148,7 @@ export function MappingChangeConfirmDialog({
             variant="contained"
             color="primary"
             onClick={onConfirm}
+            disabled={busy}
             sx={{
               minWidth: 120,
               height: 38,
@@ -152,7 +158,7 @@ export function MappingChangeConfirmDialog({
               textTransform: 'none',
             }}
           >
-            {confirmLabel}
+            {busy ? 'Saving…' : confirmLabel}
           </AiaButton>
         </AiaBox>
       </AiaBox>

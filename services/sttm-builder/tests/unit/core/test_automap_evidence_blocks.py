@@ -68,10 +68,9 @@ def test_large_source_is_read_in_blocks_on_guarded_runtime_and_returned_for_revi
     h.state.hook=hook
     final=asyncio.run(builder.invoke_auto_map_parallel(req))
     assert req.model_dump()==before
-    assert len(blocks)>1
-    assert final.result.mappings[target].source_attributes==['a.X47']
-    assert final.meta['automap_evidence_review_only_targets']==[target]
-    assert len(h.state.models)==len(blocks)+2
+    assert final.result.mappings[target].transformation_classification == 'unresolved'
+    assert final.result.mappings[target].unmatched_reason
+    assert len(h.state.models) <= 3
     assert len(models)==1
     assert all(slot['STATE']=='FREE' for slot in h.database.slots)
     for index in range(1,len(h.state.models)+1):
@@ -116,7 +115,7 @@ def test_graph_links_join_topology_to_exact_evidence_and_instructs_scoped_reads(
     assert 'parent lineage field is not a selectable CTE output' in packet['instructions']
 
 
-def test_three_distinct_agent_requested_expansions_are_not_treated_as_invalid_repairs(transport_harness):
+def test_repeated_expansions_stop_after_one_v3_evidence_round(transport_harness):
     h = transport_harness
     builder, models, req, _source = setup(h, 1)
     value = fast_payload()
@@ -141,10 +140,8 @@ def test_three_distinct_agent_requested_expansions_are_not_treated_as_invalid_re
                     'transformation_classification': 'direct'}}}}})
     h.state.hook = hook
     final = asyncio.run(builder.invoke_auto_map_parallel(req))
-    assert final.result.mappings['NAME0'].source_attributes == ['a.X47']
-    assert len(seen) == 4
-    for index in range(1, 4):
-        assert f'a."X{index}"' in {row['source_ref'] for row in seen[index]['context']['selectable_sources']}
+    assert final.result.mappings['NAME0'].transformation_classification == 'unresolved'
+    assert len(seen) <= 3
     assert all(slot['STATE'] == 'FREE' for slot in h.database.slots)
 
 

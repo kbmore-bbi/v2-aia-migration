@@ -67,13 +67,13 @@ def test_one_registry_preserves_selection_aliases_and_values_without_resolved_li
     assert value == saved
 
 
-def test_focused_semantics_defer_profiles_but_exact_table_reader_preserves_them():
+def test_focused_semantics_include_yaml_samples_for_semantic_decisions():
     value = focused_payload()
     value["context"]["semantic_context"][0]["semantic_model"]["attributes"][0]["sample_values"] = ["private"]
     store = AutoMapContext(value)
     column = store.read(request(store, "column", relation="a", column="X47"), max_bytes=12000)
     assert "Legal appellation" in encoded(column)
-    assert "private" not in encoded(column)
+    assert "private" in encoded(column)
     profile = store.read(request(store, "profile", relation="a", column="X47"), max_bytes=12000)
     assert "private" in encoded(profile)
     assert value["context"]["semantic_context"][0]["semantic_model"]["attributes"][0]["sample_values"] == ["private"]

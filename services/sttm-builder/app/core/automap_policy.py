@@ -6,8 +6,8 @@ from datetime import datetime, timezone
 from typing import Any
 
 POLICY_VERSION = "bounded_learning_search_v2"
-INITIAL_POSITIVE_LIMIT = 1
-ACTIVE_POSITIVE_LIMIT = 2
+INITIAL_POSITIVE_LIMIT = 4
+ACTIVE_POSITIVE_LIMIT = 4
 SEARCH_MORE_ROUNDS = 2
 DISCOVERY_IDS_PER_TARGET = 6
 SEARCH_REASONS = frozenset({"no_applicable_pattern", "incompatible_precedent", "ambiguous_candidates", "missing_rule", "missing_dependency"})
@@ -37,6 +37,8 @@ def focused_learning(learning: dict[str, Any]) -> dict[str, Any]:
                 "retrieval_explanations", "mapping_precedents", "correction_history", "mandatory_negative_evidence"):
         if learning.get(key):
             result[key] = deepcopy(learning[key])
+    if learning.get("fir_recommendations"):
+        result["fir_recommendations"] = deepcopy(learning["fir_recommendations"][:3])
     # Negative evidence is not dependent on Search rank or positive admission.
     negatives = []
     for category, records in learning.items():
@@ -160,7 +162,7 @@ def positive_rank(record: dict[str, Any]) -> tuple:
     provenance = pattern.get("provenance") or {}
     # Only a validated timestamp is a recency signal. Ordinary UPDATED_AT can
     # change because an identical observation was replayed or enriched.
-    validated_at = str(provenance.get("validated_at") or pattern.get("validated_at") or "")
+    validated_at = str(record.get("published_at") or provenance.get("published_at") or provenance.get("validated_at") or pattern.get("validated_at") or "")
     try:
         validated_time = datetime.fromisoformat(validated_at.replace("Z", "+00:00"))
         if validated_time.tzinfo is None:
@@ -168,7 +170,7 @@ def positive_rank(record: dict[str, Any]) -> tuple:
         recency = -validated_time.timestamp()
     except ValueError:
         recency = float("inf")
-    return (record.get("decision") == "unresolved", int(record.get("compatibility_tier", 99)),
+    return (int(str(record.get("tier") or "T9").removeprefix("T")), record.get("decision") == "unresolved", int(record.get("compatibility_tier", 99)),
             {"published": 0, "validated": 1, "approved": 1, "accepted": 2, "promoted": 2}.get(validation, 9),
             -int(pattern.get("support_count") or 0), -float(pattern.get("confidence") or 0),
             recency, record_identity(record))
@@ -185,11 +187,16 @@ def select_positive_evidence(categories: dict[str, list[Any]], *, limit: int) ->
             elif negative_evidence(record):
                 selected.setdefault("mandatory_negative_evidence", []).append({"category": category, "record": negative_projection(record)})
             elif isinstance(record, dict) and record_identity(record):
-                ranked.append((positive_rank(record), category, record))
+                pattern = record.get("pattern") or record
+                if record.get("mandatory") or (pattern.get("provenance") or {}).get("evidence_class") == "explicit_user_correction":
+                    selected.setdefault(category, []).append(deepcopy(record))
+                else:
+                    ranked.append((positive_rank(record), category, record))
+    mandatory_ids = {record_identity(record) for records in selected.values() for record in records}
     seen = set()
     for _rank, category, record in sorted(ranked, key=lambda item: item[0]):
         identity = record_identity(record)
-        if identity in seen:
+        if identity in seen or identity in mandatory_ids:
             continue
         if len(seen) >= limit:
             break
@@ -201,17 +208,18 @@ def select_positive_evidence(categories: dict[str, list[Any]], *, limit: int) ->
 # These fields describe generation/profiling, not business or execution semantics.
 # Everything else is retained; in particular unknown/false values are not pruned.
 DEFERRED_SEMANTIC_FIELDS = frozenset({
-    "profiling", "profiling_stats", "profile", "statistics", "sample_values",
+    "profiling", "profiling_stats", "profile", "statistics",
     "sample_data", "histogram", "value_distribution", "top_values", "min_value",
     "max_value", "null_count", "row_count", "distinct_count", "generation_history",
-    "generated_at", "updated_at", "created_at", "ddl", "yaml",
+    "generated_at", "updated_at", "created_at", "ddl", "yaml", "ddl_text", "ca_yaml_model",
 })
 
 
 def semantic_projection(value: Any) -> Any:
     """Defer known raw fields; never rewrite/truncate SQL or business descriptions."""
     if isinstance(value, dict):
-        return {key: semantic_projection(child) for key, child in value.items()
+        return {key: ([str(item)[:120] for item in child[:5]] if key == "sample_values" and isinstance(child, list)
+                     else semantic_projection(child)) for key, child in value.items()
                 if key not in DEFERRED_SEMANTIC_FIELDS}
     if isinstance(value, list):
         return [semantic_projection(child) for child in value]

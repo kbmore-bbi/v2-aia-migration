@@ -92,10 +92,10 @@ def test_household_upload_apply_save_reopen_compile_preserves_lookup_occurrences
     assert workspace['sql']==text
 
 
-def test_native_inventory_keeps_repeated_lookup_bindings_distinct():
+def test_v3_admitted_inventory_keeps_repeated_lookup_bindings_distinct():
     from tests.unit.core.test_automap_fast_context import fast_payload
     from tests.unit.core.test_automap_fast_batch import prepared_request
-    from app.core.automap_native_contract import build_snapshot
+    from tests.unit.core.test_automap_fast_context import plan_for
     value=fast_payload()
     table={'database':'REGRESSION_DB','schema':'EVERNEST','table':'COUNTRY_CODES'}
     columns=[{'name':'COUNTRY_CODE','data_type':'VARCHAR'},{'name':'COUNTRY_ALIAS','data_type':'VARCHAR'}]
@@ -107,11 +107,12 @@ def test_native_inventory_keeps_repeated_lookup_bindings_distinct():
       'edges':[{'edge_id':'same-country','left_relation_id':'mail','right_relation_id':'other','join_type':'LEFT',
         'additional_predicate':'ccMail.COUNTRY_CODE="ccOther".COUNTRY_CODE'}]}
     value['context']['workspace_context']={'driving_relation_id':'mail'}
-    snapshot=build_snapshot(prepared_request(value),validated_derived=[])
-    refs={item['source_ref'] for item in snapshot['sources'].values()}
+    store, plan = plan_for(value)
+    admissions = plan.binding_admissions()
+    refs = {item.source_ref for item in admissions}
     assert 'ccMail."COUNTRY_CODE"' in refs
     assert '"ccOther"."COUNTRY_CODE"' in refs
-    assert len(snapshot['sources'])==4
+    assert len(admissions)==4
 
 
 def test_ambiguous_physical_name_does_not_choose_a_self_join_binding():

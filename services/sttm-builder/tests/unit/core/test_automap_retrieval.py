@@ -622,8 +622,11 @@ def test_bootstrap_analyst_restore_is_explicit_and_specs_match_backend():
     for filename in ("agent_spec_source_mapping.yaml", "agent_spec_sttm_builder.yaml"):
         spec = yaml.safe_load((root / "infra/snowflake/agents" / filename).read_text(encoding="utf-8"))
         instructions = spec["instructions"]["orchestration"]
-        assert "CORTEX_ANALYST" in instructions
-        assert "backend delegation" in instructions
+        if filename == "agent_spec_source_mapping.yaml":
+            assert "meta.evidence_requests" in instructions and "CASE" in instructions
+        else:
+            assert "CORTEX_ANALYST" in instructions
+            assert "backend delegation" in instructions
         assert not any(tool["tool_spec"]["type"] == "cortex_analyst_text_to_sql" for tool in spec.get("tools", []))
 
 

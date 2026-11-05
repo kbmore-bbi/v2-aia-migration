@@ -482,7 +482,7 @@ def invoke_batch(service, req, decision=None):
         if fast_enabled:
             from app.core.automap_fast_context import FastContextPlan, request_deadline, validate_derived_output_contracts
             handoff = validate_fast_request(req, settings)
-            deadline = request_deadline(req.meta, started=started)
+            deadline = min(request_deadline(req.meta, started=started), started + getattr(settings, "automap_fast_batch_seconds", 60))
             if remaining() <= 0:
                 raise _BatchReadBudgetError("Fast request deadline exhausted before discovery")
         discovery_started = time.monotonic()
@@ -630,7 +630,8 @@ def invoke_batch(service, req, decision=None):
                     if fast_enabled and (not isinstance(raw, str) or len(raw) > 120_000
                             or len(raw.encode("utf-8")) > min(120_000, settings.agent_outbound_message_max_bytes)):
                         raise ValueError("Fast response exceeds the bounded output allowance")
-                    envelope = json.loads(_extract_json_object(raw))
+                    from app.core.automap_json import load_json
+                    envelope = load_json(_extract_json_object(raw))
                     if not isinstance(envelope, dict):
                         raise ValueError("Agent output must be a JSON object")
                     if fast_enabled and not isinstance(envelope.get("meta") or {}, dict):
@@ -664,9 +665,11 @@ def invoke_batch(service, req, decision=None):
                     parsed[3] if parsed is not None and parsed[3] else envelope.get("warnings"),
                     (final_payload or {}).get("warnings")))
             delegation = (envelope.get("meta") or {}).get("delegation")
+            if isinstance(delegation, dict) and fast_enabled:
+                agent_warnings.append(ApiWarning(code="auto_map_legacy_delegation",
+                    message="The agent requested legacy delegation; unresolved targets require review."))
+                delegation = None
             if isinstance(delegation, dict):
-                if fast_enabled:
-                    raise ValueError("Fast final mapping cannot delegate or start another model round")
                 if delegation.get("tool") in {"AUTO_MAP_CONTEXT", "ReadAutoMapContext", "SearchMappingEvidence", "ReadMappingEvidence"}:
                     from app.core.automap_tools import normalize_delegation
                     normalized = normalize_delegation(delegation, store.snapshot_hash)
@@ -729,6 +732,10 @@ def invoke_batch(service, req, decision=None):
                 target = target_name(name)
                 if target not in attributes or target in candidates:
                     raise ValueError("Agent returned a foreign or duplicate batch target")
+                if candidate.rule_intent:
+                    candidate = candidate.model_copy(update={
+                        "preprocessing_nl_rule": candidate.preprocessing_nl_rule or candidate.rule_intent.get("description"),
+                        "transformation_classification": "complex"})
                 candidates[target] = candidate
             last_unresolved.update({target: candidate for target, candidate in candidates.items()
                 if candidate.transformation_classification == "unresolved" and not candidate.source_attributes})
@@ -821,6 +828,27 @@ def invoke_batch(service, req, decision=None):
                 try:
                     if fast_plan is not None:
                         fast_plan.validate_candidate(candidate)
+                        admitted = [item for item in fast_plan.binding_admissions()
+                                    if item.record_id in fast_plan.column_rankings[target][:15]
+                                    and fast_plan.source_evidence_ready(item.record_id)]
+                        candidate = candidate.model_copy(update={
+                            "admitted_source_attributes": [item.source_ref for item in admitted]})
+                        from app.core.automap_citations import citation_deficits, source_record_id
+                        receipts = citation_deficits(candidate,
+                            source_ids={item.record_id for item in admitted} | {"src:" + item.source_ref for item in admitted}
+                                | {source_record_id(item.source_ref) for item in admitted},
+                            evidence_ids=store.evidence_ids(target),
+                            value_ids={"val:" + binding.value for binding in (req.context.relation_graph.value_bindings if req.context.relation_graph else [])},
+                            has_precedents=bool(store.recipe_ids(target) or store.precedent_ids(target)))
+                        if receipts:
+                            review_only_targets.add(target)
+                            agent_warnings.append(ApiWarning(code="auto_map_read_receipt_review", field=target,
+                                message="; ".join(receipts)))
+                            # Invalid IDs cannot survive as apparent supporting citations.
+                            if any("outside" in item for item in receipts):
+                                candidate = candidate.model_copy(update={"decision_basis": {"citations": [],
+                                    "semantic_reason": "Invalid packet citations removed; review required"}})
+                        candidates[target] = candidate
                     missing = service._validate_auto_map_candidate(req, store, attribute, candidate)
                 except Exception as validation_error:
                     # One malformed proposed expression must not discard grounded
@@ -869,7 +897,8 @@ def invoke_batch(service, req, decision=None):
                         required.extend(store.required_operations(target, {"source_attributes": references}))
             if fast_enabled:
                 evidence_requests = (envelope.get("meta") or {}).get("evidence_requests", [])
-                if isinstance(evidence_requests, list):
+                analyst_question_used = False
+                if isinstance(evidence_requests, list) and _round == 0:
                     for request in evidence_requests[:len(attributes)]:
                         if not isinstance(request, dict):
                             continue
@@ -879,10 +908,29 @@ def invoke_batch(service, req, decision=None):
                             target = matches[0] if len(matches) == 1 else None
                         except (ValueError, TypeError):
                             continue
+                        question = request.get("data_question")
+                        if (target in attributes and target not in completed and not analyst_question_used
+                                and request.get("snapshot_hash") == store.snapshot_hash
+                                and isinstance(question, str) and 0 < len(question) <= 1000 and remaining() > 15):
+                            analyst_question_used = True
+                            try:
+                                answer = service._auto_map_analyst_evidence(req, {
+                                    "tool": "CORTEX_ANALYST", "snapshot_hash": store.snapshot_hash,
+                                    "requires_actual_rows": True, "question": question,
+                                    "reason": "Explicit value-distribution question for a CASE rule"}, decision, store.snapshot_hash)
+                            except Exception:
+                                reasons[target] = "Prepared value-distribution evidence is unavailable; review required"
+                            else:
+                                fast_plan.data_question_evidence = {"target": target, "answer": answer}
+                                deficits[target] = ["Reevaluate using the prepared value-distribution evidence"]
+                                reasons[target] = deficits[target][0]
+                                unresolved_response.pop(target, None)
+                                recovery_requests[target] = ("data_question_evidence", [], candidates.get(target)
+                                    or AttributeMapping(source_attributes=[], confidence_score=0, transformation_classification="unresolved"))
                         refs = request.get("source_refs")
                         if (target not in attributes or target in completed
                                 or request.get("snapshot_hash") != store.snapshot_hash
-                                or not isinstance(refs, list) or not refs or len(refs) > 32
+                                or not isinstance(refs, list) or not refs or len(refs) > 10
                                 or any(type(ref) is not str for ref in refs)):
                             continue
                         roots = request.get("evidence_roots", [])
@@ -942,7 +990,7 @@ def invoke_batch(service, req, decision=None):
                             continue
                     focused.add(target)
                     feedback.append(detail)
-                if focused and remaining() > 1 and model_calls < MAX_FAST_MODEL_CALLS:
+                if focused and _round == 0 and remaining() > 1 and model_calls < MAX_FAST_MODEL_CALLS:
                     repair_targets = focused
                     model_issues = [*preparation_issues, *feedback,
                         "Reevaluate only the requested targets using admitted bindings and exact evidence. "
@@ -972,7 +1020,7 @@ def invoke_batch(service, req, decision=None):
                         "bindings; propose a mapping only when its target meaning and graph support it.")
                     continue
                 pending = [target for target in attributes if target not in completed]
-                if pending and model_calls < MAX_FAST_MODEL_CALLS and remaining() > 1:
+                if pending and _round == 0 and model_calls < MAX_FAST_MODEL_CALLS and remaining() > 1:
                     saved_admission = fast_plan.admission_state()
                     repair_targets = set(pending)
                     continuation = "New source evidence is admitted for the requested unresolved targets. Reevaluate these targets only; earlier absence claims were not exhaustive."
@@ -1049,10 +1097,11 @@ def invoke_batch(service, req, decision=None):
                 "confidence_reason": candidate.confidence_reason or prior.confidence_reason,
             })
         if target in review_only_targets and candidate.transformation_classification != "unresolved":
-            candidate = candidate.model_copy(update={"confidence_reason": (candidate.confidence_reason or "") +
-                " Exact evidence was examined in blocks; review the original contract before accepting this proposal."})
+            if block_review_calls:
+                candidate = candidate.model_copy(update={"confidence_reason": (candidate.confidence_reason or "") +
+                    " Exact evidence was examined in blocks; review the original contract before accepting this proposal."})
             fast_warnings.append(ApiWarning(code="AUTO_MAP_EVIDENCE_REVIEW_REQUIRED", field=attribute.target_attribute,
-                message="This mapping is a review-only proposal based on exact evidence blocks; original contracts remain archived."))
+                message="This mapping requires human review of packet evidence and citation receipts."))
         mappings[attribute.target_attribute] = candidate.model_dump(mode="json")
         audits.append({"target": attribute.target_attribute, "snapshot_hash": store.snapshot_hash,
                        "evidence_ids": sorted(store.evidence_ids(target)),
@@ -1076,7 +1125,7 @@ def invoke_batch(service, req, decision=None):
     fast_meta = {}
     if fast_enabled:
         from app.core.automap_fast_transport import FastModelRuntime
-        global_admission = isinstance(fast_runtime, FastModelRuntime)
+        global_admission = isinstance(fast_runtime, FastModelRuntime) and hasattr(fast_runtime, "bundle")
         unscanned = (sorted(group for group in fast_plan.groups if group.startswith("table:") and fast_plan.group_relation.get(group) != store.target_table) if model_calls == 0 else list(fast_plan.omitted_source_groups)) if fast_plan else None
         if fast_plan is not None and model_calls == 0:
             fast_warnings.extend(ApiWarning(code="auto_map_fast_table_unscanned", field=group.removeprefix("table:"),
@@ -1086,7 +1135,7 @@ def invoke_batch(service, req, decision=None):
                          for warning in [*agent_warnings, *fast_warnings]}.values())
         fast_meta = {"version": "v1", "warnings": warnings, "exhaustive": False,
             "scan_model_calls": 0, "reducer_model_calls": 0, "global_admission": global_admission,
-            "admission": "durable_global_four_permit_adapter" if global_admission else "test_runtime" if fast_runtime else "not_started",
+            "admission": "durable_global_pool" if global_admission else "process_semaphore" if fast_runtime and not getattr(fast_runtime, "is_test_runtime", False) else "test_runtime" if fast_runtime else "not_started",
             "deadline_at": req.meta.get("auto_map_deadline_at"), "validation_reserve_seconds": 20,
             "unscanned_groups": unscanned,
             "planned_groups": sorted(fast_plan.selected) if fast_plan else [],
@@ -1097,6 +1146,7 @@ def invoke_batch(service, req, decision=None):
             "omitted_target_groups": list(fast_plan.omitted_target_groups) if fast_plan else [],
             "admission_events": fast_plan.admission_events if fast_plan else [],
             "source_admission": fast_plan.admission_manifest() if fast_plan else {},
+            "context_manifest": getattr(fast_plan, "context_manifest", None),
             "shown_source_counts": {target: len(ids) for target, ids in fast_plan.shown.items()} if fast_plan else {}}
         if fast_failure is not None:
             fast_meta["fast_diagnostics"] = fast_failure

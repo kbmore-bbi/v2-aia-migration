@@ -4,7 +4,7 @@ models:
 orchestration:
   budget:
     seconds: 75
-    tokens: 4500
+    tokens: 12000
 
 instructions:
   orchestration: |
@@ -18,11 +18,11 @@ instructions:
     contains required current CTE closure. Use these instead of requiring the broader
     semantic_context or empty curated learning channels. data.attributes.selected_mapping
     fixes source/value dependencies and intent. Return one expression for every requested
-    target together; never reselect sources, add joins or invoke source mapping recursively.
+    target together; use only the target admitted_source_attributes, selected source bindings and current Values; never add joins or invoke source mapping recursively.
     Preserve approved Value placeholders and proven rule null behavior. The backend compiles
     returned expressions and their replacement dependency contracts before merging.
     This is a backend-owned batched specialist call, not autonomous recursive orchestration.
-    Only actually cited applicable rules are included. Do not demand discarded alternatives
+    Top precedent expressions are included regardless of prior citation. Prefer applicable tiers T1-T3; other CRM rules are guidance only. Do not demand discarded alternatives
     or every FIR observation. exact_record_dictionary references intern identical bodies;
     expand those references verbatim before interpreting them. They are not new evidence.
     context_value_dictionary ($ctx) and exact_text_lines ($exact_line/$exact_text) are also
@@ -44,12 +44,22 @@ instructions:
       and Value bindings
     - context.semantic_context for pre-fetched semantic model context
     - data.message for transformation intent or user feedback
-    - context.learning_context (FIR learning data - MUST USE when present)
-      - target_mapping_patterns: ranked target-column recipes already prepared for this request
-      - transformation_patterns: learned transformation patterns from user feedback
-      - similar_transformations: similar rules from this or other projects
-      - correction_history: past corrections to avoid repeating mistakes
-      - domain_vocabulary: domain-specific transformation vocabulary
+    - context.mapping_evidence: target-scoped recipes, corrections and negatives, with tier,
+      CRM, publication and applicability. Use expressions even if the source agent did not cite them.
+    - context.source_semantics and target_semantics: descriptions, synonyms, samples and types
+    - context.cte_dependencies and relation_graph nodes: full referenced CTE SQL and output contracts
+    - data.attributes[].selected_mapping.rule_intent: precise natural-language rule and columns
+
+    CASE examples (only use bindings present in the admitted set):
+    - A published lifecycle precedent with current CLOSED_DATE and STATUS columns:
+      CASE WHEN a.CLOSED_DATE IS NOT NULL THEN 'INACTIVE' ELSE a.STATUS END
+      Cite the actual applicable pattern ID and preserve its null behavior.
+    - Samples show category values 'I' and 'C' and target semantics define Individual/Company:
+      CASE WHEN a.CATEGORY = 'I' THEN 'Individual' WHEN a.CATEGORY = 'C' THEN 'Company' ELSE NULL END
+      Explain the semantic and sample evidence. Do not invent a default category.
+    For COALESCE(a.FIRM_LABEL, $FIRM_NAME), retain the exact approved placeholder.
+    Declare all referenced source_dependencies and Value binding IDs; the server re-derives
+    dependencies from parsed SQL and rejects any column outside the admitted candidate set.
     - context.execution_context: canonical snapshot, exact FIR recommendations,
       curated inferences, confidence, and evidence IDs
 

@@ -627,6 +627,9 @@ class SemanticContextService:
             reading_instructions=reading_instructions,
         )
         bundle_artifact = response.model_dump(mode="json")
+        from app.core.automap_semantic_catalog import build_catalog
+        bundle_artifact["semantic_column_catalog"] = build_catalog(
+            bundle_artifact.get("semantic_context") or [], bundle_hash=bundle_hash)
         curation_overlay = self._active_curation_overlay(bundle_id)
         if curation_overlay:
             bundle_artifact.update(curation_overlay)
@@ -1614,6 +1617,9 @@ class SemanticContextService:
             return {
                 "name": attribute.get("name"),
                 "data_type": attribute.get("data_type"),
+                "description": attribute.get("description"),
+                "provenance": attribute.get("provenance") or "column_view",
+                "sample_values": (attribute.get("sample_values") or [])[:5],
                 "summary": attribute.get("summary") or attribute.get("description"),
                 "business_meaning": attribute.get("business_meaning"),
                 "semantic_role": attribute.get("semantic_role"),
@@ -3023,10 +3029,14 @@ class SemanticContextService:
     ) -> list[dict[str, Any]]:
         semantic_model = table_record["semantic_model"] if table_record else {}
         if isinstance(semantic_model, dict):
+            from app.core.automap_semantic_catalog import hydrate_registry_yaml
+            semantic_model = hydrate_registry_yaml(semantic_model, table_name=table.table)
+        if isinstance(semantic_model, dict):
             attribute_rows = semantic_model.get("attributes")
             if isinstance(attribute_rows, list) and attribute_rows:
                 return [
                     {
+                        "provenance": item.get("provenance") or "column_view",
                         "name": str(item.get("name") or ""),
                         "data_type": str(item.get("data_type") or "VARCHAR"),
                         "description": item.get("description") or item.get("summary"),
@@ -3088,6 +3098,7 @@ class SemanticContextService:
             {
                 "name": column.column_name,
                 "data_type": column.data_type,
+                "provenance": "name_only",
                 "description": column.column_name,
                 "summary": column.column_name,
                 "business_meaning": None,

@@ -49,7 +49,7 @@ _AUTO_MAP_LEASE_SECONDS = 210
 _MIN_CONTEXT_PRESERVING_BATCH = 4
 _RESOLUTION_PLAN_KEY = "_automap_resolution_plan"
 _RESOLUTION_VERSION = FAST_INTEGRATION_VERSION
-_RESOLUTION_DEADLINE_SECONDS = 900.0
+_RESOLUTION_DEADLINE_SECONDS = 180.0
 _PREFLIGHT_VERSION = "fast-target-preflight-v5-typed-evidence"
 _PREFLIGHT_BUDGET_CODE = "AUTO_MAP_PREFLIGHT_BUDGET_EXCEEDED"
 _PREFLIGHT_DEADLINE_CODE = "AUTO_MAP_PREFLIGHT_DEADLINE_EXCEEDED"
@@ -102,8 +102,8 @@ class AutoMappingProxyClient:
         self._retry_attempts = max(1, settings.auto_mapping_service_retry_attempts)
         self._batch_size = max(1, settings.auto_mapping_proxy_batch_size)
         self._max_in_flight = max(1, settings.auto_mapping_proxy_max_in_flight)
-        if settings.automap_context_retrieval_v1 and not getattr(settings,"automap_native_tools_v1",False):
-            self._max_in_flight = min(self._max_in_flight, settings.automap_context_batch_count + 1)
+        if settings.automap_fast_path_v1:
+            self._max_in_flight = settings.automap_fast_max_in_flight
 
     def _batch_identity(self, req, attributes):
         from app.core.automap_retrieval import digest, STRATEGY_VERSION
@@ -138,7 +138,7 @@ class AutoMappingProxyClient:
             _RESOLUTION_PLAN_KEY, "_automap_deadline", "auto_map_deadline_at", "automap_preserved_targets",
             "auto_mapping_review", "automap_baseline_preservation", "automap_resolution",
             "auto_map_parent_resolution_version", "auto_map_fast_path", "_automap_acceptance",
-            "_automap_fast_handoff", "auto_map_prepared_readonly", "_automap_native_validation",
+            "_automap_fast_handoff", "auto_map_prepared_readonly",
         }}
 
     def _accept_resolution(self, req):
@@ -157,7 +157,8 @@ class AutoMappingProxyClient:
             if not isinstance(acceptance, _BackendAcceptance):
                 accepted_at = time.time()
                 acceptance = _BackendAcceptance(version=_RESOLUTION_VERSION, accepted_at=accepted_at,
-                    deadline_at=accepted_at + _RESOLUTION_DEADLINE_SECONDS)
+                    budget_seconds=self._settings.automap_fast_job_seconds,
+                    deadline_at=accepted_at + self._settings.automap_fast_job_seconds)
             meta.update(auto_map_fast_path="v1", _automap_acceptance=acceptance)
         return req.model_copy(update={"meta": meta})
 
@@ -236,8 +237,6 @@ class AutoMappingProxyClient:
                     or plan["preflight"].get("version") != _PREFLIGHT_VERSION
                     or plan.get("preflight_hash") != self._resolution_digest(plan["preflight"])):
                 raise SnowflakeAgentError("Frozen Auto-map preflight changed; start a new job")
-        if plan.get("native_validation") is not None and plan.get("native_validation_hash") != self._resolution_digest(plan["native_validation"]):
-            raise SnowflakeAgentError("Frozen native validation proof changed")
         return plan
 
     def _freeze_resolution(self, req, *, project_attributes=None):
@@ -311,7 +310,9 @@ class AutoMappingProxyClient:
                 or type(acceptance.get("accepted_at")) not in (int, float)
                 or type(acceptance.get("deadline_at")) not in (int, float)
                 or not math.isfinite(acceptance["accepted_at"])
-                or acceptance["deadline_at"] != acceptance["accepted_at"] + _RESOLUTION_DEADLINE_SECONDS):
+                or type(acceptance.get("budget_seconds", _RESOLUTION_DEADLINE_SECONDS)) not in (int, float)
+                or not 60 <= acceptance.get("budget_seconds", _RESOLUTION_DEADLINE_SECONDS) <= 600
+                or acceptance["deadline_at"] != acceptance["accepted_at"] + acceptance.get("budget_seconds", _RESOLUTION_DEADLINE_SECONDS)):
             raise SnowflakeAgentError("Durable Auto-map acceptance clock is invalid; start a new job")
         return req.model_copy(update={"meta": {**req.meta, "_automap_acceptance": _BackendAcceptance(acceptance)}})
 
@@ -321,7 +322,6 @@ class AutoMappingProxyClient:
             return req
         pending = {entry["target_attribute"] for entry in plan["targets"] if entry["status"] == "pending"}
         meta = self._without_resolution_meta(req.meta)
-        if plan.get("native_validation") is not None:meta["_automap_native_validation"]=deepcopy(plan["native_validation"])
         meta.pop("auto_map_resolution_mode", None)
         meta.pop("auto_map_reevaluate_targets", None)
         pending_req = req.model_copy(update={
@@ -1094,6 +1094,7 @@ class AutoMappingProxyClient:
         return True
 
     def _prepare_job_request(self, req, *, session, owner, headers):
+        preparation_started = time.perf_counter()
         from app.core.sttm_builder import STTMBuilderService
         from app.core.mapping_sql import MappingSqlService
         req = self._accept_resolution(req) if not self._trusted_resolution_plan(req) else req
@@ -1151,19 +1152,13 @@ class AutoMappingProxyClient:
             service._model_guard.assert_model_target_allowed(operation=pending.operation.value, target="agent", decision=decision)
             pending = service._govern_request_for_model(pending, decision)
             discovery = None
-            from app.core.automap_native_contract import enabled as native_enabled
-            if time.time() < plan["deadline_at"] - 20 and not native_enabled(self._settings,prepared.context.project_id):
+            if time.time() < plan["deadline_at"] - 20:
                 from app.core.automap_retrieval import target_name
                 discovery = service._discover_auto_map_batch_evidence(pending,
                     [target_name(item.target_attribute) for item in pending.data.attributes])
-            if native_enabled(self._settings,prepared.context.project_id):
-                from app.core.automap_fast_context import validate_derived_output_contracts
-                from app.core.automap_native_contract import digest
-                proofs=validate_derived_output_contracts(prepared,session)
-                proof={"graph_hash":digest(prepared.context.relation_graph.model_dump(mode="json")),"proofs":proofs}
-                frozen["native_validation"]=proof;frozen["native_validation_hash"]=self._resolution_digest(proof)
-                prepared.meta={**prepared.meta,_RESOLUTION_PLAN_KEY:frozen}
             prepared = self._bind_fast_handoff(prepared, discovery=discovery)
+            trusted = self._trusted_resolution_plan(prepared)
+            trusted['preparation_ms'] = round((time.perf_counter() - preparation_started) * 1000, 2)
         return prepared
 
     def _bind_fast_handoff(self, req, *, discovery=None):
@@ -1393,7 +1388,7 @@ class AutoMappingProxyClient:
             attributes = [item for item in root.data.attributes if item.target_attribute in names]
             response = self._resolution_partial_metadata(root, response, attributes)
             completed += len(names) - response.meta["auto_mapping_review"]["unresolved_count"]
-        return {"completed_batch_count": sum(not ((item.get("response")or{}).get("meta")or{}).get("auto_map_native_provisional",False)for item in partials), "completed_attribute_count": completed}
+        return {"completed_batch_count": len(partials), "completed_attribute_count": completed}
 
     def _quarantine_resolution_receipts(self, job_id, req, *, headers, session):
         with _AUTO_MAP_JOBS_LOCK:
@@ -1558,7 +1553,7 @@ class AutoMappingProxyClient:
             )
             partials.sort(key=lambda item: int(item.get("batch_index", 0)))
             record["partial_responses"] = partials
-            record["completed_batch_count"] = sum(not ((item.get("response")or{}).get("meta")or{}).get("auto_map_native_provisional",False)for item in partials)
+            record["completed_batch_count"] = len(partials)
             record["completed_attribute_count"] = sum(
                 int(item.get("attribute_count") or 0) for item in partials
             )
@@ -1864,8 +1859,6 @@ class AutoMappingProxyClient:
                 partial_response = STTMBuilderResponse.model_validate(
                     partial.get("response")
                 )
-                if partial_response.meta.get("auto_map_native_provisional") is True:
-                    continue
                 if resolution_root is not None and (partial_response.request_id != req.request_id
                         or partial_response.operation != req.operation or partial_response.error is not None
                         or not partial_response.data or partial_response.data.status == STTMStatus.FAILED):
@@ -1957,27 +1950,11 @@ class AutoMappingProxyClient:
                 for index, batch in enumerate(batches)
                 if index in pending_indices
             }
-            from app.core.automap_native_contract import enabled as native_enabled
-            if native_enabled(self._settings,req.context.project_id):
-                from app.core.automap_native_delivery import completed_with_checkpoints
-                completions=completed_with_checkpoints(self,futures,req,batches,headers,
-                    resolution_root=resolution_root,progress_callback=progress_callback,deadline=deadline)
-            else:
-                completions=as_completed(futures, timeout=max(0.0, deadline - time.time()) if deadline else None)
+            completions = as_completed(futures, timeout=max(0.0, deadline - time.time()) if deadline else None)
             for future in completions:
-                if isinstance(future,tuple) and future[0]=="checkpoint":
-                    _,checkpoint_index,checkpoint_response=future
-                    if progress_callback is not None:
-                        progress_callback(checkpoint_index,batches[checkpoint_index],checkpoint_response)
-                    # This checkpoint was admitted before cutoff and persistence
-                    # ACKed above. Terminal assembly must retain it even if no
-                    # worker HTTP result arrives before the deadline.
-                    responses[checkpoint_index] = checkpoint_response
-                    continue
                 index = futures[future]
                 try:
-                    accepted = getattr(future, 'native_accepted_before_deadline', None)
-                    if deadline and time.time() >= deadline and accepted is not future.result():
+                    if deadline and time.time() >= deadline:
                         raise SnowflakeAgentError("Auto-map request deadline exceeded; late result was not accepted")
                     responses[index] = future.result()
                     if resolution_root is not None:
@@ -2005,8 +1982,7 @@ class AutoMappingProxyClient:
         finally:
             # A running in-process call retains its permit until it exits. It
             # cannot publish a late partial after the parent stops waiting.
-            from app.core.automap_native_contract import enabled as native_enabled
-            executor.shutdown(wait=resolution_root is None and not native_enabled(self._settings,req.context.project_id), cancel_futures=True)
+            executor.shutdown(wait=resolution_root is None, cancel_futures=True)
 
         if not responses and resolution_root is None:
             first_failure = failures[min(failures)]
@@ -2127,6 +2103,16 @@ class AutoMappingProxyClient:
                         for index, response in sorted(responses.items())
                         if isinstance(response.meta.get("transformation_stage"), dict)
                     ],
+                    "auto_map_preparation_ms": plan.get("preparation_ms") if plan else None,
+                    "auto_map_batch_metrics": [
+                        {"batch_index": index, "target_count": len(batches[index]),
+                         "source_model_call_count": (response.meta.get("auto_map_retrieval") or {}).get("source_model_call_count",
+                             (response.meta.get("auto_map_retrieval") or {}).get("model_call_count")),
+                         "total_model_call_count": (response.meta.get("auto_map_retrieval") or {}).get("model_call_count"),
+                         "transformation_ms": (response.meta.get("auto_mapping_worker") or {}).get("selective_transformation_stage_ms"),
+                         "timings_ms": (response.meta.get("auto_map_retrieval") or {}).get("timings_ms"),
+                         "elapsed_seconds": (response.meta.get("auto_map_retrieval") or {}).get("elapsed_seconds")}
+                        for index, response in sorted(responses.items())],
                     "auto_mapping_dispatch": {
                         "attribute_count": len(attributes),
                         "batch_count": len(batches),
@@ -2561,10 +2547,7 @@ class AutoMappingProxyClient:
             "limits": {"chars": self._settings.agent_outbound_message_max_chars,
                 "bytes": self._settings.agent_outbound_message_max_bytes,
                 "batch_count": self._settings.automap_context_batch_count,
-                "revision": self._settings.automap_fast_canary_revision,
-                "native": {key:getattr(self._settings,key,None)for key in (
-                    "automap_native_tools_v1","automap_native_batch_count","automap_native_source_spec_sha256",
-                    "automap_native_rule_spec_sha256","automap_native_project_ids")}},
+                "revision": self._settings.automap_fast_canary_revision},
         })
         cached = plan.get("preflight")
         if cached is None:
@@ -2667,8 +2650,9 @@ class AutoMappingProxyClient:
 
     def _balanced_retrieval_batches(self, req):
         from app.core.automap_batching import dependency_batches
-        from app.core.automap_native_contract import enabled as native_enabled
-        count=self._settings.automap_native_batch_count if native_enabled(self._settings,req.context.project_id) else self._settings.automap_context_batch_count
+        count = self._settings.automap_context_batch_count
+        if req.meta.get("auto_map_fast_path") == "v1":
+            count = max(1, math.ceil(len(req.data.attributes or []) / self._settings.automap_fast_batch_targets))
         return dependency_batches(req, count)
 
     def _build_legacy_batches(self, req):
@@ -3019,8 +3003,7 @@ class AutoMappingProxyClient:
             budget_diagnostics["compacted"],
         )
         last_error: Exception | None = None
-        from app.core.automap_native_contract import enabled as native_enabled
-        attempts = 1 if native_enabled(self._settings,req.context.project_id) or req.meta.get("auto_map_fast_path") == "v1" else self._retry_attempts
+        attempts = 1 if req.meta.get("auto_map_fast_path") == "v1" else self._retry_attempts
         if self._base_url == "inprocess":
             # Local/integration compatibility adapter: exercise the private worker
             # ASGI application without opening a second listening socket. SPCS keeps

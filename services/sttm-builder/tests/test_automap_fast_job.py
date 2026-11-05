@@ -180,7 +180,7 @@ def test_fast_preflight_oversize_is_local_partial_not_job_failure(monkeypatch, b
     assert list(result.result.mappings) == ["COL_0", "COL_1", "COL_2", "COL_3"]
     assert sorted(calls) == sorted({"COL_2", "COL_3"} - set(blocked))
     assert len(partials) == len(calls)
-    assert len(projections) == len(set(projections)) == 2
+    assert len(projections) == len(set(projections)) == 3
     assert result.meta["auto_mapping_review"]["preserved_count"] == 2
     assert result.meta["auto_mapping_review"]["newly_mapped_count"] == 2 - len(blocked)
     assert result.meta["auto_mapping_review"]["unresolved_count"] == len(blocked)
@@ -1326,7 +1326,7 @@ def test_no_agent_preparation_cannot_claim_new_mappings(monkeypatch):
 @pytest.mark.parametrize("outcome, posts, mapped", [
     ("success", 1, 1), ("repair", 2, 1), ("lost_ack", 1, 0),
     ("output_archive_failure", 1, 0), ("invalid_wire", 1, 0), ("http429", 1, 0),
-    ("success_many", 4, 5), ("profile_samples", 1, 1), ("mapping_artifacts", 1, 1),
+    ("success_many", 2, 5), ("profile_samples", 1, 1), ("mapping_artifacts", 1, 1),
     ("VIEWER", 1, 1), ("PUBLISHER", 1, 1)])
 def test_proxy_to_real_batch_durable_adapter_with_fake_boundaries(harness, monkeypatch, outcome, posts, mapped):
     import json
@@ -1363,6 +1363,7 @@ def test_proxy_to_real_batch_durable_adapter_with_fake_boundaries(harness, monke
     worker._postflight_guard = SimpleNamespace(finalize_sttm_response=lambda response, decision: response)
     answer = json.dumps({"agent": "AGT_SOURCE_MAPPING", "data": {"result": {"mappings": {
         "COL_2": {"source_attributes": ["src.COL_2"], "confidence_score": 0.9,
+            "decision_basis": {"citations": ["src:src.COL_2"], "semantic_reason": "Same current target meaning."},
             "transformation_classification": "direct"}}}}})
     harness.state.mode = "success" if outcome in {"repair", "success_many", "profile_samples", "mapping_artifacts", "VIEWER", "PUBLISHER"} else outcome
     harness.state.answer = answer
@@ -1381,6 +1382,7 @@ def test_proxy_to_real_batch_durable_adapter_with_fake_boundaries(harness, monke
         if pending > 1:
             harness.state.answer = json.dumps({"agent": "AGT_SOURCE_MAPPING", "data": {"result": {"mappings": {
                 item.target_attribute: {"source_attributes": [f"src.{item.target_attribute}"], "confidence_score": 0.9,
+                    "decision_basis": {"citations": [f"src:src.{item.target_attribute}"], "semantic_reason": "Same current target meaning."},
                     "transformation_classification": "direct"} for item in batch.data.attributes}}}})
         try:
             response = worker.invoke(batch)
@@ -1396,7 +1398,7 @@ def test_proxy_to_real_batch_durable_adapter_with_fake_boundaries(harness, monke
     response = client._invoke_with_headers(root, headers={"Sf-Context-Current-User": "ALICE"},
         progress_callback=lambda index, targets, response: partials.append({"batch_index": index,
             "batch_identity": response.meta["batch_identity"], "response": response.model_dump(mode="json")}))
-    batch_count = 4 if pending > 1 else 1
+    batch_count = 2 if pending > 1 else 1
     assert len(workers) == batch_count
     assert worker_failures == []
     assert len(harness.state.models) == posts
@@ -1440,7 +1442,7 @@ def test_acceptance_clock_charges_queue_and_expired_resolution_never_renews(monk
     try:
         envelope = captured[0]["request_envelope"]
         clock = envelope["meta"]["_automap_acceptance"]
-        assert 899 < clock["deadline_at"] - time.time() <= module._RESOLUTION_DEADLINE_SECONDS
+        assert 179 < clock["deadline_at"] - time.time() <= module._RESOLUTION_DEADLINE_SECONDS
         monkeypatch.setattr(module.time, "time", lambda: clock["deadline_at"] + 30)
         restored = client._restore_acceptance(STTMBuilderEnvelopeRequest.model_validate(envelope))
         frozen = client._freeze_resolution(restored)
@@ -1797,8 +1799,8 @@ def test_real_parent_prepare_restore_proxy_wire_and_governed_worker_reuse_37_tar
     monkeypatch.setattr(httpx.Client, "send", send)
     response = client._invoke_with_headers(restored, headers=headers)
     assert events == ["parent_discovery"]
-    assert sorted(item.meta["auto_map_retrieval"]["target_count"] for item in responses) == [9, 9, 9, 10]
-    assert len(worker._agent.calls) == 4
+    assert sorted(item.meta["auto_map_retrieval"]["target_count"] for item in responses) == [3] * 3 + [4] * 7
+    assert len(worker._agent.calls) == 10
     assert response.meta["auto_mapping_dispatch"]["failed_batches"] == []
     assert len(response.result.mappings) == 37
     for result in responses:

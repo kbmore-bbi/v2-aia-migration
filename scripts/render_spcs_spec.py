@@ -16,19 +16,10 @@ from uuid import UUID
 # Non-secret runtime overrides only. Deployment destinations and credentials must
 # continue to come from the operator's existing EnvFile, never this overlay.
 PARALLEL_DEFAULTS = {
-    "AUTOMAP_NATIVE_TOOLS_V1": "false",
-    "AUTOMAP_NATIVE_PERMIT_TABLE_FQN": "",
-    "AUTOMAP_NATIVE_ARCHIVE_TABLE_FQN": "",
-    "AUTOMAP_NATIVE_ACCOUNT_NAMESPACE": "",
-    "AUTOMAP_NATIVE_POOL_EPOCH": "",
-    "AUTOMAP_NATIVE_POOL_CAPACITY": "0",
-    "AUTOMAP_NATIVE_PROJECT_IDS": "501",
-    "AUTOMAP_NATIVE_SOURCE_SPEC_SHA256": "",
-    "AUTOMAP_NATIVE_RULE_SPEC_SHA256": "",
-    "AUTOMAP_NATIVE_BATCH_COUNT": "4",
-    "AUTOMAP_NATIVE_MAX_TOOL_CALLS": "64",
-    "AUTOMAP_NATIVE_WINDOW_TOOL_CALLS": "32",
-    "AUTOMAP_NATIVE_MAX_WINDOWS": "2",
+    "AUTOMAP_FAST_BATCH_TARGETS": "4",
+    "AUTOMAP_FAST_MAX_IN_FLIGHT": "8",
+    "AUTOMAP_FAST_BATCH_SECONDS": "60",
+    "AUTOMAP_FAST_JOB_SECONDS": "180",
     "AUTOMAP_FAST_PATH_V1": "false",
     "AUTOMAP_FAST_PROJECT_IDS": "",
     "AUTOMAP_FAST_CANARY_REVISION": "",
@@ -45,19 +36,17 @@ PARALLEL_DEFAULTS = {
     "SNOWFLAKE_WRITE_LEASE_POOL_V1": "false",
 }
 PARALLEL_BOOLEAN_FIELDS = {
-    "AUTOMAP_NATIVE_TOOLS_V1",
     "AUTOMAP_FAST_PATH_V1",
     "AUTOMAP_PARALLEL_CONTEXT_V1", "SNOWFLAKE_WRITE_LEASE_POOL_V1",
     "AUTOMAP_CONTEXT_RETRIEVAL_V1", "AUTO_MAP_PIPELINE_V2",
 }
 PARALLEL_INTEGER_BOUNDS = {
-    "AUTOMAP_NATIVE_POOL_CAPACITY": (0,32),
-    "AUTOMAP_NATIVE_BATCH_COUNT": (1,32),
-    "AUTOMAP_NATIVE_MAX_TOOL_CALLS": (8,128),
-    "AUTOMAP_NATIVE_WINDOW_TOOL_CALLS": (4,64),
-    "AUTOMAP_NATIVE_MAX_WINDOWS": (1,3),
     "AGENT_OUTBOUND_MESSAGE_MAX_CHARS": (2048, 180_000),
     "AGENT_OUTBOUND_MESSAGE_MAX_BYTES": (2048, 180_000),
+    "AUTOMAP_FAST_BATCH_TARGETS": (1, 8),
+    "AUTOMAP_FAST_MAX_IN_FLIGHT": (1, 32),
+    "AUTOMAP_FAST_BATCH_SECONDS": (10, 180),
+    "AUTOMAP_FAST_JOB_SECONDS": (60, 600),
     "AUTOMAP_PARALLEL_POOL_CAPACITY": (0, 32),
     "AUTOMAP_PARALLEL_MAX_WORKERS": (1, 32),
     "AUTOMAP_PARALLEL_MAX_CALLS": (1, 64),
@@ -145,17 +134,6 @@ def validate_parallel_settings(values: dict[str, str]) -> None:
             raise ValueError("AUTOMAP_FAST_PROJECT_IDS must not contain duplicate IDs")
     if values.get("AUTOMAP_FAST_PATH_V1", "false") == "true" and not projects:
         raise ValueError("AUTOMAP_FAST_PATH_V1 requires explicit AUTOMAP_FAST_PROJECT_IDS")
-    if values.get("AUTOMAP_NATIVE_TOOLS_V1","false")=="true":
-        native_projects=values.get("AUTOMAP_NATIVE_PROJECT_IDS","")
-        if not re.fullmatch(r"[1-9][0-9]{0,37}(?:,[1-9][0-9]{0,37}){0,31}",native_projects):
-            raise ValueError("Native Auto-map requires explicit canonical projects")
-        if not set(native_projects.split(','))<=set(projects.split(',')):
-            raise ValueError("Native projects must be in the prepared-handoff scope")
-        if values.get("AUTOMAP_FAST_PATH_V1")!="true" or (not int(values.get("AUTOMAP_NATIVE_POOL_CAPACITY","0")) and values.get("AUTOMAP_PARALLEL_CONTEXT_V1")!="true"):
-            raise ValueError("Native Auto-map requires prepared handoff and durable admission")
-        for name in ("AUTOMAP_NATIVE_SOURCE_SPEC_SHA256","AUTOMAP_NATIVE_RULE_SPEC_SHA256"):
-            if not re.fullmatch('[0-9a-f]{64}',values.get(name,'')):
-                raise ValueError("Native Auto-map requires pinned agent specifications")
     revision = values.get("AUTOMAP_FAST_CANARY_REVISION", "")
     if not isinstance(revision, str) or (revision and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", revision)):
         raise ValueError("AUTOMAP_FAST_CANARY_REVISION must be an empty or bounded deployment label")

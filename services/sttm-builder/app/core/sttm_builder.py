@@ -1004,10 +1004,6 @@ class STTMBuilderService:
         if req.data.intent != Interface.AUTO_MAP:
             return self.invoke(req, governance_decision=governance_decision)
 
-        from app.core.automap_native_contract import enabled as native_enabled
-        if native_enabled(self._settings,req.context.project_id):
-            from app.core.automap_native import invoke_native
-            return await invoke_native(self,req,governance_decision=governance_decision)
         if req.meta.get("auto_map_fast_path") == "v1":
             from app.core.automap_batch import validate_fast_request
             validate_fast_request(req, self._settings)
@@ -1158,15 +1154,26 @@ class STTMBuilderService:
             targets = pending
         else:
             result = {}
-        discovery = MappingSearchService(self._session, settings).discover(
-            project_id=str(req.context.project_id or ""), sttm_id=req.context.sttm_id,
-            target_table=target_table, target_columns=targets, source_tables=source_tables,
-            linked_project_ids=linked_projects,
-            target_profiles={item.target_attribute: " ".join(filter(None, [item.target_description, item.target_data_type,
-                (req.context.mapping_intent or {}).get("source_system_key")])) for item in req.data.attributes or []},
-            query_refinement=query_refinement, excluded_ids=excluded_ids,
-        )
         columns, profiles, relationships, derived = self._learning_retrieval_inputs(req, target_table)
+        from app.core.automap_learning_pack import AutoMapLearningPack
+        learning_packs = AutoMapLearningPack(self._session, settings).retrieve(
+            targets=targets, target_table=target_table,
+            logical_target_key=(req.context.mapping_intent or {}).get("logical_target_key"),
+            project_id=req.context.project_id, linked_projects=linked_projects,
+            crm=(req.context.mapping_intent or {}).get("source_system_key"), source_columns=columns)
+        fallback_targets = [target for target in targets if not any(
+            item["tier"] in {"T1", "T2", "T3"} for item in learning_packs.get(target.upper(), []))]
+        discovery = {"evidence": [], "source_candidates": {},
+                     "diagnostics": {"status": "available", "canonical_read_count": 1, "route": "deterministic_sql"}}
+        if fallback_targets:
+            from app.core.automap_search_fallback import discover_fallback
+            discovery = discover_fallback(self,
+                project_id=str(req.context.project_id or ""), sttm_id=req.context.sttm_id,
+                target_table=target_table, target_columns=fallback_targets, source_tables=source_tables,
+                linked_project_ids=linked_projects,
+                target_profiles={item.target_attribute: " ".join(filter(None, [item.target_description, item.target_data_type,
+                    (req.context.mapping_intent or {}).get("source_system_key")])) for item in req.data.attributes or []},
+                query_refinement=query_refinement, excluded_ids=excluded_ids)
         # Exact hydration uses the existing lifecycle and source/type/grain checks.
         # Do not turn on the unrelated global hybrid projection flag.
         trusted_settings = settings.model_copy(update={"automap_hybrid_context_v1": True})
@@ -1182,17 +1189,37 @@ class STTMBuilderService:
             crm_family=(req.context.mapping_intent or {}).get("source_system_key"),
             logical_target_key=(req.context.mapping_intent or {}).get("logical_target_key"),
             additional_pattern_ids=[item["pattern_id"] for item in discovery["evidence"] if item.get("pattern_id")],
-            limit=6 * len(targets), per_column_limit=6,
-            discovered_only=True,
+            limit=4 * len(targets), per_column_limit=4,
+            discovered_only=False,
+            eligible_pattern_ids=list({item["pattern_id"] for pack in learning_packs.values() for item in pack}
+                | {item["pattern_id"] for item in discovery["evidence"] if item.get("pattern_id")}),
             hard_positive_limit=True,
             diagnostics=admission_diagnostics,
         )
+        latest_ids = {item["pattern_id"] for pack in learning_packs.values() for item in pack}
+        fallback_ids = {item["pattern_id"] for item in discovery["evidence"] if item.get("pattern_id")}
+        patterns = [item for item in patterns if item.pattern.pattern_id in latest_ids | fallback_ids
+                    or item.pattern.provenance.get("evidence_class") == "explicit_user_correction"]
         if any(item.get("pattern_id") for item in discovery["evidence"]):
             discovery["diagnostics"]["canonical_read_count"] += 1
         for target in targets:
             evidence = {}
             relevant = [item.model_dump(mode="json") for item in patterns
                         if target.upper() in _targets(item.model_dump(mode="json")) and item.decision != "unresolved"]
+            pack = {item["pattern_id"]: item for item in learning_packs.get(target.upper(), [])}
+            for item in relevant:
+                pattern = item.get("pattern") or item
+                metadata = pack.get(pattern.get("pattern_id"))
+                if metadata:
+                    item.update({key: metadata[key] for key in ("tier", "applicable", "matching_columns", "guidance_only", "published_at", "mandatory")})
+                else:
+                    item.update(tier="T4", applicable=False, guidance_only=True)
+            present = {(item.get("pattern") or item).get("pattern_id") for item in relevant}
+            # Shape-only recipes remain useful without offering historical source names.
+            for identifier, metadata in pack.items():
+                if identifier not in present and metadata.get("guidance_only"):
+                    relevant.append({"pattern": metadata, "tier": metadata["tier"],
+                        "applicable": False, "guidance_only": True, "decision": "unresolved"})
             if relevant:
                 evidence["canonical_target_mapping_patterns"] = relevant
             records = [item for item in discovery["evidence"] if item.get("knowledge_type") != "recipe"
@@ -1201,7 +1228,7 @@ class STTMBuilderService:
                 evidence["search_hydrated_evidence"] = records
             from app.core.automap_policy import select_positive_evidence
             selected = select_positive_evidence(evidence, limit=settings.automap_learning_initial_limit)
-            diagnostics = {**discovery["diagnostics"], "route": "search",
+            diagnostics = {**discovery["diagnostics"], "route": "deterministic_sql" if pack else "search_fallback_guidance",
                 "reason": "agent_requested_followup" if followup else
                           "uncovered_or_incompatible_precedent_target" if linked_mappings else
                           "selected_project_has_no_applicable_published_mapping" if linked_projects else
@@ -1544,6 +1571,7 @@ class STTMBuilderService:
                 "preprocessing_rule": rule.rule, "preprocessing_rule_type": "Custom",
                 "preprocessing_nl_rule": rule.description, "transformation_classification": "complex",
                 "source_dependencies": sorted(set(rule.source_dependencies)),
+                "source_attributes": sorted(set(rule.source_dependencies)),
                 "value_binding_ids": sorted(set(rule.value_binding_ids)),
                 "used_learning_ids": sorted({*selected.used_learning_ids, *rule.learning_evidence}),
                 "used_inference_ids": sorted({*selected.used_inference_ids, *rule.used_inference_ids}),
@@ -1585,6 +1613,13 @@ class STTMBuilderService:
             from app.schema.mapping_sql import MappingSqlCompileRequest, MappingSqlMappingItem
             try:
                 selected = mappings_by_leaf.get(identity(rule.target_attribute))
+                from app.core.mapping_sql import MappingSqlService
+                if specialist and fast:
+                    references = sorted({column.sql(dialect="snowflake") for column in
+                        sqlglot.parse_one(rule.rule, read="snowflake").find_all(exp.Column)})
+                    rule.source_dependencies = references
+                    rule.value_binding_ids = [binding.binding_id for binding in req.context.relation_graph.value_bindings
+                        if binding.value.upper() in {value.upper() for value in MappingSqlService._placeholders_in_sql(rule.rule)}]
                 if self._outer_source_binding_error(req.context.relation_graph, driving_id,
                     [rule.rule, *rule.source_dependencies, *(selected.source_attributes if selected else [])]):
                     return reject("out_of_scope_binding", "rule_binding", issues=["Use only exposed selected source bindings and dependencies."])
@@ -3452,7 +3487,9 @@ class STTMBuilderService:
                             normalized_view["bundle_id"] = semantic_bundle_id
                         normalized_model["semantic_view"] = normalized_view
                     else:
-                        normalized_model.pop("semantic_view", None)
+                        knowledge = normalized_model.pop("semantic_view", None)
+                        if knowledge:
+                            normalized_model["semantic_knowledge"] = {key: value for key, value in knowledge.items() if key != "name"}
                 elif not semantic_view_name:
                     normalized_model.pop("semantic_view", None)
                 item_dict["semantic_model"] = normalized_model
@@ -5392,10 +5429,6 @@ class STTMBuilderService:
     @classmethod
     def project_agent_payload(cls, req, settings, *, emergency=False):
         """Pure projection shared by batch planning and worker dispatch."""
-        from app.core.automap_native_contract import enabled as native_enabled
-        if req.data.intent == Interface.AUTO_MAP and native_enabled(settings,req.context.project_id):
-            from app.core.automap_native import project_native
-            return project_native(req,settings)
         from app.core.automap_batch import fast_project_enabled
         fast = req.meta.get("auto_map_fast_path") == "v1" and fast_project_enabled(settings, req.context.project_id)
         req = cls._with_intent_route(req)

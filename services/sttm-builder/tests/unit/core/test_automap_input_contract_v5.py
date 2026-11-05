@@ -174,7 +174,7 @@ def test_preflight_repacks_exact_read_overflow_that_baseline_alone_would_accept(
 
 
 @pytest.mark.parametrize("name", ["webapp", "automap-worker"])
-def test_checked_in_uat_profile_renders_180k_without_modifying_client_env(name):
+def test_checked_in_uat_profile_renders_v3_150k_without_modifying_client_env(name):
     from tests.unit.core.test_parallel_deployment import ROOT, SPECS, render_values
     from scripts.render_spcs_spec import render_template
     import yaml
@@ -185,7 +185,7 @@ def test_checked_in_uat_profile_renders_180k_without_modifying_client_env(name):
     original = deepcopy(values)
     rendered = yaml.safe_load(render_template((SPECS / f"{name}.yaml.tmpl").read_text(), values))
     env = rendered["spec"]["containers"][0]["env"]
-    assert env["AGENT_OUTBOUND_MESSAGE_MAX_CHARS"] == env["AGENT_OUTBOUND_MESSAGE_MAX_BYTES"] == "180000"
+    assert env["AGENT_OUTBOUND_MESSAGE_MAX_CHARS"] == env["AGENT_OUTBOUND_MESSAGE_MAX_BYTES"] == "150000"
     assert values == original
 
 
@@ -261,7 +261,8 @@ def test_real_batch_planner_splits_complete_inputs_and_every_worker_batch_fits()
     settings = settings.model_copy(update={"agent_outbound_message_max_chars": minimum + 1500})
     builder._settings = settings
     batches = AutoMappingProxyClient(settings)._build_batches(req)
-    assert 4 <= len(batches) <= 8
+    assert 2 <= len(batches) <= 8
+    assert max(map(len, batches)) <= 4
     assert sorted(item.target_attribute for batch in batches for item in batch) == sorted(item.target_attribute for item in req.data.attributes)
     for batch in batches:
         child = req.model_copy(update={"data": req.data.model_copy(update={"attributes": batch})})
@@ -273,4 +274,7 @@ def test_real_batch_planner_splits_complete_inputs_and_every_worker_batch_fits()
         assert all(len(wire_text(messages)) <= settings.agent_outbound_message_max_chars
             and len(wire_text(messages).encode('utf-8')) <= settings.agent_outbound_message_max_bytes
             for messages, _ in builder._agent.calls[before:])
-        assert all(mapping["source_attributes"] for mapping in json.loads(raw)["data"]["result"]["mappings"].values())
+        decisions = json.loads(raw)["data"]["result"]["mappings"]
+        assert len(decisions) == len(batch)
+        assert audit["auto_map_retrieval"]["model_call_count"] <= 3
+        assert all(mapping["source_attributes"] or mapping["unmatched_reason"] for mapping in decisions.values())

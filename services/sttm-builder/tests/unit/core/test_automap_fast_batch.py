@@ -237,7 +237,7 @@ def test_thirty_seven_target_country_control_keeps_unrelated_targets_unresolved(
 
 
 @pytest.mark.parametrize("kind", ["table", "global"])
-def test_oversized_packet_uses_exact_blocks_and_marks_the_proposal_review_only(kind):
+def test_oversized_packet_stops_within_v3_call_budget_without_guessing(kind):
     value = fast_payload()
     if kind == "table":
         value["context"]["semantic_context"][0]["semantic_model"]["semantic_notes"] = "Meaning " * 60_000
@@ -245,9 +245,10 @@ def test_oversized_packet_uses_exact_blocks_and_marks_the_proposal_review_only(k
         value["data"]["message"] = "Global rule " * 40_000
     builder, _, (raw, thread, metadata) = invoke(value)
     mapping = json.loads(raw)["data"]["result"]["mappings"]["NAME0"]
-    assert mapping["transformation_classification"] == "direct"
-    assert builder._agent.calls and thread is None
-    assert 'AUTO_MAP_EVIDENCE_REVIEW_REQUIRED' in {item['code'] for item in metadata['warnings']}
+    assert mapping["transformation_classification"] == "unresolved"
+    assert mapping["unmatched_reason"]
+    assert len(builder._agent.calls) <= 3 and thread is None
+    assert metadata["auto_map_retrieval"]["model_call_count"] <= 3
     from app.core.automap_input_budget import wire_text
     assert all(len(wire_text(messages).encode('utf-8')) <= 120000 for messages, _ in builder._agent.calls)
 
@@ -401,7 +402,7 @@ def test_validation_reserve_keeps_completed_targets_on_deadline(monkeypatch):
     assert mappings["NAME1"]["transformation_classification"] == "unresolved"
 
 
-def test_full_service_large_evidence_returns_review_only_proposal_and_none_thread():
+def test_full_service_large_evidence_returns_needs_input_within_v3_budget():
     value = fast_payload()
     value["data"]["message"] = "Mandatory context " * 40_000
     builder = service(FinalAgent())
@@ -412,9 +413,11 @@ def test_full_service_large_evidence_returns_review_only_proposal_and_none_threa
     builder._postflight_guard = SimpleNamespace(finalize_sttm_response=lambda response, decision: response)
     req = prepared_request(value)
     response = builder.invoke(req)
-    assert response.data.status == STTMStatus.COMPLETED
-    assert response.thread_id is None and builder._agent.calls
-    assert response.meta['automap_evidence_review_only_targets'] == ['NAME0']
+    assert response.data.status == STTMStatus.NEEDS_INPUT
+    assert response.thread_id is None
+    assert len(builder._agent.calls) <= 3
+    assert response.data.result.mappings['NAME0'].transformation_classification == 'unresolved'
+
 
 
 def test_fast_preflight_uses_same_bounded_packet_not_scan_plan(monkeypatch):

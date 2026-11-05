@@ -7,7 +7,7 @@ import math
 import re
 import uuid
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 from functools import wraps
 from threading import Lock, RLock
 from typing import Any, Callable
@@ -651,7 +651,7 @@ class ProjectService:
             metadata = self._coerce_json(rows[0]["PROJECT_METADATA"], {}) if rows else {}
             context = {
                 key: str(metadata.get(key)).strip()
-                for key in ("domain", "intended_outcome", "business_process", "source_system_key")
+                for key in ("domain", "intended_outcome", "business_process", "source_system_key", "logical_target_table_key")
                 if str(metadata.get(key) or "").strip()
             }
         except Exception as exc:
@@ -2654,6 +2654,13 @@ class ProjectService:
         artifact_ids, recommendation_ids = self._publication_provenance(sttm_id, snapshot_payload)
         snapshot_payload["_publication_recommendation_ids"] = recommendation_ids
         snapshot_payload["snapshot_id"] = snapshot_id
+        project_context = self._project_business_context(sttm.project_id)
+        for key in ("source_system_key", "logical_target_table_key"):
+            if project_context.get(key):
+                snapshot_payload.setdefault(key, project_context[key])
+        if getattr(sttm, "metadata", {}).get("logical_target_table_key"):
+            snapshot_payload.setdefault("logical_target_table_key", sttm.metadata["logical_target_table_key"])
+        snapshot_payload["published_at"] = datetime.now(timezone.utc).isoformat()
         snapshot_payload["_publication_capture"] = {
             "id": capture_id, "content_hash": capture_hash,
             "version_number": next_version,
@@ -4081,7 +4088,7 @@ class ProjectService:
         if evidence_class == "published_mapping":
             project_context = {
                 key: snapshot.get(key)
-                for key in ("project_name", "project_description", "project_domain", "project_outcome")
+                for key in ("project_name", "project_description", "project_domain", "project_outcome", "source_system_key", "logical_target_table_key")
                 if snapshot.get(key) is not None
             }
         else:
@@ -4092,9 +4099,9 @@ class ProjectService:
         parsed_document = {
             "target_table": target_table,
             "logical_target_key": optional_identifier(
-                (snapshot.get("mapping_intent") or {}).get("logical_target_key")
-                if isinstance(snapshot.get("mapping_intent"), dict)
-                else ""
+                ((snapshot.get("mapping_intent") or {}).get("logical_target_key")
+                 if isinstance(snapshot.get("mapping_intent"), dict) else "")
+                or snapshot.get("logical_target_table_key")
             ),
             "source_tables": source_tables,
             "source_system": (
@@ -4139,6 +4146,7 @@ class ProjectService:
                             "evidence_class": evidence_class,
                             "snapshot_id": snapshot.get("snapshot_id"),
                             "publication_version_id": publication_version_id,
+                            "published_at": snapshot.get("published_at") or snapshot.get("published_datetime"),
                             "publication_capture_id": (snapshot.get("_publication_capture") or {}).get("id"),
                             "sql_artifact_hashes": sql_artifacts,
                         },
@@ -4152,6 +4160,8 @@ class ProjectService:
                 for pattern in extracted
             ]
             count = service.upsert_patterns(patterns)
+            if evidence_class == "published_mapping" and publication_version_id:
+                service.supersede_published_patterns(sttm_id=sttm_id, publication_version_id=publication_version_id)
             if self._settings.fir_durable_jobs_v2:
                 service.create_learning_job(
                     asset_id=asset_id,
@@ -4193,6 +4203,7 @@ class ProjectService:
     def _infer_source_vendor(source_tables: list[str]) -> str | None:
         joined = " ".join(source_tables).upper()
         for vendor in (
+            "HUBSPOT",
             "REDTAIL",
             "EVERNEST",
             "SALESFORCE",
