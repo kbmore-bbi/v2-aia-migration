@@ -3,7 +3,7 @@
   "agents": {
     "AGT_SOURCE_MAPPING": {
       "file": "agent_spec_source_mapping.yaml",
-      "sha256": "9a4d133cd07008174610a469e6ac1a57bc8fc07ce272ebcf550f2f875e4fb343"
+      "sha256": "01e6a716c9a0de68fe190d5b7b1ab73a7949f9b4a2234d8005b176da4a24f023"
     },
     "AGT_TRANSFORMATION_RULE": {
       "file": "agent_spec_transformation_rule.yaml",

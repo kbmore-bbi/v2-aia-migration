@@ -2,7 +2,7 @@ models:
   orchestration: claude-haiku-4-5
 orchestration:
   budget:
-    seconds: 60
+    seconds: 300
     tokens: 16000
 instructions:
   orchestration: |

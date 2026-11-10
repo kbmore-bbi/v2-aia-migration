@@ -677,6 +677,7 @@ _WRITE_POOLS: dict[str, tuple["SnowflakeSessionLeasePool", float]] = {}
 _WRITE_POOLS_LOCK = Lock()
 # Separate foreground capacity from slow enrichment and arbitrary execution.
 _WRITE_CAPACITY = BoundedSemaphore(16)
+_AUTOMAP_RECOVERY_WRITE_CAPACITY = BoundedSemaphore(2)
 
 
 def close_write_pools() -> None:
@@ -705,7 +706,7 @@ def _lease_remaining(deadline):
 @contextmanager
 def caller_write_lease(settings: Settings, user_token: str, role: str | None,
                        workload: WarehouseWorkload = WarehouseWorkload.CONTROL,
-                       *, reusable: bool = False, maximum: int = 2, deadline: float | None = None):
+                       *, reusable: bool = False, maximum: int = 2, deadline: float | None = None, purpose: str = "request"):
     """Only audited, session-state-neutral operations opt into cross-request reuse.
 
     ``maximum`` sizes the reusable per-caller pool; callers that fan out must
@@ -716,6 +717,9 @@ def caller_write_lease(settings: Settings, user_token: str, role: str | None,
     must still run after expiry and is deliberately not gated by this deadline.
     """
     _lease_remaining(deadline)
+    if purpose not in {"request", "automap-recovery"}:
+        raise SnowflakeConnectionError("Unrecognized caller pool purpose")
+    capacity = _AUTOMAP_RECOVERY_WRITE_CAPACITY if purpose == "automap-recovery" else _WRITE_CAPACITY
     if type(maximum) is not int or not 1 <= maximum <= 8:
         raise SnowflakeConnectionError("Caller lease pool capacity must be in 1..8")
     if not user_token.strip() and not settings.local_dev_auth_enabled:
@@ -728,7 +732,7 @@ def caller_write_lease(settings: Settings, user_token: str, role: str | None,
         finally:
             client.close()
         return
-    if not _WRITE_CAPACITY.acquire(timeout=_lease_remaining(deadline)):
+    if not capacity.acquire(timeout=_lease_remaining(deadline)):
         _lease_remaining(deadline)
         raise SnowflakeConnectionError("Write connection capacity is exhausted; retry later")
     try:
@@ -745,7 +749,7 @@ def caller_write_lease(settings: Settings, user_token: str, role: str | None,
         # Fingerprints isolate refreshed credentials without retaining them in logs.
         key = (_oauth_user_cache_key(settings, user_token, role, workload) if user_token
                else _local_cache_key(settings, role, workload))
-        key = f"{key}:{maximum}"
+        key = f"{key}:{maximum}" + (":automap-recovery" if purpose == "automap-recovery" else "")
         now = time.monotonic()
         with _WRITE_POOLS_LOCK:
             expired = [key for key, (_, created) in _WRITE_POOLS.items() if now - created >= 120]
@@ -764,7 +768,7 @@ def caller_write_lease(settings: Settings, user_token: str, role: str | None,
         with pool.lease(deadline=deadline) as client:
             yield client
     finally:
-        _WRITE_CAPACITY.release()
+        capacity.release()
 
 
 class SnowflakeSessionLeasePool:

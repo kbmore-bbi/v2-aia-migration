@@ -34,6 +34,7 @@ class RuntimeFailureKind(str, Enum):
     CALLER_SESSION = "caller_session"
     ADMISSION_UNCERTAIN = "admission_claim_uncertain"
     ADMISSION_UNAVAILABLE = "admission_unavailable"
+    CAPACITY_BLOCKED = "admission_capacity_blocked"
     ADMISSION_CONTENDED = "admission_contended"
     ADMISSION_INVARIANT = "admission_invariant"
     STOPPED = "stopped"
@@ -43,7 +44,7 @@ class RuntimeFailureKind(str, Enum):
 
 def _runtime_failure_kind(error):
     from app.core.automap_runtime import ArchiveDeadlineExpired, ArchiveStorageFailure, RuntimeConfigurationError
-    from app.core.automap_admission import AdmissionClaimUncertain, AdmissionContended, AdmissionError, AdmissionUnavailable
+    from app.core.automap_admission import AdmissionCapacityBlocked, AdmissionClaimUncertain, AdmissionContended, AdmissionError, AdmissionUnavailable
     from app.core.automap_scan import ScanStopped
     for error_type, kind in (
         (ArchiveDeadlineExpired, RuntimeFailureKind.ARCHIVE_DEADLINE),
@@ -51,6 +52,7 @@ def _runtime_failure_kind(error):
         (RuntimeConfigurationError, RuntimeFailureKind.CALLER_SESSION),
         (AdmissionClaimUncertain, RuntimeFailureKind.ADMISSION_UNCERTAIN),
         (AdmissionContended, RuntimeFailureKind.ADMISSION_CONTENDED),
+        (AdmissionCapacityBlocked, RuntimeFailureKind.CAPACITY_BLOCKED),
         (AdmissionUnavailable, RuntimeFailureKind.ADMISSION_UNAVAILABLE),
         (AdmissionError, RuntimeFailureKind.ADMISSION_INVARIANT),
         (ScanStopped, RuntimeFailureKind.STOPPED),
@@ -113,6 +115,10 @@ class FastModelRuntime:
         self._specialist_backend = specialist_backend
 
     @property
+    def admission_wait_seconds(self):
+        return sum(r.runtime_trace.capacity_wait_seconds for r in self._requests.values() if isinstance(r,ScanRequest) and r.runtime_trace is not None)
+
+    @property
     def next_call_index(self):
         return max(self._requests, default=0) + 1
 
@@ -121,7 +127,7 @@ class FastModelRuntime:
         from app.core.automap_scan import ScanStopped, ScanStatus
         if self._stop.is_set():
             raise ValueError("Fast runtime stopped; transport failures must not be retried")
-        if self._cancel.is_set() or time.monotonic() >= self._deadline:
+        if self._cancel.is_set() or time.monotonic() >= self._deadline + self.admission_wait_seconds:
             raise ScanStopped(ScanStatus.CANCELED if self._cancel.is_set() else ScanStatus.TIMED_OUT)
 
     def _archive_text(self, value, generation):
@@ -130,6 +136,8 @@ class FastModelRuntime:
     def _save_text(self, text, *, trace=None, read_phase=None, archive=None):
         reference = _hash(text)
         archive = self.bundle.archive if archive is None else archive
+        if self.admission_wait_seconds and hasattr(archive,'with_deadline'):
+            archive = archive.with_deadline(archive._deadline+self.admission_wait_seconds)
         archive.put(reference, text)
         if trace is not None and read_phase is not None:
             trace.enter(read_phase)
@@ -242,8 +250,9 @@ class FastModelRuntime:
             shard_id = _hash(_json([self.bundle.admission.job_id, operation, call_index]))
             request = ScanRequest(scope=self.bundle.scope, generation=self.bundle.scope.snapshot_id,
                 shard_id=shard_id, target_ids=self._target_ids, record_ids=(),
-                message=message, output_budget=self._output_budget, deadline=self._deadline,
-                _cancel=self._cancel, _stop=self._stop, runtime_trace=RuntimeCallTrace())
+                message=message, output_budget=self._output_budget, deadline=self._deadline + self.admission_wait_seconds,
+                _cancel=self._cancel, _stop=self._stop, runtime_trace=RuntimeCallTrace(),
+                capacity_wait_limit_seconds=max(0,getattr(self._service._settings,'automap_queue_seconds',900)-self.admission_wait_seconds))
             request.check_active()
             _request_body(request, new_thread=True)  # Reject history/tools before admission or archive I/O.
             self._requests[call_index] = request
@@ -261,6 +270,8 @@ class FastModelRuntime:
                     "output_budget": asdict(request.output_budget), "deadline": request.deadline},
             }, request.generation)
             request_ref = _hash(request_text)
+            request = replace(request, request_archive_ref=request_ref)
+            self._requests[call_index] = request
             trace = request.runtime_trace
             if not self._snapshot_committed:
                 self._save_text(self._snapshot_text, trace=trace, read_phase=RuntimePhase.SNAPSHOT_READBACK)
@@ -269,13 +280,21 @@ class FastModelRuntime:
             trace.enter(RuntimePhase.REQUEST_WRITE)
             self._save_text(request_text, trace=trace, read_phase=RuntimePhase.REQUEST_READBACK)
             request.check_active()
+            cached = backend.find_result(request) if hasattr(backend,'find_result') else None
+            if cached is not None:
+                return cached, None, {'fast_diagnostics':{**self._metadata(request,call_index,request_ref,()),
+                    'reused_terminal_result':True,'model_post_attempts':0}}
             trace.enter(RuntimePhase.ADMISSION_WAIT)
             with self.bundle.admission(request) as admitted:
                 if admitted is not True:
                     raise ValueError("Fast model dispatch requires global admission")
                 try:
-                    raw = (self._guarded if stage != "transformation_rule" else
-                           self.bundle.admission.wrap_backend(backend))(request)
+                    already_completed = backend.find_result(request) if hasattr(backend,'find_result') else None
+                    if already_completed is not None:
+                        raw = self.bundle.admission.wrap_backend(lambda unused: already_completed)(request)
+                    else:
+                        raw = (self._guarded if stage != "transformation_rule" else
+                               self.bundle.admission.wrap_backend(backend))(request)
                     trace.enter(RuntimePhase.ADMISSION_CLEANUP)
                 finally:
                     # Diagnostic collection must not replace a transport failure.

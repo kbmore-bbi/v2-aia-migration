@@ -434,7 +434,7 @@ def invoke_batch(service, req, decision=None):
     def remaining():
         if fast_enabled:
             from app.core.automap_fast_context import FINAL_RESERVE_SECONDS
-            return deadline - FINAL_RESERVE_SECONDS - time.monotonic()
+            return deadline + (getattr(fast_runtime,"admission_wait_seconds",0) if fast_runtime is not None else 0) - FINAL_RESERVE_SECONDS - time.monotonic()
         return settings.automap_context_target_seconds - (time.monotonic() - started)
 
     def read_operations(operations):
@@ -515,7 +515,12 @@ def invoke_batch(service, req, decision=None):
         if fast_enabled:
             from app.core.automap_fast_context import FastContextPlan, request_deadline, validate_derived_output_contracts
             handoff = validate_fast_request(req, settings)
-            deadline = min(request_deadline(req.meta, started=started), started + getattr(settings, "automap_fast_batch_seconds", 60))
+            if getattr(settings,'automap_durable_runs_v2',False):
+                # Queue time has a separate parent limit; this fresh batch owns
+                # only its execution budget. Immutable handoff is still validated.
+                deadline = started + settings.automap_fast_batch_seconds
+            else:
+                deadline = min(request_deadline(req.meta, started=started), started + getattr(settings, "automap_fast_batch_seconds", 60))
             if remaining() <= 0:
                 raise _BatchReadBudgetError("Fast request deadline exhausted before discovery")
         discovery_started = time.monotonic()
@@ -1142,7 +1147,11 @@ def invoke_batch(service, req, decision=None):
                          req.request_id, req.meta.get("auto_mapping_batch_index"), stage,
                          type(exc).__name__, "none" if fast_enabled else getattr(exc, "cause_type", "none"), invariant,
                          round((time.monotonic() - started) * 1000, 1), len(completed))
-            reason = f"Auto-map {stage} failed; remaining targets require review."
+            if fast_failure is not None and fast_failure.get("runtime_phase") == "admission_wait":
+                reason = ("Remaining targets could not obtain Auto-map execution capacity; no suggestion was produced for them. "
+                          "Retry after capacity is available or ask an administrator to review quarantined permits.")
+            else:
+                reason = f"Auto-map {stage} failed; remaining targets require review."
             (fast_warnings if fast_enabled else parallel_warnings).append(ApiWarning(
                 code="auto_map_fast_stage_failed" if fast_enabled else "parallel_stage_failed", message=reason, field=stage))
         else:

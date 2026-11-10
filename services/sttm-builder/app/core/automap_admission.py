@@ -68,6 +68,10 @@ class AdmissionUnavailable(AdmissionError):
     """Store outcome may be uncertain; never fall back to local admission."""
 
 
+class AdmissionCapacityBlocked(AdmissionUnavailable):
+    """Every permit is quarantined; waiting cannot create execution capacity."""
+
+
 class AdmissionClaimUncertain(AdmissionUnavailable):
     """A write or commit may have succeeded; claiming again could leak capacity."""
 
@@ -77,8 +81,10 @@ class AdmissionContended(AdmissionUnavailable):
 
 
 def _is_contention(exc: Exception) -> bool:
-    code = getattr(exc, "errno", None)
-    return str(code).lstrip("0") in {"627", "630"}
+    # Snowpark's errno is its wrapper code (e.g. 1304); the native Snowflake
+    # lock/statement timeout is sql_error_code. Connector errors use errno.
+    return any(type(code) in (int,str) and str(code).lstrip('0') in {'627','630'}
+               for code in (getattr(exc,'sql_error_code',None),getattr(exc,'errno',None)))
 
 
 class AdmissionInvariantError(AdmissionError):
@@ -95,6 +101,10 @@ class UnreportedCompletion(AdmissionError):
 
 class RemoteCallCompleted(RuntimeError):
     """Transport attests a terminal remote failure (NOT a timeout/disconnect)."""
+
+
+class RemoteCallNotDispatched(RemoteCallCompleted):
+    """No model POST was attempted; safe to release without remote cancellation."""
 
 
 class Completion(str, Enum):
@@ -250,7 +260,8 @@ class SnowflakeCallAdmission:
 
     def __init__(self, *, session_factory: SessionFactory, table: str,
                  account_namespace: str, pool_epoch: str, capacity: int,
-                 lease_seconds: int = 120, statement_timeout_seconds: int = 5) -> None:
+                 lease_seconds: int = 120, statement_timeout_seconds: int = 5,
+                 fail_on_quarantined_pool: bool = False) -> None:
         if not callable(session_factory):
             raise TypeError("An exclusive session factory is required")
         # Deliberately reject quoted/partial identifiers, URLs and account aliases.
@@ -267,6 +278,11 @@ class SnowflakeCallAdmission:
         self.account_namespace = account_namespace.upper()
         self.pool_epoch = pool_epoch
         self.capacity = _positive_int(capacity, "capacity")
+        self.inventory_capacity = self.capacity
+        self._claim_extra = ""
+        if type(fail_on_quarantined_pool) is not bool:
+            raise ValueError("fail_on_quarantined_pool must be boolean")
+        self._fail_on_quarantined_pool = fail_on_quarantined_pool
         self.lease_seconds = _positive_int(lease_seconds, "lease_seconds")
         self._timeout = _positive_int(statement_timeout_seconds, "statement_timeout_seconds")
 
@@ -316,6 +332,54 @@ class SnowflakeCallAdmission:
         except Exception:
             raise AdmissionUnavailable("Admission store unavailable; reconciliation may be required") from None
 
+    def health(self) -> dict[str, int | float | None]:
+        """Read-only administrator health; no owners, prompts or recovery side effects.
+
+        Hosting APIs must authorize global-pool inspection separately from caller jobs.
+        Validate full inventory before aggregation; Snowflake PKs are informational.
+        """
+        try:
+            with self._factory() as session:
+                context = self._sql(session,
+                    "SELECT CURRENT_ORGANIZATION_NAME() || '.' || CURRENT_ACCOUNT_NAME() AS ACCOUNT_NAMESPACE, "
+                    "CURRENT_TRANSACTION() AS TRANSACTION_ID")
+                if (len(context) != 1 or _row(context[0]).get("ACCOUNT_NAMESPACE") != self.account_namespace
+                        or _row(context[0]).get("TRANSACTION_ID") is not None):
+                    raise AdmissionInvariantError("Health session identity mismatch")
+                rows = self._sql(session,
+                    f"SELECT SLOT_ID, POOL_EPOCH, STATE, FENCE, OWNER_TOKEN IS NULL AS OWNER_MISSING, "
+                    "COALESCE(LEASE_EXPIRES_AT <= CURRENT_TIMESTAMP(), FALSE) AS EXPIRED, "
+                    "GREATEST(0, DATEDIFF('second', UPDATED_AT, CURRENT_TIMESTAMP())) AS AGE_SECONDS "
+                    f"FROM {self._table} WHERE ACCOUNT_NAMESPACE = ? ORDER BY SLOT_ID LIMIT {self.inventory_capacity + 1}",
+                    [self.account_namespace])
+                items = [_row(row) for row in rows]
+                if (len(items) != self.inventory_capacity or [v.get("SLOT_ID") for v in items] != list(range(1, self.inventory_capacity + 1))
+                        or any(v.get("POOL_EPOCH") != self.pool_epoch
+                               or v.get("STATE") not in {"FREE", "HELD", "QUARANTINED"}
+                               or type(v.get("FENCE")) is not int or v["FENCE"] < 0
+                               or type(v.get("OWNER_MISSING")) is not bool
+                               or (v["STATE"] == "FREE") != v["OWNER_MISSING"]
+                               or type(v.get("EXPIRED")) is not bool
+                               or type(v.get("AGE_SECONDS")) not in (int, float)
+                               or not math.isfinite(v["AGE_SECONDS"]) or v["AGE_SECONDS"] < 0 for v in items)):
+                    raise AdmissionInvariantError("Invalid health inventory")
+                ages = [v["AGE_SECONDS"] for v in items if v["STATE"] == "QUARANTINED"]
+                summary = {"capacity": self.capacity, **{state.lower(): sum(v["STATE"] == state for v in items)
+                         for state in ("FREE", "HELD", "QUARANTINED")},
+                        "expired_held": sum(v["STATE"] == "HELD" and v["EXPIRED"] for v in items),
+                        "oldest_quarantine_seconds": max(ages) if ages else None}
+                return self._health_details(summary,items)
+        except AdmissionError:
+            raise
+        except Exception:
+            raise AdmissionUnavailable("Admission health unavailable") from None
+
+    def _health_details(self,summary,items):
+        return summary
+
+    def _claimable_slot(self, slot_id: int) -> bool:
+        return True
+
     def try_claim(self, identity: CallIdentity) -> Permit | None:
         if not isinstance(identity, CallIdentity):
             raise TypeError("A trusted CallIdentity is required")
@@ -323,12 +387,12 @@ class SnowflakeCallAdmission:
         with self._transaction() as session:
             rows = self._sql(session,
                 f"SELECT SLOT_ID, POOL_EPOCH, STATE, OWNER_TOKEN, FENCE FROM {self._table} "
-                f"WHERE ACCOUNT_NAMESPACE = ? ORDER BY SLOT_ID LIMIT {self.capacity + 1}",
+                f"WHERE ACCOUNT_NAMESPACE = ? ORDER BY SLOT_ID LIMIT {self.inventory_capacity + 1}",
                 [self.account_namespace])
             inventory = [_row(row) for row in rows]
             # Validate the entire namespace, not just FREE rows: PKs are unenforced.
-            if (len(inventory) != self.capacity
-                    or [row.get("SLOT_ID") for row in inventory] != list(range(1, self.capacity + 1))):
+            if (len(inventory) != self.inventory_capacity
+                    or [row.get("SLOT_ID") for row in inventory] != list(range(1, self.inventory_capacity + 1))):
                 raise AdmissionInvariantError("Pool inventory does not match deployment capacity")
             for row in inventory:
                 if (row.get("POOL_EPOCH") != self.pool_epoch
@@ -336,14 +400,17 @@ class SnowflakeCallAdmission:
                         or type(row.get("FENCE")) is not int or row["FENCE"] < 0
                         or (row["STATE"] == "FREE") != (row.get("OWNER_TOKEN") is None)):
                     raise AdmissionInvariantError("Pool inventory is corrupt or epoch changed")
-            free = next((row for row in inventory if row["STATE"] == "FREE"), None)
+            if self._fail_on_quarantined_pool and all(row["STATE"] == "QUARANTINED" for row in inventory):
+                raise AdmissionCapacityBlocked(
+                    "Auto-map execution capacity requires administrator recovery; all permits are quarantined")
+            free = next((row for row in inventory if row["STATE"] == "FREE" and self._claimable_slot(row["SLOT_ID"])), None)
             if free is not None:
                 owner = uuid4().hex
                 count = _affected(self._sql(session,
                     f"UPDATE {self._table} SET STATE = 'HELD', OWNER_TOKEN = ?, FENCE = FENCE + 1, "
                     "JOB_ID = ?, CALLER_ID = ?, GENERATION = ?, SHARD_ID = ?, "
                     "LEASE_EXPIRES_AT = DATEADD('second', ?, CURRENT_TIMESTAMP()), "
-                    "UPDATED_AT = CURRENT_TIMESTAMP(), COMPLETION = NULL, RECONCILIATION_REF = NULL "
+                    f"UPDATED_AT = CURRENT_TIMESTAMP(), COMPLETION = NULL, RECONCILIATION_REF = NULL {self._claim_extra} "
                     "WHERE ACCOUNT_NAMESPACE = ? AND POOL_EPOCH = ? AND SLOT_ID = ? "
                     "AND STATE = 'FREE' AND OWNER_TOKEN IS NULL AND FENCE = ?",
                     [owner, identity.job_id, identity.caller_id, identity.generation, identity.shard_id,
@@ -357,7 +424,7 @@ class SnowflakeCallAdmission:
 
     def _permit_params(self, permit: Permit) -> list[Any]:
         if (not isinstance(permit, Permit) or permit.account_namespace != self.account_namespace
-                or permit.pool_epoch != self.pool_epoch or not 1 <= permit.slot_id <= self.capacity):
+                or permit.pool_epoch != self.pool_epoch or not 1 <= permit.slot_id <= self.inventory_capacity):
             raise StalePermit("Permit belongs to a different pool")
         return [permit.account_namespace, permit.pool_epoch, permit.slot_id, permit.owner, permit.fence,
                 permit.identity.job_id, permit.identity.caller_id, permit.identity.generation,
@@ -546,7 +613,19 @@ class ScanCallAdmission:
             raise AdmissionError("Request caller scope mismatch")
         identity = CallIdentity(self.job_id, self.caller_id, request.generation, request.shard_id)
         attempt = 0
+        wait_started = time.monotonic()
+        credited_until = wait_started
+        def credit_wait():
+            nonlocal credited_until
+            if getattr(self.store,'separate_wait_budget',False):
+                now=time.monotonic()
+                if now-wait_started > request.capacity_wait_limit_seconds:
+                    raise AdmissionUnavailable('Execution capacity queue budget exhausted')
+                if request.runtime_trace is not None:
+                    request.runtime_trace.capacity_wait_seconds += now-credited_until
+                credited_until=now
         while True:
+            credit_wait()
             request.check_active()
             try:
                 permit = self.store.try_claim(identity)
@@ -554,6 +633,7 @@ class ScanCallAdmission:
                 # Transient lock/statement failures are contention, not a shard
                 # refusal. The same deadline bounds all retries.
                 permit = None
+            credit_wait()
             if permit is not None:
                 break
             request.check_active()
@@ -674,6 +754,9 @@ class ScanCallAdmission:
             state.completion = None
             try:
                 result = backend(request)
+            except RemoteCallNotDispatched:
+                state.completion = Completion.NOT_DISPATCHED
+                raise
             except RemoteCallCompleted:
                 state.completion = Completion.FAILED
                 raise

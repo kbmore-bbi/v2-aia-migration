@@ -188,11 +188,11 @@ def _checked_sessions(provider, caller, forbidden, *, deadline_provider=None):
             failure = RuntimeConfigurationError("Exclusive caller session unavailable")
             # Only allowlisted operation metadata may cross this secrecy boundary.
             # Acquisition, identity checks and provider exit are never contention.
-            code = getattr(exc, "errno", None)
-            if exc is operation_failure and type(code) in (int, str):
-                normalized = str(code).lstrip("0")
-                if normalized in {"627", "630"}:
-                    failure.errno = int(normalized)
+            if exc is operation_failure:
+                for code in (getattr(exc,'sql_error_code',None),getattr(exc,'errno',None)):
+                    if type(code) in (int,str) and str(code).lstrip('0') in {'627','630'}:
+                        failure.errno=int(str(code).lstrip('0'))
+                        break
             raise failure from None
     # SessionFactory remains a no-argument callable for admission and injected
     # providers. Archives opt into this explicit deadline-aware extension.
@@ -202,6 +202,20 @@ def _checked_sessions(provider, caller, forbidden, *, deadline_provider=None):
 
 def _resolve_caller(service, account_namespace, expected_host, *, deadline=None):
     _deadline_params(deadline)
+    if getattr(service._settings,'automap_local_sso_enabled',False) and getattr(service._settings,'automap_durable_runs_v2',False):
+        from app.core.automap_local_session import local_session, validate_local_settings
+        validate_local_settings(service._settings)
+        caller = _session_identity(service._session,deadline=deadline)
+        if caller.account_namespace != account_namespace or caller.native_user != service._settings.snowflake_user.upper():
+            raise RuntimeConfigurationError('Local caller account/user mismatch')
+        _same_native(_session_identity(service._query_session,deadline=deadline),caller)
+        @contextmanager
+        def local_provider():
+            with local_session(service._settings,caller.role) as session:
+                yield session
+        factory=_checked_sessions(local_provider,caller,(service._session,service._query_session))
+        with factory(): pass
+        return caller,factory
     deadline_provider = None
     supplied = getattr(service, "_parallel_caller", None)
     provider = getattr(service, "_parallel_session_factory", None)
@@ -239,9 +253,11 @@ def _resolve_caller(service, account_namespace, expected_host, *, deadline=None)
             raise RuntimeConfigurationError("Caller OAuth role differs from active session")
 
         @contextmanager
-        def provider(deadline=None):
+        def provider(deadline=None, purpose="request"):
             with caller_write_lease(settings, token, role, WarehouseWorkload.CONTROL,
-                                    reusable=True, deadline=deadline) as client:
+                                    reusable=True, deadline=deadline, purpose=purpose,
+                                    maximum=2 if purpose=="automap-recovery" else _integer(getattr(settings, "automap_admission_session_capacity", 2),
+                                                     "AUTOMAP_ADMISSION_SESSION_CAPACITY", maximum=8)) as client:
                 yield client.session
 
         deadline_provider = provider
@@ -260,6 +276,15 @@ def _resolve_caller(service, account_namespace, expected_host, *, deadline=None)
     factory = _checked_sessions(provider, caller,
         (service._session, getattr(service, "_query_session", service._session)),
         deadline_provider=deadline_provider or getattr(provider, "with_deadline", None))
+    if supplied is None:
+        @contextmanager
+        def recovery_provider(deadline=None):
+            with provider(deadline=deadline,purpose="automap-recovery") as session:
+                yield session
+        factory.recovery_factory = _checked_sessions(recovery_provider,caller,
+            (service._session,getattr(service,'_query_session',service._session)),deadline_provider=recovery_provider)
+    else:
+        factory.recovery_factory = getattr(provider,'recovery_factory',factory)
     # Fail before archive/model work when the injected provider is not same-caller.
     with factory(deadline=deadline):
         pass
@@ -291,7 +316,7 @@ class SnowflakeReductionArchive:
 
     def __init__(self, *, session_factory: SessionFactory, table: str,
                  caller: RuntimeCaller, scope: SnapshotScope, deadline: float,
-                 max_blob_bytes: int = 16_000_000):
+                 max_blob_bytes: int = 16_000_000, storage_retry_attempts: int = 0):
         if (not callable(session_factory) or not isinstance(caller, RuntimeCaller)
                 or not isinstance(scope, SnapshotScope)
                 or type(deadline) not in (int, float) or not math.isfinite(deadline)):
@@ -299,6 +324,9 @@ class SnowflakeReductionArchive:
         self._factory = session_factory
         self._table = _fqn(table, "archive table")
         self._caller, self._scope, self._deadline = caller, scope, deadline
+        if type(storage_retry_attempts) is not int or not 0<=storage_retry_attempts<=2:
+            raise ValueError('Archive retries must be bounded to two')
+        self._storage_retry_attempts=storage_retry_attempts
         self._max_bytes = _integer(max_blob_bytes, "archive max_blob_bytes", maximum=16_000_000)
         if scope.owner_id != caller.native_user:
             raise RuntimeConfigurationError("Archive owner must be the authenticated native user")
@@ -479,12 +507,21 @@ class SnowflakeReductionArchive:
     def with_deadline(self, deadline):
         """New operator budget, retaining the exact authenticated archive namespace."""
         return SnowflakeReductionArchive(session_factory=self._factory, table=self._table,
-            caller=self._caller, scope=self._scope, deadline=deadline, max_blob_bytes=self._max_bytes)
+            caller=self._caller, scope=self._scope, deadline=deadline, max_blob_bytes=self._max_bytes,
+            storage_retry_attempts=self._storage_retry_attempts)
 
     def get(self, reference):
         return self.get_many((reference,))[reference]
 
     def get_many(self, references):
+        for attempt in range(self._storage_retry_attempts+1):
+            try:
+                return self._get_many_once(references)
+            except ArchiveStorageFailure:
+                if attempt==self._storage_retry_attempts:raise
+                self.check_active()
+
+    def _get_many_once(self, references):
         self.check_active()
         references = self._references(references)
         result = None
@@ -505,8 +542,18 @@ class SnowflakeReductionArchive:
         self.check_active()
         self._params(reference)
         self._validate(reference, text)
-        with self.checkpoint() as checkpoint:
-            checkpoint.put(reference, text)
+        for attempt in range(self._storage_retry_attempts+1):
+            try:
+                with self.checkpoint() as checkpoint:
+                    checkpoint.put(reference, text)
+                return
+            except ArchiveStorageFailure:
+                if attempt==self._storage_retry_attempts:raise
+                # A failed COMMIT acknowledgement may have committed. A fresh
+                # exclusive session reads the exact content address before any
+                # insert; conflicting content remains a hard error. No model
+                # invocation or request deadline is changed by this retry.
+                self.check_active()
 
     def put_many(self, items):
         """Atomically persist one bounded batch; plain put remains durable too."""
@@ -517,8 +564,14 @@ class SnowflakeReductionArchive:
         for reference, text in items.items():
             self._params(reference)
             self._validate(reference, text)
-        with self.checkpoint() as checkpoint:
-            checkpoint.put_many(items)
+        for attempt in range(self._storage_retry_attempts+1):
+            try:
+                with self.checkpoint() as checkpoint:
+                    checkpoint.put_many(items)
+                return
+            except ArchiveStorageFailure:
+                if attempt==self._storage_retry_attempts:raise
+                self.check_active()
 
     @contextmanager
     def checkpoint(self):
@@ -807,6 +860,8 @@ def reconcile_parallel_runtime(bundle: ParallelRuntimeBundle, *, permit: Permit,
 
 def build_parallel_runtime(service, *, req, decision, store, deadline, fast=False):
     """Factory used by invoke_batch; request/model fields never select resources."""
+    if getattr(service._settings,'automap_durable_runs_v2',False) and not fast:
+        raise RuntimeConfigurationError('Durable v2 requires the accepted fast-path request protocol')
     settings = service._settings
     if getattr(settings, "automap_parallel_context_v1", False) is not True:
         raise RuntimeConfigurationError("Parallel Auto-map is disabled")
@@ -861,12 +916,22 @@ def build_parallel_runtime(service, *, req, decision, store, deadline, fast=Fals
         raise RuntimeConfigurationError("Existing agent requires authenticated caller credentials")
     caller, sessions = _resolve_caller(service, namespace, expected_host, deadline=deadline)
     scope = SnapshotScope(caller.native_user, store.snapshot_hash)
-    admission = RuntimeCallAdmission(session_factory=sessions, table=permit_table,
-        account_namespace=namespace, pool_epoch=epoch, capacity=capacity)
+    admission_type = RuntimeCallAdmission
+    admission_options = {}
+    if getattr(settings, 'automap_durable_runs_v2', False):
+        from app.core.automap_durable_admission import DurableRunAdmission
+        admission_type = DurableRunAdmission
+        admission_options['recovery_capacity'] = settings.automap_recovery_capacity
+    admission = admission_type(session_factory=sessions, table=permit_table,
+        account_namespace=namespace, pool_epoch=epoch, capacity=capacity, **admission_options)
     archive = SnowflakeReductionArchive(session_factory=sessions, table=archive_table,
-        caller=caller, scope=scope, deadline=deadline)
+        caller=caller, scope=scope, deadline=deadline,
+        storage_retry_attempts=2 if getattr(settings,'automap_durable_runs_v2',False) else 0)
     # Batch/model request IDs are not a source of authenticated job attribution.
     job_id = uuid4().hex
+    if getattr(settings, 'automap_durable_runs_v2', False):
+        job_id = hashlib.sha256(json.dumps([caller.access_scope, req.request_id, store.snapshot_hash,
+            sorted(store.targets), req.meta.get('auto_mapping_batch_index')],separators=(',',':')).encode()).hexdigest()[:32]
     gate = ScanCallAdmission(admission, job_id=job_id, caller_id=caller.native_user)
     # Only pre-dispatch correlation writes; transport diagnostics stay in memory.
     backend = SnowflakeScanTransport(agent_client=service._agent,
@@ -897,18 +962,30 @@ def build_fast_model_runtime(service, req, decision, store, deadline, *, finaliz
     if service._agent._auth_mode not in {"oauth_bearer", "snowflake_token"} or not service._agent._token:
         raise RuntimeConfigurationError("Auto-map requires authenticated caller credentials")
     service._model_guard.assert_model_target_allowed(operation=req.operation.value, target="agent", decision=decision)
-    if getattr(settings, "automap_parallel_context_v1", False) and not getattr(settings, "automap_local_sso_enabled", False):
+    if getattr(settings, "automap_parallel_context_v1", False) and (not getattr(settings, "automap_local_sso_enabled", False) or getattr(settings,"automap_durable_runs_v2",False)):
         # Opt-in durable admission reuses the existing provisioned tables; no scan is dispatched.
         from app.core.automap_fast_transport import FastModelRuntime
         from app.core.automap_input_budget import input_limits
         bundle = build_parallel_runtime(service, req=req, decision=decision, store=store, deadline=deadline, fast=True)
         bundle = replace(bundle, limits=replace(bundle.limits, selection_budget=MessageBudget(*input_limits(settings))))
-        backend = SnowflakeScanTransport(agent_client=service._agent,
+        transport_type = SnowflakeScanTransport
+        if getattr(settings, 'automap_durable_runs_v2', False):
+            from app.core.automap_background_transport import BackgroundRunTransport
+            transport_type = BackgroundRunTransport
+        backend = transport_type(agent_client=service._agent,
             http_client=bundle.backend._http_client,
             config=ScanTransportConfig(agent=service._source_mapping_agent_name, max_response_bytes=120_000), admission=bundle.admission)
-        specialist = SnowflakeScanTransport(agent_client=service._agent,
+        specialist = transport_type(agent_client=service._agent,
             http_client=bundle.backend._http_client,
             config=ScanTransportConfig(agent=configured, max_response_bytes=120_000), admission=bundle.admission) if configured else None
+        if getattr(settings, 'automap_durable_runs_v2', False):
+            backend.run_seconds = settings.automap_run_seconds
+            backend.result_archive = bundle.archive
+            if specialist is not None:
+                specialist.run_seconds = settings.automap_run_seconds
+                specialist.result_archive = bundle.archive
+            from app.core.automap_run_recovery import recovery_coordinator
+            recovery_coordinator.register(bundle, backend, specialist, settings)
         failure_archive = bundle.archive.with_deadline(finalization_deadline) if finalization_deadline is not None else None
         return FastModelRuntime(bundle=replace(bundle, backend=backend), service=service,
             req=req, decision=decision, store=store, deadline=deadline, specialist_backend=specialist,

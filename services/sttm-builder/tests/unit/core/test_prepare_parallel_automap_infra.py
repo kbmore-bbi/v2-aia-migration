@@ -327,3 +327,13 @@ def test_cli_rejection_emits_no_partial_sql(tmp_path):
     assert result.returncode == 2
     assert result.stdout == ""
     assert "exclusive-deployment" in result.stderr
+
+
+def test_repeat_expansion_checks_exact_inventory_before_noop(tmp_path):
+    sql = render(tmp_path, stage="expand-pool", capacity=8)
+    assert "IF (row_count = 8) THEN" in sql
+    assert "AUTOMAP_POOL_ALREADY_EXPANDED_AND_VERIFIED" in sql
+    assert sql.index("IF (row_count = 8) THEN") < sql.index("INSERT INTO")
+    assert sql.index("distinct_slots <> 8") < sql.index("AUTOMAP_POOL_ALREADY_EXPANDED_AND_VERIFIED")
+    assert "STATE <> ''FREE''" in sql
+    assert "FENCE =" not in sql

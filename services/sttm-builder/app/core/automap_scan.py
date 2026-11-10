@@ -220,6 +220,7 @@ class RuntimeCallTrace:
     model_post_attempts: int = 0
     terminal_responses: int = 0
     archived_responses: int = 0
+    capacity_wait_seconds: float = 0.0
 
     def enter(self, phase: RuntimePhase) -> None:
         if type(phase) is not RuntimePhase:
@@ -256,9 +257,17 @@ class ScanRequest:
     # Empty is fail-closed for standalone callers; scan_registry derives this from cards.
     eligible_source_record_ids: tuple[str, ...] = ()
     runtime_trace: RuntimeCallTrace | None = field(default=None, repr=False, compare=False)
+    request_archive_ref: str | None = field(default=None, repr=False, compare=False)
+
+    capacity_wait_limit_seconds: float = 0.0
+
+    @property
+    def effective_deadline(self):
+        credit = self.runtime_trace.capacity_wait_seconds if self.runtime_trace is not None else 0
+        return self.deadline + credit
 
     def remaining_seconds(self) -> float:
-        return max(0.0, self.deadline - time.monotonic())
+        return max(0.0, self.effective_deadline - time.monotonic())
 
     def check_active(self) -> None:
         if self._cancel.is_set():

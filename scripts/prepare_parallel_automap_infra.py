@@ -239,6 +239,12 @@ def prepare_sql(path: Path, environment: str, stage: str = "create", *,
         # Refuse an occupied or foreign inventory rather than resetting permits.
         body = f"""  BEGIN TRANSACTION;
   BEGIN
+    SELECT COUNT(*) INTO :row_count FROM {table};
+    IF (row_count = {capacity}) THEN
+      {inventory_assert(settings)}
+      COMMIT;
+      RETURN 'AUTOMAP_POOL_ALREADY_EXPANDED_AND_VERIFIED';
+    END IF;
     SELECT COUNT(*), COUNT(DISTINCT SLOT_ID),
            COALESCE(COUNT_IF(ACCOUNT_NAMESPACE IS NULL OR ACCOUNT_NAMESPACE <> {namespace}
              OR POOL_EPOCH IS NULL OR POOL_EPOCH <> {epoch}

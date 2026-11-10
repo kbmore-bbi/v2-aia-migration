@@ -149,6 +149,8 @@ class AutoMappingProxyClient:
             raise HTTPException(status_code=422, detail="Explicit target scope requires an Auto-map resolution mode")
         acceptance = req.meta.get("_automap_acceptance")
         meta = self._without_resolution_meta(req.meta)
+        if getattr(self._settings,'automap_durable_runs_v2',False):
+            meta['_automap_execution_protocol']='background_v2'
         meta[SCORING_META_KEY] = SCORING_POLICY_VERSION
         meta.pop("automap_draft_validation", None)
         if not fast_project_enabled(self._settings, req.context.project_id):
@@ -822,7 +824,11 @@ class AutoMappingProxyClient:
             "job_id": job_id,
             "request_id": req.request_id,
             "owner": owner,
+            "recovery_session_hash": hashlib.sha256(headers.session_id.encode()).hexdigest()
+                if getattr(headers,'session_id',None) else None,
+            "recovery_role": headers.get('X-Workbench-OAuth-Role'),
             "scoring_policy_version": SCORING_POLICY_VERSION,
+            "execution_protocol": 'background_v2' if getattr(self._settings,'automap_durable_runs_v2',False) else 'legacy_sync_v1',
             "acceptance_hash": acceptance_hash,
             "status": "queued",
             "created_at": created_at.isoformat(),
@@ -890,6 +896,9 @@ class AutoMappingProxyClient:
         if (record.get("scoring_policy_version") != SCORING_POLICY_VERSION
                 or req.meta.get(SCORING_META_KEY) != SCORING_POLICY_VERSION):
             return False  # Historical jobs remain readable, never reinterpreted by a new worker.
+        expected_protocol='background_v2' if getattr(self._settings,'automap_durable_runs_v2',False) else 'legacy_sync_v1'
+        if record.get('execution_protocol','legacy_sync_v1')!=expected_protocol:
+            return False  # cutover/rollback cannot reinterpret an old dispatch attempt
         with _AUTO_MAP_JOBS_LOCK:
             if job_id in _AUTO_MAP_ACTIVE_RUNNERS:
                 return False
@@ -1338,8 +1347,14 @@ class AutoMappingProxyClient:
             return self._public_job(record)
 
     def _public_job(self, record: dict[str, Any]) -> dict[str, Any]:
-        private_fields = {"owner", "request_envelope", "acceptance_hash", "rejected_partial_receipts"}
+        private_fields = {"owner", "request_envelope", "acceptance_hash", "rejected_partial_receipts",
+                          "recovery_session_id", "recovery_session_hash", "recovery_role"}
         public = {key: value for key, value in record.items() if key not in private_fields}
+        expected_protocol='background_v2' if getattr(self._settings,'automap_durable_runs_v2',False) else 'legacy_sync_v1'
+        if record.get('execution_protocol','legacy_sync_v1')!=expected_protocol and record.get('status') in {'queued','running'}:
+            public.update(status='failed',stage='historical_execution_protocol',error={
+                'code':'AUTO_MAP_EXECUTION_PROTOCOL_CHANGED',
+                'message':'This job belongs to the previous execution protocol. Retained results remain available; start a new Auto-map for unfinished targets.'})
         if record.get("scoring_policy_version") != SCORING_POLICY_VERSION:
             # Preserve old evidence for inspection, never as applicable receipts.
             public.update(historical_result={"response": public.get("response"),
@@ -1956,6 +1971,8 @@ class AutoMappingProxyClient:
             index for index in range(len(batches)) if index not in responses
         ]
         deadline = req.meta.get("_automap_deadline") if resolution_root is not None else None
+        if deadline and getattr(self._settings,'automap_durable_runs_v2',False):
+            deadline += self._settings.automap_queue_seconds
         if deadline and time.time() >= deadline:
             failures.update({index: SnowflakeAgentError("Auto-map request deadline exceeded") for index in pending_indices})
             pending_indices = []
@@ -2392,6 +2409,51 @@ class AutoMappingProxyClient:
             if planned_model_payload is None:
                 planned_model_payload = STTMBuilderService.project_agent_payload(req, self._settings).diagnostics
             response = self._invoke_batch(req, headers=headers, batch_index=batch_index)
+            if getattr(self._settings,'automap_durable_runs_v2',False):
+                retained = response
+                for attempt in range(self._settings.automap_run_retry_attempts):
+                    diag=(response.meta.get('auto_map_fast_path') or {}).get('fast_diagnostics') or {}
+                    if not diag:
+                        diag=((response.meta.get('auto_map_retrieval') or {}).get('auto_map_fast_path') or {}).get('fast_diagnostics') or {}
+                    if diag.get('stop_reason')=='canceled':break
+                    if diag.get('failure_kind') not in {'transport','stopped','admission_unavailable','admission_claim_uncertain','admission_contended'}:
+                        break
+                    self._remaining_worker_timeout(req)
+                    time.sleep(min(4,2**attempt))
+                    response=self._invoke_batch(req,headers=headers,batch_index=batch_index)
+                    merged=self._merge_batch_responses(retained,response)
+                    previous=retained.data.result if retained.data else retained.result
+                    current=merged.data.result if merged.data else merged.result
+                    if isinstance(previous,SourceMappingResult) and isinstance(current,SourceMappingResult):
+                        for target,mapping in previous.mappings.items():
+                            chosen=mapping.selected_candidate_id or mapping.draft_candidate_id
+                            if any(c.candidate_id==chosen and c.validation_status=='valid' for c in mapping.candidates):
+                                current.mappings[target]=mapping
+                    merged.meta={**merged.meta,**response.meta,'durable_transport_retries':attempt+1}
+                    history=list(retained.meta.get('durable_transport_history') or [])
+                    history.append({'attempt':attempt,'failure_kind':diag.get('failure_kind')})
+                    merged.meta['durable_transport_history']=history
+                    latest=(response.meta.get('auto_map_fast_path') or {}).get('fast_diagnostics') or {}
+                    if not latest:
+                        latest=((response.meta.get('auto_map_retrieval') or {}).get('auto_map_fast_path') or {}).get('fast_diagnostics') or {}
+                    complete=isinstance(current,SourceMappingResult) and all(
+                        name in current.mappings and any(
+                            candidate.candidate_id==(current.mappings[name].selected_candidate_id or current.mappings[name].draft_candidate_id)
+                            and candidate.validation_status=='valid' for candidate in current.mappings[name].candidates)
+                        for name in (a.target_attribute for a in req.data.attributes or []))
+                    if complete and not latest.get('failure_kind') and response.error is None:
+                        # Earlier transient attempt failures are technical history,
+                        # not a failure of the now-complete, validated batch. Keep
+                        # every current warning and every business/validation issue.
+                        fresh={(w.code,w.field) for w in self._response_warnings(response)}
+                        merged.warnings=[w for w in self._response_warnings(merged)
+                            if w.code not in {'auto_map_fast_stage_failed','admission_wait'} or (w.code,w.field) in fresh]
+                        merged.error=response.error
+                        merged.message=response.message
+                        if merged.data is not None and response.data is not None:
+                            merged.data=merged.data.model_copy(update={'status':response.data.status,'message':response.data.message})
+                    retained=merged
+                response=retained
             response = response.model_copy(update={"warnings": self._response_warnings(response)})
             response.meta = {**response.meta, "batch_identity": self._batch_identity(req, list(req.data.attributes or [])),
                              "planned_model_payload": planned_model_payload}
@@ -3181,10 +3243,13 @@ class AutoMappingProxyClient:
         deadline = req.meta.get("_automap_deadline")
         if deadline is None:
             return self._timeout
+        if getattr(self._settings,'automap_durable_runs_v2',False):
+            deadline += self._settings.automap_queue_seconds
         remaining = float(deadline) - time.time()
         if remaining <= 0:
             raise SnowflakeAgentError("Auto-map request deadline exceeded before worker dispatch")
-        return min(self._timeout, remaining)
+        timeout = max(self._timeout,self._settings.automap_fast_batch_seconds) + self._settings.automap_queue_seconds if getattr(self._settings,'automap_durable_runs_v2',False) else self._timeout
+        return min(timeout, remaining)
 
     @staticmethod
     def _worker_error_detail(response: Any) -> str | None:

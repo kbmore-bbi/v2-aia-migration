@@ -438,19 +438,23 @@ def _thread_terminal(messages: list[dict], request: ScanRequest,
             if len(text.encode("utf-8")) > max_payload_bytes:
                 return None
             payload = _load_json(text)
-            if (type(payload) is not dict or payload.get("schema_version") != "v2"
+            if (type(payload) is not dict
+                    or (message["role"] == "assistant" and payload.get("schema_version") != "v2")
+                    or (message["role"] == "user" and payload.get("schema_version") not in (None, "v2"))
                     or payload.get("role") != message["role"]
                     or type(payload.get("content")) is not list):
                 return None
             payloads.append(payload)
         user_payload, assistant_payload = payloads
         # schema_version/tags belong to the persisted provider envelope, not the
-        # original Message. Only status=completed may be absent on the user row.
+        # original Message. Native user rows may omit schema_version/status;
+        # assistant terminal evidence still requires the explicit v2 envelope.
         # No trimming, text JSON parsing, block reordering or extra fields allowed.
         if (set(user_payload) - {"role", "content", "status", "schema_version", "tags"}
                 or ("status" in user_payload and user_payload["status"] != "completed")):
             return None
         expected = _load_json(request.message)[0]
+        expected.setdefault("status", "completed")
         observed = {key: value for key, value in user_payload.items() if key not in ("schema_version", "tags")}
         observed.setdefault("status", "completed")
         if observed != expected:

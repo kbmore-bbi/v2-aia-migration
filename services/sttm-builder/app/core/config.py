@@ -815,6 +815,16 @@ class Settings(BaseSettings):
     automap_parallel_pool_epoch: str = Field(default="", alias="AUTOMAP_PARALLEL_POOL_EPOCH")
     # Provisioned scan/reduce admission only, not an account-wide cap on all LLM calls.
     # Zero is the renderer's disabled sentinel; enabling requires capacity 1..32.
+    automap_queue_seconds: int = Field(default=900, ge=30, le=3600, alias="AUTOMAP_QUEUE_SECONDS")
+    automap_durable_runs_v2: bool = Field(default=False, alias="AUTOMAP_DURABLE_RUNS_V2")
+    automap_recovery_capacity: int = Field(default=4, ge=1, le=16, alias="AUTOMAP_RECOVERY_CAPACITY")
+    automap_run_seconds: int = Field(default=180, ge=10, le=600, alias="AUTOMAP_RUN_SECONDS")
+    automap_recovery_poll_seconds: int = Field(default=5, ge=1, le=60, alias="AUTOMAP_RECOVERY_POLL_SECONDS")
+    automap_run_retry_attempts: int = Field(default=2, ge=0, le=3, alias="AUTOMAP_RUN_RETRY_ATTEMPTS")
+    automap_admission_session_capacity: int = Field(
+        default=2, ge=1, le=8, alias="AUTOMAP_ADMISSION_SESSION_CAPACITY",
+        description="Exclusive CONTROL sessions per matching caller/purpose/process; tune independently of model permits.",
+    )
     automap_parallel_pool_capacity: int | None = Field(default=None, ge=0, le=32, alias="AUTOMAP_PARALLEL_POOL_CAPACITY")
     # Per-runtime scan workers; runtime clamps this to the provisioned capacity.
     automap_parallel_max_workers: int = Field(default=2, ge=1, le=32, alias="AUTOMAP_PARALLEL_MAX_WORKERS")
@@ -831,6 +841,11 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def validate_parallel_automap(self):
+        if self.automap_durable_runs_v2:
+            if not (self.automap_parallel_context_v1 and self.automap_fast_path_v1):
+                raise ValueError('AUTOMAP_DURABLE_RUNS_V2 requires parallel admission and fast-path execution')
+            if (self.automap_parallel_pool_capacity or 0)+self.automap_recovery_capacity>32:
+                raise ValueError('Durable execution plus recovery capacity must not exceed 32')
         if self.automap_parallel_context_v1:
             if not self.automap_context_retrieval_v1:
                 raise ValueError("AUTOMAP_PARALLEL_CONTEXT_V1 requires AUTOMAP_CONTEXT_RETRIEVAL_V1")

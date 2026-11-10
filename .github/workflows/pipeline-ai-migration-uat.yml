@@ -31,6 +31,7 @@ jobs:
     timeout-minutes: 120
     environment: prod-snowflake-workbench
     env:
+      AUTOMAP_USE_DURABLE_V2: ${{ vars.AUTOMAP_USE_DURABLE_V2 || 'false' }}
       AUTOMAP_PARALLEL_ROLLOUT: ${{ (github.event_name == 'workflow_dispatch' && inputs.parallel_rollout == true || github.event_name == 'push' && contains(github.event.head_commit.message, '[parallel-automap]')) && 'true' || 'false' }}
     steps:
       - name: Checkout
@@ -130,9 +131,11 @@ jobs:
               throw "Parallel UAT rollout requires $key=5 in the client env file."
             }
           }
+          $profileFile = 'infra/snowflake/env/parallel.uat.json'
+          if ($env:AUTOMAP_USE_DURABLE_V2 -eq 'true') { $profileFile = 'infra/snowflake/env/parallel.uat.durable-v2.json' }
           ./scripts/deploy_parallel_automap.ps1 `
             -Environment UAT -EnvFile $env:ENV_FILE -ImageTag ${{ github.run_id }} `
-            -ProfileFile infra/snowflake/env/parallel.uat.json -ValidateOnly
+            -ProfileFile $profileFile -ValidateOnly
 
       - name: Prepare parallel UAT infrastructure SQL offline
         shell: pwsh
@@ -140,6 +143,12 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $output = Join-Path $env:RUNNER_TEMP 'parallel-automap-uat'
           New-Item -ItemType Directory -Force -Path $output | Out-Null
+          if ($env:AUTOMAP_USE_DURABLE_V2 -eq 'true') {
+            & ./.client-tools-venv/bin/python ./scripts/prepare_automap_durable_runs.py `
+              --profile infra/snowflake/env/parallel.uat.durable-v2.json --environment UAT `
+              --stage validate --out (Join-Path $output 'validate-durable.sql')
+            if ($LASTEXITCODE -ne 0) { throw 'Durable capacity SQL generation failed.' }
+          } else {
           $stages = @('validate-agent', 'validate-pool')
           if ($env:AUTOMAP_PARALLEL_ROLLOUT -eq 'true') {
             $stages = @('create', 'validate-agent', 'initialize-pool', 'validate-pool')
@@ -151,6 +160,7 @@ jobs:
             & ./.client-tools-venv/bin/python ./scripts/prepare_parallel_automap_infra.py @arguments |
               Set-Content -LiteralPath (Join-Path $output "$stage.sql") -Encoding utf8
             if ($LASTEXITCODE -ne 0) { throw "Parallel SQL generation failed: $stage" }
+          }
           }
 
       - name: Provision and validate parallel UAT infrastructure in order
@@ -166,7 +176,9 @@ jobs:
           # Reuse the configured JWT connection; explicit context is necessary
           # because configure_client_snow_connection.ps1 does not set a schema.
           $stages = @('validate-agent', 'validate-pool')
-          if ($env:AUTOMAP_PARALLEL_ROLLOUT -eq 'true') {
+          if ($env:AUTOMAP_USE_DURABLE_V2 -eq 'true') {
+            $stages = @('validate-durable')
+          } elseif ($env:AUTOMAP_PARALLEL_ROLLOUT -eq 'true') {
             $stages = @('create', 'validate-agent', 'initialize-pool', 'validate-pool')
           }
           foreach ($stage in $stages) {
@@ -177,6 +189,18 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw "Parallel provisioning failed: $stage; deployment blocked." }
           }
 
+
+      # Restored from the original pipeline: applies metadata SQL and replaces the
+      # workbench agents from infra/snowflake/agents so UAT agents match the repo.
+      # FIR tasks are suspended during apply and restored per FIR_TASK_POLICY.
+      - name: Bootstrap Metadata Infrastructure
+        shell: pwsh
+        run: ./scripts/bootstrap_sttm_metadata_infra.ps1
+        env:
+          PKCS8_KEY_CONTENT: ${{ secrets.FFP_HDP_AI_ML_PROD_01_PKCS8 }}
+          KEY_PASSPHRASE: ${{ secrets.FFP_HDP_AI_ML_PROD_01_PP }}
+          PRIVATE_KEY_PASSPHRASE: ${{ secrets.FFP_HDP_AI_ML_PROD_01_PP }}
+
       - name: Deploy Single-Service SPCS Webapp
         shell: pwsh
         run: |
@@ -186,6 +210,9 @@ jobs:
           # Persistent UAT configuration is independent of one-time provisioning.
           $env:PATH = "$(Resolve-Path './.client-tools-venv/bin')$([IO.Path]::PathSeparator)$env:PATH"
           $env:AUTOMAP_DEPLOY_PROFILE_FILE = (Resolve-Path 'infra/snowflake/env/parallel.uat.json').Path
+          if ($env:AUTOMAP_USE_DURABLE_V2 -eq 'true') {
+            $env:AUTOMAP_DEPLOY_PROFILE_FILE = (Resolve-Path 'infra/snowflake/env/parallel.uat.durable-v2.json').Path
+          }
           $env:AUTOMAP_DEPLOY_ENVIRONMENT = 'UAT'
           # ValidateOnly restores its process environment, and steps do not share it.
           # The protected deployer exports the other render inputs, but not these three.

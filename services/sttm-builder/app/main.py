@@ -33,9 +33,12 @@ logger = logging.getLogger(__name__)
 
 @asynccontextmanager
 async def lifespan(app):
+    from app.core.automap_run_recovery import recovery_coordinator
+    recovery_coordinator.start(_settings,resume_jobs=True)
     try:
         yield
     finally:
+        recovery_coordinator.stop()
         close_write_pools()
 
 
@@ -46,6 +49,8 @@ app = FastAPI(
     docs_url=None,
 )
 setup_docs(app)
+from app.routers.automap_capacity import router as capacity_router
+app.include_router(capacity_router)
 if _settings.app_env.lower() == "local" and _settings.dev_snapshot_cache_mode.lower() != "off":
     app.add_middleware(
         DevSnapshotCacheMiddleware,

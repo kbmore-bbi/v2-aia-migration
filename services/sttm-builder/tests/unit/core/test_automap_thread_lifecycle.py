@@ -800,3 +800,17 @@ def test_unpaired_managed_transport_never_creates_thread():
     with httpx.Client(transport=httpx.MockTransport(lambda _: pytest.fail("No HTTP"))) as client:
         with pytest.raises(admission.AdmissionError):
             transport(gate, client)(request(message=MESSAGE))
+
+
+def test_native_user_row_without_optional_envelope_metadata_still_requires_exact_content():
+    data = thread_fixture()
+    user = next(m for m in data['messages'] if m['role'] == 'user')
+    value = json.loads(user['message_payload'])
+    value.pop('schema_version', None)
+    value.pop('status', None)
+    user['message_payload'] = json.dumps(value)
+    observation = recover_fixture(data)
+    assert observation.terminal is not None
+    value['content'][0]['text'] += ' altered'
+    user['message_payload'] = json.dumps(value)
+    assert recover_fixture(data).terminal is None
