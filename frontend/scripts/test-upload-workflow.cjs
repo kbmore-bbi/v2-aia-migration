@@ -450,7 +450,39 @@ if (process.argv.includes('--upload-json')) {
       mappings:state.mappings,relationships:state.relationships,sourceFilterSql:state.sourceFilterSql,
       sourceGroupBySql:state.sourceGroupBySql,sourceOrderBySql:state.sourceOrderBySql,sourceQueryModifiers:state.sourceQueryModifiers})));
     const reopenedSources = restoreImportedPhysicalInstances(state.sources.filter(table => !table.tableId.startsWith('sql-instance:')), snapshot.relation_graph.nodes);
-    console.log('UPLOAD_RESULT:' + JSON.stringify({workspace:actual,state,graph,expressions,regeneratedSql,snapshot,reopenedSources}));
+    let completenessLifecycle;
+    if (input.completenessLifecycle) {
+      const harness = require('./test-mapping-status-navigation.cjs');
+      const {selectMappingSqlArtifact} = load('../src/features/sttm/mapping/mapping-sql-artifact.ts');
+      let current = harness.slice.default(harness.state([]),harness.slice.applyParsedSqlWorkspace(actual));
+      const assertComplete = value => {
+        assert.equal(value.mappings.length,66);assert.ok(value.mappings.every(row=>row.status==='MAPPED'&&row.validation?.result!=='valid'));
+        assert.equal(value.sqlValidatedSignature,null);assert.equal(value.mappingSql,input.uploaded.import_preview.sql);
+        const {authoredSqlIsCurrent} = load('../src/features/sttm/mapping/authored-sql-key.ts');
+        const currentAuthored = authoredSqlIsCurrent(value.mappingSql,value.authoredSqlSemanticKey,value);
+        assert.equal(currentAuthored,true);
+        const artifact=selectMappingSqlArtifact({authoredSql:value.mappingSql,authoredPreviewSql:value.mappingPreviewSql,authoredIsCurrent:currentAuthored,fallbackSql:'',fallbackPreviewSql:'',allowFallback:false});
+        assert.equal(artifact.generatedSql,input.uploaded.import_preview.sql);
+      };
+      assertComplete(current);
+      current=harness.slice.default(undefined,harness.slice.hydrateBuilderSession(JSON.parse(JSON.stringify(current))));assertComplete(current);
+      for(let index=0;index<3;index++) {
+        const saved=JSON.parse(JSON.stringify(harness.slice.snapshotFromState(current,'workspace.autosaved')));
+        assert.ok(saved.mapping_rows.every(row=>row.status==='MAPPED'&&!row.accepted&&row.validation?.result!=='valid'));
+        current=harness.reopenDraft(saved,index===1);assertComplete(current);
+      }
+      for(const legacyKey of [null,'ask1:legacy:66','ask2:legacy:66']) {
+        const saved=JSON.parse(JSON.stringify(harness.slice.snapshotFromState(current,'workspace.autosaved')));
+        saved.authored_sql_semantic_key=legacyKey;
+        const recovered=harness.reopenDraft(saved);
+        assert.equal(recovered.mappingSql,input.uploaded.import_preview.sql);
+        assert.equal(recovered.authoredSqlSemanticKey,legacyKey,'reopen must not blindly rehash legacy SQL');
+        const {authoredSqlIsCurrent}=load('../src/features/sttm/mapping/authored-sql-key.ts');
+        assert.equal(authoredSqlIsCurrent(recovered.mappingSql,recovered.authoredSqlSemanticKey,recovered),false);
+      }
+      completenessLifecycle={mapped:66,total:66,reopenRounds:3,validReceipts:0,sqlVisible:true};
+    }
+    console.log('UPLOAD_RESULT:' + JSON.stringify({workspace:actual,state,graph,expressions,regeneratedSql,snapshot,reopenedSources,completenessLifecycle}));
   } catch (error) {
     if (!input.expectedError) throw error;
     assert.match(error.message, new RegExp(input.expectedError));

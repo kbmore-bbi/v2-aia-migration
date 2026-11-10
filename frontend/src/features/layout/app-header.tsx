@@ -1,6 +1,8 @@
 "use client";
 import { AiaAvatar, AiaBox, AiaButton, AiaIconButton, AiaMenu, AiaMenuItem, AiaSwitch, AiaTooltip } from '@/components/ui';
 import { AiaText } from '@/components/ui/aia-text';
+import { useStore } from 'react-redux';
+import type { RootState } from '@/store/store';
 import { useEffect, useMemo, useState } from "react";
 import Image from "next/image";
 import RefreshRoundedIcon from "@mui/icons-material/RefreshRounded";
@@ -50,6 +52,7 @@ import {
   buildWorkbenchContextSnapshot,
   tableRefFromQualifiedName,
 } from "@/features/sttm/context/workbench-context";
+import { buildCompilerRelationGraph } from '@/features/sttm/mapping/mapping-utils';
 import { refreshAllWorkbenchData } from "@/services/workbenchCacheService";
 import { OPEN_MAPPING_TAB_STORAGE_KEY } from "@/features/sttm/shared/mapping-validation";
 import { useMappingValidationStatus } from "@/features/sttm/shared/use-mapping-validation-status";
@@ -196,6 +199,7 @@ export default function AppHeader({
   const pathname = usePathname();
   const router = useRouter();
   const dispatch = useAppDispatch();
+  const store = useStore<RootState>();
   const tour = useTour();
   const {
     sources,
@@ -237,8 +241,11 @@ export default function AppHeader({
     activeSttmName,
     activeSttmDescription,
     sqlValidatedSignature,
+    sourceQueryModifiers,
+    semanticContextItems,
+    validationValuesSignature,
   } = useAppSelector((state) => state.sttmBuilder);
-  const { isValidated: isMappingSqlValidated } = useMappingValidationStatus();
+  const { isValidated: isMappingSqlValidated, isCurrent: isCurrentValidation } = useMappingValidationStatus();
   const [publishBlockedOpen, setPublishBlockedOpen] = useState(false);
   const builderRoute = resolveBuilderRoute(pathname, activeSttmId);
   const { resolvedSourceTables, selectedTargetTable, canProceedToMapping } =
@@ -441,6 +448,17 @@ export default function AppHeader({
       return;
     }
 
+    if (!isCurrentValidation(store.getState().sttmBuilder)) {
+      setPublishBlockedOpen(true);
+      return;
+    }
+    const submissionSignature = store.getState().sttmBuilder.sqlValidatedSignature;
+    const assertCurrentSubmission = () => {
+      const current = store.getState().sttmBuilder;
+      if (!isCurrentValidation(current) || current.sqlValidatedSignature !== submissionSignature) {
+        throw new Error("The mapping or SQL changed. Save pending edits and validate again before publishing.");
+      }
+    };
     setIsPublishing(true);
     try {
       let projectId = payload.publishMode === "version" && activeSttmId
@@ -521,6 +539,9 @@ export default function AppHeader({
         sourceQuerySql,
         sourceGroupBySql,
         sourceOrderBySql,
+        sourceQueryModifiers,
+        semanticContextItems,
+        validationValuesSignature,
         mappings,
         selectedMappingIds,
         activeMappingId,
@@ -547,6 +568,7 @@ export default function AppHeader({
         action: "mapping.created",
       });
 
+      assertCurrentSubmission();
       const sttmId = payload.publishMode === "version" && activeSttmId
         ? activeSttmId
         : (await createProjectSttm(projectId, {
@@ -561,6 +583,13 @@ export default function AppHeader({
             },
           })).sttm_id;
 
+      const publicationGraph = buildCompilerRelationGraph({
+        semanticContext: semanticContextItems,
+        sourceTables: resolvedSourceTables.map(table => ({...tableRefFromQualifiedName(table.qualifiedName)!,
+          relation_id: table.tableId.startsWith('sql-instance:') ? table.tableId : table.qualifiedName})),
+        sourceColumnsByTable: Object.fromEntries(sourceAttributeGroups.map(group => [group.qualifiedName, group.columns])),
+        derivedSources, relationships, mappings, queryModifiers: sourceQueryModifiers,
+      });
       const publishSnapshot = buildWorkbenchContextSnapshot({
         ...snapshotInput,
         action: "sttm.published",
@@ -568,6 +597,8 @@ export default function AppHeader({
         sttmId,
       });
 
+      publishSnapshot.relation_graph = publicationGraph;
+      assertCurrentSubmission();
       const publishResult = await publishSttm(sttmId, {
         revision_note: "Published from AIA Migration Workbench UI.",
         workspace_snapshot: publishSnapshot,

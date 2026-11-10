@@ -20,6 +20,17 @@ def snapshot():
             "compiled_mapping_preview_sql": "SELECT invalid FROM missing", "filters": {}}
 
 
+@pytest.mark.parametrize('status', ['MAPPED', 'UNMAPPED', 'NEEDS_VALIDATION', 'VALIDATION_FAILED'])
+def test_populated_invalid_rows_cannot_hide_behind_completeness_or_legacy_status(status):
+    value = snapshot()
+    value['mapping_rows'].append({'target_column': 'INVALID', 'source_columns': ['a.MISSING'],
+                                 'rule': 'Direct', 'status': status})
+    session = Mock()
+    with pytest.raises(ValueError):
+        validate_saved_mapping(value, project_id='p', compiler=MappingSqlService(session=session, analyst_client=None), project_attributes=[])
+    session.sql.assert_not_called()
+
+
 def test_browser_marker_only_triggers_new_check_not_replay():
     value = snapshot()
     assert has_new_validation_request(value, None)

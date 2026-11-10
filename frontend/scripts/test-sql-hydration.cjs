@@ -7,7 +7,7 @@ function load(relative) {
   const filename = path.resolve(__dirname, relative);
   const loaded = new Module(filename, module);
   loaded.require = (name) => name.startsWith('@/')
-    ? load(`../src/${name.slice(2)}.ts`) : require(name);
+    ? load(`../src/${name.slice(2)}.ts`) : name.startsWith('.') ? load(path.resolve(path.dirname(filename),name+'.ts')) : require(name);
   loaded._compile(ts.transpileModule(fs.readFileSync(filename, 'utf8'), {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
   }).outputText, filename);

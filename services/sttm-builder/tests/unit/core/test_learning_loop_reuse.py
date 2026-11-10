@@ -239,7 +239,9 @@ def _proxy(monkeypatch, calls: list[STTMBuilderEnvelopeRequest]) -> AutoMappingP
     def fake_invoke_batch(req, *, headers, batch_index):  # type: ignore[no-untyped-def]
         with lock:
             calls.append(req)
-        return _model_response(req)
+        from app.core.automap_row_candidates import validate_row_candidates
+        from types import SimpleNamespace
+        return validate_row_candidates(SimpleNamespace(), req, _model_response(req))
 
     monkeypatch.setattr(proxy, "_invoke_batch", fake_invoke_batch)
     return proxy

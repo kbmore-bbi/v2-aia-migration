@@ -18,13 +18,11 @@ def expression_within_selection(payload: dict[str, Any], selected: Any, rule: An
 
     def identity(reference):
         relation, column = reference_parts(reference)
-        owners = store._relations(relation)
-        if len(owners) != 1:
-            raise ValueError("Ambiguous transformation source")
-        name = store._column_name(owners[0], column)
+        owner = store.primary_owner(relation)
+        name = store._column_name(owner, column)
         if name is None:
             raise ValueError("Unknown transformation source")
-        return owners[0], name
+        return owner, name
 
     try:
         allowed = {identity(value) for value in [*selected.source_attributes, *selected.source_dependencies,
@@ -78,13 +76,14 @@ def transformation_packet(payload: dict[str, Any], *, factor: bool = True) -> di
         for reference in [*(mapping.get("source_attributes") or []), *(mapping.get("source_dependencies") or []),
                           *(mapping.get("admitted_source_attributes") or [])]:
             relation, column = reference_parts(reference)
-            owners = store._relations(relation)
-            if len(owners) != 1:
-                raise ValueError("Ambiguous transformation source binding")
-            name = store._column_name(owners[0], column)
+            try:
+                owner = store.primary_owner(relation)
+            except ValueError as exc:
+                raise ValueError("Ambiguous transformation source binding") from exc
+            name = store._column_name(owner, column)
             if name is None:
                 raise ValueError("Unknown transformation source column")
-            selected_columns.setdefault(owners[0], set()).add(name)
+            selected_columns.setdefault(owner, set()).add(name)
         selected_values.update(mapping.get("value_binding_ids") or [])
         evidence[target] = {category: store._evidence_projection(target, category)
                             for category in store.mandatory_categories(target)}

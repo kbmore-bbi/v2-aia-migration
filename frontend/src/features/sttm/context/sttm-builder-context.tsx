@@ -1,4 +1,5 @@
 "use client";
+import { rowMappingStatus } from '../shared/row-validation-state';
 import { selectionValidationSignature } from "../shared/validation-context";
 import { setSourceValidation } from "../store/sttm-builder-slice";
 import { selectSheetCandidate as selectSheetCandidateThunk, undoSheetSuggestion as undoSheetSuggestionAction, selectJoinReviewSources as selectJoinReviewSourcesAction, saveReviewedJoin as saveReviewedJoinAction } from "@/features/sttm/store/sttm-builder-slice";
@@ -274,7 +275,7 @@ export function semanticWorkspaceFingerprint(liveState: SttmBuilderState): strin
       attributeName: persisted.attributeName ?? null,
       expression: persisted.expression,
       rule: persisted.rule,
-      status: persisted.status === "PROCESSING" ? "UNMAPPED" : persisted.status,
+      status: rowMappingStatus(persisted),
       nlRule: persisted.nlRule ?? null,
       loadOrder: persisted.loadOrder ?? null,
       description: persisted.description ?? null,
@@ -357,13 +358,16 @@ export function semanticWorkspaceFingerprint(liveState: SttmBuilderState): strin
   });
 }
 
-function criticalWorkspaceFingerprint(state: SttmBuilderState): string {
+function criticalWorkspaceFingerprint(liveState: SttmBuilderState): string {
+  const state = durableWorkspaceState(liveState);
   return JSON.stringify({
     semantics: semanticWorkspaceFingerprint(state),
     outcome: state.autoMapOutcome ?? null,
     sourceValidation: state.sourceValidation,
     validationValuesSignature: state.validationValuesSignature,
     rowValidations: state.mappings.map(row=>({id:row.id,validation:row.validation})),
+    draftMetadata: state.mappings.map(row => ({id: row.id, proposedSqlSource: row.proposedSqlSource,
+      issues: row.draftIssues, reconciliation: row.reconciliationWarnings, descriptionEdited: row.descriptionEdited})),
     // Review data is durable without changing SQL or forcing semantic preparation.
     candidateReviews: state.mappings.filter(row => row.aiCandidates?.length || row.aiSuggestions?.length || row.aiReviewStatus || row.aiUndoSnapshot).map(row => ({id: row.id, candidates: row.aiCandidates,
       suggestions: row.aiSuggestions, selected: row.selectedAiCandidateId, review: row.aiReviewStatus, undo: row.aiUndoSnapshot})),

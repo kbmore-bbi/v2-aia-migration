@@ -30,10 +30,12 @@ export type AuthoredSqlKeyInput = {
 };
 
 const text = (value: unknown) => String(value ?? "").trim();
-const upper = (value: unknown) => text(value).toUpperCase();
-const sqlText = (value: unknown) => text(value).replace(/\s+/g, " ");
+// Normalize only unquoted identifiers; quoted case and spaces are significant.
+const upper = (value: unknown) => text(value).replace(/"(?:""|[^"])*"|[^\"]+/g,
+  part => part.startsWith('"') ? part : part.toUpperCase());
+const sqlText = (value: unknown) => String(value ?? "");
 
-function digest(value: string, version = "ask2"): string {
+function digest(value: string, version = "ask3"): string {
   let hash = 0x811c9dc5;
   for (let index = 0; index < value.length; index += 1) {
     hash ^= value.charCodeAt(index);
@@ -59,7 +61,7 @@ export function computeAuthoredSqlSemanticKey(input: AuthoredSqlKeyInput): strin
   return authoredSqlKey(input);
 }
 
-function authoredSqlKey(input: AuthoredSqlKeyInput, legacy = false, keepPlaceholders = false): string {
+function authoredSqlKey(input: AuthoredSqlKeyInput): string {
   const sources = input.sources
     .filter((table) => table.isSelected)
     .map((table) => upper(table.qualifiedName))
@@ -89,20 +91,21 @@ function authoredSqlKey(input: AuthoredSqlKeyInput, legacy = false, keepPlacehol
     ])
     .sort((left, right) => JSON.stringify(left).localeCompare(JSON.stringify(right)));
   const mappings = input.mappings
-    .filter((mapping) => keepPlaceholders || !isEmptyTargetPlaceholder(mapping))
+    .filter((mapping) => !isEmptyTargetPlaceholder(mapping))
     .map((mapping) => [
       upper(mapping.targetColumn),
       text(mapping.status),
       text(mapping.mappingMode || "source"),
       (mapping.sourceColumns ?? (mapping.sourceColumn ? [mapping.sourceColumn] : [])).map(text),
       sqlText(mapping.expression),
-      text(mapping.constantValue),
-      ...(!legacy ? [text(mapping.targetType), text(mapping.rule), text(mapping.attributeName)] : []),
+      mapping.constantValue ?? null,
+      text(mapping.targetType), sqlText(mapping.rule), text(mapping.attributeName),
+      sqlText(mapping.nlRule), text(mapping.targetSqlName),
     ])
     .sort((left, right) => String(left[0]).localeCompare(String(right[0])));
   return digest(JSON.stringify({
     sources,
-    ...(!legacy ? {targets: (input.targets ?? []).filter(table => table.isSelected).map(table => upper(table.qualifiedName)).sort()} : {}),
+    targets: (input.targets ?? []).filter(table => table.isSelected).map(table => upper(table.qualifiedName)).sort(),
     derived,
     relationships,
     mappings,
@@ -111,13 +114,13 @@ function authoredSqlKey(input: AuthoredSqlKeyInput, legacy = false, keepPlacehol
     groupBy: sqlText(input.sourceGroupBySql),
     orderBy: sqlText(input.sourceOrderBySql),
     ...(Object.keys(input.sourceQueryModifiers ?? {}).length ? { queryModifiers: input.sourceQueryModifiers } : {}),
-  }), legacy ? "ask1" : "ask2");
+  }));
 }
 
 /**
  * True when authored SQL exists and the workspace still matches the key it was
- * written against. A missing key means legacy authored SQL, which remains
- * authoritative as before.
+ * written against. Legacy keys collapsed SQL literals and cannot prove currency.
+ * Keep their SQL for recovery, but require explicit Sync before rebinding it.
  */
 export function authoredSqlIsCurrent(
   authoredSql: string | null | undefined,
@@ -125,11 +128,6 @@ export function authoredSqlIsCurrent(
   input: AuthoredSqlKeyInput,
 ): boolean {
   if (!text(authoredSql)) return false;
-  if (!storedKey) return true;
-  if (storedKey.startsWith("ask1:")) {
-    // Read old saved keys without forcing a compile solely for a key upgrade.
-    return storedKey === authoredSqlKey(input, true)
-      || storedKey === authoredSqlKey(input, true, true);
-  }
+  if (!storedKey?.startsWith("ask3:")) return false;
   return storedKey === computeAuthoredSqlSemanticKey(input);
 }

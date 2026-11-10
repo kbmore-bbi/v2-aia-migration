@@ -815,11 +815,24 @@ def _parse_with_sqlglot(sql_text: str) -> ParsedSqlDocument:
             for cte in stmt.find_all(exp.CTE)
             if cte.alias
         }
+        # Classify CTE references by lexical scope, not an uppercased name set:
+        # quoted aliases retain case and qualified physical names may share it.
+        from sqlglot.optimizer.normalize_identifiers import normalize_identifiers
+        from sqlglot.optimizer.scope import Scope, traverse_scope
+        binding_stmt = stmt.copy()
+        original_by_copy = {id(copy): original for original, copy in zip(stmt.walk(), binding_stmt.walk())}
+        normalize_identifiers(binding_stmt, dialect="snowflake")
+        cte_reference_ids = {
+            id(original_by_copy[id(node)])
+            for scope in traverse_scope(binding_stmt)
+            for node, source in scope.selected_sources.values()
+            if isinstance(node, exp.Table) and isinstance(source, Scope)
+        }
         # Resolve ordinary Snowflake table names against the preceding USE
         # statements before extracting sources, joins, mappings, and CTE SQL.
         # CTE names are local query relations and must remain unqualified.
         for table in stmt.find_all(exp.Table):
-            if table.name.upper() in cte_names and not table.db and not table.catalog:
+            if id(table) in cte_reference_ids:
                 continue
             if current_schema and not table.db:
                 table.set("db", exp.to_identifier(current_schema))
@@ -852,7 +865,7 @@ def _parse_with_sqlglot(sql_text: str) -> ParsedSqlDocument:
             if (
                 table_name
                 and table_name.upper() not in target_names
-                and table_name.upper() not in cte_names
+                and id(table) not in cte_reference_ids
                 and table_name not in result.source_tables
             ):
                 result.source_tables.append(table_name)
@@ -869,7 +882,7 @@ def _parse_with_sqlglot(sql_text: str) -> ParsedSqlDocument:
             dependencies: list[str] = []
             for t in cte.find_all(exp.Table):
                 name = _qualified_table_name(t)
-                if name.upper() in cte_names:
+                if id(t) in cte_reference_ids:
                     dependencies.append(name)
                 elif name.upper() not in target_names:
                     cte_tables.append(name)

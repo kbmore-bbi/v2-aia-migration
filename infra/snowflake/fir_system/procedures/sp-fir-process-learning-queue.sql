@@ -1,6 +1,6 @@
 -- Advances the durable per-asset FIR learning queue during bounded catch-up.
--- Durable job rows are authoritative. The optional legacy readiness stream
--- is not read or advanced here; stale stream recovery is a separate operation.
+-- Durable job rows are authoritative. The optional readiness stream is drained
+-- after the durable work (best effort) so it never ages past retention.
 CREATE OR REPLACE PROCEDURE __STTM_METADATA_NAMESPACE__.SP_FIR_PROCESS_LEARNING_QUEUE(
     "MAX_JOBS" INTEGER DEFAULT 1,
     "MAX_ITEMS_PER_JOB" INTEGER DEFAULT 10
@@ -522,9 +522,16 @@ def process_queue(session, max_jobs=1, max_items_per_job=10):
         "failed" if any(item["status"] == "failed" for item in results) else
         "in_progress" if any(item["status"] != "completed" for item in results) else "completed"
     )
+    # Advance the optional ready-signal stream after durable work so it never
+    # ages past retention. A stale or missing stream must not block the queue.
+    try:
+        _consume_ready_stream(session)
+        consumed = True
+    except Exception:
+        consumed = False
     return {
         "status": status,
-        "trigger_stream_consumed": False,
+        "trigger_stream_consumed": consumed,
         "work_source": "durable_queue",
         "search_visibility_verified": False,
         "processed_jobs": results,

@@ -32,6 +32,77 @@ YAML = '''tables:
 '''
 
 
+def local_binding_service():
+    def session(token, **identity_changes):
+        identity = dict(NATIVE_USER='ANKURSINHA', ROLE_NAME='DEV_ROLE',
+                        ACCOUNT_NAMESPACE='MHSUEJT.GD01711', TRANSACTION_ID=None)
+        identity.update(identity_changes)
+        return SimpleNamespace(
+            sql=lambda _: SimpleNamespace(collect=lambda **_: [identity]),
+            _conn=SimpleNamespace(_conn=SimpleNamespace(
+                _rest=SimpleNamespace(_token=token), host='mhsuejt-gd01711.snowflakecomputing.com',
+                account='MHSUEJT-GD01711')))
+    return SimpleNamespace(
+        _settings=SimpleNamespace(app_env='local', local_dev_auth_enabled=True,
+            resolved_metadata_database='FFP_HDP_DLAB_DB_DEV',
+            normalized_snowflake_authenticator='externalbrowser', snowflake_user='ANKURSINHA'),
+        _session=session('control-session'), _query_session=session('agent-session'),
+        _agent=SimpleNamespace(_auth_mode='snowflake_token', _token='agent-session', _role=None,
+                              _base_url='https://mhsuejt-gd01711.snowflakecomputing.com'))
+
+
+def test_local_binding_reuses_agent_session_without_another_login(monkeypatch):
+    from app.core import snowflake
+    from app.core.automap_local_session import bind_local_agent
+    monkeypatch.setattr(snowflake, 'get_local_rest_session_context',
+                        lambda *args: pytest.fail('An extra connector login must not occur'))
+    service = local_binding_service()
+    bound = bind_local_agent(service)
+    assert bound is not service._agent
+    assert bound._token == service._agent._token == 'agent-session'
+    assert service._session._conn._conn._rest._token == 'control-session'
+
+
+@pytest.mark.parametrize('field,value', [
+    ('NATIVE_USER', 'OTHER'), ('ROLE_NAME', 'OTHER_ROLE'),
+    ('ACCOUNT_NAMESPACE', 'OTHER.ACCOUNT'), ('TRANSACTION_ID', 123),
+])
+def test_local_binding_rejects_mismatched_agent_session_identity(field, value):
+    from app.core.automap_local_session import bind_local_agent
+    from app.core.automap_runtime import RuntimeConfigurationError
+    service = local_binding_service()
+    identity = dict(NATIVE_USER='ANKURSINHA', ROLE_NAME='DEV_ROLE',
+                    ACCOUNT_NAMESPACE='MHSUEJT.GD01711', TRANSACTION_ID=None)
+    identity[field] = value
+    service._query_session.sql = lambda _: SimpleNamespace(collect=lambda **_: [identity])
+    with pytest.raises(RuntimeConfigurationError):
+        bind_local_agent(service)
+
+
+@pytest.mark.parametrize('field,value', [
+    ('_token', 'foreign-token'), ('_auth_mode', 'oauth_bearer'),
+    ('_base_url', 'https://other.snowflakecomputing.com'), ('_role', 'OTHER_ROLE'),
+])
+def test_local_binding_rejects_foreign_agent_credentials(field, value):
+    from app.core.automap_local_session import bind_local_agent
+    service = local_binding_service()
+    setattr(service._agent, field, value)
+    with pytest.raises(ValueError):
+        bind_local_agent(service)
+
+
+def test_local_diagnostic_deadlines_allow_a_300_second_agent():
+    from app.core.config import Settings
+    settings = Settings(_env_file=None, AUTOMAP_LOCAL_SSO_ENABLED=False,
+                        AUTOMAP_FAST_PATH_V1=False, AUTOMAP_FAST_BATCH_SECONDS=360,
+                        AUTOMAP_FAST_JOB_SECONDS=600)
+    assert settings.automap_fast_batch_seconds > 300
+    assert settings.automap_fast_job_seconds > settings.automap_fast_batch_seconds
+    with pytest.raises(ValueError):
+        Settings(_env_file=None, AUTOMAP_LOCAL_SSO_ENABLED=False,
+                 AUTOMAP_FAST_PATH_V1=False, AUTOMAP_FAST_BATCH_SECONDS=601)
+
+
 def test_registry_yaml_fills_echo_and_preserves_human_edits():
     original = {'attributes': [{'name': 'HH_LABEL', 'description': 'HH Label'},
                               {'name': 'CLOSED_AT', 'description': 'Human edit: date after reconciliation.'}]}

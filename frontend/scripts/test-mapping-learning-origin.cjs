@@ -15,7 +15,15 @@ function visit(node) {
 visit(ast);
 const loaded = new Module(filename, module);
 loaded.paths = Module._nodeModulePaths(path.dirname(filename));
+function loadPure(file) {
+ const instance=new Module(file,module);
+ instance.require=request=>request.startsWith('@/')?loadPure(path.resolve(__dirname,'../src',request.slice(2)+'.ts')):request.startsWith('.')?loadPure(path.resolve(path.dirname(file),request+'.ts')):require(request);
+ instance._compile(ts.transpileModule(fs.readFileSync(file,'utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2020}}).outputText,file);
+ return instance.exports;
+}
+loaded.require=request=>request==='row-validation-test'?loadPure(path.resolve(__dirname,'../src/features/sttm/shared/row-validation-state.ts')):require(request);
 loaded._compile(ts.transpileModule(`
+const {rowMappingStatus} = require('row-validation-test');
 const {sha256} = require('@noble/hashes/sha256');
 const isValuePlaceholder = value => String(value ?? '').startsWith('$');
 const resolveAgentResponseParts = response => ({artifactType: response.data.artifact_type});

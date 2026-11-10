@@ -7,7 +7,7 @@ function compile(filename, source) {
   const loaded = new Module(filename, module);
   loaded.require = name => name.startsWith('@/')
     ? load(path.resolve(__dirname, `../src/${name.slice(2)}.ts`)) : name.startsWith('.') ? load(path.resolve(path.dirname(filename), name+'.ts')) : require(name);
-  if(filename.endsWith('sttm-builder-slice.ts'))source='import {rowMappingStatus} from "@/features/sttm/shared/row-validation-state";\nimport {selectionValidationSignature} from "@/features/sttm/shared/validation-context";\n'+source;
+  if(filename.endsWith('sttm-builder-slice.ts'))source='import {rowMappingStatus,rowValidationIsCurrent} from "@/features/sttm/shared/row-validation-state";\nimport {selectionValidationSignature} from "@/features/sttm/shared/validation-context";\n'+source;
   loaded._compile(ts.transpileModule(source, {compilerOptions: {
     module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020,
   }}).outputText, filename);
@@ -29,13 +29,14 @@ assert.equal(missingTargetMappings([blank('"name"')], [blank('NAME')]).length, 1
 assert.equal(missingTargetMappings([blank('NAME', 'VALUE')], [blank('VALUE')])[0].id, 'VALUE:missing:1');
 assert.deepEqual(savedMappingEvidence({unmatched_reason:'exact reason', used_learning_ids:['learn'],
   candidate_source_attributes:['cte."Name"']}), {
+  proposedSqlSource:null, draftIssues:[], reconciliationWarnings:[], descriptionEdited:false,
   aiCandidates:[], aiSuggestions:[], selectedAiCandidateId:null, aiReviewStatus:null, aiUndoSnapshot:null, validation:null,
   unmatchedReason:'exact reason', usedLearningIds:['learn'], candidateSourceColumns:['cte."Name"'],
   usedInferenceIds:[], usedRecommendationIds:[],
 });
 const savedOutcome = {mappings:{'D.S.T.NAME':{unmatched_reason:'legacy graph rejection'}}};
 assert.deepEqual(savedRunBlockers([saved], savedOutcome), ['legacy graph rejection']);
-assert.deepEqual(savedRunBlockers([{...saved,status:'MAPPED'}], savedOutcome), []);
+assert.deepEqual(savedRunBlockers([{...saved,status:'MAPPED'}], savedOutcome), ['legacy graph rejection']);
 assert.deepEqual(savedRunBlockers([{...saved,targetColumn:'OTHER'}], savedOutcome), []);
 assert.equal(saved.unmatchedReason, 'Required relations are disconnected');
 
@@ -110,7 +111,7 @@ const applyAutoMap = compile(slicePath, `
   const extractSemanticViewNameFromStatus = (_, fallback) => fallback;
   const normalizeSemanticContextItems = value => value;
   const buildPendingAiMappingReviews = () => [];
-  const applyMappingSuggestion = row => { row.status = 'MAPPED'; row.sourceColumn = 'new.ID'; };
+  const applyMappingSuggestion = row => { row.status = 'MAPPED'; row.sourceColumn = 'new.ID'; return true; };
   ${reducerSource}
   module.exports = applyAutoMapResponseToState;
 `);
@@ -144,13 +145,13 @@ assert.ok(autoCompileEffect);
 const runEffect = compile(pagePath, `module.exports = context => { const {
   autoCompile, mappingLoading, currentSqlArtifact, isCompilingSql, reviewLoading,
   savedWorkspaceHydrating, isLoadingProjectAttributes, pendingManualEditSnapshots,
-  mappedCount, lastAutomaticCompileHash, compilerContextHash, window, compileCurrentMappingSql
+  draftCount, lastAutomaticCompileHash, compilerContextHash, window, compileCurrentMappingSql
 } = context; return (${autoCompileEffect})(); };`);
 const timers = [];
 let compiles = 0;
 const input = {autoCompile:false, mappingLoading:false, currentSqlArtifact:{source:'generated'}, savedWorkspaceHydrating:false,
   isLoadingProjectAttributes:false, pendingManualEditSnapshots:{},
-  activeTab:'mapping', isCompilingSql:false, reviewLoading:false, mappedCount:1,
+  activeTab:'mapping', isCompilingSql:false, reviewLoading:false, draftCount:1,
   lastAutomaticCompileHash:{current:null}, compilerContextHash:'current',
   window:{setTimeout:callback=>{timers.push(callback);return 1;},clearTimeout:()=>{}},
   compileCurrentMappingSql:()=>{compiles++;}};
@@ -163,10 +164,10 @@ timers.shift()();
 assert.equal(compiles, 1);
 assert.equal(input.lastAutomaticCompileHash.current, 'current');
 input.compilerContextHash = 'blocked';
-input.mappedCount = 0;
+input.draftCount = 0;
 runEffect(input);
 assert.equal(timers.length, 0);
-console.log('Settled valid Auto-map rows compile independently of save state; unresolved rows do not trigger compilation.');
+console.log('Settled concrete drafts compile independently of validation counts; empty rows do not trigger compilation.');
 
 const reducers = {};
 let captureSource, cloneSource;
@@ -175,13 +176,14 @@ function visitManual(node) {
     if (node.name?.text === 'captureManualEditSnapshot') captureSource = node.getText(slice);
     if (node.name?.text === 'cloneMappingSnapshot') cloneSource = node.getText(slice);
   }
-  if (ts.isPropertyAssignment(node) && ['commitPendingManualMappingEdits', 'cancelPendingManualMappingEdits'].includes(node.name.getText(slice))) {
+  if (ts.isPropertyAssignment(node) && ['updateMapping', 'commitPendingManualMappingEdits', 'cancelPendingManualMappingEdits'].includes(node.name.getText(slice))) {
     reducers[node.name.getText(slice)] = node.initializer.getText(slice);
   }
   ts.forEachChild(node, visitManual);
 }
 visitManual(slice);
 const manual = compile(slicePath, `${cloneSource}\n${captureSource}\nmodule.exports = {
+  update: ${reducers.updateMapping},
   capture: captureManualEditSnapshot, save: ${reducers.commitPendingManualMappingEdits}, cancel: ${reducers.cancelPendingManualMappingEdits}
 };`);
 const approved = {id:'manual', targetColumn:'NAME', sourceColumns:['a.NAME'], expression:'a.NAME', status:'MAPPED', manuallySaved:true};
@@ -201,3 +203,35 @@ assert.equal(manualState.mappings[0].manuallySaved, true);
 assert.equal(manualState.mappings[0].expression, 'TRIM(a.NAME)');
 assert.deepEqual(manualState.pendingManualEditSnapshots, {});
 console.log('Manual edit clears acceptance until Save; Cancel restores the prior accepted decision.');
+
+const authored = load(path.resolve(__dirname,'../src/features/sttm/mapping/authored-sql-key.ts'));
+const {selectMappingSqlArtifact} = load(path.resolve(__dirname,'../src/features/sttm/mapping/mapping-sql-artifact.ts'));
+const {produce} = require('immer');
+const getMappingSqlArtifact = state => selectMappingSqlArtifact({authoredSql:state.mappingSql,
+  authoredIsCurrent:authored.authoredSqlIsCurrent(state.mappingSql,state.authoredSqlSemanticKey,state),
+  fallbackSql:'new draft',fallbackPreviewSql:'new draft'});
+for (const [before,after] of [["'a  b'","'a b'"],["'O''Brien  x'","'O''Brien x'"],
+  ['a."two  spaces"','a."two spaces"'],['a.ID -- comment\n + 1','a.ID -- comment + 1'],
+  ['a."lower"','a."LOWER"']]) {
+  let current={...manualState,sources:[],targets:[],derivedSources:[],relationships:[],pendingManualEditSnapshots:{},
+    mappings:[{...approved,expression:before}],mappingSql:`SELECT ${before} AS NAME`};
+  current.authoredSqlSemanticKey=authored.computeAuthoredSqlSemanticKey(current);
+  assert.match(current.authoredSqlSemanticKey,/^ask3:/);
+  assert.equal(getMappingSqlArtifact(current).source,'authored');
+  current=produce(current,draft=>manual.update(draft,{payload:{id:'manual',updates:{expression:after}}}));
+  current=produce(current,draft=>manual.save(draft));
+  assert.deepEqual(current.pendingManualEditSnapshots,{});
+  assert.equal(current.mappings[0].expression,after);
+  assert.notEqual(getMappingSqlArtifact(current).source,'authored');
+  assert.notEqual(getMappingSqlArtifact(current).scriptSql,current.mappingSql);
+  for(const key of [null,'ask1:1b3dc9ff:4o','ask2:1b3dc9ff:4o']) {
+    assert.equal(authored.authoredSqlIsCurrent(current.mappingSql,key,current),false);
+  }
+}
+for(const field of ['sources','targets']) {
+  const input={sources:[],targets:[],derivedSources:[],relationships:[],mappings:[]};
+  const key=name=>authored.computeAuthoredSqlSemanticKey({...input,[field]:[{isSelected:true,qualifiedName:name}]});
+  assert.equal(key('db.schema.table'),key('DB.SCHEMA.TABLE'));
+  assert.notEqual(key('DB.SCHEMA."lower"'),key('DB.SCHEMA."LOWER"'));
+}
+console.log('Real Immer edit/commit invalidates exact literal, escaped quote, quoted identifier and comment newline SQL; legacy keys fail closed.');

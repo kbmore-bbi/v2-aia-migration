@@ -30,8 +30,9 @@ import { buildRelationDisplayAliases, formatRelationDisplayText, splitSourceDisp
 import { useStore } from 'react-redux';
 import type { RootState } from '@/store/store';
 import { useAppDispatch } from '@/store/hooks';
-import { completeMappingDefinition, rowDefinitionSignature } from '@/features/sttm/shared/row-validation-state';
+import { hasMappingDefinition, rowDefinitionSignature } from '@/features/sttm/shared/row-validation-state';
 import { selectionValidationSignature } from '@/features/sttm/shared/validation-context';
+import { computeMappingValidationSignature } from '@/features/sttm/shared/mapping-validation';
 import { fetchAttributes, setSqlValidatedSignature } from '@/features/sttm/store/sttm-builder-slice';
 import { OPEN_MAPPING_TAB_STORAGE_KEY } from '@/features/sttm/shared/mapping-validation';
 import { useMappingValidationStatus } from '@/features/sttm/shared/use-mapping-validation-status';
@@ -41,6 +42,7 @@ import {
   buildFallbackSourceQuerySql,
   buildCompilerRelationGraph,
   buildMappingInsertSql,
+  buildWorkingMappingSql,
   buildMappingSelectSql,
   buildCteDraft,
   canonicalizeMappingBindings,
@@ -293,23 +295,28 @@ function MappingPageContent() {
   }, []);
 
   const {
-    signature: mappingValidationSignature,
     isValidated: isMappingSqlValidated,
   } = useMappingValidationStatus();
-  // Set after a successful Compile & Validate; the effect below records the workspace
-  // signature once the resulting state (e.g. synced SQL edits) has rendered.
-  const [validationSucceeded, setValidationSucceeded] = useState(false);
+  // Capture the store revision at request time, never whichever revision renders later.
+  const sqlEditRevision = useRef(0);
+  const validationRequestSignature = () => {
+    const current = store.getState().sttmBuilder;
+    return computeMappingValidationSignature({...current, projectId: current.activeProjectId,
+      semanticContext: current.semanticContextItems}) + ':' + sqlEditRevision.current
+      + ':' + JSON.stringify(Object.keys(current.pendingManualEditSnapshots));
+  };
+  const recordCurrentSqlValidation = () => {
+    const current = store.getState().sttmBuilder;
+    if (Object.keys(current.pendingManualEditSnapshots).length) return;
+    dispatch(setSqlValidatedSignature(computeMappingValidationSignature({...current,
+      projectId: current.activeProjectId, semanticContext: current.semanticContextItems})));
+  };
   // Latest compile/validation error messages, readable right after an awaited call
   // (the matching state values only update on the next render).
   const compilerErrorRef = useRef<string | null>(null);
   const reviewErrorRef = useRef<string | null>(null);
   const [sqlFailureNotice, setSqlFailureNotice] = useState<{ title: string; message: string } | null>(null);
 
-  useEffect(() => {
-    if (!validationSucceeded) return;
-    setValidationSucceeded(false);
-    dispatch(setSqlValidatedSignature(mappingValidationSignature));
-  }, [dispatch, mappingValidationSignature, validationSucceeded]);
   const [previewLoading, setPreviewLoading] = useState(false);
   const [previewError, setPreviewError] = useState<string | null>(null);
   const [reviewLoading, setReviewLoading] = useState(false);
@@ -323,6 +330,7 @@ function MappingPageContent() {
   const [approvedPreviewSql, setApprovedPreviewSql] = useState<string | null>(null);
   const [validatedPreviewData, setValidatedPreviewData] = useState<MappingSqlPreviewResponse | null>(null);
   const [editableSql, setEditableSql] = useState('');
+  const [sqlEditRequestId, setSqlEditRequestId] = useState(0);
   const [sqlParseLoading, setSqlParseLoading] = useState(false);
   // Compile settled mapping changes from both Auto-map and saved manual edits.
   const [isCompilingSql, setIsCompilingSql] = useState(false);
@@ -440,6 +448,7 @@ function MappingPageContent() {
       !errorState.attributes);
 
   const totalCount = mappings.length;
+  const draftCount = mappings.filter(hasMappingDefinition).length;
   const mappedCount = mappings.filter((m) => m.status === 'MAPPED').length;
   const selectedInputCount = useMemo(
     () =>
@@ -821,8 +830,8 @@ function MappingPageContent() {
   const compileCurrentMappingSql = useCallback(async (automatic = false): Promise<MappingSqlCompileResponse | null> => {
     const epoch = autoCompileEpoch.current;
     const sequence = ++compileSequence.current;
-    const validationContext = selectionValidationSignature(store.getState().sttmBuilder);
-    const activeMappings = mappings.filter(completeMappingDefinition);
+    const requestSignature = validationRequestSignature();
+    const activeMappings = mappings.filter(hasMappingDefinition);
     if (!activeMappings.length || !compilerRelationGraph.nodes.length) {
       compilerErrorRef.current = 'Map at least one target attribute before compiling SQL.';
       setCompilerError(compilerErrorRef.current);
@@ -874,7 +883,7 @@ function MappingPageContent() {
         // The backend resolves this project's firm values into $placeholders.
         project_id: activeProjectId ?? null,
       });
-      if (latestCompileContext.current !== compilerContextHash || sequence !== compileSequence.current
+      if (validationRequestSignature() !== requestSignature || latestCompileContext.current !== compilerContextHash || sequence !== compileSequence.current
           || (automatic && epoch !== autoCompileEpoch.current)) return null;
       setCompilerBindingNotes(response.warnings.filter(note => note.includes('authored rule unchanged')));
       setCompiledMappingResult({
@@ -883,8 +892,6 @@ function MappingPageContent() {
         scriptSql: response.script_sql,
         ready: response.ready,
         contextHash: response.input_hash ?? compilerContextHash,
-        validationContext,
-        validatedRows: activeMappings.map(row=>({id:row.id,definitionSignature:rowDefinitionSignature(row)})),
       });
       if (!response.ready) {
         compilerErrorRef.current = response.warnings.join(' ') || 'Resolve the remaining mapping values before previewing.';
@@ -892,7 +899,7 @@ function MappingPageContent() {
       }
       return response;
     } catch (error) {
-      if (latestCompileContext.current !== compilerContextHash || sequence !== compileSequence.current
+      if (validationRequestSignature() !== requestSignature || latestCompileContext.current !== compilerContextHash || sequence !== compileSequence.current
           || (automatic && epoch !== autoCompileEpoch.current)) return null;
       compilerErrorRef.current = error instanceof Error ? error.message : 'The relation graph could not be compiled.';
       setCompilerError(compilerErrorRef.current);
@@ -966,10 +973,10 @@ function MappingPageContent() {
     drivingId: drivingTableId, mappings, filterSql: sourceFilterSql,
     groupBySql: sourceGroupBySql, orderBySql: sourceOrderBySql}),
     [compilerRelationGraph, drivingTableId, mappings, sourceFilterSql, sourceGroupBySql, sourceOrderBySql]);
-  const provisionalSql = !mappedCount ? '-- Map a target column to see SQL here.'
+  const provisionalSql = !draftCount ? '-- Map a target column to see SQL here.'
     : isLoadingProjectAttributes || savedWorkspaceHydrating ? '-- Loading source context and project values...'
-    : provisionalSupported ? `-- Draft SQL - not compiled or validated.\n${previewSql}`
-    : cteDraft?.sql ?? '-- This source graph requires compilation. Select Compile & Validate to prepare its SQL.';
+    : provisionalSupported ? buildWorkingMappingSql({mappings, sourceQuerySql: resolvedSourceQuerySql, sourceFilterSql, sourceGroupBySql, sourceOrderBySql})
+    : cteDraft?.status === 'complete' ? cteDraft.sql : buildWorkingMappingSql({mappings, sourceQuerySql: resolvedSourceQuerySql, sourceFilterSql, sourceGroupBySql, sourceOrderBySql});
 
   // Preference is not mapping content and never dirties autosave or learning.
   const autoCompilePreferenceKey = session?.user_id ? `sttm:auto-compile:${session.user_id}` : null;
@@ -989,7 +996,7 @@ function MappingPageContent() {
     if (!autoCompile || mappingLoading || savedWorkspaceHydrating || isLoadingProjectAttributes
         || Object.keys(pendingManualEditSnapshots).length || currentSqlArtifact.source !== 'generated'
         || isCompilingSql || reviewLoading
-        || !mappedCount || lastAutomaticCompileHash.current === compilerContextHash) return;
+        || !draftCount || lastAutomaticCompileHash.current === compilerContextHash) return;
     // Final batch updates and project-value refreshes can supersede a compile.
     // Retry the settled input, not just the first loading -> idle transition.
     const timer = window.setTimeout(() => {
@@ -998,7 +1005,7 @@ function MappingPageContent() {
     }, 650);
     return () => window.clearTimeout(timer);
   }, [autoCompile, compileCurrentMappingSql, compilerContextHash, currentSqlArtifact.source,
-    isCompilingSql, isLoadingProjectAttributes, mappedCount, mappingLoading,
+    isCompilingSql, isLoadingProjectAttributes, draftCount, mappingLoading,
     pendingManualEditSnapshots, reviewLoading, savedWorkspaceHydrating]);
 
   useEffect(() => {
@@ -1084,7 +1091,8 @@ function MappingPageContent() {
   const mappedMappings = useMemo(
     () =>
       mappings
-        .filter((mapping) => mapping.status === 'MAPPED')
+        .filter(hasMappingDefinition)
+        .map(mapping => canonicalizeMappingBindings(mapping, compilerRelationGraph))
         .map((mapping) => ({
           target_column: mapping.targetColumn,
           target_sql_name: mapping.targetSqlName,
@@ -1103,7 +1111,7 @@ function MappingPageContent() {
           nl_rule: mapping.nlRule,
           description: mapping.description,
         })),
-    [mappings],
+    [mappings, compilerRelationGraph],
   );
 
   const mappingSqlRequestPayload = useMemo(
@@ -1174,7 +1182,7 @@ function MappingPageContent() {
   );
   const currentSqlHasValidationReceipt = Boolean(
     reviewResult?.execution_ready
-    && (validationSucceeded || isMappingSqlValidated)
+    && isMappingSqlValidated
     && [reviewResult.original_preview_sql, reviewResult.optimized_preview_sql]
       .some((sql) => sql?.trim().replace(/;\s*$/, '')
         === canonicalOrGeneratedPreviewSql.trim().replace(/;\s*$/, '')),
@@ -1252,6 +1260,7 @@ function MappingPageContent() {
     variant: 'original' | 'optimized',
     review: MappingSqlReviewResponse,
   ) => {
+    const requestSignature = validationRequestSignature();
     const requestContext = compilerContextHash;
     setPreviewLoading(true);
     setPreviewError(null);
@@ -1274,7 +1283,7 @@ function MappingPageContent() {
         approved_preview_sql: approvedPreview,
         approved_generated_sql: approvedGenerated,
       });
-      if (latestCompileContext.current !== requestContext) return;
+      if (validationRequestSignature() !== requestSignature || latestCompileContext.current !== requestContext) return;
       setApprovedVariant(variant);
       setApprovedPreviewSql(approvedPreview);
       setMappingPreviewSql(result.executed_preview_sql || approvedPreview);
@@ -1332,6 +1341,7 @@ function MappingPageContent() {
     payloadOverride?: MappingSqlReviewRequest,
     validationSignature = reviewContextSignature,
   ): Promise<MappingSqlReviewResponse | null> => {
+    const requestSignature = validationRequestSignature();
     const baseReviewPayload = payloadOverride ?? mappingSqlRequestPayload;
     const requestContext = compilerContextHash;
     if (!baseReviewPayload.mappings.length) {
@@ -1374,14 +1384,14 @@ function MappingPageContent() {
           semantic_model_yaml: semanticRefresh.semantic_model_yaml ?? null,
         };
       });
-      if (latestCompileContext.current !== requestContext) return null;
+      if (validationRequestSignature() !== requestSignature || latestCompileContext.current !== requestContext) return null;
       if (semanticReview.warning) setReviewStage(semanticReview.warning);
       const result = await dbService.reviewMappingSql({
         ...semanticReview.payload,
         request_optimization: requestOptimization,
       });
       if (semanticReview.warning) result.warnings = [...(result.warnings ?? []), semanticReview.warning];
-      if (latestCompileContext.current !== requestContext) return null;
+      if (validationRequestSignature() !== requestSignature || latestCompileContext.current !== requestContext) return null;
       // Review-only semantic discovery must not replace the prepared mapping
       // context after compilation: that invalidates the script we just built.
       // Source preparation owns persisted semantic refreshes; this model is
@@ -1421,7 +1431,7 @@ function MappingPageContent() {
       refreshAssistantSignals("after_validation");
       return result;
     } catch (error) {
-      if (latestCompileContext.current !== requestContext) return null;
+      if (validationRequestSignature() !== requestSignature || latestCompileContext.current !== requestContext) return null;
       refreshAssistantSignals("after_validation");
       reviewErrorRef.current =
         error instanceof Error ? error.message : 'Unable to validate the generated SQL.';
@@ -1436,6 +1446,7 @@ function MappingPageContent() {
   const handleCompileAndValidate = async (
     requestOptimization = false,
   ): Promise<MappingSqlReviewResponse | null> => {
+    if (Object.keys(store.getState().sttmBuilder.pendingManualEditSnapshots).length) return null;
     const compiled = await compileCurrentMappingSql();
     if (!compiled || !compiled.ready) {
       setSqlFailureNotice({
@@ -1451,8 +1462,14 @@ function MappingPageContent() {
       canonical_preview_sql: compiled.canonical_preview_sql,
       generated_sql: compiled.generated_sql,
     });
-    if (review?.execution_ready) {
-      setValidationSucceeded(true);
+    if (review?.execution_ready && !review.validation_error) {
+      setMappingSql(compiled.generated_sql);
+      setMappingPreviewSql(compiled.preview_sql);
+      setCompiledMappingResult({generatedSql: compiled.generated_sql, previewSql: compiled.preview_sql,
+        scriptSql: compiled.script_sql, ready: true, contextHash: compilerContextHash, explainValidated: true,
+        validationContext: selectionValidationSignature(store.getState().sttmBuilder),
+        validatedRows: mappings.filter(hasMappingDefinition).map(row => ({id: row.id, definitionSignature: rowDefinitionSignature(row)}))});
+      recordCurrentSqlValidation();
     } else {
       setSqlFailureNotice({
         title: 'SQL validation failed',
@@ -1465,6 +1482,11 @@ function MappingPageContent() {
   };
 
   const handleReviewSqlChanges = async () => {
+    if (Object.keys(store.getState().sttmBuilder.pendingManualEditSnapshots).length) {
+      setPreviewError('Save or cancel pending mapping edits before synchronizing SQL.');
+      return false;
+    }
+    const requestSignature = validationRequestSignature();
     if (!editableSql.trim()) return false;
     setSqlParseLoading(true);
     setPreviewError(null);
@@ -1483,6 +1505,7 @@ function MappingPageContent() {
           filters: sourceFilterSql ? [{ sql_fragment: sourceFilterSql }] : [],
         },
       });
+      if (validationRequestSignature() !== requestSignature) return false;
       setSqlParseResult(result);
       if (!result.valid) {
         setSqlParseDialogOpen(true);
@@ -1511,6 +1534,7 @@ function MappingPageContent() {
         nl_rule: mapping.nlRule,
         description: mapping.description,
       }));
+      if (validationRequestSignature() !== requestSignature) return false;
       const review = await handleValidateSql(false, {
         ...mappingSqlRequestPayload,
         source_tables: parsedSources.length ? parsedSources : mappingSqlRequestPayload.source_tables,
@@ -1519,7 +1543,7 @@ function MappingPageContent() {
         generated_sql: buildEditedInsertSql(result.preview_sql ?? editableSql, parsedTargetName, parsed.parsedMappings),
         mappings: parsedReviewMappings,
       });
-      if (!review?.execution_ready) {
+      if (!review?.execution_ready || review.validation_error) {
         setSqlFailureNotice({
           title: 'SQL validation failed',
           message: review
@@ -1528,10 +1552,13 @@ function MappingPageContent() {
         });
         return false;
       }
+      // The review updates preview state; input freshness was checked before that update.
       applyParsedSqlResult(result, true, true);
-      // Recorded after the synced mappings render, so it matches the new workspace.
-      setValidationSucceeded(true);
-      setReviewStage('Edited SQL compiled, validated, and synchronized with the mapping workspace.');
+      // EXPLAIN of edited SQL is not proof that the synchronized definitions
+      // compile to that artifact. The normal compile path certifies those next.
+      dispatch(setSqlValidatedSignature(null));
+      setPreviewError('SQL synchronized. Run Compile & Validate to validate the synchronized definitions before publishing.');
+      setReviewStage('SQL synchronized with the mapping workspace. Run Compile & Validate to validate the synchronized definitions before publishing.');
       setActiveTab('mapping');
       return true;
     } catch (error) {
@@ -1578,33 +1605,34 @@ function MappingPageContent() {
   }, [compilerContextHash, mappingSqlRequestPayload, setMappingPreviewSql, setMappingSqlVariant]);
 
   const handleApproveReviewedSql = useCallback(async (variant: 'original' | 'optimized') => {
-    if (!reviewResult) {
+    if (!reviewResult || !isMappingSqlValidated) {
       setReviewDialogOpen(false);
       return;
     }
+    if (Object.keys(store.getState().sttmBuilder.pendingManualEditSnapshots).length
+        || editableSql.trim() !== currentSqlArtifact.scriptSql.trim()) {
+      setPreviewError('Save or cancel pending mapping or SQL edits before selecting reviewed SQL.');
+      return;
+    }
     setReviewDialogOpen(false);
+    if (variant === 'optimized') {
+      // Keep the current mapping intact. Approval stages an edit, not a proof
+      // that an arbitrary Analyst rewrite matches the logical row definitions.
+      setEditableSql(reviewResult.optimized_script_sql
+        ?? reviewResult.optimized_preview_sql ?? reviewResult.original_preview_sql);
+      sqlEditRevision.current += 1;
+      setSqlEditRequestId(value => value + 1);
+      dispatch(setSqlValidatedSignature(null));
+      setValidatedPreviewData(null);
+      setActiveTab('sql-preview');
+      setReviewBannerDismissed(false);
+      setPreviewError('Suggested SQL is not yet validated for publication. Use Compile, Validate & Sync, then Compile & Validate. If Sync cannot represent the suggestion, keep the original SQL or adjust the edit.');
+      setReviewStage('Suggested SQL is ready in the editor. Use Sync to review and synchronize its mapping definitions, then Compile & Validate before publishing. If Sync cannot represent the suggestion, keep the original SQL or adjust the edit.');
+      return;
+    }
     setApprovedVariant(variant);
     setReviewSelectionVariant(variant);
-    if (variant === 'optimized') {
-      const optimizedPreviewSql =
-        reviewResult.optimized_preview_sql ?? reviewResult.original_preview_sql;
-      setApprovedPreviewSql(optimizedPreviewSql);
-      setMappingSql(reviewResult.optimized_generated_sql ?? reviewResult.original_generated_sql);
-      setMappingPreviewSql(optimizedPreviewSql);
-      setMappingSqlVariant('optimized');
-      setCompiledMappingResult({
-        generatedSql: reviewResult.optimized_generated_sql ?? reviewResult.original_generated_sql,
-        previewSql: optimizedPreviewSql,
-        scriptSql: reviewResult.optimized_script_sql,
-        ready: reviewResult.execution_ready,
-        contextHash: compilerContextHash,
-      });
-      setReviewStage(
-        reviewResult.review_kind === 'repair'
-          ? 'Suggested SQL repair applied. Run the preview when you are ready.'
-          : 'Optimized SQL applied. Run the preview when you are ready.',
-      );
-    } else {
+    if (variant === 'original') {
       setApprovedPreviewSql(reviewResult.original_preview_sql);
       setMappingSql(reviewResult.original_generated_sql);
       setMappingPreviewSql(reviewResult.original_preview_sql);
@@ -1618,7 +1646,9 @@ function MappingPageContent() {
       });
       setReviewStage('Original SQL selected. Run the preview when you are ready.');
     }
-  }, [compilerContextHash, reviewResult, setCompiledMappingResult, setMappingPreviewSql, setMappingSql, setMappingSqlVariant]);
+    recordCurrentSqlValidation();
+  }, [compilerContextHash, reviewResult, isMappingSqlValidated, editableSql, currentSqlArtifact.scriptSql,
+    store, dispatch, setCompiledMappingResult, setMappingPreviewSql, setMappingSql, setMappingSqlVariant]);
 
   const previewRelationLabels = useMemo(() => buildRelationDisplayAliases(
     compilerRelationGraph.nodes.map((node) => ({
@@ -2136,7 +2166,8 @@ function MappingPageContent() {
               }}
               compileDisabled={
                 reviewLoading
-                || mappedCount === 0
+                || Object.keys(pendingManualEditSnapshots).length > 0
+                || draftCount === 0
                 || !compilerRelationGraph.nodes.length
                 // Nothing changed in Select Tables or the mapping since the last
                 // successful validation, so there is nothing new to validate.
@@ -2146,7 +2177,7 @@ function MappingPageContent() {
               onOptimize={() => {
                 void handleCompileAndValidate(true);
               }}
-              optimizeDisabled={reviewLoading || mappedCount === 0 || Boolean(compilerError)}
+              optimizeDisabled={reviewLoading || draftCount === 0 || Boolean(compilerError)}
               optimizeLoading={reviewLoading}
               onRunPreview={() => {
                 void handleRunPreview();
@@ -2167,7 +2198,7 @@ function MappingPageContent() {
                   {currentSqlArtifact.source === 'generated' && cteDraft && !savedWorkspaceHydrating ? (
                     <AiaAlert severity={cteDraft.status === 'complete' ? 'info' : 'warning'} sx={{ mb: 1 }}>
                       <AiaText sx={{ fontSize: '0.8rem', fontWeight: 700 }}>
-                        {cteDraft.shownCount} of {cteDraft.mappedCount} mapped targets shown. Draft not validated.
+                        Working text for {draftCount} mapped targets. Not validated.
                       </AiaText>
                       {cteDraft.diagnostics.length > 0 || cteDraft.blockers.length > 0 ? (
                         <AiaBox component="details" sx={{ mt: 0.35, fontSize: '0.76rem', lineHeight: 1.5, overflowWrap: 'anywhere' }}>
@@ -2213,7 +2244,12 @@ function MappingPageContent() {
                 </>
               }
               editableSql={editableSql}
-              onEditableSqlChange={setEditableSql}
+              editRequestId={sqlEditRequestId}
+              onEditableSqlChange={(sql) => {
+                sqlEditRevision.current += 1;
+                setEditableSql(sql);
+                dispatch(setSqlValidatedSignature(null));
+              }}
               onReviewSqlChanges={handleReviewSqlChanges}
               reviewSqlChangesLoading={sqlParseLoading || reviewLoading}
             />

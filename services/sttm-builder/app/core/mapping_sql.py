@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import re
@@ -762,6 +763,249 @@ class MappingSqlService:
             warnings=warnings,
             input_hash=body.input_hash,
         )
+
+    def validate_publication(self, snapshot: dict[str, Any], *, project_attributes: list[Any],
+                             project_id: str) -> dict[str, Any]:
+        """Validate the captured artifact, not browser approval flags or a row subset."""
+        if self._session is None:
+            raise ValueError("Publication requires a validation session.")
+        graph = self.with_project_values(
+            RelationGraphContext.model_validate(snapshot.get("relation_graph") or {}), project_attributes,
+        )
+        selected_sources = snapshot.get("source_tables") or []
+        from app.schema.common import TableRef
+        selected_names = set().union(*(self._physical_dependencies(
+            "SELECT 1 FROM " + TableRef.model_validate(table).qualified_name) for table in selected_sources))
+        allowed_names = self._publication_source_dependencies(snapshot, graph, selected_names)
+        filters = snapshot.get("filters") or {}
+        if not isinstance(filters, dict):
+            raise ValueError("Invalid publication population context.")
+        if filters.get("query_modifiers", graph.query_modifiers) != graph.query_modifiers:
+            raise ValueError("Publication query modifiers disagree with the current graph.")
+        rows = snapshot.get("mapping_rows")
+        if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+            raise ValueError("Publication requires mapping row definitions.")
+        mappings = []
+        for row in rows:
+            # Untouched target placeholders are intentionally outside partial publication.
+            # A populated invalid draft must never disappear merely because of its status.
+            concrete = any(row.get(key) not in (None, "", []) for key in (
+                "source_column", "source_columns", "expression", "attribute_name", "constant_value",
+                "natural_language_rule", "source_dependencies", "value_binding_ids",
+            )) or row.get("constant_value") is not None or row.get("mapping_mode") in {"constant", "attribute"} or str(row.get("rule") or "").strip().upper() not in {"", "DIRECT", "IDENTITY", "SELECT...", "VALUE"}
+            if not concrete:
+                if str(row.get("status") or "").upper() in {"MAPPED", "COMPLETE", "ACCEPTED"}:
+                    raise ValueError("A published row has no concrete definition.")
+                continue
+            value = {**row, "status": "MAPPED"}  # The compiler, never a client status, decides validity.
+            if value.get("mapping_mode") == "attribute":
+                name = str(value.get("attribute_name") or "").strip().lstrip("$")
+                if not name or str(value.get("constant_value") or "").strip().upper() != f"${name}".upper():
+                    raise ValueError("Project Value name and placeholder disagree.")
+            if value.get("mapping_mode") in {"attribute", "constant"}:
+                if value.get("constant_value") is None:
+                    raise ValueError("A Value mapping is missing its value.")
+                binding_id = f"value:{row.get('id')}"
+                binding = next((item for item in graph.value_bindings if item.binding_id == binding_id), None)
+                if binding is None or binding.value != str(value["constant_value"]):
+                    raise ValueError("A Value mapping has no matching row-owned binding.")
+                value["value_binding_ids"] = [binding_id]
+            mappings.append(MappingSqlMappingItem.model_validate(value))
+        if not mappings:
+            raise ValueError("Publication requires at least one concrete mapping.")
+        targets = [self._target_sql_identifier(item) for item in mappings]
+        if len({self._sql_alias_key(item) for item in targets}) != len(targets):
+            raise ValueError("Publication requires unique target columns.")
+        target = snapshot.get("target_table")
+        if not target:
+            raise ValueError("Publication requires a target table.")
+        compiled = self.compile(MappingSqlCompileRequest(
+            relation_graph=graph, mappings=mappings, target_table=target, project_id=project_id,
+            driving_relation_id=snapshot.get("driving_relation_id"),
+            where_predicates=[filters["filter_sql"]] if filters.get("filter_sql") else [],
+            group_by_expressions=[filters["group_by_sql"]] if filters.get("group_by_sql") else [],
+            order_by_expressions=[filters["order_by_sql"]] if filters.get("order_by_sql") else [],
+            validate_with_explain=False, allow_unresolved_placeholders=False,
+        ))
+        if not compiled.valid or not compiled.ready or compiled.unresolved_placeholders:
+            raise ValueError("The current publication mapping is not compiler-ready.")
+        artifact = str(snapshot.get("raw_mapping_sql") or snapshot.get("mapping_sql")
+                       or snapshot.get("compiled_mapping_sql") or "").strip()
+        if not artifact:
+            raise ValueError("Publication SQL is missing; compile the current mapping first.")
+        if snapshot.get("raw_mapping_sql") and snapshot.get("mapping_sql"):
+            if self._artifact_tree(snapshot["raw_mapping_sql"]) != self._artifact_tree(snapshot["mapping_sql"]):
+                raise ValueError("Raw and current publication SQL disagree.")
+        resolved = self.resolve_sql_placeholders(artifact, graph)
+        if self._placeholders_in_sql(resolved):
+            raise ValueError("Publication SQL contains unresolved project Values.")
+        if not self._physical_dependencies(resolved).issubset(allowed_names):
+            raise ValueError("Publication SQL reads a source outside the current selection and selected CTE lineage.")
+        tree = self._artifact_tree(resolved)
+        expected = self._artifact_tree(compiled.generated_sql)
+        if isinstance(tree, exp.Insert):
+            if tree != expected:
+                raise ValueError("Publication SQL does not match the current mapping and population. Recompile or synchronize SQL edits.")
+            query_sql = parse_one(resolved, read="snowflake").expression.sql(dialect="snowflake")
+        elif isinstance(tree, exp.Query):
+            if tree != self._artifact_tree(compiled.preview_sql):
+                raise ValueError("Publication SQL does not match the current mapping and population. Recompile or synchronize SQL edits.")
+            query_sql = resolved
+        else:
+            raise ValueError("Publication requires one mapping SELECT or INSERT statement.")
+        preview = snapshot.get("mapping_preview_sql")
+        if preview and self._artifact_tree(self.resolve_sql_placeholders(preview, graph)) != self._artifact_tree(query_sql):
+            raise ValueError("Publication preview SQL does not match the published SQL.")
+        self._compile_preview_sql(query_sql)
+        # Compile the actual INSERT too: SELECT EXPLAIN alone cannot check target types.
+        if isinstance(tree, exp.Insert):
+            self._session.sql(f"EXPLAIN USING TEXT {resolved}").collect()
+        else:
+            self._session.sql(f"EXPLAIN USING TEXT {compiled.generated_sql}").collect()
+        return {"sql": resolved, "preview_sql": query_sql,
+                "context_hash": hashlib.sha256(json.dumps({"graph": graph.model_dump(mode="json"),
+                    "mappings": [item.model_dump(mode="json") for item in mappings], "filters": filters,
+                    "target": target, "project_id": project_id}, sort_keys=True).encode()).hexdigest()}
+
+    @staticmethod
+    def _physical_dependencies(sql: str, *, parent_aliases: set[str] | None = None) -> set[str]:
+        """Read all physical sources, including nested/unused CTEs, not INSERT targets."""
+        from sqlglot.optimizer.normalize_identifiers import normalize_identifiers
+        from sqlglot.optimizer.scope import traverse_scope
+
+        statements = parse(sql, read="snowflake")
+        if len(statements) != 1 or statements[0] is None:
+            raise ValueError("Publication requires exactly one SQL statement.")
+        tree = normalize_identifiers(statements[0], dialect="snowflake")
+        dependencies = set()
+        for scope in traverse_scope(tree):
+            for table in scope.tables:
+                if not isinstance(scope.sources.get(table.alias_or_name), exp.Table):
+                    continue  # This occurrence resolves to a local CTE, not a physical table.
+                if not table.db and not table.catalog and table.name in (parent_aliases or set()):
+                    continue
+                if not all(isinstance(part, exp.Identifier) for part in table.parts):
+                    raise ValueError("Publication source dependencies could not be resolved statically.")
+                # Normalization folds unquoted names but preserves quoted case.
+                dependencies.add(json.dumps([part.name for part in table.parts]))
+        return dependencies
+
+    @classmethod
+    def _publication_source_dependencies(cls, snapshot: dict[str, Any], graph: RelationGraphContext,
+                                         selected_names: set[str]) -> set[str]:
+        from app.schema.common import TableRef
+
+        records = {str(item.get("id")): item for item in (snapshot.get("derived_sources") or []) if isinstance(item, dict)}
+        selected_ids = {key for key, item in records.items() if item.get("is_selected") is True}
+        pending = list(selected_ids)
+        while pending:
+            record = records[pending.pop()]
+            for parent in record.get("parent_derived_source_ids") or []:
+                if parent not in records:
+                    raise ValueError("Selected CTE lineage is missing a parent definition.")
+                if parent not in selected_ids:
+                    selected_ids.add(parent)
+                    pending.append(parent)
+        nodes = {node.relation_id: node for node in graph.nodes}
+        allowed_names = set(selected_names)
+        for node in graph.nodes:
+            if node.table:
+                dependencies = cls._physical_dependencies("SELECT 1 FROM " + node.table.qualified_name)
+                if not dependencies.issubset(selected_names):
+                    raise ValueError("Publication graph contains a source outside the current selection.")
+            branch_names = set(selected_names)
+            record = records.get(node.derived_source_id or node.relation_id)
+            if record and str(record.get("id")) in selected_ids:
+                # Internal bases need not be outer selected tables. They must belong
+                # to this exact selected branch, never another CTE's declared lineage.
+                if node.sql_text:
+                    if cls._artifact_tree(node.sql_text) != cls._artifact_tree(str(record.get("sql_text") or "")):
+                        raise ValueError("Publication CTE disagrees with its selected source definition.")
+                elif not node.physical_view_name or node.physical_view_name != record.get("physical_view_name"):
+                    raise ValueError("Publication CTE has no matching selected source definition.")
+                for table in record.get("base_source_tables") or []:
+                    branch_names.update(cls._physical_dependencies("SELECT 1 FROM " + TableRef.model_validate(table).qualified_name))
+                if node.physical_view_name and node.physical_view_name == record.get("physical_view_name"):
+                    branch_names.update(cls._physical_dependencies("SELECT 1 FROM " + node.physical_view_name))
+            parent_aliases = {cls._sql_alias_key(nodes[parent].alias) for parent in node.parent_relation_ids if parent in nodes}
+            dependencies = cls._physical_dependencies(node.sql_text, parent_aliases=parent_aliases) if node.sql_text else set()
+            if node.physical_view_name and not node.sql_text:
+                dependencies.update(cls._physical_dependencies("SELECT 1 FROM " + node.physical_view_name))
+            if not dependencies.issubset(branch_names):
+                raise ValueError("Publication CTE reads a source outside the current selection and its own selected lineage.")
+            allowed_names.update(branch_names)
+        return allowed_names
+
+    @staticmethod
+    def _artifact_tree(sql: str) -> exp.Expression:
+        """Conservative structural match; ignore formatting, not literals or population."""
+        from sqlglot.optimizer.normalize_identifiers import normalize_identifiers
+        from sqlglot.optimizer.scope import traverse_scope
+
+        statements = parse(sql, read="snowflake")
+        if len(statements) != 1 or statements[0] is None:
+            raise ValueError("Publication requires exactly one SQL statement.")
+        tree = normalize_identifiers(statements[0], dialect="snowflake")
+        # Resolve ownership before rewriting anything. scope.columns also contains
+        # correlated child columns: visiting it directly would bind those twice.
+        scopes = list(traverse_scope(tree))
+        sources = {id(scope): dict(scope.selected_sources) for scope in scopes}
+        aliases = {id(scope): {name: f"_publication_source_{scope_index}_{index}"
+                   for index, name in enumerate(sources[id(scope)])}
+                   for scope_index, scope in enumerate(scopes)}
+        column_bindings = []
+        safe_alias_match = True
+        for scope in scopes:
+            local_columns = {id(column) for column in [*scope.columns, *scope.stars]}
+            for column in scope.find_all(exp.Column):
+                if id(column) not in local_columns:
+                    continue  # SELECT aliases in ORDER BY/GROUP BY are not sources.
+                owner = scope
+                if column.db or column.catalog:
+                    safe_alias_match = False
+                    break
+                if column.table:
+                    while column.table not in aliases[id(owner)]:
+                        if not owner.can_be_correlated or owner.parent is None:
+                            owner = None
+                            break
+                        owner = owner.parent
+                    if owner is None:
+                        safe_alias_match = False
+                        break
+                    binding = aliases[id(owner)][column.table]
+                elif len(aliases[id(scope)]) == 1 and not scope.can_be_correlated:
+                    binding = next(iter(aliases[id(scope)].values()))
+                else:
+                    # Without a column catalog an unqualified correlated/multi-source
+                    # reference cannot be safely attributed. Fall back to exact AST.
+                    safe_alias_match = False
+                    break
+                column_bindings.append((column, binding))
+        if safe_alias_match:
+            cte_names = {id(scope): f"_publication_cte_{index}"
+                         for index, scope in enumerate(scopes)
+                         if isinstance(scope.expression.parent, exp.CTE)}
+            for column, binding in column_bindings:
+                column.set("table", exp.to_identifier(binding))
+            for scope in scopes:
+                for name, (node, source) in sources[id(scope)].items():
+                    # Keep alias column lists: changing those changes output binding.
+                    relation = node.parent if isinstance(node.parent, exp.Subquery) else node
+                    alias = relation.args.get("alias")
+                    if alias is None:
+                        alias = exp.TableAlias()
+                        relation.set("alias", alias)
+                    alias.set("this", exp.to_identifier(aliases[id(scope)][name]))
+                    if isinstance(node, exp.Table) and id(source) in cte_names:
+                        node.set("this", exp.to_identifier(cte_names[id(source)]))
+                if id(scope) in cte_names:
+                    scope.expression.parent.args["alias"].set("this", exp.to_identifier(cte_names[id(scope)]))
+        for node in tree.walk():
+            node.comments = None
+            if isinstance(node, exp.Identifier) and node.args.get("quoted") and re.fullmatch(r"[A-Z_][A-Z0-9_$]*", node.name):
+                node.set("quoted", False)
+        return tree
 
     @classmethod
     def _firm_value_script(
@@ -2194,6 +2438,29 @@ class MappingSqlService:
         if self._is_placeholder_sql(preview_sql) or self._is_placeholder_sql(generated_sql):
             raise ValueError("Map at least one target attribute before previewing results.")
 
+        if body.mappings:
+            if body.relation_graph is None:
+                raise ValueError("Preview mappings require their current source graph.")
+            for item in body.mappings:
+                if item.mapping_mode == "constant" and item.constant_value is None:
+                    raise ValueError("Preview contains a missing constant value.")
+                if item.mapping_mode == "attribute" and (
+                    not item.attribute_name or str(item.constant_value or "").upper() != f"${item.attribute_name.lstrip('$')}".upper()
+                ):
+                    raise ValueError("Preview Project Value name and placeholder disagree.")
+            checked = self.compile(MappingSqlCompileRequest(
+                relation_graph=body.relation_graph,
+                mappings=[item.model_copy(update={"status": "MAPPED"}) for item in body.mappings],
+                target_table=body.target_table, validate_with_explain=True,
+            ))
+            if not checked.valid or not checked.ready or checked.unresolved_placeholders:
+                raise ValueError("Preview contains mappings that are not executable.")
+            preview_tree = parse_one(preview_sql, read="snowflake")
+            aliases = [self._sql_alias_key(item.args.get("alias") or item.this)
+                       for item in preview_tree.selects if isinstance(item, (exp.Alias, exp.Column))]
+            expected = [self._sql_alias_key(self._target_sql_identifier(item)) for item in body.mappings]
+            if len(aliases) != len(expected) or set(aliases) != set(expected):
+                raise ValueError("Preview SQL must include every submitted mapping exactly once.")
         transformed = self._execute_preview_sql(preview_sql, limit=body.preview_limit)
         source_aliases = self._build_source_alias_map(body.mappings)
         warnings: list[str] = []
@@ -2247,7 +2514,9 @@ class MappingSqlService:
 
     def _execute_preview_sql(self, sql_text: str, *, limit: int) -> _QueryExecutionResult:
         normalized_sql = self._normalize_sql(sql_text)
-        self._assert_read_only_query(normalized_sql)
+        if self._placeholders_in_sql(normalized_sql):
+            raise ValueError("Resolve project Values before executing preview SQL.")
+        self._compile_preview_sql(normalized_sql)
         preview_query = (
             "SELECT * FROM (\n"
             f"{normalized_sql}\n"

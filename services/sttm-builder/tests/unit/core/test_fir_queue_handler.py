@@ -156,7 +156,10 @@ def test_queue_reports_actual_job_outcome_and_polls_durable_backlog(handler, job
     result = handler["process_queue"](session)
     assert result["status"] == expected
     assert result["search_visibility_verified"] is False
-    selection = session.sql.call_args.args[0]
+    # The ready-signal stream is advanced every run so it cannot go stale.
+    handler["_consume_ready_stream"].assert_called_once_with(session)
+    assert result["trigger_stream_consumed"] is True
+    selection = session.sql.call_args_list[0].args[0]
     assert "SYSTEM$STREAM_HAS_DATA" not in selection
     assert "ORDER BY j.UPDATED_AT, j.CREATED_AT" in selection
 

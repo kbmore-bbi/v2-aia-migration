@@ -1,5 +1,6 @@
 import logging
 import hashlib
+import math
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -270,6 +271,27 @@ def _normalize_host(host: str, account: str) -> str:
     if normalized_account:
         return f"{normalized_account}.snowflakecomputing.com"
     return resolved_host
+
+
+def rest_session_context_from_session(session: Session) -> RestSessionContext:
+    """Extract REST credentials from an already-held Snowpark session."""
+    server_connection = getattr(session, "_conn", None)
+    connector_connection = getattr(server_connection, "_conn", None) if server_connection else None
+    rest = getattr(connector_connection, "_rest", None) if connector_connection else None
+    token = getattr(rest, "_token", None) if rest else None
+    if not token:
+        raise SnowflakeConnectionError(
+            "Failed to extract the Snowflake connector session token from the active session."
+        )
+    host = _normalize_host(
+        getattr(connector_connection, "host", ""),
+        getattr(connector_connection, "account", ""),
+    )
+    if not host:
+        raise SnowflakeConnectionError(
+            "Failed to determine the Snowflake host from the active session."
+        )
+    return RestSessionContext(token=token, host=host)
 
 
 def _local_cache_key(
@@ -630,26 +652,7 @@ class SnowflakeClient:
         return self._warehouse
 
     def get_rest_session_context(self) -> RestSessionContext:
-        server_connection = getattr(self._session, "_conn", None)
-        connector_connection = getattr(server_connection, "_conn", None) if server_connection else None
-        rest = getattr(connector_connection, "_rest", None) if connector_connection else None
-        token = getattr(rest, "_token", None) if rest else None
-
-        if not token:
-            raise SnowflakeConnectionError(
-                "Failed to extract the Snowflake connector session token from the active session."
-            )
-
-        host = _normalize_host(
-            getattr(connector_connection, "host", ""),
-            getattr(connector_connection, "account", ""),
-        )
-        if not host:
-            raise SnowflakeConnectionError(
-                "Failed to determine the Snowflake host from the active session."
-            )
-
-        return RestSessionContext(token=token, host=host)
+        return rest_session_context_from_session(self._session)
 
     def close(self) -> None:
         self._session.close()
@@ -684,26 +687,56 @@ def close_write_pools() -> None:
         pool.close()
 
 
+class SnowflakeLeaseDeadlineExpired(SnowflakeConnectionError):
+    """No remaining budget for caller lease acquisition or setup."""
+
+
+def _lease_remaining(deadline):
+    if deadline is None:
+        return 5.0
+    if type(deadline) not in (int, float) or not math.isfinite(deadline):
+        raise SnowflakeConnectionError("Caller lease requires a finite deadline")
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise SnowflakeLeaseDeadlineExpired("Caller lease deadline expired")
+    return min(5.0, remaining)
+
+
 @contextmanager
 def caller_write_lease(settings: Settings, user_token: str, role: str | None,
                        workload: WarehouseWorkload = WarehouseWorkload.CONTROL,
-                       *, reusable: bool = False):
-    """Only audited, session-state-neutral operations opt into cross-request reuse."""
+                       *, reusable: bool = False, maximum: int = 2, deadline: float | None = None):
+    """Only audited, session-state-neutral operations opt into cross-request reuse.
+
+    ``maximum`` sizes the reusable per-caller pool; callers that fan out must
+    request at least their concurrency so workers never wait on each other.
+    ``deadline`` is absolute monotonic time: waits and setup SQL use its remaining
+    budget. Synchronous connection creation/SQL cannot be forcibly cancelled here;
+    checks reject late results, not guarantee a hard wall-clock return. Cleanup
+    must still run after expiry and is deliberately not gated by this deadline.
+    """
+    _lease_remaining(deadline)
+    if type(maximum) is not int or not 1 <= maximum <= 8:
+        raise SnowflakeConnectionError("Caller lease pool capacity must be in 1..8")
     if not user_token.strip() and not settings.local_dev_auth_enabled:
         raise AuthenticationError("A caller token is required for a write lease")
     if not getattr(settings, "snowflake_write_lease_pool_v1", False):
         client = SnowflakeClient(settings=settings, user_token=user_token, role=role, workload=workload)
         try:
+            _lease_remaining(deadline)
             yield client
         finally:
             client.close()
         return
-    if not _WRITE_CAPACITY.acquire(timeout=5):
+    if not _WRITE_CAPACITY.acquire(timeout=_lease_remaining(deadline)):
+        _lease_remaining(deadline)
         raise SnowflakeConnectionError("Write connection capacity is exhausted; retry later")
     try:
+        _lease_remaining(deadline)
         if not reusable:
             client = SnowflakeClient(settings=settings, user_token=user_token, role=role, workload=workload)
             try:
+                _lease_remaining(deadline)
                 yield client
             finally:
                 client.close()
@@ -712,6 +745,7 @@ def caller_write_lease(settings: Settings, user_token: str, role: str | None,
         # Fingerprints isolate refreshed credentials without retaining them in logs.
         key = (_oauth_user_cache_key(settings, user_token, role, workload) if user_token
                else _local_cache_key(settings, role, workload))
+        key = f"{key}:{maximum}"
         now = time.monotonic()
         with _WRITE_POOLS_LOCK:
             expired = [key for key, (_, created) in _WRITE_POOLS.items() if now - created >= 120]
@@ -725,9 +759,9 @@ def caller_write_lease(settings: Settings, user_token: str, role: str | None,
                     old_pool.close()
                 _WRITE_POOLS[key] = (SnowflakeSessionLeasePool(
                     settings=settings, user_token=user_token, role=role,
-                    workload=workload, maximum=2), now)
+                    workload=workload, maximum=maximum), now)
             pool = _WRITE_POOLS[key][0]
-        with pool.lease() as client:
+        with pool.lease(deadline=deadline) as client:
             yield client
     finally:
         _WRITE_CAPACITY.release()
@@ -755,17 +789,27 @@ class SnowflakeSessionLeasePool:
         self._closed = False
 
     @staticmethod
-    def _context(client):
-        row = client.session.sql(
-            "SELECT CURRENT_ROLE(), CURRENT_WAREHOUSE(), CURRENT_DATABASE(), CURRENT_SCHEMA()"
-        ).collect()[0]
+    def _context(client, *, deadline=None):
+        remaining = _lease_remaining(deadline)
+        options = {"statement_params": {
+            "STATEMENT_TIMEOUT_IN_SECONDS": str(max(1, math.ceil(remaining))), "LOCK_TIMEOUT": "1"}
+        } if deadline is not None else {}
+        try:
+            row = client.session.sql(
+                "SELECT CURRENT_ROLE(), CURRENT_WAREHOUSE(), CURRENT_DATABASE(), CURRENT_SCHEMA()"
+            ).collect(**options)[0]
+        except Exception:
+            _lease_remaining(deadline)
+            raise
+        _lease_remaining(deadline)
         return tuple(row)
 
     @contextmanager
-    def lease(self):
+    def lease(self, *, deadline: float | None = None):
         started = time.monotonic()
-        acquired = self._limit.acquire(timeout=5)
+        acquired = self._limit.acquire(timeout=_lease_remaining(deadline))
         if not acquired:
+            _lease_remaining(deadline)
             logger.warning("Session lease saturated workload=%s wait_ms=%.1f", self._workload, (time.monotonic() - started) * 1000)
             raise SnowflakeConnectionError("Snowflake session lease capacity is exhausted")
         acquired_at = time.monotonic()
@@ -775,6 +819,7 @@ class SnowflakeSessionLeasePool:
         baseline = None
         work_succeeded = False
         try:
+            _lease_remaining(deadline)
             with self._lock:
                 if self._closed:
                     raise SnowflakeConnectionError("Session pool has been retired")
@@ -786,13 +831,16 @@ class SnowflakeSessionLeasePool:
                     client = None
                 else:
                     try:
-                        if self._context(client) != baseline:
+                        if self._context(client, deadline=deadline) != baseline:
                             raise SnowflakeConnectionError("Session context changed")
+                    except SnowflakeLeaseDeadlineExpired:
+                        raise
                     except Exception:
                         client.close()
                         client = None
             reused = client is not None
             if client is None:
+                _lease_remaining(deadline)
                 client = SnowflakeClient(
                     settings=self._settings,
                     user_token=self._user_token,
@@ -800,7 +848,8 @@ class SnowflakeSessionLeasePool:
                     workload=self._workload,
                 )
                 born = time.monotonic()
-                baseline = self._context(client)
+                baseline = self._context(client, deadline=deadline)
+            _lease_remaining(deadline)
             logger.info("Session lease ready workload=%s reused=%s setup_ms=%.1f",
                         self._workload, reused, (time.monotonic() - acquired_at) * 1000)
             yield client

@@ -117,7 +117,7 @@ def test_publish_gate_receipt_is_recorded_as_a_passed_validation() -> None:
     ]
 
 
-def test_meaningful_autosave_event_is_idempotency_keyed() -> None:
+def test_client_action_cannot_assert_a_correction_without_a_saved_decision() -> None:
     service, recorded = _service_with_event_recorder()
     payload = STTMAutosaveRequest(
         workspace_snapshot={},
@@ -138,9 +138,29 @@ def test_meaningful_autosave_event_is_idempotency_keyed() -> None:
             user_id="user_1",
         )
 
-    assert len(recorded) == 2
-    assert recorded[0]["event_type"] == "mapping.corrected"
-    assert recorded[0]["request_id"] == recorded[1]["request_id"]
+    assert recorded == []
+
+
+def test_client_approval_events_are_ignored_even_when_a_validation_projection_runs():
+    service, recorded = _service_with_event_recorder()
+    for action in ("mapping.accepted", "mapping.corrected", "mapping.published", "sttm.published"):
+        payload = STTMAutosaveRequest(workspace_snapshot={}, action=action,
+            fir_events=[{"event_type": action, "event_payload": {"accepted": True, "published": True}}])
+        service._record_autosave_fir_events(project_id="p", sttm_id="s", payload=payload,
+            snapshot={"snapshot_id": "snapshot", "mapping_rows": [{"target_column": "ID", "status": "NEEDS_VALIDATION",
+                "manually_saved": True, "accepted": True, "published": True}]}, previous_snapshot=None, user_id="u")
+    assert recorded == []
+
+
+def test_explicit_mapped_manual_save_still_emits_one_durable_acceptance_and_replay_does_not():
+    service, recorded = _service_with_event_recorder()
+    snapshot = {"snapshot_id": "snapshot", "mapping_rows": [{"target_column": "ID", "status": "MAPPED",
+        "manually_saved": True, "source_columns": ["a.ID"]}]}
+    for previous in (None, snapshot):
+        service._record_autosave_fir_events(project_id="p", sttm_id="s",
+            payload=STTMAutosaveRequest(workspace_snapshot={}), snapshot=snapshot, previous_snapshot=previous, user_id="u")
+    assert len(recorded) == 1 and recorded[0]["event_type"] == "mapping.accepted"
+    assert recorded[0]["payload"]["learning_evidence"]["actor_id"] == "u"
 
 
 def test_normalized_workspace_hash_ignores_capture_and_navigation_metadata() -> None:

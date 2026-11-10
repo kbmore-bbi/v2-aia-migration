@@ -19,6 +19,7 @@ import httpx
 import pytest
 import sqlglot
 
+from app.core import automap_admission as admission
 from app.core import automap_runtime as runtime
 from app.core import snowflake
 from app.core.automap_batch import ParallelRuntimeBundle
@@ -665,12 +666,300 @@ def test_bad_archive_insert_acknowledgement_rolls_back(harness, count):
     assert not harness.database.blobs
 
 
-def test_expired_archive_never_writes(harness):
+def archive_operation(archive, operation, reference, text):
+    if operation == "checkpoint":
+        with archive.checkpoint():
+            pytest.fail("Expired checkpoint was entered")
+    elif operation == "put":
+        archive.put(reference, text)
+    elif operation == "put_many":
+        archive.put_many({reference: text})
+    elif operation == "get":
+        archive.get(reference)
+    else:
+        archive.get_many((reference,))
+
+
+@pytest.mark.parametrize("operation", ["put", "put_many", "get", "get_many", "checkpoint"])
+def test_expired_archive_never_leases_checks_identity_or_rolls_back(harness, operation):
     bundle = build(harness)
+    reference, text = blob(bundle)
     bundle.archive._deadline = time.monotonic() - 1
-    with pytest.raises(runtime.RuntimeConfigurationError):
-        bundle.archive.put(*blob(bundle))
+    harness.database.log.clear()
+    harness.lease_calls.clear()
+    with pytest.raises(runtime.ArchiveDeadlineExpired):
+        archive_operation(bundle.archive, operation, reference, text)
+    assert not harness.database.log
+    assert not harness.lease_calls
     assert not harness.database.blobs
+
+
+@pytest.mark.parametrize("operation,phase", [
+    (operation, phase) for operation in ("put", "put_many", "get", "get_many")
+    for phase in ("context", "identity", "read", "insert", "begin", "commit")
+    if operation.startswith("put") or phase in {"context", "identity", "read"}])
+def test_archive_expiry_during_sql_is_typed_and_rolls_back_only_attempted_begin(
+        harness, monkeypatch, operation, phase):
+    bundle = build(harness)
+    reference, text = blob(bundle)
+    bundle.archive.put(reference, text)
+    if operation.startswith("put"):
+        harness.database.blobs.clear()
+    prefixes = {"context": "SELECT CURRENT_ROLE()", "identity": "SELECT CURRENT_USER()",
+                "read": "SELECT CONTENT_HASH", "insert": "INSERT INTO",
+                "begin": "BEGIN TRANSACTION", "commit": "COMMIT"}
+    original = Session.sql
+
+    def sql(session, query, *args, **kwargs):
+        dataframe = original(session, query, *args, **kwargs)
+        def collect(**options):
+            rows = dataframe.collect(**options)
+            if query.startswith(prefixes[phase]):
+                bundle.archive._deadline = time.monotonic() - 1
+                # Lease setup has its own captured deadline, so expire its clock too.
+                if phase in {"context", "identity"}:
+                    monkeypatch.setattr(runtime, "time", SimpleNamespace(monotonic=lambda: harness.deadline + 1))
+                    monkeypatch.setattr(snowflake, "time", runtime.time)
+            return rows
+        return SimpleNamespace(collect=collect)
+
+    monkeypatch.setattr(Session, "sql", sql)
+    harness.database.log.clear()
+    with pytest.raises(runtime.ArchiveDeadlineExpired):
+        archive_operation(bundle.archive, operation, reference, text)
+    queries = [query for _, query, _, _ in harness.database.log]
+    began = "BEGIN TRANSACTION" in queries
+    assert ("ROLLBACK" in queries) == began
+    assert all(not client.session.transaction for client in harness.clients)
+    assert all(client.session.closed for client in harness.clients)
+    if phase != "commit" and operation.startswith("put"):
+        assert not harness.database.blobs
+    # A late COMMIT may already be durable, but must never be reported as timely.
+    if phase == "commit":
+        assert harness.database.blobs
+
+
+@pytest.mark.parametrize("operation", ["put", "get"])
+def test_legacy_provider_expiry_before_yield_skips_identity_and_begin(harness, monkeypatch, operation):
+    bundle = build(harness)
+    session = Session(harness.database)
+    returned = []
+
+    @contextmanager
+    def provider():
+        monkeypatch.setattr(runtime, "time", SimpleNamespace(monotonic=lambda: harness.deadline + 1))
+        try:
+            yield session
+        finally:
+            returned.append(True)
+
+    bundle.archive._factory = runtime._checked_sessions(provider, CALLER, ())
+    harness.database.log.clear()
+    with pytest.raises(runtime.ArchiveDeadlineExpired):
+        archive_operation(bundle.archive, operation, *blob(bundle))
+    assert returned == [True]
+    assert not harness.database.log
+
+
+@pytest.mark.parametrize("expired", [False, True])
+def test_uncertain_begin_always_rolls_back_even_after_deadline(harness, monkeypatch, expired):
+    bundle = build(harness)
+    original = Session.sql
+
+    def sql(session, query, *args, **kwargs):
+        dataframe = original(session, query, *args, **kwargs)
+        def collect(**options):
+            rows = dataframe.collect(**options)
+            if query == "BEGIN TRANSACTION":
+                if expired:
+                    bundle.archive._deadline = time.monotonic() - 1
+                raise RuntimeError("PRIVATE BEGIN acknowledgement lost")
+            return rows
+        return SimpleNamespace(collect=collect)
+
+    monkeypatch.setattr(Session, "sql", sql)
+    harness.database.log.clear()
+    error_type = runtime.ArchiveDeadlineExpired if expired else runtime.ArchiveStorageFailure
+    with pytest.raises(error_type):
+        bundle.archive.put(*blob(bundle))
+    queries = [query for _, query, _, _ in harness.database.log]
+    assert queries[-2:] == ["BEGIN TRANSACTION", "ROLLBACK"]
+    assert not harness.database.blobs
+    assert harness.clients[0].session.closed
+
+
+@pytest.mark.parametrize("operation", ["get", "get_many", "put", "put_many"])
+def test_checkpoint_wrappers_preserve_deadline_type_and_rollback(harness, operation):
+    bundle = build(harness)
+    reference, text = blob(bundle)
+    harness.database.log.clear()
+    with pytest.raises(runtime.ArchiveDeadlineExpired):
+        with bundle.archive.checkpoint() as checkpoint:
+            bundle.archive._deadline = time.monotonic() - 1
+            archive_operation(checkpoint, operation, reference, text)
+    queries = [query for _, query, _, _ in harness.database.log]
+    assert queries[-2:] == ["BEGIN TRANSACTION", "ROLLBACK"]
+    assert harness.clients[0].session.closed
+
+
+def test_deadline_error_survives_failed_rollback(harness):
+    bundle = build(harness)
+    session = Session(harness.database)
+
+    @contextmanager
+    def provider():
+        yield session
+
+    bundle.archive._factory = provider
+    harness.database.fail_sql = "ROLLBACK"
+    try:
+        with pytest.raises(runtime.ArchiveDeadlineExpired):
+            with bundle.archive.checkpoint():
+                bundle.archive._deadline = time.monotonic() - 1
+        assert session.transaction
+        assert harness.database.log[-1][1] == "ROLLBACK"
+        assert not harness.database.blobs
+    finally:
+        harness.database.fail_sql = None
+        session.sql("ROLLBACK").collect()
+
+
+def test_archive_passes_remaining_budget_to_both_lease_waits_and_setup_sql(harness, monkeypatch):
+    bundle = build(harness)
+    clock = SimpleNamespace(monotonic=lambda: 100.0)
+    monkeypatch.setattr(runtime, "time", clock)
+    monkeypatch.setattr(snowflake, "time", clock)
+    bundle.archive._deadline = 101.25
+    waits = []
+
+    class Capacity:
+        def acquire(self, *, timeout):
+            waits.append(timeout)
+            return True
+        def release(self):
+            pass
+
+    monkeypatch.setattr(snowflake, "_WRITE_CAPACITY", Capacity())
+    pool = next(iter(snowflake._WRITE_POOLS.values()))[0]
+    monkeypatch.setattr(pool, "_limit", Capacity())
+    harness.database.log.clear()
+    bundle.archive.put(*blob(bundle))
+    assert waits == [1.25, 1.25]
+    assert harness.lease_calls[-1][1]["deadline"] == 101.25
+    queries = harness.database.log
+    setup = [(query, params) for _, query, _, params in queries[:2]]
+    assert setup[0][0].startswith("SELECT CURRENT_ROLE()")
+    assert setup[1][0].startswith("SELECT CURRENT_USER()")
+    assert all(params == {"STATEMENT_TIMEOUT_IN_SECONDS": "2", "LOCK_TIMEOUT": "1"}
+               for _, params in setup)
+
+
+@pytest.mark.parametrize("stage", ["outer", "pool"])
+def test_expiring_lease_wait_never_starts_setup_sql(harness, monkeypatch, stage):
+    bundle = build(harness)
+    now = [100.0]
+    clock = SimpleNamespace(monotonic=lambda: now[0])
+    monkeypatch.setattr(runtime, "time", clock)
+    monkeypatch.setattr(snowflake, "time", clock)
+    bundle.archive._deadline = 100.25
+    released = []
+
+    class Capacity:
+        def acquire(self, *, timeout):
+            assert timeout == 0.25
+            now[0] += timeout
+            return False
+        def release(self):
+            released.append(True)
+
+    if stage == "outer":
+        monkeypatch.setattr(snowflake, "_WRITE_CAPACITY", Capacity())
+    else:
+        pool = next(iter(snowflake._WRITE_POOLS.values()))[0]
+        monkeypatch.setattr(pool, "_limit", Capacity())
+    harness.database.log.clear()
+    with pytest.raises(runtime.ArchiveDeadlineExpired):
+        bundle.archive.put(*blob(bundle))
+    assert not harness.database.log
+    assert not released  # Failed acquisitions never release someone else's slot.
+
+
+@pytest.mark.parametrize("operation", ["put", "get"])
+def test_archive_expiry_during_return_keeps_pool_cleanup_and_typed_error(harness, monkeypatch, operation):
+    bundle = build(harness)
+    reference, text = blob(bundle)
+    bundle.archive.put(reference, text)
+    original = Session.sql
+
+    def sql(session, query, *args, **kwargs):
+        dataframe = original(session, query, *args, **kwargs)
+        def collect(**options):
+            rows = dataframe.collect(**options)
+            if query == "ROLLBACK":
+                clock = SimpleNamespace(monotonic=lambda: harness.deadline + 1)
+                monkeypatch.setattr(runtime, "time", clock)
+                monkeypatch.setattr(snowflake, "time", clock)
+            return rows
+        return SimpleNamespace(collect=collect)
+
+    monkeypatch.setattr(Session, "sql", sql)
+    harness.database.log.clear()
+    with pytest.raises(runtime.ArchiveDeadlineExpired):
+        archive_operation(bundle.archive, operation, reference, text)
+    queries = [query for _, query, _, _ in harness.database.log]
+    assert queries[-2] == "ROLLBACK"
+    assert queries[-1].startswith("SELECT CURRENT_ROLE()")
+    assert not harness.clients[0].session.transaction
+
+
+@pytest.mark.parametrize("pooled,reusable", [(True, True), (True, False), (False, False)])
+def test_expired_direct_caller_lease_never_acquires_or_creates_client(harness, monkeypatch, pooled, reusable):
+    harness.builder._settings.snowflake_write_lease_pool_v1 = pooled
+    capacity = Mock()
+    monkeypatch.setattr(snowflake, "_WRITE_CAPACITY", capacity)
+    with pytest.raises(snowflake.SnowflakeLeaseDeadlineExpired):
+        with snowflake.caller_write_lease(harness.builder._settings, "caller-only-token", CALLER.role,
+                reusable=reusable, deadline=time.monotonic() - 1):
+            pytest.fail("Expired lease yielded")
+    capacity.acquire.assert_not_called()
+    capacity.release.assert_not_called()
+    assert not harness.clients and not harness.database.log
+
+
+def test_connection_setup_overrun_discards_without_identity_sql(harness, monkeypatch):
+    bundle = build(harness)
+    snowflake.close_write_pools()
+    original = snowflake.SnowflakeClient
+
+    def create(**kwargs):
+        client = original(**kwargs)
+        clock = SimpleNamespace(monotonic=lambda: harness.deadline + 1)
+        monkeypatch.setattr(runtime, "time", clock)
+        monkeypatch.setattr(snowflake, "time", clock)
+        return client
+
+    monkeypatch.setattr(snowflake, "SnowflakeClient", create)
+    harness.database.log.clear()
+    with pytest.raises(runtime.ArchiveDeadlineExpired):
+        bundle.archive.put(*blob(bundle))
+    assert not harness.database.log
+    assert harness.clients[-1].session.closed
+
+
+def test_reserved_finalization_archive_never_starts_after_parent_deadline(harness, monkeypatch):
+    harness.builder._source_mapping_agent_name = "DB.META.AGT_SOURCE_MAPPING"
+    harness.builder._transformation_agent_name = None
+    parent_deadline = harness.deadline + 2
+    model = runtime.build_fast_model_runtime(harness.builder, harness.request, harness.decision,
+        harness.store, harness.deadline, finalization_deadline=parent_deadline)
+    assert model._failure_archive._deadline == parent_deadline
+    assert model.bundle.archive._deadline == harness.deadline
+    monkeypatch.setattr(runtime, "time", SimpleNamespace(monotonic=lambda: parent_deadline))
+    harness.database.log.clear()
+    harness.lease_calls.clear()
+    with pytest.raises(runtime.ArchiveDeadlineExpired):
+        model._failure_archive.put(*blob(model.bundle))
+    assert not harness.database.log and not harness.lease_calls
 
 
 @pytest.mark.parametrize("capacity", [1, 2, 4, 8])
@@ -1091,7 +1380,7 @@ def test_checkpoint_byte_limit_splits_before_record_limit_without_losing_unicode
 def test_checkpoint_deadline_expiry_rolls_back_without_extending_budget(harness):
     bundle = build(harness)
     archive = bundle.archive
-    with pytest.raises(runtime.ArchiveStorageFailure):
+    with pytest.raises(runtime.ArchiveDeadlineExpired):
         with archive.checkpoint() as checkpoint:
             checkpoint.put_many(dict(blob(bundle, index) for index in range(2)))
             archive._deadline = time.monotonic() - 1
@@ -1232,6 +1521,191 @@ def test_measured_initializer_sql_calls_bulk_versus_durable_legacy(harness):
     assert measurements[1][1] == 1
     print(f"ARCHIVE_SQL_PROOF candidates={len(candidates)} legacy(sql,transactions,inserts)={measurements[0]} "
           f"bulk={measurements[1]} identical_blobs={len(persisted[0])}")
+
+
+@pytest.fixture
+def checked_admission_case(monkeypatch):
+    from snowflake.connector.errors import ProgrammingError
+    from threading import Event
+    from app.core.automap_scan import ScanRequest
+    from app.core.automap_shards import MessageBudget, SnapshotScope
+
+    database = Database()
+    case = SimpleNamespace(database=database, faults={}, acquisitions=0, hits=[], calls=[],
+                           provider_failure=None, suppress=False)
+    original_sql = Session.sql
+
+    def fail(stage, when):
+        fault = case.faults.get((stage, when))
+        if fault is not None:
+            case.hits.append((stage, when))
+            del case.faults[(stage, when)]
+            raise ProgrammingError(msg="PRIVATE connection/payload", errno=fault)
+
+    def sql(session, query, params=None, **kwargs):
+        result = original_sql(session, query, params, **kwargs)
+        def collect(**options):
+            case.calls.append(query)
+            fail(query, "before")
+            rows = result.collect(**options)
+            fail(query, "after")
+            return rows
+        return SimpleNamespace(collect=collect)
+
+    @contextmanager
+    def provider():
+        case.acquisitions += 1
+        fail("acquire", "before")
+        session = Session(database)
+        try:
+            yield session
+        except Exception:
+            if not case.suppress:
+                raise
+        finally:
+            # Offline provider discards dirty sessions even after lost SQL ACKs.
+            original_sql(session, "ROLLBACK").collect()
+            session.close()
+            if case.provider_failure is not None:
+                raise ProgrammingError(msg="PRIVATE provider cleanup", errno=case.provider_failure)
+
+    monkeypatch.setattr(Session, "sql", sql)
+    case.factory = runtime._checked_sessions(provider, CALLER, ())
+    case.pool = admission.SnowflakeCallAdmission(session_factory=case.factory, table="DB.META.PERMITS",
+        account_namespace=CALLER.account_namespace, pool_epoch=EPOCH, capacity=2)
+    case.gate = admission.ScanCallAdmission(case.pool, job_id="job", caller_id=CALLER.native_user)
+    case.request = ScanRequest(SnapshotScope(CALLER.native_user, "snapshot"), "generation", "shard",
+        ("target",), ("record",), "unchanged", MessageBudget(1000, 1000), time.monotonic() + 10, Event(), Event())
+    case.identity = admission.CallIdentity("job", CALLER.native_user, "generation", "shard")
+    return case
+
+
+@pytest.mark.parametrize("errno", [627, 630])
+def test_checked_sessions_only_propagate_safe_operation_errno(checked_admission_case, errno):
+    from snowflake.connector.errors import ProgrammingError
+    import traceback
+
+    case = checked_admission_case
+    with pytest.raises(runtime.RuntimeConfigurationError) as caught:
+        with case.factory():
+            raise ProgrammingError(msg="PRIVATE payload", errno=errno)
+    assert caught.value.errno == errno
+    assert caught.value.__cause__ is None
+    assert "PRIVATE" not in "".join(traceback.format_exception(caught.value))
+    assert not runtime._ACTIVE_SESSIONS
+
+
+@pytest.mark.parametrize("errno", [627, 630])
+@pytest.mark.parametrize("phase", ["begin", "inventory", "update"])
+def test_checked_production_admission_retries_only_acknowledged_rollback(checked_admission_case, errno, phase, monkeypatch):
+    case = checked_admission_case
+    # Capture the real statements once, then fail their actual SQL boundary.
+    permit = case.pool.try_claim(case.identity)
+    case.pool.complete(permit, admission.Completion.NOT_DISPATCHED)
+    statement = next(query for query in case.calls if query.startswith({
+        "begin": "BEGIN", "inventory": "SELECT SLOT_ID", "update": "UPDATE DB.META.PERMITS SET STATE = 'HELD'"}[phase]))
+    case.calls.clear()
+    case.acquisitions = 0
+    case.faults[(statement, "after" if phase == "update" else "before")] = errno
+    waits = []
+    monkeypatch.setattr(admission.time, "sleep", waits.append)
+    backend = Mock(return_value="terminal")
+    with case.gate(case.request):
+        assert case.gate.wrap_backend(backend)(case.request) == "terminal"
+    assert backend.call_count == 1 and len(waits) == 1
+    rollback = case.calls.index("ROLLBACK")
+    assert case.calls[rollback + 1].startswith("SELECT CURRENT_USER()")
+    assert case.acquisitions == 4  # Failed claim, claim, pre-dispatch renewal, complete.
+    assert all(slot["STATE"] == "FREE" for slot in case.database.slots)
+    assert case.database.slots[0]["FENCE"] == 4  # Rolled-back claim did not advance it.
+    assert not runtime._ACTIVE_SESSIONS
+
+
+@pytest.mark.parametrize("errno", [627, 630])
+@pytest.mark.parametrize("phase", ["acquire", "identity", "context", "provider_exit", "commit_before", "commit_after", "rollback"])
+def test_checked_production_admission_never_retries_uncertain_or_identity_failures(checked_admission_case, errno, phase, monkeypatch):
+    import traceback
+
+    case = checked_admission_case
+    if phase in {"identity", "context", "rollback"}:
+        permit = case.pool.try_claim(case.identity)
+        case.pool.complete(permit, admission.Completion.NOT_DISPATCHED)
+        prefix = {"identity": "SELECT CURRENT_USER()", "context": "SELECT CURRENT_ORGANIZATION_NAME()",
+                  "rollback": "UPDATE DB.META.PERMITS SET STATE = 'HELD'"}[phase]
+        statement = next(query for query in case.calls if query.startswith(prefix))
+        case.faults[(statement, "before")] = errno
+        if phase == "rollback":
+            case.faults[("ROLLBACK", "before")] = errno
+    elif phase == "provider_exit":
+        case.provider_failure = errno
+    elif phase == "acquire":
+        case.faults[("acquire", "before")] = errno
+    else:
+        case.faults[("COMMIT", phase.removeprefix("commit_"))] = errno
+    case.calls.clear()
+    case.acquisitions = 0
+    waits = Mock()
+    monkeypatch.setattr(admission.time, "sleep", waits)
+    with pytest.raises(admission.AdmissionUnavailable) as caught:
+        with case.gate(case.request):
+            pytest.fail("failure cannot authorize dispatch")
+    assert not isinstance(caught.value, admission.AdmissionContended)
+    assert case.acquisitions == 1 and not waits.called
+    assert "PRIVATE" not in "".join(traceback.format_exception(caught.value))
+    if phase.startswith("commit_") or phase == "rollback":
+        assert isinstance(caught.value, admission.AdmissionClaimUncertain)
+    expected = "HELD" if phase in {"commit_after", "provider_exit"} else "FREE"
+    assert case.database.slots[0]["STATE"] == expected
+    assert not runtime._ACTIVE_SESSIONS
+
+
+@pytest.mark.parametrize("suppress", [False, True])
+def test_checked_production_provider_cannot_replace_or_suppress_contention(checked_admission_case, suppress, monkeypatch):
+    case = checked_admission_case
+    case.faults[("BEGIN TRANSACTION", "before")] = 627
+    case.suppress = suppress
+    case.provider_failure = None if suppress else 630
+    waits = Mock()
+    monkeypatch.setattr(admission.time, "sleep", waits)
+    with pytest.raises(admission.AdmissionUnavailable) as caught:
+        with case.gate(case.request):
+            pytest.fail("provider contract failure cannot authorize dispatch")
+    assert not isinstance(caught.value, admission.AdmissionContended)
+    assert not waits.called and case.acquisitions == 1
+    assert all(slot["STATE"] == "FREE" for slot in case.database.slots)
+
+
+@pytest.mark.parametrize("terminal", [False, True])
+@pytest.mark.parametrize("commit_after", [False, True])
+def test_checked_production_cleanup_retains_primary_and_fenced_outcome(checked_admission_case, terminal, commit_after):
+    import traceback
+
+    case = checked_admission_case
+    # Discover the exact cleanup statement through the real store methods.
+    permit = case.pool.try_claim(case.identity)
+    case.pool.quarantine(permit)
+    case.pool.complete(permit, admission.Completion.FAILED)
+    cleanup = next(query for query in case.calls if query.startswith(
+        "UPDATE DB.META.PERMITS SET STATE = 'FREE'" if terminal
+        else "UPDATE DB.META.PERMITS SET STATE = 'QUARANTINED'"))
+    primary = admission.RemoteCallCompleted("terminal backend failure") if terminal else TimeoutError("uncertain backend")
+    calls = []
+    def backend(_):
+        calls.append(True)
+        case.faults[("COMMIT", "after") if commit_after else (cleanup, "before")] = 630
+        raise primary
+    with pytest.raises(type(primary)) as caught:
+        with case.gate(case.request):
+            case.gate.wrap_backend(backend)(case.request)
+    assert caught.value is primary and calls == [True]
+    assert primary.admission_cleanup_failure_code is (
+        admission.AdmissionCleanupFailureCode.CLAIM_UNCERTAIN if commit_after
+        else admission.AdmissionCleanupFailureCode.CONTENDED)
+    assert "PRIVATE" not in "".join(traceback.format_exception(primary))
+    expected = ("FREE" if terminal else "QUARANTINED") if commit_after else "HELD"
+    assert case.database.slots[0]["STATE"] == expected
+    assert case.database.slots[0]["FENCE"] == (4 if expected == "FREE" else 3)
+    assert not runtime._ACTIVE_SESSIONS
 
 
 def test_model_guard_denial_does_not_initialize_resources(harness):

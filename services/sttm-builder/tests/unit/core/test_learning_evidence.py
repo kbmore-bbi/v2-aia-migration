@@ -57,6 +57,18 @@ def test_changed_rows_exclude_unrelated_rows_and_confidence_churn():
     assert [row["target_column"] for row in changed_mapping_rows(current, previous)] == ["NAME"]
 
 
+@pytest.mark.parametrize("blocker", [
+    {"manually_edited_after_auto_map": True},
+    {"draft_issues": [{"severity": "error", "code": "missing_project_value"}]},
+])
+def test_invalid_manual_ownership_never_becomes_acceptance_when_status_changes(blocker):
+    from app.core.learning_evidence import manual_mapping_decisions, requires_learning_projection
+    snapshot = {"snapshot_id": "snapshot", "mapping_rows": [{"target_column": "ID", "source_columns": ["a.ID"],
+        "manually_saved": True, "status": "MAPPED", **blocker}]}
+    assert manual_mapping_decisions(snapshot, None, project_id="p", sttm_id="m", actor_id="u") == []
+    assert not requires_learning_projection(snapshot, None, project_id="p", sttm_id="m", actor_id="u")
+
+
 def test_trusted_row_identity_matches_read_only_snowflake_sha256_probe():
     from app.core.learning_evidence import captured_learning_key
     attributes = {"trust_stage": "published", "target_column": "NAME",

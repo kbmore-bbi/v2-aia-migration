@@ -254,6 +254,12 @@ export function AiChatLayoutProvider({ children }: { children: ReactNode }) {
         setPanelView('notifications');
     }, []);
 
+    useEffect(() => {
+        const show = () => {setPanelView('notifications');setIsOpen(true);};
+        window.addEventListener('sttm:open-join-recommendation',show);
+        return () => window.removeEventListener('sttm:open-join-recommendation',show);
+    }, []);
+
     const handleSelectRecommendation = useCallback((recommendationId: string) => {
         setSelectedRecommendationId(recommendationId);
         setPanelView('chat');

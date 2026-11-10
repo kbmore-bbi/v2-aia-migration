@@ -18,8 +18,9 @@ from fastapi import HTTPException, Request
 from app.auth.models import AppPersona
 from app.core.agent_payload_budget import AgentPayloadBudgetError, budget_agent_payload
 from app.core.automap_batch import FAST_INTEGRATION_VERSION, fast_project_enabled
+from app.core.automap_row_candidates import SCORING_POLICY_VERSION, SCORING_META_KEY
 from app.core.config import Settings
-from app.core.exceptions import SnowflakeAgentError
+from app.core.exceptions import ContextPrecedentUnavailableError, SnowflakeAgentError
 from app.core.snowflake import SnowflakeClient, get_local_transaction_pool
 from app.core.warehouse_routing import WarehouseWorkload
 from app.schema.contracts import ApiWarning
@@ -50,7 +51,7 @@ _MIN_CONTEXT_PRESERVING_BATCH = 4
 _RESOLUTION_PLAN_KEY = "_automap_resolution_plan"
 _RESOLUTION_VERSION = FAST_INTEGRATION_VERSION
 _RESOLUTION_DEADLINE_SECONDS = 180.0
-_PREFLIGHT_VERSION = "fast-target-preflight-v5-typed-evidence"
+_PREFLIGHT_VERSION = "fast-target-preflight-v6-evidence-review-budget"
 _PREFLIGHT_BUDGET_CODE = "AUTO_MAP_PREFLIGHT_BUDGET_EXCEEDED"
 _PREFLIGHT_DEADLINE_CODE = "AUTO_MAP_PREFLIGHT_DEADLINE_EXCEEDED"
 
@@ -109,6 +110,7 @@ class AutoMappingProxyClient:
         from app.core.automap_retrieval import digest, STRATEGY_VERSION
         from app.core.automap_policy import POLICY_VERSION
         identity = {
+            "scoring_policy_version": req.meta.get(SCORING_META_KEY),
             "strategy_version": STRATEGY_VERSION,
             "policy_version": POLICY_VERSION,
             "batch_count": self._settings.automap_context_batch_count,
@@ -147,6 +149,8 @@ class AutoMappingProxyClient:
             raise HTTPException(status_code=422, detail="Explicit target scope requires an Auto-map resolution mode")
         acceptance = req.meta.get("_automap_acceptance")
         meta = self._without_resolution_meta(req.meta)
+        meta[SCORING_META_KEY] = SCORING_POLICY_VERSION
+        meta.pop("automap_draft_validation", None)
         if not fast_project_enabled(self._settings, req.context.project_id):
             if meta.get("auto_map_target_scope") is not None or meta.get("auto_map_resolution_mode") in {"reeval_selected", "reeval_all"}:
                 raise HTTPException(status_code=422, detail="Selected-target completion and reevaluation are not enabled for this project")
@@ -156,7 +160,7 @@ class AutoMappingProxyClient:
             self._resolution_mode(req)
             if not isinstance(acceptance, _BackendAcceptance):
                 accepted_at = time.time()
-                acceptance = _BackendAcceptance(version=_RESOLUTION_VERSION, accepted_at=accepted_at,
+                acceptance = _BackendAcceptance(version=_RESOLUTION_VERSION, scoring_policy_version=SCORING_POLICY_VERSION, accepted_at=accepted_at,
                     budget_seconds=self._settings.automap_fast_job_seconds,
                     deadline_at=accepted_at + self._settings.automap_fast_job_seconds)
             meta.update(auto_map_fast_path="v1", _automap_acceptance=acceptance)
@@ -202,7 +206,7 @@ class AutoMappingProxyClient:
             "target_table": workspace.target_table.model_dump(mode="json") if workspace and workspace.target_table else None,
         }
         graph = req.context.relation_graph.model_dump(mode="json") if req.context.relation_graph else None
-        return baseline, {"baseline": baseline, "graph": graph,
+        return baseline, {"scoring_policy_version": req.meta.get(SCORING_META_KEY), "baseline": baseline, "graph": graph,
             "driving_relation_id": workspace.driving_relation_id if workspace else None,
             "source_tables": [table.model_dump(mode="json") for table in req.context.source_tables or []],
             "target_table": req.context.target_table.model_dump(mode="json") if req.context.target_table else None,
@@ -223,6 +227,8 @@ class AutoMappingProxyClient:
             raise SnowflakeAgentError("Frozen fast Auto-map is no longer enabled; start a new job")
         baseline, inputs = self._resolution_inputs(req)
         if (plan.get("version") != _RESOLUTION_VERSION
+                or plan.get("scoring_policy_version") != SCORING_POLICY_VERSION
+                or req.meta.get(SCORING_META_KEY) != SCORING_POLICY_VERSION
                 or plan.get("baseline_hash") != self._resolution_digest(baseline)
                 or plan.get("input_hash") != self._resolution_digest(inputs)
                 or plan.get("partition_hash") != self._resolution_digest(plan.get("targets"))):
@@ -280,7 +286,7 @@ class AutoMappingProxyClient:
                 "diagnostics": [{"code": note.code, "message": note.message} for note in target.diagnostics],
             })
         baseline, inputs = self._resolution_inputs(req)
-        plan = _BackendResolutionPlan(version=_RESOLUTION_VERSION, mode=mode, targets=entries,
+        plan = _BackendResolutionPlan(version=_RESOLUTION_VERSION, scoring_policy_version=SCORING_POLICY_VERSION, mode=mode, targets=entries,
             baseline_hash=self._resolution_digest(baseline), input_hash=self._resolution_digest(inputs),
             partition_hash=self._resolution_digest(entries), deadline_at=deadline_at)
         return req.model_copy(update={"meta": {**meta, _RESOLUTION_PLAN_KEY: plan}})
@@ -303,10 +309,13 @@ class AutoMappingProxyClient:
 
     @staticmethod
     def _restore_acceptance(req):
+        if req.meta.get(SCORING_META_KEY) != SCORING_POLICY_VERSION:
+            raise SnowflakeAgentError("Historical Auto-map policy cannot be resumed; start a new job")
         if req.meta.get("auto_map_resolution_mode") is None:
             return req
         acceptance = req.meta.get("_automap_acceptance")
         if (not isinstance(acceptance, dict) or acceptance.get("version") != _RESOLUTION_VERSION
+                or acceptance.get("scoring_policy_version") != SCORING_POLICY_VERSION
                 or type(acceptance.get("accepted_at")) not in (int, float)
                 or type(acceptance.get("deadline_at")) not in (int, float)
                 or not math.isfinite(acceptance["accepted_at"])
@@ -765,7 +774,8 @@ class AutoMappingProxyClient:
             raise HTTPException(status_code=503, detail="Auto-map acceptance is in progress; recover by request ID")
         try:
             fingerprint = hashlib.sha256(json.dumps(
-                {"context": req.context.model_dump(mode="json"), "data": req.data.model_dump(mode="json"),
+                {"scoring_policy_version": SCORING_POLICY_VERSION,
+                 "context": req.context.model_dump(mode="json"), "data": req.data.model_dump(mode="json"),
                  **({"resolution_mode": req.meta["auto_map_resolution_mode"],
                      "worker_variant": req.meta.get("auto_map_fast_path"),
                      "reevaluate_targets": req.meta.get("auto_map_reevaluate_targets")}
@@ -812,6 +822,7 @@ class AutoMappingProxyClient:
             "job_id": job_id,
             "request_id": req.request_id,
             "owner": owner,
+            "scoring_policy_version": SCORING_POLICY_VERSION,
             "acceptance_hash": acceptance_hash,
             "status": "queued",
             "created_at": created_at.isoformat(),
@@ -876,6 +887,9 @@ class AutoMappingProxyClient:
         record: dict[str, Any],
     ) -> bool:
         """Start or resume one durable job once per local replica and lease."""
+        if (record.get("scoring_policy_version") != SCORING_POLICY_VERSION
+                or req.meta.get(SCORING_META_KEY) != SCORING_POLICY_VERSION):
+            return False  # Historical jobs remain readable, never reinterpreted by a new worker.
         with _AUTO_MAP_JOBS_LOCK:
             if job_id in _AUTO_MAP_ACTIVE_RUNNERS:
                 return False
@@ -1106,8 +1120,8 @@ class AutoMappingProxyClient:
             loader._settings, loader._session = self._settings, session
             try:
                 project_attributes = loader._load_project_firm_values(str(req.context.project_id))
-            except Exception:
-                logger.warning("Authoritative Auto-map Values unavailable; definitions remain execution-unverified")
+            except Exception as exc:
+                raise ContextPrecedentUnavailableError("Authoritative project Values could not be loaded") from exc
         req = self._freeze_resolution(req, project_attributes=project_attributes)
         plan = self._trusted_resolution_plan(req)
         if plan and not any(entry["status"] == "pending" for entry in plan["targets"]):
@@ -1211,6 +1225,8 @@ class AutoMappingProxyClient:
                 for attribute in batch
             }
             batch_response = self._response_for_targets(response, batch_targets)
+            if req.meta.get(SCORING_META_KEY) is not None:
+                batch_response.meta = {**batch_response.meta, "batch_identity": self._batch_identity(req, batch)}
             self._record_partial_response(
                 job_id,
                 batch_index=batch_index,
@@ -1324,6 +1340,15 @@ class AutoMappingProxyClient:
     def _public_job(self, record: dict[str, Any]) -> dict[str, Any]:
         private_fields = {"owner", "request_envelope", "acceptance_hash", "rejected_partial_receipts"}
         public = {key: value for key, value in record.items() if key not in private_fields}
+        if record.get("scoring_policy_version") != SCORING_POLICY_VERSION:
+            # Preserve old evidence for inspection, never as applicable receipts.
+            public.update(historical_result={"response": public.get("response"),
+                "partial_responses": public.get("partial_responses", [])},
+                response=None, partial_responses=[], results_applicable=False,
+                completed_batch_count=0, completed_attribute_count=0)
+            if public.get("status") in {"queued", "running"}:
+                public.update(status="failed", error="Historical scoring policy; start a compatible new job.")
+            return public
         if self._resolution_job(record) and record.get("partial_responses"):
             # A poll may hold the old durable revision, including when the
             # quarantine ACK fails. Never expose its rejected raw receipts.
@@ -1531,6 +1556,12 @@ class AutoMappingProxyClient:
             strict = self._resolution_job(record) and self._settings.auto_map_pipeline_v2
             if strict:
                 record = deepcopy(record)
+            if record.get("scoring_policy_version") == SCORING_POLICY_VERSION and self._settings.auto_map_pipeline_v2:
+                frozen = STTMBuilderEnvelopeRequest.model_validate(record["request_envelope"])
+                self._check_draft_response(frozen, response)
+                if response.meta.get("batch_identity") != self._batch_identity(
+                        self._restore_resolution(frozen), batch_attributes):
+                    raise SnowflakeAgentError("Partial receipt does not match the frozen scoring policy and batch")
             partials = list(record.get("partial_responses") or [])
             partials = [
                 item
@@ -1840,7 +1871,7 @@ class AutoMappingProxyClient:
         preflight = plan.get("preflight") if plan else None
         rejected = {index: entry["rejection"] for index, entry in enumerate(preflight["batches"])
                     if entry.get("rejection")} if preflight else {}
-        strict_identity = self._settings.automap_context_retrieval_v1 or resolution_root is not None
+        strict_identity = self._settings.automap_context_retrieval_v1 or resolution_root is not None or req.meta.get(SCORING_META_KEY) is not None
         resumed_responses: dict[int, STTMBuilderResponse] = {}
         if resolution_root is not None:
             resume_partials, _ = self._resolution_receipts(resolution_root, resume_partials or [])
@@ -1859,6 +1890,8 @@ class AutoMappingProxyClient:
                 partial_response = STTMBuilderResponse.model_validate(
                     partial.get("response")
                 )
+                if req.meta.get(SCORING_META_KEY):
+                    self._check_draft_response(req, partial_response)
                 if resolution_root is not None and (partial_response.request_id != req.request_id
                         or partial_response.operation != req.operation or partial_response.error is not None
                         or not partial_response.data or partial_response.data.status == STTMStatus.FAILED):
@@ -1960,6 +1993,9 @@ class AutoMappingProxyClient:
                     if deadline and time.time() >= deadline:
                         raise SnowflakeAgentError("Auto-map request deadline exceeded; late result was not accepted")
                     responses[index] = future.result()
+                    if req.meta.get(SCORING_META_KEY) is not None:
+                        self._check_draft_response(req, responses[index])
+                        responses[index].meta["batch_identity"] = self._batch_identity(resolution_root or req, batches[index])
                     if resolution_root is not None:
                         batch_request = req.model_copy(update={"data": req.data.model_copy(update={"attributes": batches[index]})})
                         responses[index] = self._resolution_batch_response(batch_request, responses[index], index)
@@ -2550,6 +2586,7 @@ class AutoMappingProxyClient:
             "limits": {"chars": self._settings.agent_outbound_message_max_chars,
                 "bytes": self._settings.agent_outbound_message_max_bytes,
                 "batch_count": self._settings.automap_context_batch_count,
+                "preflight_version": _PREFLIGHT_VERSION,
                 "revision": self._settings.automap_fast_canary_revision},
         })
         cached = plan.get("preflight")
@@ -2620,6 +2657,9 @@ class AutoMappingProxyClient:
             "complete_coverage": False, "measured_chars": None, "measured_bytes": None,
             "limit_chars": min(180_000, self._settings.agent_outbound_message_max_chars),
             "limit_bytes": min(180_000, self._settings.agent_outbound_message_max_bytes)}
+        from app.core.automap_evidence_blocks import EvidenceReviewBudgetError
+        if isinstance(exc, EvidenceReviewBudgetError):
+            return {**diagnostic, **exc.diagnostics}
         from app.core.automap_fast_context import FastIdentityBudgetError
         if isinstance(exc, FastIdentityBudgetError):
             return {**diagnostic, **exc.diagnostics, "reason": "indivisible_identity_oversized"}
@@ -2640,6 +2680,8 @@ class AutoMappingProxyClient:
                   if rejection["code"] == _PREFLIGHT_DEADLINE_CODE else
                   "A required atomic identifier or datatype exceeds the message allowance; correct that input."
                   if rejection.get("reason") == "indivisible_identity_oversized" else
+                  "Mandatory exact evidence needs more review calls than this batch allows; replan the evidence scope."
+                  if rejection.get("reason") == "evidence_review_call_budget_exceeded" else
                   "Mandatory exact evidence exceeds the message budget.")
         reason = (f"{rejection['code']}: {detail} "
             "No worker or model was called; this is not a model no-match. "
@@ -3162,6 +3204,20 @@ class AutoMappingProxyClient:
         return str(detail)[:500] if detail else None
 
     @staticmethod
+    def _check_draft_response(req, response):
+        expected = req.meta.get(SCORING_META_KEY)
+        if expected is None:
+            return
+        result = response.data.result if response.data else response.result
+        if (expected != SCORING_POLICY_VERSION
+                or response.meta.get("automap_draft_validation") != expected
+                or response.meta.get(SCORING_META_KEY) != expected
+                or not isinstance(result, SourceMappingResult)
+                or any(candidate.scoring_policy_version != expected
+                       for mapping in result.mappings.values() for candidate in mapping.candidates)):
+            raise SnowflakeAgentError("Worker draft/scoring policy mismatch; start a compatible new job")
+
+    @staticmethod
     def _validate_worker_response(
         response: STTMBuilderResponse,
         *,
@@ -3195,6 +3251,14 @@ class AutoMappingProxyClient:
             raise SnowflakeAgentError(
                 f"Auto-map batch {batch_index + 1} returned no source-mapping result."
             )
+
+        AutoMappingProxyClient._check_draft_response(req, response)
+        if response.meta.get("automap_draft_validation") == SCORING_POLICY_VERSION:
+            # The worker validated each exact definition. Legacy normalization
+            # below can erase SQL, synthesize Direct, or rebind a Firm Value.
+            if response.data is not None:
+                response.result = response.data.result
+            return
 
         learning = req.context.learning_context
         precedents_by_id = {
@@ -3450,6 +3514,8 @@ class AutoMappingProxyClient:
         compiled, so any other name would reach Snowflake as an undefined
         session variable.
         """
+        if response.meta.get("automap_draft_validation") == SCORING_POLICY_VERSION:
+            return
         from app.core.mapping_sql import MappingSqlService
 
         graph = req.context.relation_graph

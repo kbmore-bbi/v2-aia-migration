@@ -177,10 +177,68 @@ def summarize_scan_coverage(*, registry: ShardRegistry, target_ids: tuple[str, .
                         () if complete else targets, tuple(warnings))
 
 
+class ScanStopReason(str, Enum):
+    DEADLINE = "deadline_expired"
+    CANCELED = "canceled"
+    INTERNAL_STOP = "internal_stop"
+
+
 class ScanStopped(RuntimeError):
-    def __init__(self, status: ScanStatus):
+    def __init__(self, status: ScanStatus, *, reason: ScanStopReason | None = None):
         self.status = status
+        self.reason = reason or (ScanStopReason.CANCELED if status == ScanStatus.CANCELED else ScanStopReason.DEADLINE)
         super().__init__(status.value)
+
+
+class RuntimePhase(str, Enum):
+    SNAPSHOT_WRITE = "snapshot_write"
+    SNAPSHOT_READBACK = "snapshot_readback"
+    REQUEST_WRITE = "request_write"
+    REQUEST_READBACK = "request_readback"
+    ADMISSION_WAIT = "admission_wait"
+    PERMIT_RENEWAL = "permit_renewal"
+    LIFECYCLE_BIND = "lifecycle_bind"
+    THREAD_CREATE = "thread_create"
+    THREAD_PERSIST = "thread_persist"
+    MODEL_RUN = "model_run"
+    ADMISSION_CLEANUP = "admission_cleanup"
+    RESPONSE_WRITE = "response_write"
+    RESPONSE_READBACK = "response_readback"
+    FINAL_CHECK = "final_check"
+
+
+@dataclass
+class RuntimeCallTrace:
+    """Local fixed-vocabulary observations, never permit/completion authority."""
+
+    phase: RuntimePhase = RuntimePhase.SNAPSHOT_WRITE
+    failure_phase: RuntimePhase | None = None
+    started: float = field(default_factory=time.monotonic)
+    phase_started: float = field(default_factory=time.monotonic)
+    phase_seconds: dict[str, float] = field(default_factory=dict)
+    thread_post_attempts: int = 0
+    model_post_attempts: int = 0
+    terminal_responses: int = 0
+    archived_responses: int = 0
+
+    def enter(self, phase: RuntimePhase) -> None:
+        if type(phase) is not RuntimePhase:
+            raise ValueError("Invalid runtime phase")
+        now = time.monotonic()
+        self.phase_seconds[self.phase.value] = self.phase_seconds.get(self.phase.value, 0.0) + max(0.0, now - self.phase_started)
+        self.phase, self.phase_started = phase, now
+
+    def snapshot(self) -> dict:
+        now = time.monotonic()
+        timings = dict(self.phase_seconds)
+        timings[self.phase.value] = timings.get(self.phase.value, 0.0) + max(0.0, now - self.phase_started)
+        return {"runtime_phase": (self.failure_phase or self.phase).value, "runtime_attempts": 1,
+                "runtime_seconds": round(max(0.0, now - self.started), 6),
+                "phase_seconds": {key: round(value, 6) for key, value in timings.items()},
+                "thread_post_attempts": self.thread_post_attempts,
+                "model_post_attempts": self.model_post_attempts,
+                "terminal_responses": self.terminal_responses,
+                "archived_responses": self.archived_responses}
 
 
 @dataclass(frozen=True)
@@ -197,6 +255,7 @@ class ScanRequest:
     _stop: Event = field(repr=False, compare=False)
     # Empty is fail-closed for standalone callers; scan_registry derives this from cards.
     eligible_source_record_ids: tuple[str, ...] = ()
+    runtime_trace: RuntimeCallTrace | None = field(default=None, repr=False, compare=False)
 
     def remaining_seconds(self) -> float:
         return max(0.0, self.deadline - time.monotonic())
@@ -204,8 +263,10 @@ class ScanRequest:
     def check_active(self) -> None:
         if self._cancel.is_set():
             raise ScanStopped(ScanStatus.CANCELED)
-        if self._stop.is_set() or self.remaining_seconds() <= 0:
+        if self.remaining_seconds() <= 0:
             raise ScanStopped(ScanStatus.TIMED_OUT)
+        if self._stop.is_set():
+            raise ScanStopped(ScanStatus.TIMED_OUT, reason=ScanStopReason.INTERNAL_STOP)
 
 
 ScanBackend: TypeAlias = Callable[[ScanRequest], str]

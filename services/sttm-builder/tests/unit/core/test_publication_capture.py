@@ -35,6 +35,10 @@ def service_fixture():
         autosave_postsave_async_v1=True,
         snowflake_sttm_table="STTMS", snowflake_sttm_versions_table="VERSIONS",
     )
+    # These legacy fixtures isolate capture/outbox semantics. Gate tests below
+    # restore the real validator and compiler with a mocked SQL session.
+    service.list_project_attributes = Mock(return_value=[])
+    service._validate_publication = Mock()
     service.ensure_storage_exists = Mock()
     service._table_columns = Mock(return_value={})
     service._actor_column_values = Mock(return_value={})
@@ -330,6 +334,330 @@ def test_publication_provenance_pages_only_captured_artifacts_without_global_cap
     assert [len(params) - 2 for _, params in calls] == [100, 100, 5]
     assert all(params[-2:] == ["42", "42"] for _, params in calls)
     service._list_artifacts.assert_not_called()
+
+
+def publication_fixture():
+    service, statements = service_fixture()
+    del service._validate_publication
+    snapshot = {
+        "project_id": "p", "target_table": {"database": "D", "schema": "S", "table": "T"},
+        "source_tables": [{"database": "D", "schema": "S", "table": "A"}],
+        "relation_graph": {"nodes": [{"relation_id": "D.S.A", "alias": "a", "kind": "PHYSICAL_TABLE",
+            "table": {"database": "D", "schema": "S", "table": "A"},
+            "output_columns": [{"name": "NAME", "data_type": "VARCHAR"}]}]},
+        "mapping_rows": [{"id": "name", "target_column": "NAME", "target_type": "VARCHAR",
+                          "source_columns": ["a.NAME"], "rule": "Direct", "status": "NEEDS_VALIDATION"}],
+        "mapping_sql": "INSERT INTO D.S.T (NAME) SELECT a.NAME AS NAME FROM D.S.A a",
+        "mapping_preview_sql": "SELECT a.NAME AS NAME FROM D.S.A a",
+    }
+    return service, statements, snapshot
+
+
+def test_actual_publication_compiles_exact_insert_before_capture_and_allows_partial_without_citations():
+    service, statements, snapshot = publication_fixture()
+    snapshot["mapping_rows"].append({"id": "unused", "target_column": "UNUSED", "status": "UNMAPPED", "rule": "Select..."})
+    snapshot["mapping_rows"][0]["draft_issues"] = [{"category": "evidence", "message": "Missing citation"}]
+    result = service.publish_sttm("42", STTMPublishRequest(workspace_snapshot=snapshot), user_id="u")
+    assert result.version_number == 2
+    explained = [sql for sql, _ in statements if sql.startswith("EXPLAIN")]
+    assert explained[-1] == "EXPLAIN USING TEXT " + snapshot["mapping_sql"]
+    assert "SELECT a.NAME" in explained[0] or "SELECT A.NAME" in explained[0]
+    assert next(index for index, (sql, _) in enumerate(statements) if sql.startswith("EXPLAIN")) < next(
+        index for index, (sql, _) in enumerate(statements) if sql == "BEGIN TRANSACTION")
+    assert len(service._async_jobs.enqueue.call_args.kwargs["payload"]["snapshot"]["mapping_rows"]) == 2
+
+
+@pytest.mark.parametrize("case", ["sql", "omitted-draft", "source", "rule", "missing-value", "value-mismatch",
+    "population", "preview", "target", "multi-statement", "query-modifier", "no-rows", "duplicate", "quoted-source"])
+def test_actual_publish_rejects_invalid_api_artifact_before_autosave_version_or_learning(case):
+    from app.core.exceptions import AppValidationError
+    service, statements, snapshot = publication_fixture()
+    row = snapshot["mapping_rows"][0]
+    if case == "sql": snapshot["mapping_sql"] = snapshot["mapping_sql"].replace("a.NAME AS", "TRIM(a.NAME) AS")
+    if case == "omitted-draft": snapshot["mapping_rows"].append({**row, "id": "bad", "target_column": "BAD", "rule": "Custom"})
+    if case == "source": row["source_columns"] = ["foreign.NAME"]
+    if case == "quoted-source": row["source_columns"] = ['a."name"']
+    if case == "rule": row["rule"] = "Custom"
+    if case == "missing-value": row.update(mapping_mode="attribute", attribute_name="Missing", constant_value="$Missing")
+    if case == "value-mismatch": row.update(mapping_mode="attribute", attribute_name="Firm", constant_value="fake")
+    if case == "population": snapshot["filters"] = {"filter_sql": "a.NAME IS NOT NULL"}
+    if case == "preview": snapshot["mapping_preview_sql"] = "SELECT 1 AS NAME"
+    if case == "target": snapshot["mapping_sql"] = snapshot["mapping_sql"].replace("D.S.T", "D.S.OTHER")
+    if case == "multi-statement": snapshot["mapping_sql"] += "; SELECT 1"
+    if case == "query-modifier": snapshot["filters"] = {"query_modifiers": {"limit": "LIMIT 1"}}
+    if case == "no-rows": snapshot["mapping_rows"] = []
+    if case == "duplicate": snapshot["mapping_rows"].append(dict(row))
+    snapshot["compiled_mapping_ready"] = True
+    snapshot["validation_history"] = [{"valid": True, "signature": "forged", "kind": "mapping_sql_validation"}]
+    with pytest.raises(AppValidationError):
+        service.publish_sttm("42", STTMPublishRequest(workspace_snapshot=snapshot), user_id="u")
+    service.autosave_sttm.assert_not_called()
+    service._async_jobs.enqueue.assert_not_called()
+    assert not any(sql == "BEGIN TRANSACTION" or sql.startswith("INSERT INTO") for sql, _ in statements)
+
+
+@pytest.mark.parametrize("failure", ["SELECT", "INSERT"])
+def test_actual_publish_explain_failure_no_capture_and_recovery_validates_again(failure):
+    service, statements, snapshot = publication_fixture()
+    original = service._session.sql
+    def execute(sql, params=None):
+        if sql.startswith("EXPLAIN USING TEXT " + failure):
+            raise RuntimeError("type or SQL compilation failed")
+        return original(sql, params)
+    service._session.sql = execute
+    with pytest.raises(RuntimeError, match="compilation failed"):
+        service.publish_sttm("42", STTMPublishRequest(workspace_snapshot=snapshot), user_id="u")
+    service.autosave_sttm.assert_not_called()
+    service._async_jobs.enqueue.assert_not_called()
+    service._session.sql = original
+    service.publish_sttm("42", STTMPublishRequest(workspace_snapshot=snapshot), user_id="u")
+    service._async_jobs.enqueue.assert_called_once()
+
+
+@pytest.mark.parametrize("value, kind", [("", "VARCHAR"), ("0", "NUMBER"), ("false", "BOOLEAN")])
+def test_actual_publish_preserves_empty_zero_false_constants(value, kind):
+    from app.core.mapping_sql import MappingSqlService
+    service, _, snapshot = publication_fixture()
+    snapshot["mapping_rows"][0].update(mapping_mode="constant", constant_value=value, target_type=kind, source_columns=[])
+    snapshot["relation_graph"]["value_bindings"] = [{"binding_id": "value:name", "value": value, "data_type": kind}]
+    literal = MappingSqlService._compile_constant(value, kind)
+    snapshot["mapping_preview_sql"] = f"SELECT {literal} AS NAME FROM D.S.A a"
+    snapshot["mapping_sql"] = "INSERT INTO D.S.T (NAME) " + snapshot["mapping_preview_sql"]
+    service.publish_sttm("42", STTMPublishRequest(workspace_snapshot=snapshot), user_id="u")
+    captured = service._async_jobs.enqueue.call_args.kwargs["payload"]["snapshot"]
+    assert captured["mapping_rows"][0]["constant_value"] == value
+    assert captured["_publication_validation"]["sql"] == snapshot["mapping_sql"]
+
+
+def test_actual_publish_all_45_drafts_included_and_cte_population_checked():
+    service, _, snapshot = publication_fixture()
+    snapshot["relation_graph"]["nodes"] = [{"relation_id": "cte", "kind": "CTE", "alias": "c",
+        "sql_text": "SELECT NAME FROM D.S.A WHERE NAME IS NOT NULL", "output_columns": [{"name": "NAME"}]}]
+    snapshot["mapping_rows"] = [{"id": str(index), "target_column": f"NAME_{index}", "source_columns": ["c.NAME"],
+        "target_type": "VARCHAR", "rule": "Direct", "status": "VALIDATION_FAILED"} for index in range(45)]
+    from app.core.mapping_sql import MappingSqlService
+    from app.schema.mapping_sql import MappingSqlCompileRequest
+    compiled = MappingSqlService(session=None, analyst_client=None).compile(MappingSqlCompileRequest(
+        relation_graph=snapshot["relation_graph"], target_table=snapshot["target_table"], validate_with_explain=False,
+        mappings=[{**row, "status": "MAPPED"} for row in snapshot["mapping_rows"]]))
+    snapshot.update(mapping_sql=compiled.generated_sql, mapping_preview_sql=compiled.preview_sql)
+    service.publish_sttm("42", STTMPublishRequest(workspace_snapshot=snapshot), user_id="u")
+    assert len(service._async_jobs.enqueue.call_args.kwargs["payload"]["snapshot"]["mapping_rows"]) == 45
+    service.autosave_sttm.reset_mock()
+    snapshot["relation_graph"]["nodes"][0]["sql_text"] = "SELECT NAME FROM D.S.A"
+    from app.core.exceptions import AppValidationError
+    with pytest.raises(AppValidationError, match="does not match"):
+        service.publish_sttm("42", STTMPublishRequest(workspace_snapshot=snapshot), user_id="u")
+    service.autosave_sttm.assert_not_called()
+
+
+def test_publish_route_permission_and_invalid_artifact_cannot_be_bypassed(monkeypatch):
+    import app.api
+    from app.routers import projects
+    from app.core.exceptions import AppValidationError
+    from fastapi import BackgroundTasks, HTTPException
+    service, _, snapshot = publication_fixture()
+    snapshot["mapping_sql"] = "SELECT 1 AS NAME"
+    permissions = SimpleNamespace(can_publish=False)
+    monkeypatch.setattr(projects, "get_current_principal", lambda _: SimpleNamespace(
+        snowflake_user="u", user_id="u", permissions=permissions))
+    tasks = BackgroundTasks()
+    payload = STTMPublishRequest(workspace_snapshot=snapshot)
+    with pytest.raises(HTTPException) as error:
+        projects.publish_sttm(None, tasks, "42", payload, service, Mock())
+    assert error.value.status_code == 403
+    permissions.can_publish = True
+    with pytest.raises(AppValidationError):
+        projects.publish_sttm(None, tasks, "42", payload, service, Mock())
+    service.autosave_sttm.assert_not_called()
+    service._async_jobs.enqueue.assert_not_called()
+    assert not tasks.tasks
+
+
+def test_actual_successful_publish_retry_does_not_revalidate_or_duplicate_side_effects():
+    service, statements, snapshot = publication_fixture()
+    payload = STTMPublishRequest(request_id="same", workspace_snapshot=snapshot)
+    first = service.publish_sttm("42", payload, user_id="u")
+    version = copy.deepcopy(service._async_jobs.enqueue.call_args.kwargs["payload"]["snapshot"])
+    service.autosave_sttm.reset_mock()
+    service.list_project_attributes.side_effect = AssertionError("retry must return captured version")
+    service._session.sql = lambda *args, **kwargs: SimpleNamespace(collect=lambda: [Row(
+        VERSION_ID=7, VERSION_NUMBER=2, SNAPSHOT_ID="snap", VERSION_PAYLOAD=version)])
+    service._async_jobs.for_snapshot.return_value = {"JOB_ID": "job", "STATUS": "completed"}
+    assert service.publish_sttm("42", payload, user_id="u").version_id == first.version_id
+    service.autosave_sttm.assert_not_called()
+    service._async_jobs.enqueue.assert_called_once()
+
+
+def test_actual_publication_reloads_values_and_rejects_stale_inlined_sql():
+    from app.core.exceptions import AppValidationError
+    service, statements, snapshot = publication_fixture()
+    service.list_project_attributes.return_value = [SimpleNamespace(attribute_name="Firm", attribute_value="new", attribute_type="VARCHAR")]
+    row = snapshot["mapping_rows"][0]
+    row.update(mapping_mode="attribute", attribute_name="Firm", constant_value="$Firm", source_columns=[])
+    snapshot["relation_graph"]["value_bindings"] = [{"binding_id": "value:name", "value": "$Firm", "resolved_value": "old", "resolution_status": "resolved"}]
+    snapshot["mapping_sql"] = "INSERT INTO D.S.T (NAME) SELECT 'old' AS NAME FROM D.S.A a"
+    snapshot["mapping_preview_sql"] = "SELECT 'old' AS NAME FROM D.S.A a"
+    with pytest.raises(AppValidationError, match="does not match"):
+        service.publish_sttm("42", STTMPublishRequest(workspace_snapshot=snapshot), user_id="u")
+    service.autosave_sttm.assert_not_called()
+    snapshot["mapping_sql"] = snapshot["mapping_sql"].replace("'old'", "$Firm")
+    snapshot["mapping_preview_sql"] = snapshot["mapping_preview_sql"].replace("'old'", "$Firm")
+    service.publish_sttm("42", STTMPublishRequest(workspace_snapshot=snapshot), user_id="u")
+    assert any(sql == "EXPLAIN USING TEXT " + snapshot["mapping_sql"].replace("$Firm", "'new'") for sql, _ in statements)
+
+
+def compile_publication_snapshot(snapshot):
+    from app.core.mapping_sql import MappingSqlService
+    from app.schema.mapping_sql import MappingSqlCompileRequest
+    compiled = MappingSqlService(session=None, analyst_client=None).compile(MappingSqlCompileRequest(
+        relation_graph=snapshot["relation_graph"], target_table=snapshot["target_table"],
+        driving_relation_id=snapshot.get("driving_relation_id"), validate_with_explain=False,
+        mappings=[{**row, "status": "MAPPED"} for row in snapshot["mapping_rows"]]))
+    snapshot.update(mapping_sql=compiled.generated_sql, mapping_preview_sql=compiled.preview_sql)
+
+
+@pytest.mark.parametrize("quoted", [False, True])
+@pytest.mark.parametrize("change", ["rename", "uncorrelate", "self-join-owner"])
+def test_actual_publication_preserves_correlated_cte_binding_ownership(quoted, change):
+    from app.core.exceptions import AppValidationError
+    service, statements, snapshot = publication_fixture()
+    outer, inner = ('"Outer"', '"Inner"') if quoted else ('a', 'b')
+    sql = f'SELECT {outer}.NAME FROM D.S.A {outer} WHERE EXISTS (SELECT 1 FROM D.S.B {inner} WHERE {inner}.ID = {outer}.ID)'
+    snapshot["source_tables"].append({"database": "D", "schema": "S", "table": "B"})
+    if change == "self-join-owner":
+        sql = f'SELECT {outer}.NAME FROM D.S.A {outer} JOIN D.S.A {inner} ON {outer}.ID = {inner}.ID'
+    snapshot["relation_graph"]["nodes"] = [{"relation_id": "cte", "kind": "CTE", "alias": "c",
+        "sql_text": sql, "output_columns": [{"name": "NAME"}]}]
+    snapshot["mapping_rows"][0]["source_columns"] = ["c.NAME"]
+    compile_publication_snapshot(snapshot)
+    for field in ("mapping_sql", "mapping_preview_sql"):
+        if change == "rename":
+            snapshot[field] = snapshot[field].replace(outer, '"RenamedOuter"').replace(inner, '"RenamedInner"')
+        elif change == "uncorrelate":
+            snapshot[field] = snapshot[field].replace(f"{inner}.ID = {outer}.ID", f"{inner}.ID = {inner}.ID")
+        else:
+            snapshot[field] = snapshot[field].replace(f"{outer}.NAME", f"{inner}.NAME")
+    if change == "rename":
+        service.publish_sttm("42", STTMPublishRequest(workspace_snapshot=snapshot), user_id="u")
+        assert any(sql.startswith("EXPLAIN") for sql, _ in statements)
+    else:
+        with pytest.raises(AppValidationError, match="does not match"):
+            service.publish_sttm("42", STTMPublishRequest(workspace_snapshot=snapshot), user_id="u")
+        service.autosave_sttm.assert_not_called()
+        service._async_jobs.enqueue.assert_not_called()
+        assert not any(sql.startswith("EXPLAIN") or sql == "BEGIN TRANSACTION" for sql, _ in statements)
+        # The fake session would accept EXPLAIN: it is not a semantic proof.
+
+
+@pytest.mark.parametrize("case", ["hidden", "nested", "unused", "qualified-shadow", "quoted-case",
+                                  "selected", "internal-lineage", "wrong-branch", "stale-definition"])
+def test_actual_publication_checks_full_physical_dependencies_and_branch_lineage(case):
+    from app.core.exceptions import AppValidationError
+    service, statements, snapshot = publication_fixture()
+    sql = "SELECT NAME FROM SECRET.S.UNSELECTED"
+    if case == "nested": sql = "WITH local AS (SELECT NAME FROM SECRET.S.UNSELECTED) SELECT NAME FROM local"
+    if case == "unused": sql = "WITH unused AS (SELECT NAME FROM SECRET.S.UNSELECTED) SELECT NAME FROM D.S.A"
+    if case == "qualified-shadow": sql = "WITH UNSELECTED AS (SELECT NAME FROM D.S.A) SELECT NAME FROM SECRET.S.UNSELECTED"
+    if case == "quoted-case": sql = 'SELECT NAME FROM D.S."a"'
+    node = {"relation_id": "cte", "kind": "CTE", "alias": "c", "sql_text": sql, "output_columns": [{"name": "NAME"}]}
+    snapshot["relation_graph"]["nodes"] = [node]
+    snapshot["mapping_rows"][0]["source_columns"] = ["c.NAME"]
+    lineage = {"database": "SECRET", "schema": "S", "table": "UNSELECTED"}
+    if case == "selected": snapshot["source_tables"].append(lineage)
+    if case in {"internal-lineage", "wrong-branch", "stale-definition"}:
+        snapshot["derived_sources"] = [{"id": "cte", "is_selected": True, "sql_text": sql,
+                                        "base_source_tables": [lineage]}]
+        if case == "wrong-branch": snapshot["derived_sources"][0]["id"] = "different-cte"
+        if case == "stale-definition": snapshot["derived_sources"][0]["sql_text"] = "SELECT NAME FROM D.S.A"
+    compile_publication_snapshot(snapshot)
+    if case in {"selected", "internal-lineage"}:
+        service.publish_sttm("42", STTMPublishRequest(workspace_snapshot=snapshot), user_id="u")
+        assert any(sql.startswith("EXPLAIN") for sql, _ in statements)
+    else:
+        with pytest.raises(AppValidationError, match="outside|disagrees"):
+            service.publish_sttm("42", STTMPublishRequest(workspace_snapshot=snapshot), user_id="u")
+        service.autosave_sttm.assert_not_called()
+        service._async_jobs.enqueue.assert_not_called()
+        assert not any(sql.startswith("EXPLAIN") or sql == "BEGIN TRANSACTION" for sql, _ in statements)
+
+
+@pytest.mark.parametrize("before, after, equal", [
+    ('WITH c AS (SELECT a.NAME FROM D.S.A a) SELECT l.NAME FROM c l JOIN c r ON l.NAME=r.NAME',
+     'WITH renamed AS (SELECT x.NAME FROM D.S.A x) SELECT lhs.NAME FROM renamed lhs JOIN renamed rhs ON lhs.NAME=rhs.NAME', True),
+    ('WITH c AS (SELECT a.NAME FROM D.S.A a) SELECT l.NAME FROM c l JOIN c r ON l.NAME=r.NAME',
+     'WITH c AS (SELECT a.NAME FROM D.S.A a) SELECT r.NAME FROM c l JOIN c r ON l.NAME=r.NAME', False),
+    ('SELECT x.NAME FROM (SELECT a.NAME FROM D.S.A a) x',
+     'SELECT y.NAME FROM (SELECT b.NAME FROM D.S.A b) y', True),
+    ('SELECT x.NAME FROM D.S.A x(NAME, ID)', 'SELECT x.NAME FROM D.S.A x(ID, NAME)', False),
+    ('WITH c(NAME, ID) AS (SELECT a.NAME, a.ID FROM D.S.A a) SELECT c.NAME FROM c',
+     'WITH c(ID, NAME) AS (SELECT a.NAME, a.ID FROM D.S.A a) SELECT c.NAME FROM c', False),
+    ('SELECT a."Name" FROM D.S.A a', 'SELECT a."NAME" FROM D.S.A a', False),
+    ('SELECT a.NAME FROM D.S.A a WHERE EXISTS (SELECT 1 FROM D.S.B b WHERE b.ID=ID)',
+     'SELECT a.NAME FROM D.S.A a WHERE EXISTS (SELECT 1 FROM D.S.B b WHERE b.ID=a.ID)', False),
+])
+def test_publication_alias_matching_preserves_cte_self_join_and_column_alias_ownership(before, after, equal):
+    from app.core.mapping_sql import MappingSqlService
+    assert (MappingSqlService._artifact_tree(before) == MappingSqlService._artifact_tree(after)) is equal
+
+
+@pytest.mark.parametrize("change_owner", [False, True])
+def test_actual_publication_cte_self_join_accepts_renames_not_changed_output_owner(change_owner):
+    from app.core.exceptions import AppValidationError
+    service, _, snapshot = publication_fixture()
+    snapshot["relation_graph"]["nodes"] = [{"relation_id": "cte", "kind": "CTE", "alias": "c",
+        "sql_text": "WITH base AS (SELECT a.NAME FROM D.S.A a) SELECT lhs.NAME FROM base lhs JOIN base rhs ON lhs.NAME=rhs.NAME",
+        "output_columns": [{"name": "NAME"}]}]
+    snapshot["mapping_rows"][0]["source_columns"] = ["c.NAME"]
+    compile_publication_snapshot(snapshot)
+    for field in ("mapping_sql", "mapping_preview_sql"):
+        snapshot[field] = snapshot[field].replace("base", "renamed_base").replace("lhs", "renamed_left").replace("rhs", "renamed_right")
+        if change_owner:
+            snapshot[field] = snapshot[field].replace("SELECT renamed_left.NAME", "SELECT renamed_right.NAME")
+    if change_owner:
+        with pytest.raises(AppValidationError, match="does not match"):
+            service.publish_sttm("42", STTMPublishRequest(workspace_snapshot=snapshot), user_id="u")
+        service.autosave_sttm.assert_not_called()
+    else:
+        service.publish_sttm("42", STTMPublishRequest(workspace_snapshot=snapshot), user_id="u")
+
+
+def test_actual_publication_selected_cte_parent_lineage_is_not_an_outer_table_selection():
+    service, _, snapshot = publication_fixture()
+    parent = {"relation_id": "parent", "kind": "CTE", "alias": "p",
+              "sql_text": "SELECT NAME FROM INTERNAL.S.BASE", "output_columns": [{"name": "NAME"}]}
+    child = {"relation_id": "child", "kind": "CTE", "alias": "c", "parent_relation_ids": ["parent"],
+             "sql_text": "SELECT NAME FROM p", "output_columns": [{"name": "NAME"}]}
+    snapshot["relation_graph"]["nodes"] = [parent, child]
+    snapshot["driving_relation_id"] = "child"
+    snapshot["mapping_rows"][0]["source_columns"] = ["c.NAME"]
+    snapshot["derived_sources"] = [
+        {"id": "parent", "is_selected": False, "sql_text": parent["sql_text"],
+         "base_source_tables": [{"database": "INTERNAL", "schema": "S", "table": "BASE"}]},
+        {"id": "child", "is_selected": True, "sql_text": child["sql_text"], "parent_derived_source_ids": ["parent"]},
+    ]
+    compile_publication_snapshot(snapshot)
+    service.publish_sttm("42", STTMPublishRequest(workspace_snapshot=snapshot), user_id="u")
+
+
+def test_actual_publication_optimization_requires_synchronized_row_definitions():
+    from app.core.exceptions import AppValidationError
+    service, _, snapshot = publication_fixture()
+    snapshot["mapping_rows"][0].update(expression="COALESCE(a.NAME, a.NAME)", rule="Custom")
+    # EXPLAIN success/client flags cannot stand in for the missing synchronization.
+    snapshot["compiled_mapping_ready"] = True
+    with pytest.raises(AppValidationError, match="synchronize"):
+        service.publish_sttm("42", STTMPublishRequest(workspace_snapshot=snapshot), user_id="u")
+    service.autosave_sttm.assert_not_called()
+    from app.core.mapping_sql import MappingSqlService
+    from app.schema.mapping_sql import MappingSqlParseRequest
+    parsed = MappingSqlService(session=service._session, analyst_client=None).parse(MappingSqlParseRequest(
+        sql=snapshot["mapping_preview_sql"], known_tables=snapshot["source_tables"],
+        current_workspace={"target_table": "D.S.T"}))
+    assert parsed.valid
+    snapshot["mapping_rows"] = [{**parsed.parsed_workspace["mapping_rows"][0], "id": "name", "target_type": "VARCHAR"}]
+    compile_publication_snapshot(snapshot)
+    service.publish_sttm("42", STTMPublishRequest(workspace_snapshot=snapshot), user_id="u")
 
 
 def test_publication_cannot_silently_lose_missing_referenced_evidence():

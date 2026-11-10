@@ -17,7 +17,7 @@ def test_source_v3_protocol_has_bounded_evidence_requests_and_backend_modes():
     assert 'decision_basis.citations' in text and 'val:$NAME' in text
     assert 'meta.delegation=' not in text
     assert spec["models"]["orchestration"] == "claude-haiku-4-5"
-    assert spec["orchestration"]["budget"] == {"seconds": 60, "tokens": 16000}
+    assert spec["orchestration"]["budget"] == {"seconds": 300, "tokens": 16000}
 
 
 def test_specialist_and_fir_specs_preserve_execution_authority():

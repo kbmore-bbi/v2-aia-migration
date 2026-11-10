@@ -15,6 +15,11 @@ def _completed_model_envelope(raw):
                 raise ValueError("Specialist envelope contains duplicate fields")
             result[key] = value
         return result
+    if isinstance(raw, str):
+        # Models occasionally wrap the envelope in a fence or a sentence; the
+        # strict duplicate/constant checks below still apply to the object.
+        from app.core.sttm_builder import _extract_json_object
+        raw = _extract_json_object(raw)
     envelope = json.loads(raw, object_pairs_hook=unique_object, parse_constant=invalid_constant)
     if type(envelope) is not dict or ("data" in envelope and type(envelope["data"]) is not dict):
         raise ValueError("Specialist requires a structured model envelope")

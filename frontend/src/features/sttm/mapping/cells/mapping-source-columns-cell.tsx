@@ -1,5 +1,6 @@
 'use client';
 
+import { businessReviewText } from '../mapping-review-model';
 import { useState } from 'react';
 import type { SxProps, Theme } from '@mui/material/styles';
 
@@ -416,7 +417,7 @@ export const MappingSourceColumnsCell = ({
           </AiaTooltip>
         </AiaBox>
         {scopeWarning ? <AiaTooltip title={scopeWarning} arrow>
-          <AiaText role="status" sx={{fontSize:'0.72rem', overflowWrap:'anywhere'}}>Outside source scope — review binding</AiaText>
+          <AiaText role="status" sx={{fontSize:'0.72rem', overflowWrap:'anywhere'}}>Outside selected sources</AiaText>
         </AiaTooltip> : null}
         {(visibleFirCandidates.length || visibleCandidates.length) ? (
           <AiaBox sx={{ display: 'grid', gap: 0.5 }}>
@@ -436,7 +437,7 @@ export const MappingSourceColumnsCell = ({
             >
               {candidatesExpanded
                 ? 'Hide candidates'
-                : `Review candidates (${visibleFirCandidates.length || visibleCandidates.length})`}
+                : `View candidates (${visibleFirCandidates.length || visibleCandidates.length})`}
             </AiaButton>
             {candidatesExpanded ? (
               <AiaBox
@@ -466,7 +467,7 @@ export const MappingSourceColumnsCell = ({
                         </AiaText>
                       </AiaTooltip>
                       <AiaText sx={{ mt: 0.2, fontSize: '0.66rem', color: '#475569', lineHeight: 1.4 }}>
-                        {candidate.businessRationale || candidate.evidenceSummary || candidate.title}
+                        {businessReviewText(candidate.businessRationale) || businessReviewText(candidate.evidenceSummary) || businessReviewText(candidate.title)}
                       </AiaText>
                     </AiaBox>
                     <AiaBox sx={{ display: 'flex', gap: 0.5, flexWrap: 'wrap' }}>
@@ -499,7 +500,7 @@ export const MappingSourceColumnsCell = ({
                         }}
                         sx={{ minHeight: 26, px: 0.9, textTransform: 'none', fontSize: '0.68rem' }}
                       >
-                        Keep Unresolved
+                        Keep current mapping
                       </AiaButton>
                     </AiaBox>
                   </AiaBox>
@@ -525,7 +526,7 @@ export const MappingSourceColumnsCell = ({
                         </AiaText>
                         <AiaText sx={{ mt: 0.15, fontSize: '0.66rem', color: '#64748b', lineHeight: 1.35 }}>
                           {index === 0
-                            ? confidenceReason || businessMeaning || 'Best compatible source candidate.'
+                            ? businessReviewText(confidenceReason) || businessReviewText(businessMeaning) || 'Source candidate.'
                             : 'Alternative compatible source candidate.'}
                         </AiaText>
                       </AiaBox>

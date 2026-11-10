@@ -5,6 +5,7 @@ import hashlib
 import json
 from typing import Any
 
+from app.core.mapping_contracts import has_mapping_definition
 from app.core.mapping_sql import MappingSqlService
 from app.schema.mapping_sql import MappingSqlCompileRequest, MappingSqlMappingItem
 from app.schema.sttm_builder import RelationGraphContext
@@ -36,14 +37,17 @@ def validate_saved_mapping(snapshot: dict[str, Any], *, project_id: str, compile
     if not isinstance(filters, dict):
         raise ValueError("Unsupported saved population contract")
     rows = [row for row in snapshot.get("mapping_rows") or []
-            if isinstance(row, dict) and str(row.get("status") or "").lower() == "mapped"]
+            if isinstance(row, dict) and (has_mapping_definition(row)
+                or str(row.get("status") or "").lower() == "mapped")]
+    if any(not has_mapping_definition(row) for row in rows):
+        raise ValueError("Validation requires concrete mapped definitions")
     targets = [str(row.get("target_column") or "") for row in rows]
     if not rows or any(not target for target in targets) or len(set(targets)) != len(targets):
         raise ValueError("Validation requires unique mapped targets")
     mappings = []
     binding_ids = {binding.binding_id for binding in graph.value_bindings}
     for row in rows:
-        value = dict(row)
+        value = {**row, "status": "MAPPED"}
         if value.get("mapping_mode") in {"constant", "attribute"}:
             binding_id = f"value:{value.get('id')}"
             if binding_id not in binding_ids:

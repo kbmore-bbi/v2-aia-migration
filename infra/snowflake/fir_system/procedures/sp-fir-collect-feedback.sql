@@ -14,9 +14,95 @@ EXECUTE AS OWNER
 AS
 $$
 import json
+import re
 import uuid
 import hashlib
 from datetime import datetime
+
+
+_FIR_360_MERGE = re.compile(
+    r"^\s*MERGE INTO (?P<table>\S+) target\s+USING \(SELECT \? AS FIR_RECORD_KEY\) source\s+"
+    r"ON target\.FIR_RECORD_KEY = source\.FIR_RECORD_KEY\s+"
+    r"WHEN NOT MATCHED THEN INSERT \((?P<cols>[^)]*)\)\s*VALUES \((?P<vals>.*)\)\s*$", re.S)
+
+
+def _top_level_split(text: str) -> list:
+    parts, depth, quoted, current = [], 0, False, ''
+    for char in text:
+        if char == "'":
+            quoted = not quoted
+        elif not quoted and char == '(':
+            depth += 1
+        elif not quoted and char == ')':
+            depth -= 1
+        if char == ',' and depth == 0 and not quoted:
+            parts.append(current.strip())
+            current = ''
+        else:
+            current += char
+    parts.append(current.strip())
+    return parts
+
+
+class _BatchedFir360Session:
+    """Coalesce per-row idempotent FIR 360 MERGEs into multi-row MERGEs.
+
+    A large backlog used to issue one round trip per stream row inside the
+    capture transaction and exceed the warehouse statement timeout, which
+    rolled back every collector. Rows keep their order: any other statement
+    flushes pending rows first, and the first row per record key wins, exactly
+    as sequential MERGE ... WHEN NOT MATCHED would.
+    """
+
+    def __init__(self, session, batch_size: int = 100):
+        self._session, self._batch_size = session, batch_size
+        self._pending_sql, self._pending = None, []
+
+    def sql(self, query, params=None):
+        if params is not None and _FIR_360_MERGE.match(query):
+            if self._pending_sql is not None and query != self._pending_sql:
+                self.flush()
+            self._pending_sql = query
+            self._pending.append(list(params))
+            if len(self._pending) >= self._batch_size:
+                self.flush()
+            return _NoRows()
+        self.flush()
+        return self._session.sql(query, params) if params is not None else self._session.sql(query)
+
+    def flush(self) -> None:
+        if not self._pending:
+            return
+        query, rows = self._pending_sql, self._pending
+        self._pending_sql, self._pending = None, []
+        match = _FIR_360_MERGE.match(query)
+        expressions, index = [], 0
+        for expression in _top_level_split(match.group('vals')):
+            while '?' in expression:
+                index += 1
+                expression = expression.replace('?', f'P{index}', 1)
+            expressions.append(expression)
+        width = index + 1  # FIR_RECORD_KEY from USING, then the VALUES binds
+        if any(len(row) != width for row in rows):
+            raise ValueError('FIR 360 MERGE bind count does not match its template')
+        columns = ', '.join([f'column1 AS RN', 'column2 AS FIR_RECORD_KEY']
+                            + [f'column{position + 2} AS P{position}' for position in range(1, width)])
+        projected = ', '.join(f'{expression} AS V{position}' for position, expression in enumerate(expressions))
+        placeholders = ', '.join('(' + ', '.join(['?'] * (width + 1)) + ')' for _ in rows)
+        inserted = ', '.join(f'source.V{position}' for position in range(len(expressions)))
+        self._session.sql(
+            f"MERGE INTO {match.group('table')} target USING ("
+            f"SELECT FIR_RECORD_KEY, {projected} FROM (SELECT {columns} FROM VALUES {placeholders}) "
+            f"QUALIFY ROW_NUMBER() OVER (PARTITION BY FIR_RECORD_KEY ORDER BY RN) = 1"
+            f") source ON target.FIR_RECORD_KEY = source.FIR_RECORD_KEY "
+            f"WHEN NOT MATCHED THEN INSERT ({match.group('cols')}) VALUES ({inserted})",
+            [value for number, row in enumerate(rows) for value in [number, *row]],
+        ).collect()
+
+
+class _NoRows:
+    def collect(self):
+        return []
 
 
 def _generate_record_key(source_type: str, event_type: str, entity_ids: list, user_id: str, session_id: str) -> str:
@@ -140,11 +226,16 @@ def collect_feedback(session) -> dict:
         ('recommendation_outcomes', 'STM_FIR_RECOMMENDATION_OUTCOMES', _collect_recommendation_outcomes),
     )
 
+    batch = _BatchedFir360Session(session)
     session.sql("BEGIN TRANSACTION").collect()
     try:
         for source, stream_name, collector in collectors:
             errors_before = len(results['errors'])
-            results['collected_by_source'][source] = collector(session, results)
+            results['collected_by_source'][source] = collector(batch, results)
+            try:
+                batch.flush()
+            except Exception as e:
+                results['errors'].append(f'{source}: {str(e)}')
             if len(results['errors']) == errors_before:
                 try:
                     _drain_stream(session, stream_name)

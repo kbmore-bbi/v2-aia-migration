@@ -1,3 +1,5 @@
+import { hasMappingDefinition } from './row-validation-state';
+import { validationDigest } from './validation-context';
 import type { DatabaseNode, DerivedSource, JoinConfig, MappingState, TableNode } from "@/features/sttm/types/sttm.types";
 import {
   resolveSelectedSourceTables,
@@ -14,6 +16,18 @@ type ValidationSignatureInput = {
   projectId?: string | null;
   firmValues?: unknown;
   semanticContext?: unknown;
+  sourceAttributeGroups?: unknown;
+  targetAttributeGroup?: unknown;
+  sourceQuerySql?: string;
+  sourceQueryModifiers?: unknown;
+  validationValuesSignature?: string | null;
+  mappingSql?: string;
+  mappingPreviewSql?: string;
+  mappingSqlVariant?: string | null;
+  compiledMappingSql?: string;
+  compiledMappingPreviewSql?: string;
+  compiledMappingContextHash?: string | null;
+  pendingManualEditSnapshots?: Record<string, unknown>;
   sourceDatabases: DatabaseNode[];
   sources: TableNode[];
   targetDatabases: DatabaseNode[];
@@ -27,16 +41,6 @@ type ValidationSignatureInput = {
   sourceOrderBySql: string;
 };
 
-/** FNV-1a: short, stable digest so the persisted marker stays small. */
-function digest(value: string): string {
-  let hash = 0x811c9dc5;
-  for (let index = 0; index < value.length; index += 1) {
-    hash ^= value.charCodeAt(index);
-    hash = Math.imul(hash, 0x01000193) >>> 0;
-  }
-  return `${hash.toString(36)}-${value.length.toString(36)}`;
-}
-
 /**
  * Fingerprint of everything that changes the generated SQL: Select Tables (sources,
  * CTEs, target, driving table, joins, filters) and Map · Transform · Validate (mapped
@@ -47,17 +51,20 @@ function digest(value: string): string {
  */
 export function computeMappingValidationSignature(state: ValidationSignatureInput): string {
   const sources = resolveSelectedSourceTables(state)
-    .map((table) => table.qualifiedName.toUpperCase())
+    .map((table) => table.qualifiedName)
     .sort();
-  const target = resolveSelectedTargetTable(state)?.qualifiedName.toUpperCase() ?? null;
+  const target = resolveSelectedTargetTable(state)?.qualifiedName ?? null;
   const derived = state.derivedSources
     .filter((source) => source.isSelected)
     .map((source) => ({ id: source.id, sql: source.sqlText ?? "" }))
     .sort((left, right) => left.id.localeCompare(right.id));
   const mappings = state.mappings
-    .filter((mapping) => mapping.status === "MAPPED")
+    .filter(hasMappingDefinition)
     .map((mapping) => ({
       targetColumn: mapping.targetColumn,
+      targetSqlName: mapping.targetSqlName,
+      attributeName: mapping.attributeName,
+      nlRule: mapping.nlRule,
       targetType: mapping.targetType,
       sourceColumn: mapping.sourceColumn,
       sourceColumns: mapping.sourceColumns,
@@ -68,9 +75,20 @@ export function computeMappingValidationSignature(state: ValidationSignatureInpu
       sourceDependencies: mapping.sourceDependencies,
       valueBindingIds: mapping.valueBindingIds,
     }));
-  return digest(
+  return 'artifact-v2:' + validationDigest(
     JSON.stringify({
       projectId: state.projectId,
+      sourceAttributeGroups: state.sourceAttributeGroups,
+      targetAttributeGroup: state.targetAttributeGroup,
+      sourceQuerySql: state.sourceQuerySql,
+      sourceQueryModifiers: state.sourceQueryModifiers,
+      contextValues: state.validationValuesSignature,
+      mappingSql: state.mappingSql,
+      mappingPreviewSql: state.mappingPreviewSql,
+      mappingSqlVariant: state.mappingSqlVariant,
+      compiledMappingSql: state.compiledMappingSql,
+      compiledMappingPreviewSql: state.compiledMappingPreviewSql,
+      compiledMappingContextHash: state.compiledMappingContextHash,
       firmValues: state.firmValues,
       semanticContext: state.semanticContext,
       sources,
@@ -86,13 +104,18 @@ export function computeMappingValidationSignature(state: ValidationSignatureInpu
   );
 }
 
+export function currentMappingIsValidated(state: ValidationSignatureInput & {sqlValidatedSignature?: string | null}): boolean {
+  return !Object.keys(state.pendingManualEditSnapshots ?? {}).length
+    && Boolean(state.sqlValidatedSignature && state.sqlValidatedSignature === computeMappingValidationSignature(state));
+}
+
 export function readValidatedSignature(
   validationHistory: unknown,
 ): string | null {
   if (!Array.isArray(validationHistory)) return null;
   for (let index = validationHistory.length - 1; index >= 0; index -= 1) {
     const entry = validationHistory[index] as Record<string, unknown> | null;
-    if (entry && entry.kind === MAPPING_SQL_VALIDATION_KIND && typeof entry.signature === "string") {
+    if (entry && entry.kind === MAPPING_SQL_VALIDATION_KIND && entry.valid !== false && typeof entry.signature === "string") {
       return entry.signature;
     }
   }

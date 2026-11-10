@@ -67,6 +67,15 @@ def deny(*args, **kwargs):
     pytest.fail("Fully preserved job attempted worker or model preflight")
 
 
+@pytest.fixture
+def empty_value_session():
+    def sql(query, params):
+        assert "SELECT ATTRIBUTE_NAME, ATTRIBUTE_TYPE, ATTRIBUTE_VALUE" in query
+        assert params == ["501"]
+        return SimpleNamespace(collect=lambda: [])
+    return SimpleNamespace(sql=sql)
+
+
 def test_owned_modules_import_from_target_worktree():
     assert Path(module.__file__).resolve().parents[2] == Path(__file__).resolve().parents[1]
 
@@ -200,7 +209,7 @@ def test_fast_preflight_oversize_is_local_partial_not_job_failure(monkeypatch, b
 
 @pytest.mark.parametrize("prepare", [False, True])
 @pytest.mark.parametrize("blocked_count", [1, 10])
-def test_durable_preflight_preserves_27_and_terminates_with_blocked_targets(monkeypatch, prepare, blocked_count):
+def test_durable_preflight_preserves_27_and_terminates_with_blocked_targets(monkeypatch, prepare, blocked_count, empty_value_session):
     from app.core.sttm_builder import STTMBuilderService
     client = proxy(AUTO_MAP_PIPELINE_V2=True, SNOWFLAKE_DATABASE="DB", SNOWFLAKE_SCHEMA="META")
     req = authored(pending=10, expressions=tuple(f"src.COL_{index}" for index in range(27)))
@@ -235,7 +244,7 @@ def test_durable_preflight_preserves_27_and_terminates_with_blocked_targets(monk
         assert kwargs["required"] is True
         persisted.append(deepcopy(record))
     monkeypatch.setattr(client, "_persist_job", persist)
-    monkeypatch.setattr(client, "_open_job_client", lambda headers: SimpleNamespace(session=object(), close=finished.set))
+    monkeypatch.setattr(client, "_open_job_client", lambda headers: SimpleNamespace(session=empty_value_session, close=finished.set))
     monkeypatch.setattr(client, "_claim_job_lease", lambda *args, **kwargs: True)
     class WorkerHTTP:
         def __init__(self, **kwargs):
@@ -363,7 +372,7 @@ def test_runner_quarantines_invalid_resume_receipts_before_publication(monkeypat
     for result in (bad["response"]["result"], bad["response"]["data"]["result"]):
         next(iter(result["mappings"].values()))["source_attributes"] = ["WRONG_SOURCE_PRIVATE_MARKER"]
     job_id = str(uuid.uuid4())
-    record = {"job_id": job_id, "request_id": req.request_id, "owner": "ALICE", "status": "running",
+    record = {"scoring_policy_version": module.SCORING_POLICY_VERSION, "job_id": job_id, "request_id": req.request_id, "owner": "ALICE", "status": "running",
         "stage": "source_mapping", "request_envelope": root.model_dump(mode="json"),
         "partial_responses": [valid, bad], "completed_batch_count": 2, "completed_attribute_count": 4,
         "batch_count": 2, "state_version": 0, "response": None, "error": None}
@@ -531,7 +540,7 @@ def test_durable_runner_deadline_retains_completed_receipt_and_truthful_counts(m
         partials = [{"batch_index": 0, "batch_identity": client._batch_identity(root, batches[0]),
             "target_attributes": [item.target_attribute for item in batches[0]], "attribute_count": len(batches[0]),
             "response": response.model_dump(mode="json")}]
-    record = {"job_id": str(uuid.uuid4()), "request_id": root.request_id, "owner": "ALICE",
+    record = {"scoring_policy_version": module.SCORING_POLICY_VERSION, "job_id": str(uuid.uuid4()), "request_id": root.request_id, "owner": "ALICE",
         "status": "running", "stage": "source_mapping", "request_envelope": root.model_dump(mode="json"),
         "partial_responses": partials, "completed_batch_count": len(partials),
         "completed_attribute_count": 2 + (len(batches[0]) if resume_valid else 0), "state_version": 0}
@@ -733,6 +742,33 @@ def test_explicit_reevaluation_calls_worker_and_counts_replacements_not_new(monk
     assert result.meta["automap_preserved_targets"] == [name for name in ["COL_0", "COL_1"] if name not in expected]
 
 
+@pytest.mark.parametrize("project", ["301", "501", "502"])
+@pytest.mark.parametrize("mode,scope,reevaluate", [
+    ("reeval_all", ["COL_0", "COL_1", "COL_2"], None),
+    ("preserve_and_complete", ["COL_2"], None),
+    ("reeval_selected", ["COL_0"], ["COL_0"]),
+    ("reeval_selected", ["COL_0", "COL_2"], ["COL_0"]),
+])
+def test_global_project_dispatch_keeps_exact_target_scope(monkeypatch, project, mode, scope, reevaluate):
+    client = AutoMappingProxyClient(Settings(_env_file=None,
+        AUTO_MAPPING_SERVICE_URL="http://worker.internal:8000", AUTO_MAPPING_PROXY_BATCH_SIZE=2,
+        AUTOMAP_FAST_PATH_V1=True, AUTOMAP_FAST_PROJECT_IDS="*"))
+    req = authored(pending=1)
+    req.context.project_id = project
+    req.data.attributes = [item for item in req.data.attributes if item.target_attribute in scope]
+    req.meta = {"auto_map_resolution_mode": mode, "auto_map_target_scope": scope}
+    if reevaluate is not None:
+        req.meta["auto_map_reevaluate_targets"] = reevaluate
+    before = req.model_dump(mode="json")
+    calls = []
+    monkeypatch.setattr(client, "_invoke_batch", lambda batch, **kwargs: (
+        calls.extend(item.target_attribute for item in batch.data.attributes), _response(batch))[1])
+    result = client._invoke_with_headers(req, headers={})
+    assert sorted(calls) == sorted(scope)
+    assert sorted(result.result.mappings) == sorted(scope)
+    assert req.model_dump(mode="json") == before
+
+
 @pytest.mark.parametrize("mode, choices", [("bogus", None), ({}, None), ("reeval_selected", None),
     ("reeval_selected", []), ("reeval_selected", ["COL_99"]), ("reeval_selected", ["COL_0", "COL_0"]),
     ("preserve_and_complete", ["COL_0"]), ("reeval_all", ["COL_0"])])
@@ -778,12 +814,11 @@ def test_old_legacy_envelope_not_reinterpreted_on_restore():
     client = proxy()
     req = authored()
     req.meta = {}
-    restored = client._restore_resolution(req)
-    assert restored is req
-    assert client._trusted_resolution_plan(restored) is None
+    with pytest.raises(SnowflakeAgentError, match="Historical Auto-map policy"):
+        client._restore_resolution(req)
 
 
-@pytest.mark.parametrize("identity_change", [None, "baseline_hash", "partition_hash", "resolution_version"])
+@pytest.mark.parametrize("identity_change", [None, "baseline_hash", "partition_hash", "resolution_version", "scoring_policy_version"])
 def test_restart_reuses_only_exact_pending_partition(monkeypatch, identity_change):
     first = proxy()
     req = first._freeze_resolution(authored(pending=1))
@@ -802,6 +837,78 @@ def test_restart_reuses_only_exact_pending_partition(monkeypatch, identity_chang
     assert response.meta["automap_preserved_targets"] == ["COL_0", "COL_1"]
     assert response.context.workspace_context == req.context.workspace_context
     assert response.meta["auto_mapping_review"]["preserved_count"] == 2
+
+
+@pytest.mark.parametrize("location", ["request", "plan", "acceptance"])
+def test_durable_scoring_policy_is_frozen_and_cannot_be_reinterpreted(location):
+    from app.core.automap_row_candidates import SCORING_META_KEY, SCORING_POLICY_VERSION
+    client = proxy()
+    root = client._freeze_resolution(authored(pending=1))
+    assert client._batch_identity(root, root.data.attributes)['scoring_policy_version'] == SCORING_POLICY_VERSION
+    raw = root.model_dump(mode='json')
+    if location == 'request':
+        raw['meta'][SCORING_META_KEY] = 'old-policy'
+    else:
+        key = module._RESOLUTION_PLAN_KEY if location == 'plan' else '_automap_acceptance'
+        raw['meta'][key]['scoring_policy_version'] = 'old-policy'
+    with pytest.raises(SnowflakeAgentError):
+        client._restore_resolution(STTMBuilderEnvelopeRequest.model_validate(raw))
+
+
+def test_historical_job_remains_readable_but_cannot_launch_or_reinterpret(monkeypatch):
+    client = proxy()
+    req = authored()
+    historical = {'job_id': 'historical', 'status': 'running', 'owner': 'ALICE',
+        'request_envelope': req.model_dump(mode='json'), 'partial_responses': [{'old': 'receipt'}]}
+    monkeypatch.setattr(client, '_open_job_client', deny)
+    assert client._launch_job_runner('historical', req=req, headers={}, owner='ALICE', record=historical) is False
+    public = client._public_job(historical)
+    assert public['partial_responses'] == [] and public['response'] is None
+    assert public['historical_result']['partial_responses'] == [{'old': 'receipt'}]
+    assert public['results_applicable'] is False
+    assert public['status'] == 'failed'
+    assert historical['partial_responses'] == [{'old': 'receipt'}]
+
+
+@pytest.mark.parametrize('status', ['queued', 'running', 'completed', 'failed'])
+@pytest.mark.parametrize('policy', [None, 'old-policy'])
+def test_historical_terminal_and_partial_payloads_are_inspectable_not_applicable(status, policy):
+    client = proxy()
+    req = authored(pending=1)
+    response = _response(req).model_dump(mode='json')
+    record = {'job_id': 'historical', 'status': status, 'owner': 'ALICE', 'scoring_policy_version': policy,
+        'request_envelope': req.model_dump(mode='json'), 'response': response,
+        'partial_responses': [{'response': response}], 'completed_attribute_count': 3, 'completed_batch_count': 1}
+    before = deepcopy(record)
+    public = client._public_job(record)
+    assert record == before
+    assert public['response'] is None and public['partial_responses'] == []
+    assert public['completed_attribute_count'] == public['completed_batch_count'] == 0
+    assert public['historical_result'] == {'response': response, 'partial_responses': [{'response': response}]}
+    assert public['results_applicable'] is False
+    assert public['status'] == ('failed' if status in {'queued', 'running'} else status)
+    assert 'owner' not in public and 'request_envelope' not in public
+
+
+@pytest.mark.parametrize('change', ['worker_marker', 'candidate_policy'])
+def test_old_or_mixed_worker_receipts_are_quarantined(change):
+    from app.core.automap_row_candidates import SCORING_META_KEY, SCORING_POLICY_VERSION
+    from app.schema.sttm_builder import MappingCandidate
+    client = proxy()
+    root = client._freeze_resolution(authored(pending=1))
+    batches = client._build_batches(root)
+    pending = client._pending_resolution_request(root)
+    response = _response(pending)
+    if change == 'worker_marker':
+        response.meta.pop('automap_draft_validation')
+    else:
+        mapping = next(iter(response.result.mappings.values()))
+        mapping.candidates = [MappingCandidate(source_attributes=['src.COL_2'], confidence_score=.9,
+            scoring_policy_version='old-policy')]
+    partial = {'batch_index': 0, 'batch_identity': client._batch_identity(root, batches[0]),
+        'response': response.model_dump(mode='json')}
+    retained, rejected = client._resolution_receipts(root, [partial])
+    assert not retained and len(rejected) == 1
 
 
 def test_deadline_returns_without_waiting_or_persisting_late_results(monkeypatch):
@@ -851,7 +958,7 @@ def request_context():
     return request
 
 
-def test_real_prepare_and_durable_runner_all_preserved(monkeypatch):
+def test_real_prepare_and_durable_runner_all_preserved(monkeypatch, empty_value_session):
     client = proxy(AUTO_MAP_PIPELINE_V2=True)
     finished = threading.Event()
     persisted = []
@@ -865,7 +972,7 @@ def test_real_prepare_and_durable_runner_all_preserved(monkeypatch):
         assert kwargs["required"] is True
         persisted.append(deepcopy(record))
     monkeypatch.setattr(client, "_persist_job", persist)
-    monkeypatch.setattr(client, "_open_job_client", lambda headers: SimpleNamespace(session=object(), close=finished.set))
+    monkeypatch.setattr(client, "_open_job_client", lambda headers: SimpleNamespace(session=empty_value_session, close=finished.set))
     monkeypatch.setattr(client, "_claim_job_lease", lambda *args, **kwargs: True)
     monkeypatch.setattr(client, "_invoke_batch", deny)
     req = authored()
@@ -889,7 +996,7 @@ def test_real_prepare_and_durable_runner_all_preserved(monkeypatch):
 def test_fast_durable_write_checks_affected_row_ack(counts, accepted):
     client = proxy(AUTO_MAP_PIPELINE_V2=True)
     req = client._freeze_resolution(authored())
-    record = {"job_id": "ack-test", "owner": "ALICE", "state_version": 1,
+    record = {"scoring_policy_version": module.SCORING_POLICY_VERSION, "job_id": "ack-test", "owner": "ALICE", "state_version": 1,
               "request_envelope": req.model_dump(mode="json")}
     session = SimpleNamespace(sql=lambda *args, **kwargs: SimpleNamespace(collect=lambda: counts))
     if accepted:
@@ -904,7 +1011,7 @@ def test_failed_persistence_cannot_publish_partial_or_terminal_in_memory(monkeyp
     client = proxy(AUTO_MAP_PIPELINE_V2=True)
     req = client._freeze_resolution(authored(pending=1))
     job_id = str(uuid.uuid4())
-    record = {"job_id": job_id, "owner": "ALICE", "state_version": 2, "status": "running",
+    record = {"scoring_policy_version": module.SCORING_POLICY_VERSION, "job_id": job_id, "owner": "ALICE", "state_version": 2, "status": "running",
               "request_envelope": req.model_dump(mode="json"), "partial_responses": []}
     before = deepcopy(record)
     def fail(*args, **kwargs):
@@ -917,8 +1024,10 @@ def test_failed_persistence_cannot_publish_partial_or_terminal_in_memory(monkeyp
         with pytest.raises(module._AutoMapPersistenceError):
             if partial:
                 pending = client._pending_resolution_request(req)
+                response = _response(pending)
+                response.meta['batch_identity'] = client._batch_identity(req, pending.data.attributes)
                 client._record_partial_response(job_id, batch_index=0, batch_attributes=pending.data.attributes,
-                    response=_response(pending), headers={}, session=object())
+                    response=response, headers={}, session=object())
             else:
                 client._update_job(job_id, status="completed", response={"fake": "completion"}, headers={}, session=object())
         assert module._AUTO_MAP_JOBS[job_id] == before
@@ -1003,14 +1112,20 @@ def test_invalid_baseline_real_proxy_partial_then_terminal_reducer(monkeypatch, 
     if legacy_partial:
         partials[0].meta.pop("automap_resolution", None)
     original, replay = replay_proxy_in_frontend(req, partials, terminal)
-    assert replay["rows"] == [{**row, "status": "NEEDS_VALIDATION"} for row in original]
-    assert replay["trace"][-1][0]["status"] == "NEEDS_VALIDATION"
+    # A retained definition is mapped, not certified executable by its label.
+    assert replay["rows"] == original
+    assert all([{key: value for key, value in row.items() if key != "status"} for row in snapshot]
+               == [{key: value for key, value in row.items() if key != "status"} for row in original]
+               for snapshot in replay["trace"])
+    assert all(row.get("validation") is None for snapshot in replay["trace"] for row in snapshot)
+    assert all(row.get("validation") is None for row in replay["rows"])
+    assert replay["trace"][-1][0]["status"] == "MAPPED"
     assert not replay["reviews"]
     assert terminal.data.status == STTMStatus.NEEDS_INPUT
     assert terminal.meta["auto_mapping_review"]["unresolved_count"] == 1
     assert terminal.meta["automap_resolution"]["execution_status"] == "blocked"
     if not legacy_partial:
-        assert replay["trace"][0][0]["status"] == "NEEDS_VALIDATION"
+        assert replay["trace"][0][0]["status"] == "MAPPED"
         diagnostics = partials[0].meta["automap_resolution"]
         assert diagnostics["targets"] == terminal.meta["automap_resolution"]["targets"][:1]
         assert diagnostics["mode"] == "preserve_and_complete"
@@ -1082,14 +1197,23 @@ def test_authored_rule_presence_not_validity_controls_baseline_and_actual_apply(
         f"row-{index}" for index in range(len(cases)) if f"COL_{index}" in retained & pending}
     for index, row in enumerate(replay["rows"]):
         target = f"COL_{index}"
+        # Auto-map must not manufacture a successful execution receipt.
+        assert row.get("validation") is None
+        assert all(snapshot[index].get("validation") is None for snapshot in replay["trace"])
         if target in retained:
-            expected = {**original[index], "status": "NEEDS_VALIDATION"}
+            # A named UPPER rule alone has no inputs; the other retained cases
+            # contain authored SQL, business text, or an explicit constant.
+            expected = {**original[index], "status": "UNMAPPED" if index == 9 else "MAPPED"}
             assert row == expected
-            assert all(snapshot[index]["rule"] == original[index]["rule"] for snapshot in replay["trace"])
+            assert all({key: value for key, value in snapshot[index].items() if key != "status"}
+                       == {key: value for key, value in original[index].items() if key != "status"}
+                       for snapshot in replay["trace"])
         elif target in pending:
-            assert row["status"] == "NEEDS_VALIDATION"
+            assert row["status"] == "MAPPED"
             assert row["sourceColumn"] == f"DB.SRC.SOURCE.{target}"
             assert row["rule"] == "Direct"
+    assert terminal.meta["automap_resolution"]["execution_status"] == (
+        "blocked" if unresolved_count else "not_validated")
     assert req.model_dump(mode="json") == before
 
 
@@ -1146,14 +1270,14 @@ def test_http_timeout_is_bounded_by_remaining_parent_deadline(monkeypatch):
 
 
 @pytest.mark.parametrize("failure", [False, True])
-def test_actual_durable_mixed_job_freezes_and_counts_truthfully(monkeypatch, failure):
+def test_actual_durable_mixed_job_freezes_and_counts_truthfully(monkeypatch, failure, empty_value_session):
     from app.core.sttm_builder import STTMBuilderService
     client = proxy(AUTO_MAP_PIPELINE_V2=True, SNOWFLAKE_DATABASE="DB", SNOWFLAKE_SCHEMA="META")
     finished = threading.Event()
     persisted = []
     calls = []
-    # Only the unrelated semantic/FIR fetch is stubbed; run the real preparation,
-    # resolver, preflight, runner, callback, and final merge.
+    # Semantic/FIR fetches are stubbed and metadata returns an explicit empty
+    # Value roster; run real preparation, resolver, preflight and final merge.
     def prepare(self, request):
         from app.schema.sttm_builder import AgentExecutionContextV2
         request.context.execution_context = AgentExecutionContextV2(context_key="durable-mixed")
@@ -1167,7 +1291,7 @@ def test_actual_durable_mixed_job_freezes_and_counts_truthfully(monkeypatch, fai
         assert kwargs["required"] is True
         persisted.append(deepcopy(record))
     monkeypatch.setattr(client, "_persist_job", persist)
-    monkeypatch.setattr(client, "_open_job_client", lambda headers: SimpleNamespace(session=object(), close=finished.set))
+    monkeypatch.setattr(client, "_open_job_client", lambda headers: SimpleNamespace(session=empty_value_session, close=finished.set))
     monkeypatch.setattr(client, "_claim_job_lease", lambda *args, **kwargs: True)
     def invoke(batch, **kwargs):
         calls.append([item.target_attribute for item in batch.data.attributes])
@@ -1224,7 +1348,7 @@ def test_new_replica_poll_restores_backend_plan_without_resolving_again(monkeypa
     req = first._freeze_resolution(authored(pending=1))
     pending = first._pending_resolution_request(req)
     job_id = str(uuid.uuid4())
-    record = {"job_id": job_id, "request_id": req.request_id, "owner": "ALICE", "status": "running",
+    record = {"scoring_policy_version": module.SCORING_POLICY_VERSION, "job_id": job_id, "request_id": req.request_id, "owner": "ALICE", "status": "running",
         "preparation_pending": False, "batch_count": 1, "attribute_count": 3, "state_version": 5,
         "request_envelope": req.model_dump(mode="json"), "partial_responses": [{"batch_index": 0,
             "batch_identity": first._batch_identity(req, pending.data.attributes),
@@ -1385,7 +1509,8 @@ def test_proxy_to_real_batch_durable_adapter_with_fake_boundaries(harness, monke
                     "decision_basis": {"citations": [f"src:src.{item.target_attribute}"], "semantic_reason": "Same current target meaning."},
                     "transformation_classification": "direct"} for item in batch.data.attributes}}}})
         try:
-            response = worker.invoke(batch)
+            from app.core.automap_row_candidates import validate_row_candidates
+            response = validate_row_candidates(worker, batch, worker.invoke(batch))
         except Exception as exc:
             worker_failures.append(type(exc).__name__)
             return httpx.Response(422, json={"detail": "Worker handoff rejected"}, request=outgoing)
@@ -1481,6 +1606,179 @@ def test_parent_discovers_pending_once_and_preserves_prepared_graph(monkeypatch)
         client._pending_resolution_request(restored)
 
 
+@pytest.mark.parametrize("retrieval", [False, True])
+def test_value_load_failure_never_reuses_stale_graph_or_reports_empty(monkeypatch, retrieval):
+    from app.core.sttm_builder import STTMBuilderService
+    from app.core.exceptions import ContextPrecedentUnavailableError
+    builder = STTMBuilderService.__new__(STTMBuilderService)
+    builder._settings = Settings(_env_file=None, AUTOMAP_CONTEXT_RETRIEVAL_V1=retrieval)
+    graph = authored().context.relation_graph
+    graph.value_bindings = [ValueBinding(binding_id="stale", value="$Firm",
+        resolved_value="private-old-project", is_placeholder=True, resolution_status="project_attribute")]
+    before = graph.model_dump()
+    def unavailable(*args):
+        raise RuntimeError("offline fixture load failure")
+    monkeypatch.setattr(builder, "_load_project_firm_values", unavailable)
+    with pytest.raises(ContextPrecedentUnavailableError, match="Values could not be loaded"):
+        builder._with_project_firm_values(graph, "501")
+    assert graph.model_dump() == before
+
+
+def test_parent_value_load_failure_is_not_frozen_as_successful_empty_roster(monkeypatch):
+    from app.core.sttm_builder import STTMBuilderService
+    from app.core.exceptions import ContextPrecedentUnavailableError
+    client = proxy()
+    def unavailable(*args):
+        raise RuntimeError("offline fixture load failure")
+    monkeypatch.setattr(STTMBuilderService, "_load_project_firm_values", unavailable)
+    with pytest.raises(ContextPrecedentUnavailableError, match="Values could not be loaded"):
+        client._prepare_job_request(authored(), session=object(), owner="ALICE", headers={})
+
+
+@pytest.fixture
+def firm_value_runtime():
+    """Evaluate the production loader predicates against local mixed-scope rows."""
+    import sqlite3
+    from app.core.sttm_builder import STTMBuilderService
+    database = sqlite3.connect(":memory:")
+    database.row_factory = sqlite3.Row
+    database.create_function("TO_VARCHAR", 1, str)
+    database.execute("CREATE TABLE attributes (PROJECT_ID TEXT, ATTRIBUTE_NAME TEXT, "
+        "ATTRIBUTE_TYPE TEXT, ATTRIBUTE_VALUE TEXT, STATUS TEXT, CREATED_AT INTEGER, "
+        "SOURCE_PROJECT_ID TEXT, ATTRIBUTE_ID TEXT)")
+    database.execute("CREATE TABLE projects (PROJECT_ID TEXT, PROJECT_NAME TEXT)")
+    rows = [("501", f"Value{index:02}", "VARCHAR", f"private-literal-{index:02}", "ACTIVE", index)
+            for index in range(45)]
+    rows += [("501", "Disabled", "BOOLEAN", "FALSE", "ACTIVE", 45),
+             ("501", "Zero", "NUMBER", "0", "ACTIVE", 46),
+             ("501", "Empty", "VARCHAR", "", None, 47),
+             ("other-project", "Foreign", "VARCHAR", "private-foreign", "ACTIVE", 48),
+             ("501", "Inactive", "VARCHAR", "private-inactive", "INACTIVE", 49)]
+    database.executemany("INSERT INTO attributes (PROJECT_ID, ATTRIBUTE_NAME, ATTRIBUTE_TYPE, "
+        "ATTRIBUTE_VALUE, STATUS, CREATED_AT) VALUES (?, ?, ?, ?, ?, ?)", rows)
+    calls = []
+    class Row(dict):
+        def as_dict(self):
+            return dict(self)
+    def sql(query, params=None):
+        calls.append((query, params))
+        assert query.strip().startswith("SELECT")
+        return SimpleNamespace(collect=lambda: [Row(row) for row in database.execute(query, params or [])])
+    builder = STTMBuilderService.__new__(STTMBuilderService)
+    builder._settings = SimpleNamespace(snowflake_project_attributes_table="attributes",
+        snowflake_projects_table="projects", qualify_metadata_object_name=lambda name: name)
+    builder._session = SimpleNamespace(sql=sql)
+    try:
+        yield builder, rows, calls
+    finally:
+        database.close()
+
+
+def test_current_project_values_reach_actual_fast_and_transform_packets(firm_value_runtime):
+    from app.core.automap_context_packer import ContextBudgetError, pack_context
+    from app.core.automap_transform import transformation_packet
+    from app.core.mapping_sql import MappingSqlService
+    from app.schema.mapping_sql import MappingSqlCompileRequest, MappingSqlMappingItem
+    from tests.unit.core.test_automap_fast_context import fast_payload, plan_for, unpack
+    from scripts.automap_message_sizes import expand_packet
+    builder, rows, calls = firm_value_runtime
+    raw = fast_payload(target_count=45)
+    raw["context"]["project_id"] = "501"
+    raw["context"]["learning_context"] = {}
+    req = STTMBuilderEnvelopeRequest.model_validate(raw)
+    # Stale browser data: override a current Value and revoke a foreign resolution.
+    req.context.relation_graph.value_bindings = [
+        ValueBinding(binding_id="browser-current", value="$Value00", resolved_value="private-stale",
+            data_type="NUMBER", is_placeholder=True, resolution_status="project_attribute"),
+        ValueBinding(binding_id="browser-foreign", value="$Foreign", resolved_value="private-foreign",
+            is_placeholder=True, resolution_status="project_attribute")]
+    before = req.model_dump()
+    graph = builder._with_project_firm_values(req.context.relation_graph, "501")
+    eligible = {"$" + row[1] for row in rows if row[0] == "501" and row[4] in {"ACTIVE", None}}
+    bindings = {binding.value: binding for binding in graph.value_bindings}
+    assert {name for name, binding in bindings.items() if binding.resolved_value is not None} == eligible
+    assert bindings["$Value00"].binding_id == "browser-current"
+    assert bindings["$Value00"].resolved_value == "private-literal-00"
+    assert bindings["$Value00"].data_type == "VARCHAR"
+    assert bindings["$Foreign"].resolved_value is None
+    assert bindings["$Foreign"].resolution_status == "placeholder_contract"
+    assert "$Inactive" not in bindings
+    assert len(calls) == 1 and calls[0][1] == ["501"]
+    assert req.model_dump() == before
+    req.context.relation_graph = graph
+    raw = req.model_dump(mode="json", exclude_none=True)
+    _, plan = plan_for(raw, max_chars=500_000, max_bytes=1_000_000)
+    fast = unpack(plan.messages([]))
+    roster = fast["context"]["selectable_values"]
+    assert {item["value"] for item in roster if item["resolved"]} == eligible
+    assert len(roster) == len(eligible) + 1
+    assert all(item["binding_id"] == bindings[item["value"]].binding_id for item in roster)
+    assert all(item.get("data_type") == bindings[item["value"]].data_type for item in roster)
+    assert next(item for item in roster if item["value"] == "$Foreign")["resolved"] is False
+    for attribute in raw["data"]["attributes"]:
+        attribute["selected_mapping"] = {"source_attributes": ["a.X47"], "source_dependencies": ["a.X47"],
+            "value_binding_ids": [bindings["$Empty"].binding_id]}
+    specialist = expand_packet(transformation_packet(raw))
+    assert {item["value"] for item in specialist["context"]["relation_graph"]["value_bindings"]} == eligible
+    for packet in (fast, specialist):
+        serialized = json.dumps(packet)
+        assert "resolved_value" not in serialized
+        assert "private-literal-" not in serialized
+        assert "private-stale" not in serialized and "private-foreign" not in serialized
+    padded = deepcopy(specialist)
+    padded["context"]["compact_index"] = "removable" * 20_000
+    packed = pack_context(padded, max_bytes=len(json.dumps(specialist).encode()) + 2000)
+    assert "compact_index" in packed["context_manifest"]["trimmed_sections"]
+    assert packed["context"]["relation_graph"]["value_bindings"] == specialist["context"]["relation_graph"]["value_bindings"]
+    with pytest.raises(ContextBudgetError) as error:
+        pack_context(padded, max_bytes=100)
+    assert error.value.packet["context"]["relation_graph"]["value_bindings"] == specialist["context"]["relation_graph"]["value_bindings"]
+    compiled = MappingSqlService(session=None, analyst_client=None).compile(MappingSqlCompileRequest(
+        relation_graph=graph, driving_relation_id="a", validate_with_explain=False,
+        allow_unresolved_placeholders=True, mappings=[MappingSqlMappingItem(target_column="MISSING",
+            mapping_mode="attribute", attribute_name="Foreign", constant_value="$Foreign", rule="Value",
+            value_binding_ids=["browser-foreign"])]))
+    assert not compiled.ready and compiled.unresolved_placeholders == ["$Foreign"]
+    assert any("$Foreign" in warning for warning in compiled.warnings)
+
+
+def test_project_value_api_and_preparation_load_the_same_complete_active_roster(firm_value_runtime):
+    from app.core.project_service import ProjectService
+    builder, rows, calls = firm_value_runtime
+    projects = ProjectService.__new__(ProjectService)
+    projects._settings, projects._session = builder._settings, builder._session
+    # SQLite uses local table names; keep the production SELECT and predicates.
+    projects._qualified_name = lambda name: name
+    projects.ensure_storage_exists = lambda: None
+    api_values = projects.list_project_attributes("501")
+    loaded = builder._load_project_firm_values("501")
+    assert len(api_values) == len(loaded) == 48
+    assert [(item.attribute_name, item.attribute_value) for item in api_values] == [
+        (item.attribute_name, item.attribute_value) for item in loaded]
+    assert all(item.project_id == "501" and item.status == "ACTIVE" for item in api_values)
+    from sqlglot import parse_one
+    for query, _ in calls:
+        assert parse_one(query, read="snowflake").args.get("limit") is None
+    assert projects.list_project_attributes("empty-project") == []
+    def unavailable(*args, **kwargs):
+        raise RuntimeError("offline API load failure")
+    projects._session = SimpleNamespace(sql=unavailable)
+    with pytest.raises(RuntimeError, match="API load failure"):
+        projects.list_project_attributes("501")
+
+
+def test_successful_empty_value_load_revokes_cached_resolution(firm_value_runtime):
+    builder, _, _ = firm_value_runtime
+    graph = authored().context.relation_graph
+    graph.value_bindings = [ValueBinding(binding_id="stale", value="$Value00", resolved_value="private-stale",
+        is_placeholder=True, resolution_status="project_attribute")]
+    assert builder._load_project_firm_values("empty-project") == []
+    resolved = builder._with_project_firm_values(graph, "empty-project")
+    assert resolved.value_bindings[0].resolved_value is None
+    assert resolved.value_bindings[0].resolution_status == "placeholder_contract"
+    assert graph.value_bindings[0].resolved_value == "private-stale"
+
+
 def test_project_value_loader_uses_existing_parameterized_metadata_only():
     from app.core.sttm_builder import STTMBuilderService
     queries = []
@@ -1523,7 +1821,7 @@ def test_durable_fast_runner_does_not_retry_typeerror_after_dispatch(monkeypatch
     client = proxy(AUTO_MAP_PIPELINE_V2=True)
     root = client._freeze_resolution(authored(pending=1))
     job_id = str(uuid.uuid4())
-    record = {"job_id": job_id, "owner": "ALICE", "status": "queued", "state_version": 0,
+    record = {"scoring_policy_version": module.SCORING_POLICY_VERSION, "job_id": job_id, "owner": "ALICE", "status": "queued", "state_version": 0,
         "request_envelope": root.model_dump(mode="json"), "partial_responses": []}
     finished, calls = threading.Event(), []
     def invoke(*args, **kwargs):
@@ -1792,7 +2090,8 @@ def test_real_parent_prepare_restore_proxy_wire_and_governed_worker_reuse_37_tar
         incoming = STTMBuilderEnvelopeRequest.model_validate(json.loads(outgoing.content))
         assert incoming.actor == req.actor and incoming.context.current_role == "SAME_CALLER_ROLE"
         validate_fast_request(incoming, worker._settings)
-        response = worker.invoke(incoming)
+        from app.core.automap_row_candidates import validate_row_candidates
+        response = validate_row_candidates(worker, incoming, worker.invoke(incoming))
         responses.append(response)
         return httpx.Response(200, json=response.model_dump(mode="json"), request=outgoing)
 

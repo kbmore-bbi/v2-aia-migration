@@ -70,7 +70,7 @@ def test_worker_refresh_rejects_changed_identity(monkeypatch):
 
 def test_single_batch_unresolved_result_has_truthful_terminal_review(monkeypatch):
     proxy = AutoMappingProxyClient(Settings(_env_file=None, AUTO_MAPPING_PROXY_BATCH_SIZE=16))
-    request = _request(2)
+    request = proxy._accept_resolution(_request(2))
     response = _response(request)
     for mapping in response.result.mappings.values():
         mapping.transformation_classification = 'unresolved'
@@ -168,7 +168,8 @@ def test_default_settings_do_not_enable_frontend_resolution_mode():
     req = _request(1)
     req.context.project_id = "501"
     req.meta["auto_map_resolution_mode"] = "preserve_and_complete"
-    assert proxy._freeze_resolution(req).meta == {}
+    from app.core.automap_row_candidates import SCORING_META_KEY, SCORING_POLICY_VERSION
+    assert proxy._freeze_resolution(req).meta == {SCORING_META_KEY: SCORING_POLICY_VERSION}
 
 
 @pytest.mark.parametrize("failure", ["timeout", "429", "500"])
@@ -226,7 +227,7 @@ def _response(req: STTMBuilderEnvelopeRequest) -> STTMBuilderResponse:
         )
         for item in req.data.attributes or []
     }
-    return STTMBuilderResponse.from_invocation(
+    response = STTMBuilderResponse.from_invocation(
         req,
         thread_id="worker-thread",
         parent_message_id=None,
@@ -235,6 +236,12 @@ def _response(req: STTMBuilderEnvelopeRequest) -> STTMBuilderResponse:
         message="ok",
         status=STTMStatus.COMPLETED,
     )
+    # Emulate the current worker's independently produced completion marker.
+    # Request metadata echo alone must not satisfy the mixed-worker fence.
+    from app.core.automap_row_candidates import SCORING_META_KEY, SCORING_POLICY_VERSION
+    if req.meta.get(SCORING_META_KEY) == SCORING_POLICY_VERSION:
+        response.meta["automap_draft_validation"] = SCORING_POLICY_VERSION
+    return response
 
 
 def _partial_response(
@@ -327,7 +334,7 @@ def test_retrieval_off_keeps_existing_proxy_limit_behavior(configured_limit):
 def test_retrieval_resume_rejects_singleton_foreign_context_and_old_strategy(monkeypatch):
     settings = Settings(_env_file=None, AUTOMAP_CONTEXT_RETRIEVAL_V1=True)
     client = AutoMappingProxyClient(settings)
-    req = _request(8)
+    req = client._accept_resolution(_request(8))
     batches = client._build_batches(req)
     accepted = req.model_copy(update={"data": req.data.model_copy(update={"attributes": batches[0]})})
     identity = client._batch_identity(req, batches[0])
@@ -1388,7 +1395,7 @@ def test_recovered_job_invokes_only_batches_missing_from_durable_partials(monkey
         AUTO_MAPPING_PROXY_MAX_IN_FLIGHT=2,
     )
     proxy = AutoMappingProxyClient(settings)
-    envelope = _request(attribute_count=6)
+    envelope = proxy._accept_resolution(_request(attribute_count=6))
     first_batch_req = envelope.model_copy(
         update={
             "data": envelope.data.model_copy(
@@ -1400,6 +1407,7 @@ def test_recovered_job_invokes_only_batches_missing_from_durable_partials(monkey
         {
             "batch_index": 0,
             "response": _response(first_batch_req).model_dump(mode="json"),
+            "batch_identity": proxy._batch_identity(envelope, first_batch_req.data.attributes),
         }
     ]
     invoked: list[int] = []

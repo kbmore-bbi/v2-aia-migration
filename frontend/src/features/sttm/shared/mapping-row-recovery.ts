@@ -27,6 +27,10 @@ export function savedMappingEvidence(row: Record<string, unknown>) {
     return Array.isArray(value) ? value.map(String) : [];
   };
   return {
+    proposedSqlSource: typeof row.proposed_sql_source === 'string' ? row.proposed_sql_source : null,
+    draftIssues: (Array.isArray(row.draft_issues) ? row.draft_issues : []) as MappingState['draftIssues'],
+    reconciliationWarnings: strings('reconciliation_warnings', 'RECONCILIATION_WARNINGS'),
+    descriptionEdited: row.description_edited === true,
     aiCandidates: (Array.isArray(row.ai_candidates) ? row.ai_candidates : []) as AutoMapCandidate[],
     aiSuggestions: (Array.isArray(row.ai_suggestions) ? row.ai_suggestions : []) as AutoMapSuggestion[],
     selectedAiCandidateId: typeof row.selected_ai_candidate_id === "string" ? row.selected_ai_candidate_id : null,
@@ -45,7 +49,7 @@ export function savedMappingEvidence(row: Record<string, unknown>) {
 
 /** Legacy reopen may already have dropped row reasons; show the saved run as diagnostics only. */
 export function savedRunBlockers(rows: MappingState[], outcome: Record<string, unknown> | null): string[] {
-  const unresolved = rows.filter(row => row.status !== 'MAPPED' && row.transformationClassification === 'unresolved');
+  const unresolved = rows.filter(row => row.transformationClassification === 'unresolved');
   const mappings = outcome?.mappings;
   if (!mappings || typeof mappings !== 'object' || Array.isArray(mappings)) return [];
   return Array.from(new Set(Object.entries(mappings).flatMap(([target, value]) => {

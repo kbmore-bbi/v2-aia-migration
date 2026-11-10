@@ -103,6 +103,28 @@ class Completion(str, Enum):
     NOT_DISPATCHED = "NOT_DISPATCHED"
 
 
+class AdmissionCleanupFailureCode(str, Enum):
+    """Safe secondary diagnostics on error.admission_cleanup_failure_code."""
+
+    UNAVAILABLE = "admission_unavailable"
+    CLAIM_UNCERTAIN = "admission_claim_uncertain"
+    CONTENDED = "admission_contended"
+    INVARIANT = "admission_invariant"
+    CLEANUP_FAILED = "admission_cleanup_failed"
+
+
+def _cleanup_failure_code(error: BaseException) -> AdmissionCleanupFailureCode:
+    if isinstance(error, AdmissionClaimUncertain):
+        return AdmissionCleanupFailureCode.CLAIM_UNCERTAIN
+    if isinstance(error, AdmissionContended):
+        return AdmissionCleanupFailureCode.CONTENDED
+    if isinstance(error, AdmissionUnavailable):
+        return AdmissionCleanupFailureCode.UNAVAILABLE
+    if isinstance(error, AdmissionInvariantError):
+        return AdmissionCleanupFailureCode.INVARIANT
+    return AdmissionCleanupFailureCode.CLEANUP_FAILED
+
+
 @dataclass(frozen=True)
 class AdmissionCapabilities:
     global_call_cap: bool = True
@@ -272,27 +294,27 @@ class SnowflakeCallAdmission:
                     yield session
                     try:
                         self._sql(session, "COMMIT")
-                    except Exception as exc:
+                    except Exception:
                         # The COMMIT result is uncertain. Never claim another slot.
-                        raise AdmissionClaimUncertain("Claim COMMIT outcome uncertain") from exc
+                        raise AdmissionClaimUncertain("Claim COMMIT outcome uncertain") from None
                     committed = True
                 except BaseException as exc:
                     # A failed rollback after a write leaves claim ownership uncertain.
                     try:
                         self._sql(session, "ROLLBACK")
-                    except Exception as rollback_exc:
-                        raise AdmissionClaimUncertain("Claim rollback outcome uncertain") from rollback_exc
+                    except Exception:
+                        raise AdmissionClaimUncertain("Claim rollback outcome uncertain") from None
+                    if isinstance(exc, Exception) and not isinstance(exc, AdmissionError) and _is_contention(exc):
+                        # Classify before crossing the session wrapper, and only
+                        # after an acknowledged rollback of this transaction.
+                        raise AdmissionContended("Admission claim contended") from None
                     raise
             if not committed:
                 raise AdmissionUnavailable("Session factory suppressed a transaction failure")
         except AdmissionError:
             raise
-        except Exception as exc:
-            # Acknowledged rollback means a lock timeout cannot own a permit.
-            # Keep the cause for type-only diagnostics, never its message.
-            if _is_contention(exc):
-                raise AdmissionContended("Admission claim contended") from exc
-            raise AdmissionUnavailable("Admission store unavailable; reconciliation may be required") from exc
+        except Exception:
+            raise AdmissionUnavailable("Admission store unavailable; reconciliation may be required") from None
 
     def try_claim(self, identity: CallIdentity) -> Permit | None:
         if not isinstance(identity, CallIdentity):
@@ -557,27 +579,53 @@ class ScanCallAdmission:
         thread = Thread(target=heartbeat, name="automap-permit-renew", daemon=True)
         token = self._current.set(state)
         entered = False
+        primary_error = None
         try:
             request.check_active()
             thread.start()
             entered = True
             yield True
+        except BaseException as exc:
+            primary_error = exc
+            trace = getattr(request, "runtime_trace", None)
+            if trace is not None:
+                trace.failure_phase = trace.phase
+            raise
         finally:
+            trace = getattr(request, "runtime_trace", None)
+            if trace is not None:
+                from app.core.automap_scan import RuntimePhase
+                trace.enter(RuntimePhase.ADMISSION_CLEANUP)
             stop.set()
-            if thread.ident is not None:
-                # An in-flight renewal uses an independent session; fencing makes
-                # a late heartbeat harmless after completion/reuse of this slot.
-                thread.join(timeout=self._heartbeat)
+            cleanup_error = None
+            try:
+                if thread.ident is not None:
+                    # An in-flight renewal uses an independent session; fencing makes
+                    # a late heartbeat harmless after completion/reuse of this slot.
+                    # Never wait a lease-derived interval (normally tens of seconds).
+                    thread.join(timeout=min(self._heartbeat, 0.1))
+            except BaseException as exc:
+                cleanup_error = exc
             state.active = False
             self._current.reset(token)
-            if not entered:
-                self.store.complete(permit, Completion.NOT_DISPATCHED)
-            elif state.completion is not None:
-                self.store.complete(permit, state.completion)
-            else:
-                self.store.quarantine(permit)
-                if not state.invoked:
-                    raise UnreportedCompletion("Paired backend did not report completion")
+            completion = Completion.NOT_DISPATCHED if not entered else state.completion
+            try:
+                if completion is not None:
+                    self.store.complete(permit, completion)
+                else:
+                    self.store.quarantine(permit)
+            except BaseException as exc:
+                cleanup_error = exc
+            if cleanup_error is not None:
+                error = primary_error if primary_error is not None else cleanup_error
+                try:
+                    error.admission_cleanup_failure_code = _cleanup_failure_code(cleanup_error)
+                except Exception:
+                    pass  # A custom immutable exception must still remain primary.
+                if primary_error is None:
+                    raise cleanup_error from None
+            if entered and completion is None and not state.invoked and primary_error is None:
+                raise UnreportedCompletion("Paired backend did not report completion")
 
     def _validate_lifecycle(self, state: _CallState) -> None:
         if (self._current.get() is not state or not state.active or not state.invoked
@@ -617,6 +665,10 @@ class ScanCallAdmission:
             request.check_active()
             if state.renewal_failed.is_set():
                 raise AdmissionUnavailable("Permit renewal failed before dispatch")
+            trace = getattr(request, "runtime_trace", None)
+            if trace is not None:
+                from app.core.automap_scan import RuntimePhase
+                trace.enter(RuntimePhase.PERMIT_RENEWAL)
             self.store.renew(state.permit)
             request.check_active()
             state.completion = None

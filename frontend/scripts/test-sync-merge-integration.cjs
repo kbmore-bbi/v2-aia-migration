@@ -1,6 +1,6 @@
 const assert=require('node:assert/strict'),fs=require('fs'),path=require('path'),ts=require('typescript'),Module=require('module');
 const modules=new Map();
-function load(name){const file=path.resolve(__dirname,'../src',name);if(modules.has(file))return modules.get(file).exports;const m=new Module(file,module);modules.set(file,m);m.require=dep=>dep.startsWith('@/')?load(dep.slice(2)+'.ts'):require(dep);m._compile(ts.transpileModule(fs.readFileSync(file,'utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}}).outputText,file);return m.exports;}
+function load(name){const file=path.resolve(__dirname,'../src',name);if(modules.has(file))return modules.get(file).exports;const m=new Module(file,module);modules.set(file,m);m.require=dep=>dep.startsWith('@/')?load(dep.slice(2)+'.ts'):dep.startsWith('.')?load(path.resolve(path.dirname(file),dep+'.ts')):require(dep);m._compile(ts.transpileModule(fs.readFileSync(file,'utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}}).outputText,file);return m.exports;}
 const joins=load('features/sttm/source-target/join-predicate.ts');
 const ctx={leftSql:'source_a',rightSql:'source_b',leftAliases:['source_a'],rightAliases:['source_b'],leftColumns:['ID','ALT'],rightColumns:['ID','ALT']};
 const terms=joins.parseJoinPredicate('(source_a.ID = source_b.ID OR source_a.ALT = source_b.ALT)',ctx);

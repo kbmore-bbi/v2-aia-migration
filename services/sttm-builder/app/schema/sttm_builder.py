@@ -984,6 +984,8 @@ class STTMBuilderEnvelopeRequest(BaseModel):
 
 
 class MappingOption(BaseModel):
+    # Keep provenance on the primary as well as alternatives across normalization.
+    original_confidence_score: float | None = Field(default=None, ge=0.0, le=1.0)
     source_attributes: list[str] = Field(
         description="Source attributes that map to this target attribute."
     )
@@ -1119,7 +1121,17 @@ class MappingSuggestion(BaseModel):
     join_recommendation: JoinRecommendation | None = None
 
 
+class CandidateScoringIssue(BaseModel):
+    code: str
+    message: str
+    category: Literal["source", "sql", "value", "validation", "evidence"]
+    severity: Literal["error", "warning"]
+
+
 class MappingCandidate(MappingOption):
+    adjusted_confidence_score: float | None = Field(default=None, ge=0.0, le=1.0)
+    scoring_issues: list[CandidateScoringIssue] = Field(default_factory=list)
+    scoring_policy_version: str | None = None
     candidate_id: str = ""
     validation_status: Literal["unvalidated", "valid", "invalid"] = "unvalidated"
     validation_errors: list[str] = Field(default_factory=list)
@@ -1129,6 +1141,8 @@ class MappingCandidate(MappingOption):
 class AttributeMapping(MappingOption):
     candidates: list[MappingCandidate] = Field(default_factory=list, max_length=4)
     selected_candidate_id: str | None = None
+    # Preferred concrete draft, not a claim of successful validation.
+    draft_candidate_id: str | None = None
     suggestions: list[MappingSuggestion] = Field(default_factory=list)
 
 

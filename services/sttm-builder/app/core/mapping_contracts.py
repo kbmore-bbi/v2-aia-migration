@@ -8,6 +8,21 @@ from sqlglot import exp, parse
 from app.core.join_connector import join_connector
 
 
+def has_mapping_definition(row: dict[str, Any]) -> bool:
+    """Presence only: named rule categories and candidate guidance are not definitions."""
+    def text(value: Any) -> bool:
+        return isinstance(value, str) and bool(value.strip())
+
+    sources = row.get("source_columns")
+    named_rules = {"", "DIRECT", "IDENTITY", "VALUE", "SELECT...", "CUSTOM", "UPPER", "LOWER",
+                   "TRIM", "CAST", "COALESCE", "DATE_FORMAT", "SUBSTRING", "REPLACE", "NULLIF", "CONCATENATE"}
+    return bool(text(row.get("source_column"))
+                or (isinstance(sources, list) and any(text(source) for source in sources))
+                or (row.get("mapping_mode") == "constant" and row.get("constant_value") is not None)
+                or any(text(row.get(key)) for key in ("attribute_name", "expression", "natural_language_rule"))
+                or (text(row.get("rule")) and row["rule"].strip().upper() not in named_rules))
+
+
 def optional_identifier(value: Any) -> str | None:
     if value is None:
         return None

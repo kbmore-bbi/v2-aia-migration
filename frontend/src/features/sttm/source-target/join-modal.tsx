@@ -211,8 +211,6 @@ interface JoinModalProps {
   previewRelations?: Array<{ identity: string; alias: string; displaySeed?: string | null }>;
   onConfirm: (join: JoinConfig) => void;
   requireJoinTypeSelection?: boolean;
-  reviewTarget?: string;
-  reviewPurpose?: string;
 }
 
 export function JoinModal(props: JoinModalProps) {
@@ -234,8 +232,6 @@ function JoinModalContent({
   previewRelations = [],
   onConfirm,
   requireJoinTypeSelection = false,
-  reviewTarget,
-  reviewPurpose,
 }: JoinModalProps) {
   // New joins default to LEFT JOIN; editing keeps the join's own type.
   const [joinType, setJoinType] = useState<"INNER" | "LEFT" | "RIGHT" | "FULL" | "">(
@@ -504,12 +500,6 @@ function JoinModalContent({
                 >
                   Establish Join
                 </AiaText>
-                {reviewTarget ? <AiaText sx={{...textStyleCssVars("body"),mt:1,overflowWrap:'anywhere'}}>
-                  <strong>Review relationship for {reviewTarget}</strong><br />{reviewPurpose}
-                </AiaText> : null}
-                {requireJoinTypeSelection && !joinType ? <AiaText sx={textStyleCssVars("body")}>
-                  Select a join type. The evidence did not establish one; complete any missing tables and matching keys before saving.
-                </AiaText> : null}
                 <AiaText
                   sx={{
                     ...textStyleCssVars("secondaryText"),
@@ -731,7 +721,7 @@ function JoinModalContent({
             customBorderColor="var(--aia-primary-bg-color)"
             customHoverBackgroundColor="var(--aia-primary-bg-hover-color)"
           >
-            {reviewTarget ? "Save reviewed join" : editingJoin
+            {editingJoin
               ? confirmAddsJoin
                 ? "Update and Add Join"
                 : "Update Join"

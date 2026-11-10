@@ -174,7 +174,7 @@ def test_preflight_repacks_exact_read_overflow_that_baseline_alone_would_accept(
 
 
 @pytest.mark.parametrize("name", ["webapp", "automap-worker"])
-def test_checked_in_uat_profile_renders_v3_150k_without_modifying_client_env(name):
+def test_checked_in_uat_profile_renders_v3_180k_without_modifying_client_env(name):
     from tests.unit.core.test_parallel_deployment import ROOT, SPECS, render_values
     from scripts.render_spcs_spec import render_template
     import yaml
@@ -185,7 +185,7 @@ def test_checked_in_uat_profile_renders_v3_150k_without_modifying_client_env(nam
     original = deepcopy(values)
     rendered = yaml.safe_load(render_template((SPECS / f"{name}.yaml.tmpl").read_text(), values))
     env = rendered["spec"]["containers"][0]["env"]
-    assert env["AGENT_OUTBOUND_MESSAGE_MAX_CHARS"] == env["AGENT_OUTBOUND_MESSAGE_MAX_BYTES"] == "150000"
+    assert env["AGENT_OUTBOUND_MESSAGE_MAX_CHARS"] == env["AGENT_OUTBOUND_MESSAGE_MAX_BYTES"] == "180000"
     assert values == original
 
 

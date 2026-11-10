@@ -5,7 +5,7 @@ are archived/read verbatim in child blocks, on the same guarded runtime. Quotes
 are an index: resulting expressions require review, never automatic acceptance.
 """
 from copy import deepcopy
-from app.core.automap_evidence_blocks import EvidenceBlocks, EvidenceBlockError
+from app.core.automap_evidence_blocks import EvidenceBlocks, EvidenceBlockError, MAX_EVIDENCE_REVIEW_CALLS
 from app.core.automap_input_budget import input_limits, wire_messages, wire_text
 from app.core.automap_retrieval import digest, encoded
 from app.core.automap_transform import transformation_packet
@@ -67,10 +67,29 @@ def specialist_messages(service, req, runtime):
     preview = False
     messages = fit()
     count = 0
+
+    def review_budget_available():
+        stage_calls = getattr(runtime, '_stage_calls', {})
+        used = stage_calls.get('evidence_review', count)
+        return (used < MAX_EVIDENCE_REVIEW_CALLS
+                and runtime.next_call_index < getattr(runtime, '_max_calls', 8))
+
+    # Size every required read before spending any review calls. request() can
+    # refine a block, so repeat until the pending identities stabilize.
+    while True:
+        before = tuple(blocks.pending)
+        for identity in before:
+            runtime.check_active()
+            blocks.request(identity)
+        if tuple(blocks.pending) == before:
+            break
+    used_reviews = getattr(runtime, '_stage_calls', {}).get('evidence_review', 0)
+    if len(blocks.pending) > MAX_EVIDENCE_REVIEW_CALLS - used_reviews:
+        raise EvidenceBlockError('Specialist evidence exceeds the remaining shared review budget; replan before rule generation')
     while blocks.pending:
         runtime.check_active()
         # Reserve the actual rule call. No budget is raised or reset here.
-        if runtime.next_call_index >= getattr(runtime, '_max_calls', 64):
+        if not review_budget_available():
             raise EvidenceBlockError('Specialist evidence-read call budget exhausted before rule generation')
         identity = blocks.pending[0]
         outgoing = blocks.request(identity)
@@ -78,13 +97,13 @@ def specialist_messages(service, req, runtime):
             continue
         for attempt in range(2):
             runtime.check_active()
-            if runtime.next_call_index >= getattr(runtime, '_max_calls', 64):
+            if not review_budget_available():
                 raise EvidenceBlockError('Specialist evidence-review repair budget exhausted')
             if attempt:
                 outgoing = deepcopy(outgoing)
                 outgoing[0]['content'].append({'type':'text','text':'Repair only evidence_review JSON; return literal quotes, matching block_id, completed status, and no mapping decisions.'})
             # Transport failure escapes immediately: never re-POST an uncertain call.
-            result, _, _ = runtime.run(outgoing, runtime.next_call_index)
+            result, _, _ = runtime.run(outgoing, runtime.next_call_index, stage='evidence_review')
             count += 1
             try:
                 blocks.accept(identity, result)

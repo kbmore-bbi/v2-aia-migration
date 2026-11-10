@@ -1,4 +1,5 @@
 import json
+import pytest
 from types import SimpleNamespace
 
 from app.core.project_service import ProjectService
@@ -94,6 +95,59 @@ def test_mapping_replacement_uses_one_delete_and_one_bound_bulk_insert() -> None
 
 
     assert persisted[0]["condition"]["validation"] == {"definitionSignature": "exact-row", "contextSignature": "exact-context", "result": "valid"}
+
+
+@pytest.mark.parametrize("bulk", [True, False])
+@pytest.mark.parametrize("expression", [None, 'CASE WHEN "src"."Name" = \'a  b\' THEN $MISSING', "$$a  b$$ || $MISSING"])
+def test_normalized_draft_roundtrip_preserves_exact_content_and_ownership(bulk, expression):
+    from app.schema.workspace_context import WorkbenchContextSnapshotV1
+    service = ProjectService.__new__(ProjectService)
+    session = _Session()
+    service._session = session
+    service._settings = SimpleNamespace(sttm_mapping_bulk_write_v1=bulk,
+        snowflake_sttm_attributes_table="DB.META.ATTRIBUTES", qualify_metadata_object_name=lambda value: value)
+    service._table_columns = lambda _: set()
+    service._column_type = lambda *_: "VARCHAR"
+    service._actor_column_values = lambda *_: {}
+    service._quote_text_for_column = lambda _, __, text: service._quote_literal(text)
+    legacy = []
+    service._insert_existing_columns = lambda _, values: legacy.append(values)
+    row = {"id": "draft", "target_column": "NAME", "target_type": "VARCHAR", "source_columns": ['"src"."Name"'],
+        "source_dependencies": ['"src"."Name"', "missing.ID"], "expression": expression, "rule": "Custom",
+        "proposed_sql_source": 'SELECT "Name" FROM "src"', "natural_language_rule": "Exact original rule",
+        "status": "VALIDATION_FAILED", "confidence": .49, "confidence_reason": "Original reason",
+        "manually_saved": True, "manually_edited_after_auto_map": True, "description_edited": True,
+        "value_binding_ids": ["binding"], "draft_issues": [{"code": "missing_project_value", "message": "Missing"}],
+        "reconciliation_warnings": ["Source missing"], "ai_review_status": "edited", "selected_ai_candidate_id": "c",
+        "ai_undo_snapshot": {"sourceColumns": [], "status": "UNMAPPED"}, "validation": {"result": "failed", "error": "Invalid SQL"},
+        "ai_candidates": [{"candidate_id": "c", "original_confidence_score": .94, "adjusted_confidence_score": .49,
+            "scoring_policy_version": "draft-caps-v1", "scoring_issues": [{"code": "sql", "message": "Invalid SQL"}],
+            "preprocessing_rule": expression}, {"candidate_id": "unknown", "original_confidence_score": None,
+            "adjusted_confidence_score": None}], "ai_suggestions": [], "published": True, "accepted": True}
+    snapshot = WorkbenchContextSnapshotV1.model_validate({"mapping_rows": [row]}).model_dump(mode="json")
+    assert service._replace_mapping_rows(project_id="p", sttm_id="s", snapshot=snapshot, session_id=None,
+        semantic_bundle_id=None, semantic_bundle_hash=None, user_id="u") == 1
+    if bulk:
+        record = json.loads(session.calls[-1][1][0])[0]
+        condition = record["condition"]
+        logic = record["transformation_logic"]
+        assert record["is_draft"] is True
+    else:
+        encoded = legacy[0]["CONDITION"]
+        condition = json.loads(encoded[len("PARSE_JSON('"):-len("')")].replace("''", "'").replace("\\\\", "\\"))
+        logic = expression or "Exact original rule"
+        assert legacy[0]["IS_DRAFT"] == "TRUE"
+    assert "published" not in condition and "accepted" not in condition
+    persisted = {"ATTRIBUTE_NAME": "NAME", "DATA_TYPE": "VARCHAR", "TRANSFORMATION_LOGIC": logic,
+        "CONDITION": json.dumps(condition), "SOURCE_COLUMN": "truncated"}
+    service._order_by_expr = lambda *_: "ATTRIBUTE_NAME"
+    service._session = SimpleNamespace(sql=lambda *_: SimpleNamespace(collect=lambda: [SimpleNamespace(as_dict=lambda: persisted)]))
+    restored = service._list_mapping_rows("s")[0]
+    for field in ("expression", "rule", "source_columns", "source_dependencies", "proposed_sql_source", "confidence",
+                  "confidence_reason", "value_binding_ids", "manually_saved", "manually_edited_after_auto_map",
+                  "description_edited", "ai_candidates", "ai_suggestions", "ai_review_status", "selected_ai_candidate_id",
+                  "ai_undo_snapshot", "validation", "draft_issues", "reconciliation_warnings", "status"):
+        assert restored[field] == row[field], field
 
 
 def test_selection_validation_and_row_proofs_survive_snapshot_model_without_certifying_other_rows() -> None:

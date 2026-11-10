@@ -33,7 +33,7 @@ def test_block_review_envelope_cannot_hide_actions_or_conflicting_answers(kind):
 @pytest.mark.parametrize('kind',['nested_delegation','root_result'])
 def test_bad_reviews_cannot_open_the_durable_evidence_gate(transport_harness,kind):
     h=transport_harness;builder,models,_,_=setup(h,1)
-    value=fast_payload();value['data']['message']='Mandatory synthetic global contract. '*15000
+    value=fast_payload();value['data']['message']='Mandatory exact rule. '*4000
     req=prepared_request(value);calls=[]
     def hook(outgoing):
         packet=json.JSONDecoder().raw_decode(json.loads(outgoing.content)['messages'][0]['content'][0]['text'])[0]
@@ -118,7 +118,7 @@ def test_large_semantic_text_does_not_take_the_atomic_identity_shortcut():
 @pytest.mark.parametrize('kind',['nested_delegation','root_result'])
 def test_one_completed_bad_block_review_can_be_repaired_without_accepting_its_content(transport_harness,kind):
     h=transport_harness;builder,models,_,_=setup(h,1)
-    value=fast_payload();value['data']['message']='Mandatory synthetic contract. '*9000
+    value=fast_payload();value['data']['message']='Mandatory exact rule. '*4000
     calls=[];corrupted=[]
     def hook(outgoing):
         text=json.loads(outgoing.content)['messages'][0]['content'][0]['text']
@@ -133,9 +133,12 @@ def test_one_completed_bad_block_review_can_be_repaired_without_accepting_its_co
         else:h.state.answer=answer_for(['NAME0'])
     h.state.hook=hook
     final=asyncio.run(builder.invoke_auto_map_parallel(prepared_request(value)))
-    assert final.result.mappings['NAME0'].transformation_classification == 'unresolved'
-    assert len(calls) <= 3
-    assert set(calls) == {'auto_map_exact_evidence_block_v1'}
+    assert final.result.mappings['NAME0'].transformation_classification == 'direct'
+    assert final.result.mappings['NAME0'].source_attributes == ['a.X47']
+    assert calls.count('auto_map_exact_evidence_block_v1') == 3
+    assert calls.count('auto_map_fast_path_v1') == 1
+    assert models[0]._stage_calls == {'source_mapping': 1, 'transformation_rule': 0, 'evidence_review': 3}
+    assert len({models[0].request_for(index).deadline for index in range(1, 5)}) == 1
     assert all(slot['STATE']=='FREE' for slot in h.database.slots)
 
 
@@ -160,7 +163,66 @@ def test_bad_first_alternative_never_becomes_a_retained_verified_candidate():
     assert rows['NAME0']['confidence_reason'] is None
 
 
-def test_old_preflight_version_cannot_resume_under_v8(monkeypatch):
+@pytest.mark.parametrize('required_calls', [2, 3, 4])
+def test_preflight_never_freezes_an_infeasible_review_plan_as_ready(monkeypatch, required_calls):
+    from app.core.automap_admission_context import AdmissionContext
+    from app.core.sttm_builder import STTMBuilderService
+    from app.core.automap_evidence_blocks import EvidenceReviewBudgetError
+    from tests.test_automap_fast_job import proxy, authored
+    client = proxy()
+    original = AdmissionContext.evidence_read_manifest
+    def measured(plan):
+        manifest = original(plan)
+        return {**manifest, 'required_block_calls': required_calls,
+            'format_repair_calls_available': max(0, 3 - required_calls),
+            'evidence_review_feasible': required_calls <= 3}
+    monkeypatch.setattr(AdmissionContext, 'evidence_read_manifest', measured)
+    frozen = client._freeze_resolution(authored(pending=2))
+    diagnostics = []
+    batches = client._build_batches(frozen, diagnostics=diagnostics)
+    assert sum(map(len, batches)) == 2
+    if required_calls <= 3:
+        assert all(entry['status'] == 'ready' for entry in diagnostics)
+        assert all(entry['evidence_review_required'] for entry in diagnostics)
+        assert all(entry['evidence_read_sizing']['required_block_calls'] == required_calls for entry in diagnostics)
+    else:
+        assert all(entry['status'] == 'locally_blocked' for entry in diagnostics)
+        assert all(len(batch) == 1 for batch in batches)
+        for entry in diagnostics:
+            rejection = entry['rejection']
+            assert rejection['reason'] == 'evidence_review_call_budget_exceeded'
+            assert rejection['required_block_calls'] == 4
+            assert rejection['max_evidence_review_calls'] == 3
+            assert rejection['model_call_count'] == 0
+            assert rejection['evidence_review_feasible'] is False
+        with pytest.raises(EvidenceReviewBudgetError):
+            STTMBuilderService.project_agent_payload(prepared_request(fast_payload()), client._settings)
+    again = []
+    assert client._build_batches(frozen, diagnostics=again) == batches
+    assert diagnostics == again
+
+
+def test_real_large_preflight_is_explicitly_infeasible_without_model_calls():
+    from app.core.automap_evidence_blocks import EvidenceReviewBudgetError
+    from app.core.sttm_builder import STTMBuilderService
+    from tests.test_automap_fast_job import proxy
+    client = proxy()
+    value = fast_payload()
+    value['data']['message'] = 'Mandatory population contract. ' * 20000
+    request = prepared_request(value)
+    before = request.model_dump()
+    with pytest.raises(EvidenceReviewBudgetError) as caught:
+        STTMBuilderService.project_agent_payload(request, client._settings)
+    diagnostic = client._preflight_budget_diagnostic(caught.value)
+    assert diagnostic['required_block_calls'] > 3
+    assert diagnostic['reason'] == 'evidence_review_call_budget_exceeded'
+    assert diagnostic['model_call_count'] == 0
+    assert 'Mandatory population contract' not in json.dumps(diagnostic)
+    assert request.model_dump() == before
+
+
+@pytest.mark.parametrize('version', ['fast-target-preflight-v3-admission', 'fast-target-preflight-v5-typed-evidence'])
+def test_old_preflight_version_cannot_resume_under_v8(monkeypatch, version):
     from copy import deepcopy
     from app.core import auto_mapping_proxy as module
     from app.schema.sttm_builder import STTMBuilderEnvelopeRequest
@@ -168,7 +230,7 @@ def test_old_preflight_version_cannot_resume_under_v8(monkeypatch):
     from tests.test_automap_fast_job import proxy,authored
     client=proxy();frozen=client._freeze_resolution(authored(pending=1));client._build_batches(frozen)
     raw=frozen.model_dump(mode='json');plan=raw['meta'][module._RESOLUTION_PLAN_KEY]
-    plan['preflight']['version']='fast-target-preflight-v3-admission'
+    plan['preflight']['version']=version
     plan['preflight_hash']=client._resolution_digest(plan['preflight'])
     with pytest.raises(SnowflakeAgentError,match='preflight'):
         client._restore_resolution(STTMBuilderEnvelopeRequest.model_validate(raw))

@@ -6,10 +6,22 @@ annotations never become an authoritative replacement for an authored contract.
 from copy import deepcopy
 import json
 
+from app.core.agent_payload_budget import AgentPayloadBudgetError
 from app.core.automap_input_budget import wire_messages, wire_text
 from app.core.automap_retrieval import digest, encoded
 
 MAX_NOTE_BYTES = 1536
+# Separate from source decisions and rule generation; never extends the deadline.
+MAX_EVIDENCE_REVIEW_CALLS = 3
+
+
+class EvidenceReviewBudgetError(AgentPayloadBudgetError):
+    def __init__(self, manifest):
+        super().__init__('Required evidence reads exceed the bounded review-call budget; replan the batch')
+        self.diagnostics = {key: manifest[key] for key in (
+            'required_block_calls', 'max_evidence_review_calls',
+            'format_repair_calls_available', 'evidence_review_feasible')}
+        self.diagnostics['reason'] = 'evidence_review_call_budget_exceeded'
 
 
 class EvidenceReference(dict):

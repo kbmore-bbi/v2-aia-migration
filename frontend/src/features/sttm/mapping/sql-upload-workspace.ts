@@ -1,3 +1,4 @@
+import { rowMappingStatus } from '../shared/row-validation-state';
 import type {
   DerivedSource,
   JoinConfig,
@@ -356,7 +357,7 @@ export function buildSqlUploadWorkspace(
     // perform bare-token substitutions: function and nested-scope names differ.
     const workspaceTransformation = transformation ? toWorkspaceSql(transformation) : null;
 
-    return {
+    const mapping: MappingState = {
       id: `upload:${targetColumn}:${index}`,
       targetColumn,
       targetSqlName: String(item.target_sql_name ?? '') || undefined,
@@ -375,9 +376,11 @@ export function buildSqlUploadWorkspace(
       attributeName: isProjectAttribute ? variableName ?? null : null,
       expression: literalNeedsExpression ? rawConstantValue : isConstant ? null : workspaceTransformation,
       rule: literalNeedsExpression ? "Custom" : isConstant ? "Value" : transformation ? "Custom" : "Direct",
-      status: sourceColumns.length || isConstant ? "MAPPED" : "UNMAPPED",
+      status: 'UNMAPPED',
       nlRule: workspaceTransformation,
     };
+    mapping.status = rowMappingStatus(mapping);
+    return mapping;
   });
 
   // Only outer-query joins belong on the canvas; joins inside a CTE are part of

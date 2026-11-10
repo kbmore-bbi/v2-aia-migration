@@ -221,7 +221,13 @@ def test_search_more_preserves_completed_mapping_and_marks_pending_target_unreso
     envelope = json.loads(raw)
     mappings = envelope["data"]["result"]["mappings"]
     expected = builder._parse_envelope(agent.first_raw)[1].mappings["NAME0"].model_dump(mode="json")
-    assert mappings["NAME0"] == expected
+    # Admission adds a draft roster; it must not rewrite the completed definition.
+    definition_fields = ('source_attributes', 'source_dependencies', 'preprocessing_rule',
+                         'preprocessing_rule_type', 'mapping_mode', 'constant_value', 'attribute_name')
+    assert {key: mappings["NAME0"][key] for key in definition_fields} == {key: expected[key] for key in definition_fields}
+    assert mappings["NAME0"]["candidates"]
+    assert any(candidate['source_attributes'] == expected['source_attributes']
+               for candidate in mappings["NAME0"]["candidates"])
     assert mappings["NAME0"]["source_attributes"] == ["a.X47"]
     assert mappings["NAME0"]["transformation_classification"] != "unresolved"
     assert mappings["NAME1"]["source_attributes"] == []

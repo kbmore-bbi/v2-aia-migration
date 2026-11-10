@@ -12,6 +12,11 @@ ALTER TASK IF EXISTS __STTM_METADATA_NAMESPACE__.TSK_FIR_PROCESS_BATCH SUSPEND;
 ALTER TASK IF EXISTS __STTM_METADATA_NAMESPACE__.TSK_FIR_PROMOTE_INDEX SUSPEND;
 ALTER TASK IF EXISTS __STTM_METADATA_NAMESPACE__.TSK_FIR_LEARNING_QUEUE SUSPEND;
 
+-- SUSPEND_TASK_AFTER_NUM_FAILURES = 0 on every FIR task: a transient failure
+-- must never silently stop a stream consumer, because an unconsumed stream goes
+-- stale after the 14-day retention extension. Failures are surfaced by
+-- TSK_FIR_STREAM_KEEPALIVE and the app FIR pipeline health instead.
+
 -- ============================================================
 -- TSK_FIR_CAPTURE - Twice-daily catch-up capture.
 -- ============================================================
@@ -19,7 +24,7 @@ CREATE OR REPLACE TASK __STTM_METADATA_NAMESPACE__.TSK_FIR_CAPTURE
     WAREHOUSE = __WAREHOUSE_NAME__
     SCHEDULE = 'USING CRON 0 2,14 * * * UTC'
     ALLOW_OVERLAPPING_EXECUTION = FALSE
-    SUSPEND_TASK_AFTER_NUM_FAILURES = 3
+    SUSPEND_TASK_AFTER_NUM_FAILURES = 0
     TASK_AUTO_RETRY_ATTEMPTS = 2
     USER_TASK_TIMEOUT_MS = 3600000
     COMMENT = 'Twice-daily FIR catch-up capture. Does not start merely because another task succeeded.'
@@ -43,6 +48,8 @@ CREATE OR REPLACE TASK __STTM_METADATA_NAMESPACE__.TSK_FIR_ENRICH_CONTEXT
     WAREHOUSE = __WAREHOUSE_NAME__
     SCHEDULE = 'USING CRON 10 2,14 * * * UTC'
     ALLOW_OVERLAPPING_EXECUTION = FALSE
+    SUSPEND_TASK_AFTER_NUM_FAILURES = 0
+    TASK_AUTO_RETRY_ATTEMPTS = 2
     USER_TASK_TIMEOUT_MS = 3600000
     COMMENT = 'Independently gated deterministic FIR evidence enrichment.'
 WHEN
@@ -56,6 +63,8 @@ CREATE OR REPLACE TASK __STTM_METADATA_NAMESPACE__.TSK_FIR_PROCESS_BATCH
     WAREHOUSE = __WAREHOUSE_NAME__
     SCHEDULE = 'USING CRON 20 2,14 * * * UTC'
     ALLOW_OVERLAPPING_EXECUTION = FALSE
+    SUSPEND_TASK_AFTER_NUM_FAILURES = 0
+    TASK_AUTO_RETRY_ATTEMPTS = 1
     USER_TASK_TIMEOUT_MS = 3600000
     COMMENT = 'Independently gated AGT_FIR_SYSTEM catch-up; the procedure performs a second eligible-work and budget check.'
 WHEN
@@ -84,6 +93,8 @@ CREATE OR REPLACE TASK __STTM_METADATA_NAMESPACE__.TSK_FIR_PROMOTE_INDEX
     WAREHOUSE = __WAREHOUSE_NAME__
     SCHEDULE = 'USING CRON 30 2,14 * * * UTC'
     ALLOW_OVERLAPPING_EXECUTION = FALSE
+    SUSPEND_TASK_AFTER_NUM_FAILURES = 0
+    TASK_AUTO_RETRY_ATTEMPTS = 2
     USER_TASK_TIMEOUT_MS = 1800000
     COMMENT = 'Independently gated recommendation scoring; Cortex Search indexes active rows asynchronously.'
 WHEN
@@ -92,11 +103,29 @@ AS
 CALL __STTM_METADATA_NAMESPACE__.SP_FIR_SCORE_RECOMMENDATIONS();
 
 
+-- ============================================================
+-- TSK_FIR_STREAM_KEEPALIVE - Stream staleness guard.
+-- No WHEN clause: it must run even when every stream is empty, so that
+-- SYSTEM$STREAM_HAS_DATA refreshes empty streams and near-stale streams are
+-- consumed by their owning collector before retention expires.
+-- ============================================================
+CREATE OR REPLACE TASK __STTM_METADATA_NAMESPACE__.TSK_FIR_STREAM_KEEPALIVE
+    WAREHOUSE = __WAREHOUSE_NAME__
+    SCHEDULE = 'USING CRON 15 */6 * * * UTC'
+    ALLOW_OVERLAPPING_EXECUTION = FALSE
+    SUSPEND_TASK_AFTER_NUM_FAILURES = 0
+    TASK_AUTO_RETRY_ATTEMPTS = 2
+    USER_TASK_TIMEOUT_MS = 900000
+    COMMENT = 'Every 6 hours: keeps FIR streams inside retention and logs stream/task health.'
+AS
+CALL __STTM_METADATA_NAMESPACE__.SP_FIR_STREAM_KEEPALIVE(4);
+
+
 CREATE OR REPLACE TASK __STTM_METADATA_NAMESPACE__.TSK_FIR_LEARNING_QUEUE
     WAREHOUSE = __WAREHOUSE_NAME__
     SCHEDULE = 'USING CRON 40 2,14 * * * UTC'
     ALLOW_OVERLAPPING_EXECUTION = FALSE
-    SUSPEND_TASK_AFTER_NUM_FAILURES = 3
+    SUSPEND_TASK_AFTER_NUM_FAILURES = 0
     TASK_AUTO_RETRY_ATTEMPTS = 2
     USER_TASK_TIMEOUT_MS = 3600000
     COMMENT = 'Bounded twice-daily durable backlog poll, even after the trigger stream drains. At most one asset and ten target rows.'
@@ -108,7 +137,7 @@ CREATE OR REPLACE TASK __STTM_METADATA_NAMESPACE__.TSK_FIR_FRESHNESS_FEATURES
     WAREHOUSE = __WAREHOUSE_NAME__
     SCHEDULE = '60 MINUTES'
     ALLOW_OVERLAPPING_EXECUTION = FALSE
-    SUSPEND_TASK_AFTER_NUM_FAILURES = 3
+    SUSPEND_TASK_AFTER_NUM_FAILURES = 0
     USER_TASK_TIMEOUT_MS = 3600000
     COMMENT = 'Hourly deterministic freshness features; the procedure skips Tier 2/3 rows refreshed within 24 hours.'
 AS
@@ -119,7 +148,7 @@ CREATE OR REPLACE TASK __STTM_METADATA_NAMESPACE__.TSK_FIR_PROFILE_FEATURES
     WAREHOUSE = __WAREHOUSE_NAME__
     SCHEDULE = 'USING CRON 0 3 * * 0 America/New_York'
     ALLOW_OVERLAPPING_EXECUTION = FALSE
-    SUSPEND_TASK_AFTER_NUM_FAILURES = 3
+    SUSPEND_TASK_AFTER_NUM_FAILURES = 0
     USER_TASK_TIMEOUT_MS = 7200000
     COMMENT = 'Weekly bounded profiling samples; semantic registry changes also trigger semantic precomputation.'
 AS
@@ -134,7 +163,7 @@ CREATE OR REPLACE TASK __STTM_METADATA_NAMESPACE__.TSK_FIR_CONFIDENCE_DECAY
     WAREHOUSE = __WAREHOUSE_NAME__
     SCHEDULE = 'USING CRON 0 2 * * * America/New_York'
     ALLOW_OVERLAPPING_EXECUTION = FALSE
-    SUSPEND_TASK_AFTER_NUM_FAILURES = 3
+    SUSPEND_TASK_AFTER_NUM_FAILURES = 0
     USER_TASK_TIMEOUT_MS = 1800000
     COMMENT = 'Daily task to apply temporal decay to FIR confidence scores. Runs at 2 AM EST.'
 AS
@@ -149,7 +178,7 @@ CREATE OR REPLACE TASK __STTM_METADATA_NAMESPACE__.TSK_FIR_SEMANTIC_CONSOLIDATIO
     WAREHOUSE = __WAREHOUSE_NAME__
     SCHEDULE = 'USING CRON 0 4 * * 0 America/New_York'
     ALLOW_OVERLAPPING_EXECUTION = FALSE
-    SUSPEND_TASK_AFTER_NUM_FAILURES = 3
+    SUSPEND_TASK_AFTER_NUM_FAILURES = 0
     USER_TASK_TIMEOUT_MS = 3600000
     COMMENT = 'Weekly task to consolidate semantic versions, archive old versions, and validate high-confidence versions. Runs Sunday 4 AM EST.'
 AS
@@ -166,7 +195,7 @@ CREATE OR REPLACE TASK __STTM_METADATA_NAMESPACE__.TSK_FIR_SEMANTIC_PRECOMPUTE
     WAREHOUSE = __WAREHOUSE_NAME__
     SCHEDULE = '10 MINUTES'
     ALLOW_OVERLAPPING_EXECUTION = FALSE
-    SUSPEND_TASK_AFTER_NUM_FAILURES = 3
+    SUSPEND_TASK_AFTER_NUM_FAILURES = 0
     TASK_AUTO_RETRY_ATTEMPTS = 1
     USER_TASK_TIMEOUT_MS = 7200000
     COMMENT = 'Semantic pre-computation task. Triggered when semantic views change. Generates proactive FIR recommendations for all meaningful table permutations.'
@@ -192,7 +221,7 @@ CREATE OR REPLACE TASK __STTM_METADATA_NAMESPACE__.TSK_FIR_RECOMMENDATION_SCORIN
     WAREHOUSE = __WAREHOUSE_NAME__
     SCHEDULE = 'USING CRON 30 2 * * * America/New_York'
     ALLOW_OVERLAPPING_EXECUTION = FALSE
-    SUSPEND_TASK_AFTER_NUM_FAILURES = 3
+    SUSPEND_TASK_AFTER_NUM_FAILURES = 0
     USER_TASK_TIMEOUT_MS = 900000
     COMMENT = 'Daily recommendation scoring task. Runs at 2:30 AM EST after confidence decay. Updates RECOMMENDATION_PRIORITY based on usage, recency, feedback, and ML scores.'
 AS

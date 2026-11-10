@@ -25,44 +25,86 @@ def pack_context(packet, *, max_bytes=80_000, measure=None, trim_precedent_sql=F
                 trimmed.append(key)
                 if key == 'archived_source_inventory':
                     result.get('context', {}).pop('inventory_instruction', None)
+    from app.core.automap_evidence_blocks import EvidenceReference
+    from app.core.automap_policy import negative_evidence
+    protected_sections = {'business_rules', 'filters', 'filter_rules', 'relationship_rules',
+                          'mandatory_evidence', 'mandatory_negative_evidence', 'correction_history',
+                          'relation_graph', 'source_graph'}
+
+    def protected(value):
+        provenance = value.get('provenance') or {}
+        return (isinstance(value.get('category'), str) and value['category'] in protected_sections
+                or value.get('kind') in ('source_graph', 'mandatory_evidence')
+                or value.get('mandatory') is True
+                # The recursive policy classifies one mapping, not its ancestor
+                # receipt/learning containers; optional siblings remain trimmable.
+                or negative_evidence({key: value.get(key) for key in (
+                    'correction_id', 'incorrect_source', 'incorrect_rule', 'prevention_hint',
+                    'negative_conditions', 'contradictions', 'contradiction_count')})
+                or isinstance(value.get('mapping_recipe'), dict) and negative_evidence(value['mapping_recipe'])
+                or isinstance(provenance, dict) and provenance.get('evidence_class') == 'explicit_user_correction')
+
     if not fits():
+        samples_removed = False
         def remove_samples(value):
+            nonlocal samples_removed
+            if isinstance(value, EvidenceReference):
+                return
             if isinstance(value, dict):
-                value.pop('sample_values', None)
-                for child in value.values():
-                    remove_samples(child)
+                if protected(value):
+                    return
+                if "sample_values" in value:
+                    value.pop("sample_values")
+                    samples_removed = True
+                for key, child in value.items():
+                    if key not in protected_sections:
+                        remove_samples(child)
             elif isinstance(value, list):
                 for child in value:
                     remove_samples(child)
         remove_samples(result)
-        trimmed.append('sample_values')
+        if samples_removed:
+            trimmed.append('sample_values')
     # Candidate admission is reduced by its owner (15 -> 10 -> 6) before this
     # last stage. Current CTE SQL, joins, filters, descriptions and Values are atomic.
     if not fits() and trim_precedent_sql:
         changed = False
         def trim_bodies(value):
             nonlocal changed
+            if isinstance(value, EvidenceReference):
+                return
             if isinstance(value, dict):
+                if protected(value):
+                    return
                 if isinstance(value.get('mapping_recipe'), dict):
+                    deferred_here = False
                     for key in ('derived_dependencies', 'required_ctes'):
                         def defer(dependency):
-                            nonlocal changed
+                            nonlocal deferred_here
+                            if isinstance(dependency, EvidenceReference):
+                                return
                             if isinstance(dependency, dict):
+                                if protected(dependency):
+                                    return
                                 for name, child in list(dependency.items()):
+                                    if name in protected_sections:
+                                        continue
                                     if name in {'sql_text', 'cte_sql', 'sql_body'} and isinstance(child, str):
                                         dependency.pop(name)
                                         dependency['sql_body_deferred_to_transformation'] = True
-                                        changed = True
+                                        deferred_here = True
                                     else:
                                         defer(child)
                             elif isinstance(dependency, list):
                                 for child in dependency:
                                     defer(child)
                         defer(value.get(key))
-                    if changed:
+                    if deferred_here:
+                        changed = True
                         value['precedent_sql_scope'] = 'expression_only; full bodies retained for transformation'
-                for child in value.values():
-                    trim_bodies(child)
+                for key, child in value.items():
+                    if key not in protected_sections:
+                        trim_bodies(child)
             elif isinstance(value, list):
                 for child in value:
                     trim_bodies(child)

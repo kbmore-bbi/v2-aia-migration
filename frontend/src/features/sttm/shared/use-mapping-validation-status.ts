@@ -1,70 +1,21 @@
 "use client";
 
-import { useMemo } from "react";
 import { useAppSelector } from "@/store/hooks";
-import { computeMappingValidationSignature } from "@/features/sttm/shared/mapping-validation";
+import { computeMappingValidationSignature, currentMappingIsValidated } from "./mapping-validation";
 import { useProjectAttributes } from "@/features/sttm/mapping/use-project-attributes";
+import type { SttmBuilderState } from "../store/sttm-builder-slice";
 
-/**
- * Whether the current workspace has passed Compile & Validate since its last change.
- * `signature` is the current workspace fingerprint to store after a successful validation.
- */
+/** Client freshness check only. Publication independently validates on the server. */
 export function useMappingValidationStatus() {
   const builder = useAppSelector((state) => state.sttmBuilder);
-  const {
-    sourceDatabases,
-    sources,
-    targetDatabases,
-    targets,
-    drivingTableId,
-    derivedSources,
-    relationships,
-    mappings,
-    sourceFilterSql,
-    sourceGroupBySql,
-    sourceOrderBySql,
-    sqlValidatedSignature,
-  } = builder;
-  const { projectAttributes, isLoadingProjectAttributes } = useProjectAttributes(builder.activeProjectId);
-
-  const signature = useMemo(
-    () =>
-      computeMappingValidationSignature({
-        projectId: builder.activeProjectId,
-        firmValues: projectAttributes,
-        semanticContext: builder.semanticContextItems,
-        sourceDatabases,
-        sources,
-        targetDatabases,
-        targets,
-        drivingTableId,
-        derivedSources,
-        relationships,
-        mappings,
-        sourceFilterSql,
-        sourceGroupBySql,
-        sourceOrderBySql,
-      }),
-    [
-      builder.activeProjectId,
-      builder.semanticContextItems,
-      projectAttributes,
-      derivedSources,
-      drivingTableId,
-      mappings,
-      relationships,
-      sourceDatabases,
-      sourceFilterSql,
-      sourceGroupBySql,
-      sourceOrderBySql,
-      sources,
-      targetDatabases,
-      targets,
-    ],
-  );
-
+  const { isLoadingProjectAttributes, projectAttributesError } = useProjectAttributes(builder.activeProjectId);
+  const input = (state: SttmBuilderState) => ({ ...state,
+    projectId: state.activeProjectId, semanticContext: state.semanticContextItems });
+  const isCurrent = (state: SttmBuilderState) => !isLoadingProjectAttributes && !projectAttributesError
+    && currentMappingIsValidated(input(state));
   return {
-    signature,
-    isValidated: !isLoadingProjectAttributes && sqlValidatedSignature !== null && sqlValidatedSignature === signature,
+    signature: computeMappingValidationSignature(input(builder)),
+    isValidated: isCurrent(builder),
+    isCurrent,
   };
 }

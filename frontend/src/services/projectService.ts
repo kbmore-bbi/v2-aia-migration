@@ -504,13 +504,11 @@ export async function listProjectSttms(projectId: string): Promise<STTMRecord[]>
   });
 }
 
-const projectAttributeCache = new Map<string, ProjectAttributeRecord[]>();
 const projectAttributeRequests = new Map<string, Promise<ProjectAttributeRecord[]>>();
 let projectAttributeRevision = 0;
 
 export function invalidateProjectAttributeRequests() {
   projectAttributeRevision += 1;
-  projectAttributeCache.clear();
   projectAttributeRequests.clear();
 }
 
@@ -519,8 +517,7 @@ export async function listProjectAttributes(projectId: string, signal?: AbortSig
   const revision = projectAttributeRevision;
   const key = JSON.stringify([scope, projectId]);
   if (signal?.aborted) throw new DOMException('Aborted','AbortError');
-  const cached = scope ? projectAttributeCache.get(key) : undefined;
-  if (cached) return cached.map(record => ({...record}));
+  // Re-read completed requests: Values may change in another tab or session.
   // Cancelable callers own their request. SSR and unknown identities never share.
   const share = typeof window !== "undefined" && scope !== null && !signal;
   const existing = share ? projectAttributeRequests.get(key) : undefined;
@@ -533,7 +530,6 @@ export async function listProjectAttributes(projectId: string, signal?: AbortSig
     if (revision !== projectAttributeRevision) throw new Error("Project values changed during retrieval; reload them.");
     if (share && scope !== getAuthenticatedReadScope()) throw new Error("Authenticated session changed; reload project values.");
     const records = normalizeProjectAttributeRecords(payload, projectId);
-    if (scope && scope === getAuthenticatedReadScope()) projectAttributeCache.set(key,records);
     return records;
   });
   if (share) projectAttributeRequests.set(key, pending);

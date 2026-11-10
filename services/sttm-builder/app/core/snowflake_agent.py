@@ -189,6 +189,7 @@ class SnowflakeAgentClient:
         parent_message_id: int | None = None,
         request_timeout: float | None = None,
         run_config: dict[str, Any] | None = None,
+        allow_retries: bool = True,
     ) -> tuple[str, str, dict[str, Any] | None]:
         """
         Send *messages* to the Cortex Agent and return
@@ -229,7 +230,8 @@ class SnowflakeAgentClient:
         response: httpx.Response | None = None
         last_error: Exception | None = None
         client = _shared_http_client(self._base_url)
-        for attempt in range(1, self._retry_attempts + 1):
+        attempts = self._retry_attempts if allow_retries else 1
+        for attempt in range(1, attempts + 1):
             try:
                 response = client.post(
                     f"{self._base_url}{endpoint}",
@@ -239,7 +241,7 @@ class SnowflakeAgentClient:
                 )
             except httpx.HTTPError as exc:
                 last_error = exc
-                if attempt >= self._retry_attempts or not self._is_retryable_http_error(exc):
+                if attempt >= attempts or not self._is_retryable_http_error(exc):
                     raise SnowflakeAgentError(
                         f"HTTP error communicating with Cortex Agent: {exc}"
                     ) from exc
@@ -253,7 +255,7 @@ class SnowflakeAgentClient:
                 f"Cortex Agent returned HTTP {response.status_code}: {response.text}"
             )
             if (
-                attempt >= self._retry_attempts
+                attempt >= attempts
                 or not self._is_retryable_status_code(response.status_code)
             ):
                 raise error

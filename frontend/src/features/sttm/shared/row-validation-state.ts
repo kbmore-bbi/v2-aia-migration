@@ -5,9 +5,11 @@ const NAMED_RULES = new Set(['DIRECT','IDENTITY','VALUE','SELECT...','CUSTOM','U
 export function storedRuleExpression(row:Partial<MappingState>):string|null {
   const rule=row.rule?.trim();return rule&&!NAMED_RULES.has(rule.toUpperCase())?rule:null;
 }
-export type RowValidation = {definitionSignature:string;contextSignature:string;result:'valid'|'failed';error?:string};
+export type RowValidation = {definitionSignature:string;contextSignature:string;result:'valid'|'failed';error?:string;origin?:'generation'|'explicit'};
 export function hasMappingDefinition(row: Partial<MappingState>): boolean {
-  return Boolean(row.sourceColumn?.trim() || row.sourceColumns?.length || row.expression?.trim() || row.attributeName?.trim() || row.constantValue!=null || row.nlRule?.trim() || (row.rule?.trim()&&!['DIRECT','IDENTITY','SELECT...','VALUE'].includes(row.rule.trim().toUpperCase())));
+  return Boolean(row.sourceColumn?.trim() || row.sourceColumns?.some(source => source.trim())
+    || (row.mappingMode === 'constant' && row.constantValue != null)
+    || row.attributeName?.trim() || row.expression?.trim() || row.nlRule?.trim() || storedRuleExpression(row));
 }
 export function completeMappingDefinition(row: Partial<MappingState>): boolean {
   if(row.mappingMode==='constant')return row.constantValue!=null;
@@ -22,18 +24,19 @@ export function completeMappingDefinition(row: Partial<MappingState>): boolean {
 export function rowDefinitionSignature(row: Partial<MappingState>): string {
   return validationDigest({target:row.targetColumn,targetType:row.targetType,source:row.sourceColumns?.length?row.sourceColumns:row.sourceColumn,
     mode:row.mappingMode??'source',constant:row.constantValue??null,attribute:row.attributeName??null,rule:row.rule??'Direct',expression:row.expression??null,
-    dependencies:row.sourceDependencies??[],values:row.valueBindingIds??[]});
+    nlRule:row.nlRule??null,dependencies:row.sourceDependencies??[],values:row.valueBindingIds??[]});
 }
-export function validatedRow(row: MappingState, contextSignature:string, result:'valid'|'failed'='valid', error?:string):RowValidation {
-  return {definitionSignature:rowDefinitionSignature(row),contextSignature,result,...(error?{error}:{})};
+export function validatedRow(row: MappingState, contextSignature:string, result:'valid'|'failed'='valid', error?:string, origin?:RowValidation['origin']):RowValidation {
+  return {definitionSignature:rowDefinitionSignature(row),contextSignature,result,...(error?{error}:{}),...(origin?{origin}:{})};
 }
-export function rowMappingStatus(row: MappingState,contextSignature:string): MappingStatus {
-  if(row.status==='PROCESSING')return 'PROCESSING';
-  if(!hasMappingDefinition(row))return 'UNMAPPED';
+/** Completeness is business state, never execution or publication approval. */
+export function rowMappingStatus(row: Partial<MappingState>, _contextSignature?:string): MappingStatus {
+  return hasMappingDefinition(row) ? 'MAPPED' : 'UNMAPPED';
+}
+export function rowValidationIsCurrent(row: MappingState, contextSignature:string): boolean {
   const proof=row.validation;
-  if(proof&&proof.contextSignature===contextSignature&&proof.definitionSignature===rowDefinitionSignature(row)&&proof.result==='failed')return 'VALIDATION_FAILED';
-  if(!completeMappingDefinition(row))return 'NEEDS_VALIDATION';
-  return proof?.result==='valid'&&proof.contextSignature===contextSignature&&proof.definitionSignature===rowDefinitionSignature(row)?'MAPPED':'NEEDS_VALIDATION';
+  return completeMappingDefinition(row) && proof?.result==='valid'
+    && proof.contextSignature===contextSignature && proof.definitionSignature===rowDefinitionSignature(row);
 }
 export function recoverableAiUndo(row:MappingState):boolean {
   return Boolean(row.aiUndoSnapshot&&hasMappingDefinition(row.aiUndoSnapshot)&&rowDefinitionSignature(row)!==rowDefinitionSignature(row.aiUndoSnapshot));

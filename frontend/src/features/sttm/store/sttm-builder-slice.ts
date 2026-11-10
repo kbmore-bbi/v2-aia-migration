@@ -1,8 +1,8 @@
 import { selectionValidationSignature, readSourceValidation, firmValuesSignature, type SourceValidation } from "../shared/validation-context";
-import { rowMappingStatus, validatedRow, completeMappingDefinition, hasMappingDefinition } from "../shared/row-validation-state";
-import { definitionKey, previousMappingCandidate, reviewCatalog, concreteCandidate } from "@/features/sttm/mapping/mapping-review-model";
+import { rowMappingStatus, rowValidationIsCurrent, validatedRow, completeMappingDefinition, hasMappingDefinition } from "../shared/row-validation-state";
+import { definitionKey, previousMappingCandidate, currentValidationCandidate, reviewCatalog, concreteCandidate } from "@/features/sttm/mapping/mapping-review-model";
 import { mappingReviewSummary } from "@/features/sttm/mapping/mapping-review-summary";
-import { rankedRowCandidates, candidateRowUpdates, aiUndoSnapshot } from "@/features/sttm/mapping/sheet-candidates";
+import { rankedRowCandidates, candidateRowUpdates, candidateConfidence, candidatePolicyCompatible, refreshCandidateValidation, type CandidateValidationFailure, aiUndoSnapshot } from "@/features/sttm/mapping/sheet-candidates";
 import type { AutoMapCandidate, AutoMapSuggestion } from "@/types/api-contract";
 import { sqlTableReference } from '@/features/sttm/shared/sql-identifiers';
 import { sqlIdentifierKey } from '@/features/sttm/shared/sql-identifiers';
@@ -1446,15 +1446,12 @@ function applyMappingSuggestion(mapping: MappingState, suggestion: PendingAiMapp
     suggestion.transformationClassification === "unresolved"
     || (mappingMode === "source" && !["DIRECT", "IDENTITY"].includes(nextRule.toUpperCase())
         && !shouldPersistExpression);
-  mapping.status =
-    requiresReview
-      ? "UNMAPPED"
-      : (mappingMode === "constant" && mapping.constantValue !== null)
-        || (mappingMode === "attribute" && Boolean(mapping.attributeName))
-        ? "MAPPED"
-        : sourceAttributes.length > 0
-        ? "MAPPED"
-        : "UNMAPPED";
+  const applicable = !requiresReview && (
+    (mappingMode === "constant" && mapping.constantValue !== null)
+    || (mappingMode === "attribute" && Boolean(mapping.attributeName))
+    || sourceAttributes.length > 0);
+  mapping.status = rowMappingStatus(mapping);
+  return applicable;
 }
 
 function normalizeSemanticContextItems(
@@ -1617,8 +1614,8 @@ export function autoMapCompletionMessage(total: number, counts: {
   newMappings: number; newProposals: number; replacementProposals: number; preservedDefinitions: number; unresolved: number;
 }) {
   return `Auto-map processed ${total} targets: ${counts.newMappings} new draft mappings applied, ${counts.newProposals} new proposals, `
-    + `${counts.replacementProposals} replacement proposals awaiting review, ${counts.preservedDefinitions} existing definitions retained, `
-    + `${counts.unresolved} unresolved.`;
+    + `${counts.replacementProposals} replacement proposals available, ${counts.preservedDefinitions} existing definitions retained, `
+    + `${counts.unresolved} with no suggestion returned.`;
 }
 
 function formatAutoMappingReview(review: AutoMapPreservationReview): string {
@@ -2496,9 +2493,7 @@ export function autoMapTargetBindingId(table: string, column: string): string {
 export type AutoMapOptions = { action?: "complete" | "retry_unresolved" | "reeval_all"; mappingIds?: string[] };
 
 export function autoMapHasDefinition(row: MappingState): boolean {
-  return Boolean(row.sourceColumn || row.sourceColumns?.length || row.expression?.trim()
-    || row.constantValue != null || row.attributeName || row.nlRule?.trim()
-    || (row.rule && !["Select...", "Direct", "Identity", "Value"].includes(row.rule)));
+  return hasMappingDefinition(row);
 }
 
 export function autoMapScope(state: SttmBuilderState, options?: AutoMapOptions) {
@@ -2602,8 +2597,7 @@ export function autoMapValuesSignature(values: unknown[]): string {
 function autoMapReviewIsApplicable(mapping: MappingState, review: PendingAiMappingReview): boolean {
   if (review.transformationClassification === "unresolved") return false;
   const proposed = {...mapping};
-  applyMappingSuggestion(proposed, review);
-  return proposed.status === "MAPPED";
+  return applyMappingSuggestion(proposed, review);
 }
 
 function autoMapReviewFromRun(state: SttmBuilderState, mapping: MappingState, review: PendingAiMappingReview): PendingAiMappingReview | null {
@@ -2672,8 +2666,21 @@ function applyAutoMapResponseToState(
   state: SttmBuilderState,
   response: STTMBuilderEnvelopeResponse,
 ) {
+  if (response.error || response.data?.status === "failed") return;
   if (!autoMapInputsMatch(state)) {
     state.errorState.autoMap = "Auto-map results were held because shared SQL, sources, joins, filters, or semantics changed. Run again using the current inputs.";
+    return;
+  }
+  const result = response.result;
+  const mappings = result && "mappings" in result ? result.mappings : {};
+  const draftPolicy = "draft-caps-v1";
+  const draftResults = Object.values(mappings).some(value => Array.isArray(value?.candidates) && value.candidates.length > 0)
+    || response.meta?.automap_sheet_candidates_v1 === true || response.meta?.automap_scoring_policy_version != null;
+  if (response.meta?.results_applicable === false || (draftResults && (
+    response.meta?.automap_scoring_policy_version !== draftPolicy || response.meta?.automap_draft_validation !== draftPolicy
+    || Object.values(mappings).some(value => value?.candidates != null && (!Array.isArray(value.candidates)
+      || value.candidates.some(candidate => candidate?.scoring_policy_version !== draftPolicy)))))) {
+    state.errorState.autoMap = "Historical or incompatible draft results were held. Run Auto-map again using the current inputs.";
     return;
   }
   state.semanticBundleId = response.data?.semantic_refresh_status?.bundle_id ?? state.semanticBundleId;
@@ -2705,11 +2712,6 @@ function applyAutoMapResponseToState(
     (response.context?.datahub_context as Record<string, unknown> | null | undefined) ??
     state.semanticDatahubContext;
 
-  const result = response.result;
-  const mappings =
-    result && "mappings" in result
-      ? result.mappings
-      : {};
   const bindings = autoMapRecord(autoMapRecord(response.meta)?.auto_map_target_bindings);
   if (bindings && Object.keys(bindings).length && state.autoMapRun?.targetBindings) {
     for (const [name,binding] of Object.entries(bindings)) {
@@ -2722,6 +2724,7 @@ function applyAutoMapResponseToState(
     string,
     {
       candidates?: AutoMapCandidate[];
+      draft_candidate_id?: string | null;
       suggestions?: AutoMapSuggestion[];
       source_attributes?: string[];
       confidence_score?: number;
@@ -2746,7 +2749,12 @@ function applyAutoMapResponseToState(
       precedent_mapping_id?: string | null;
       override_evidence?: string[];
     }
-  >);
+  >).filter(([target]) => state.mappings.some(row => {
+    const key = normalizeTargetKey(target);
+    return key === normalizeTargetKey(row.targetColumn)
+      || Boolean(state.targetAttributeGroup?.qualifiedName
+        && key === normalizeTargetKey(`${state.targetAttributeGroup.qualifiedName}.${row.targetColumn}`));
+  }));
   const preservation = extractAutoMapPreservation(response);
   const isPreserved = (target: string) => preservation?.targets.some((name) =>
     targetKeyVariants(name).has(normalizeTargetKey(target)),
@@ -2781,8 +2789,7 @@ function applyAutoMapResponseToState(
     const row = state.mappings.find((mapping) => mapping.id === review.mappingId);
     if (!row) return false;
     const proposal = { ...row };
-    applyMappingSuggestion(proposal, review);
-    return proposal.status === "MAPPED";
+    return applyMappingSuggestion(proposal, review);
   });
 
   const nativeMeta = autoMapRecord(response.meta);
@@ -2836,9 +2843,13 @@ function applyAutoMapResponseToState(
     // Model progress cannot erase a saved manual decision or an edit made
     // while this request was running. Suggestions remain available for review.
     if (state.autoMapRun?.targetNames && !state.autoMapRun.targetNames.some(name => normalizeTargetKey(name) === normalizeTargetKey(mapping.targetColumn))) continue;
+    if (failedTargets.has(normalizeTargetKey(mapping.targetColumn))) {
+      restoreAutoMapStatus(state, mapping);
+      continue;
+    }
     const rowResult = entries.find(([target]) => targetKeyVariants(target).has(normalizeTargetKey(mapping.targetColumn)))?.[1];
-    if (Array.isArray(rowResult?.candidates)
-      && (rowResult.candidates.length > 0 || response.meta?.automap_sheet_candidates_v1 === true)) {
+    if (rowResult && ((Array.isArray(rowResult.candidates) && rowResult.candidates.length > 0)
+      || response.meta?.automap_sheet_candidates_v1 === true)) {
       const expected = state.autoMapRun?.expectedInputs[mapping.id];
       if (state.autoMapRun?.manualEditsDuringRun?.includes(mapping.id)
         || state.pendingManualEditSnapshots[mapping.id]
@@ -2846,27 +2857,36 @@ function applyAutoMapResponseToState(
       const original = state.autoMapRun?.baseline[mapping.id] ?? mapping;
       const protectedDefinition = Boolean(original.manuallySaved || original.manuallyEditedAfterAutoMap
         || original.aiReviewStatus === "confirmed" || original.aiReviewStatus === "edited"
+        || mapping.manuallySaved || mapping.manuallyEditedAfterAutoMap
+        || mapping.aiReviewStatus === "confirmed" || mapping.aiReviewStatus === "edited"
         || (autoMapHasDefinition(original) && original.aiReviewStatus !== "unreviewed"));
-      mapping.aiCandidates = rankedRowCandidates(rowResult.candidates);
+      const historical = (mapping.aiCandidates ?? []).filter(candidate => !candidatePolicyCompatible(candidate));
+      const fresh = rankedRowCandidates(rowResult.candidates ?? []);
+      mapping.aiCandidates = [...fresh, ...historical];
       mapping.aiSuggestions = rowResult.suggestions ?? [];
       mapping.candidateSourceColumns = [];
       state.pendingAiMappingReviews = state.pendingAiMappingReviews.filter(review => review.mappingId !== mapping.id);
-      const selected = mapping.aiCandidates.find(candidate => concreteCandidate(candidate) && candidate.validation_status === "valid");
+      // Backend draft selection is independent of the legacy valid-only choice.
+      const selected = fresh.find(candidate => concreteCandidate(candidate) && candidatePolicyCompatible(candidate));
       if (protectedDefinition) {
         const diagnostic = preservedDiagnostic(mapping.targetColumn);
         restoreAutoMapStatus(state, mapping, diagnostic ? diagnostic.status === "definition_preserved" : undefined);
       } else if (selected) {
         const undo = mapping.aiUndoSnapshot ?? aiUndoSnapshot(original);
         Object.assign(mapping, candidateRowUpdates(selected), {aiUndoSnapshot: undo});
-        mapping.validation = validatedRow(mapping, selectionValidationSignature(state));
+        if (selected.validation_status === "invalid") {
+          mapping.validation = validatedRow(mapping, selectionValidationSignature(state), "failed", mapping.unmatchedReason ?? undefined, "generation");
+        }
+        state.compiledMappingReady = false;
+        state.compiledMappingContextHash = null;
       } else {
-        if (hasMappingDefinition(original)) {
+        if (hasMappingDefinition(mapping)) {
           restoreAutoMapStatus(state, mapping);
         } else {
           mapping.selectedAiCandidateId = null;
           mapping.status = "UNMAPPED";
           mapping.transformationClassification = "unresolved";
-          mapping.unmatchedReason = rowResult.unmatched_reason || "No candidate passed source, Value and rule validation.";
+          mapping.unmatchedReason = rowResult.unmatched_reason || "No concrete draft was returned.";
         }
       }
       if (state.autoMapRun) state.autoMapRun.expectedInputs[mapping.id] = autoMapInputSignature(mapping);
@@ -2919,7 +2939,7 @@ function applyAutoMapResponseToState(
       continue;
     }
     const proposedMapping = { ...mapping };
-    applyMappingSuggestion(proposedMapping, {
+    const applicable = applyMappingSuggestion(proposedMapping, {
       sourceAttributes: val?.source_attributes ?? [],
       confidenceScore: val?.confidence_score ?? 0,
       confidenceReason: val?.confidence_reason ?? null,
@@ -2943,10 +2963,10 @@ function applyAutoMapResponseToState(
       precedentMappingId: val?.precedent_mapping_id ?? null,
       overrideEvidence: val?.override_evidence ?? [],
     });
-    if (proposedMapping.status === "UNMAPPED") {
+    if (!applicable) {
       // An unresolved proposal is not an instruction to delete imported inputs.
       // Retain them for repair, but do not claim their validity from MAPPED alone.
-      mapping.status = "UNMAPPED";
+      mapping.status = rowMappingStatus(mapping);
       mapping.unmatchedReason = proposedMapping.unmatchedReason;
       mapping.candidateSourceColumns = proposedMapping.candidateSourceColumns;
       mapping.confidenceScore = proposedMapping.confidenceScore;
@@ -3811,7 +3831,7 @@ export const runAutoMap = createAsyncThunk(
   { condition: (_options, { getState }) => !(getState() as {sttmBuilder: SttmBuilderState}).sttmBuilder.mappingLoading },
 );
 
-/** Validate a complete replacement before changing any draft row. */
+/** Choosing a draft is separate from explicitly validating or confirming it. */
 export const selectSheetCandidate = createAsyncThunk(
   "sttmBuilder/selectSheetCandidate",
   async (options: { mappingId: string; candidateId: string; confirm?: boolean; validateOnly?: boolean }, {getState, dispatch}) => {
@@ -3819,22 +3839,28 @@ export const selectSheetCandidate = createAsyncThunk(
     if (state.mappingLoading) throw new Error("Wait for Auto-map to finish before reviewing candidates.");
     const row = state.mappings.find(item => item.id === options.mappingId);
     const candidate = row?.aiCandidates?.find(item => item.candidate_id === options.candidateId)
-      ?? (row && options.candidateId === "__current_definition__" && options.validateOnly ? previousMappingCandidate(row) : null);
-    if (!row || !candidate || !concreteCandidate(candidate) || (candidate.validation_status !== "valid" && !options.validateOnly)) throw new Error("Revalidate this candidate before using it.");
+      ?? (row && options.candidateId === "__current_definition__" && options.validateOnly ? currentValidationCandidate(row) : null);
+    if (!row || !candidate || !concreteCandidate(candidate)) throw new Error("No concrete candidate is available for this row.");
+    if (!candidatePolicyCompatible(candidate)) throw new Error("This historical AI candidate is display-only. Generate a fresh candidate before applying or validating it.");
     const signature = autoMapInputSignature(row);
     const shared = autoMapSharedInputs(state);
+    if (!options.confirm && !options.validateOnly) {
+      dispatch(sheetCandidateValidated({...options, signature, shared, draftOnly: true}));
+      return;
+    }
     const catalog = reviewCatalog(resolveSelectedSourceTables(state),state.derivedSources);
     const validatesCurrent = options.validateOnly && (options.candidateId === "__current_definition__" || definitionKey(row,catalog) === definitionKey(candidate,catalog));
     const proposed = validatesCurrent ? {...row} : {...row, ...candidateRowUpdates(candidate)};
-    const values = state.activeProjectId ? await listProjectAttributes(state.activeProjectId) : [];
-    const invalidate = (reason: string) => {
+    const invalidate = (reason: string, category: CandidateValidationFailure['category']) => {
       const now = (getState() as {sttmBuilder: SttmBuilderState}).sttmBuilder;
       if (now.activeProjectId === state.activeProjectId && now.activeSttmId === state.activeSttmId) {
-        dispatch(sheetCandidateInvalidated({...options, signature, shared, reason}));
+        dispatch(sheetCandidateInvalidated({...options, signature, shared, reason, category}));
       }
     };
     let result;
+    let values: Awaited<ReturnType<typeof listProjectAttributes>>;
     try {
+      values = state.activeProjectId ? await listProjectAttributes(state.activeProjectId) : [];
       result = await dbService.compileMappingSql({
         project_id: state.activeProjectId,
         relation_graph: buildRelationGraph(resolveSelectedSourceTables(state), state.derivedSources,
@@ -3849,12 +3875,17 @@ export const selectSheetCandidate = createAsyncThunk(
       });
     } catch (cause) {
       const status = (cause as {response?: {status?: number}})?.response?.status;
-      if (status === 400 || status === 422) invalidate("The candidate failed source, Value or SQL validation.");
+      const knownFailure = status === 400 || status === 422;
+      invalidate(knownFailure ? "The candidate failed source, Value or SQL validation." : "Required validation is unavailable. Try again when the validation service is available.", knownFailure ? 'sql' : 'validation');
       throw cause;
     }
     if (!result.valid || !result.ready || result.unresolved_placeholders.length) {
       const reason = result.warnings.join(" ") || "The candidate failed validation against the current mapping.";
-      invalidate(reason);
+      const category = result.unresolved_placeholders.length ? 'value'
+        : (result.valid && !result.ready) || /(?:validation|explain|checks?|graph|service).*(?:unavailable|not available)|could not.*validat|unable to.*validat|not.*validated/i.test(reason) ? 'validation'
+        : /value|placeholder|\$[A-Za-z_]/i.test(reason) ? 'value'
+        : /source|column|relation|join/i.test(reason) ? 'source' : 'sql';
+      invalidate(reason, category);
       throw new Error(reason);
     }
     const current = (getState() as {sttmBuilder: SttmBuilderState}).sttmBuilder;
@@ -5368,14 +5399,22 @@ export const sttmBuilderSlice = createSlice({
     sheetCandidateRevalidated: (state, action: PayloadAction<{mappingId: string; candidateId: string; signature: string; shared: string; valuesSignature?:string}>) => {
       const row = state.mappings.find(item => item.id === action.payload.mappingId);
       const option = row?.aiCandidates?.find(item => item.candidate_id === action.payload.candidateId)
-        ?? (row && action.payload.candidateId === "__current_definition__" ? previousMappingCandidate(row) : null);
-      if (!row || !option || state.mappingLoading || autoMapInputSignature(row) !== action.payload.signature
+        ?? (row && action.payload.candidateId === "__current_definition__" ? currentValidationCandidate(row) : null);
+      if (!row || !option || !candidatePolicyCompatible(option) || state.mappingLoading || autoMapInputSignature(row) !== action.payload.signature
         || autoMapSharedInputs(state) !== action.payload.shared) return;
       if (action.payload.valuesSignature) state.validationValuesSignature = action.payload.valuesSignature;
-      option.validation_status = "valid";
-      option.validation_errors = [];
+      Object.assign(option, refreshCandidateValidation(option));
       const catalog = reviewCatalog(resolveSelectedSourceTables(state), state.derivedSources);
       if (definitionKey(row, catalog) === definitionKey(option, catalog)) {
+        row.confidenceScore = candidateConfidence(option);
+        row.confidenceReason = option.confidence_reason ?? null;
+        if (row.aiCandidates?.includes(option)) row.draftIssues = option.scoring_issues ?? [];
+        if (option.validation_status !== "valid") {
+          row.status = rowMappingStatus(row);
+          row.validation = null;
+          row.unmatchedReason = (option.scoring_issues ?? []).map(issue => issue.message).join(" ");
+          return;
+        }
         row.status = "MAPPED";
         row.validation = validatedRow(row, selectionValidationSignature(state));
         row.transformationClassification = option.transformation_classification ?? null;
@@ -5386,52 +5425,74 @@ export const sttmBuilderSlice = createSlice({
         row.unmatchedReason = null;
       }
     },
-    sheetCandidateInvalidated: (state, action: PayloadAction<{mappingId: string; candidateId: string; signature: string; shared: string; reason: string}>) => {
+    sheetCandidateInvalidated: (state, action: PayloadAction<{mappingId: string; candidateId: string; signature: string; shared: string; reason: string; category?: CandidateValidationFailure['category']}>) => {
       const row = state.mappings.find(item => item.id === action.payload.mappingId);
-      const candidate = row?.aiCandidates?.find(item => item.candidate_id === action.payload.candidateId);
+      const currentDefinition = row && action.payload.candidateId === "__current_definition__" ? currentValidationCandidate(row) : null;
+      const candidate = row?.aiCandidates?.find(item => item.candidate_id === action.payload.candidateId)
+        ?? (currentDefinition?.origin !== 'manual' ? currentDefinition : null);
       if (!row || (!candidate && action.payload.candidateId !== "__current_definition__") || state.mappingLoading || autoMapInputSignature(row) !== action.payload.signature
         || autoMapSharedInputs(state) !== action.payload.shared) return;
-      if (candidate) {
-        candidate.validation_status = "invalid";
-        candidate.validation_errors = [action.payload.reason];
-      }
+      if (candidate && !candidatePolicyCompatible(candidate)) return;
+      const currentOption = candidate ?? currentDefinition;
+      if (currentOption && !candidatePolicyCompatible(currentOption)) return;
+      const refreshed = currentOption && refreshCandidateValidation(currentOption, {reason: action.payload.reason, category: action.payload.category ?? 'sql'});
+      if (candidate && refreshed) Object.assign(candidate, refreshed);
       const catalog = reviewCatalog(resolveSelectedSourceTables(state), state.derivedSources);
       if (action.payload.candidateId === "__current_definition__" || (candidate && row.selectedAiCandidateId === candidate.candidate_id && definitionKey(row,catalog) === definitionKey(candidate,catalog))) {
-        row.status = "VALIDATION_FAILED";
-        row.validation = validatedRow(row, selectionValidationSignature(state), "failed", action.payload.reason);
+        row.status = rowMappingStatus(row);
+        if (candidate && refreshed) {
+          row.confidenceScore = candidateConfidence(refreshed);
+          row.confidenceReason = refreshed.confidence_reason ?? null;
+          row.draftIssues = refreshed.scoring_issues ?? [];
+        }
+        row.validation = refreshed?.validation_status === 'unvalidated' ? null : validatedRow(row, selectionValidationSignature(state), "failed", action.payload.reason, "explicit");
         row.transformationClassification = "unresolved";
         row.unmatchedReason = action.payload.reason;
         state.compiledMappingReady = false;
         state.compiledMappingContextHash = null;
       }
     },
-    sheetCandidateValidated: (state, action: PayloadAction<{mappingId: string; candidateId: string; confirm?: boolean; signature: string; shared: string; valuesSignature?:string}>) => {
+    sheetCandidateValidated: (state, action: PayloadAction<{mappingId: string; candidateId: string; confirm?: boolean; draftOnly?: boolean; signature: string; shared: string; valuesSignature?:string}>) => {
       const row = state.mappings.find(item => item.id === action.payload.mappingId);
       const candidate = row?.aiCandidates?.find(item => item.candidate_id === action.payload.candidateId);
-      if (!row || !candidate || candidate.validation_status !== "valid" || state.mappingLoading
+      if (!row || !candidate || !concreteCandidate(candidate) || !candidatePolicyCompatible(candidate) || state.mappingLoading
         || autoMapInputSignature(row) !== action.payload.signature || autoMapSharedInputs(state) !== action.payload.shared) return;
+      if (action.payload.draftOnly && action.payload.confirm) return;
       if (action.payload.valuesSignature) state.validationValuesSignature = action.payload.valuesSignature;
+      if (!action.payload.draftOnly) {
+        Object.assign(candidate, refreshCandidateValidation(candidate));
+        if (candidate.validation_status !== "valid") return;
+      }
       const before = autoMapInputSignature(row);
       const catalog = reviewCatalog(resolveSelectedSourceTables(state), state.derivedSources);
       const sameDefinition = definitionKey(row, catalog) === definitionKey(candidate, catalog);
       const undo = sameDefinition ? row.aiUndoSnapshot ?? null : aiUndoSnapshot(row);
       const previous = sameDefinition ? null : previousMappingCandidate(row);
       const identities = new Set([definitionKey(candidate, catalog)]);
+      const historical = (row.aiCandidates ?? []).filter(option => !candidatePolicyCompatible(option));
       const alternatives = [previous, ...(row.aiCandidates ?? [])].filter((option): option is AutoMapCandidate => {
-        if (!option || !concreteCandidate(option)) return false;
+        if (!option || !concreteCandidate(option) || !candidatePolicyCompatible(option)) return false;
         const key = definitionKey(option, catalog);
         if (identities.has(key)) return false;
         identities.add(key); return true;
       }).slice(0, 3);
-      row.aiCandidates = [candidate, ...alternatives];
-      // A validated candidate is a saved draft choice, never a publish action.
+      row.aiCandidates = [candidate, ...alternatives, ...historical];
+      // Explicit replacement owns this row only; it is not execution approval.
       delete state.pendingManualEditSnapshots[row.id];
       state.autoMapBlockedByManualEdits = Object.keys(state.pendingManualEditSnapshots).length > 0;
       state.pendingAiMappingReviews = state.pendingAiMappingReviews.filter(review => review.mappingId !== row.id);
       Object.assign(row, candidateRowUpdates(candidate), {aiUndoSnapshot: undo,
         aiReviewStatus: action.payload.confirm ? "confirmed" : "unreviewed"});
-      row.validation = validatedRow(row, selectionValidationSignature(state));
-      if (autoMapInputSignature(row) !== before || candidate.value_binding_ids?.length || candidate.mapping_mode === "attribute") {
+      if (!action.payload.draftOnly) {
+        candidate.validation_status = "valid";
+        candidate.validation_errors = [];
+        row.status = "MAPPED";
+        row.unmatchedReason = null;
+        row.validation = validatedRow(row, selectionValidationSignature(state));
+      } else if (candidate.validation_status === "invalid") {
+        row.validation = validatedRow(row, selectionValidationSignature(state), "failed", row.unmatchedReason ?? undefined, "generation");
+      }
+      if (action.payload.draftOnly || autoMapInputSignature(row) !== before || candidate.value_binding_ids?.length || candidate.mapping_mode === "attribute") {
         state.compiledMappingReady = false;
         state.compiledMappingContextHash = null;
       }
@@ -5545,7 +5606,7 @@ export const sttmBuilderSlice = createSlice({
         state.pendingAiMappingReviews = (state.pendingAiMappingReviews ?? []).filter(review => review.mappingId !== id);
         const mapping = state.mappings.find((item) => item.id === id);
         if (!mapping) return;
-        if (mapping.status === 'MAPPED') {
+        if (rowValidationIsCurrent(mapping, selectionValidationSignature(state))) {
           if (!mapping.aiCandidates?.length) {
             mapping.confidenceScore = null;
             mapping.confidenceReason = 'Manually mapped and saved by the user.';
@@ -5554,10 +5615,10 @@ export const sttmBuilderSlice = createSlice({
           if (mapping.aiCandidates?.length) mapping.aiReviewStatus = "confirmed";
           mapping.manuallyEditedAfterAutoMap = false;
         } else {
-          mapping.confidenceScore = null;
-          mapping.confidenceReason = null;
-          mapping.manuallySaved = false;
-          mapping.manuallyEditedAfterAutoMap = false;
+          // Saving an incomplete definition preserves human ownership, not approval.
+          mapping.manuallySaved = true;
+          mapping.manuallyEditedAfterAutoMap = true;
+          if (mapping.aiCandidates?.length) mapping.aiReviewStatus = "edited";
         }
       });
       state.pendingManualEditSnapshots = {};
@@ -5640,6 +5701,8 @@ export const sttmBuilderSlice = createSlice({
         mapping.sourceColumns = [];
         mapping.sourceType = null;
         mapping.expression = null;
+        mapping.nlRule = null;
+        mapping.validation = null;
         mapping.mappingMode = "source";
         mapping.constantValue = null;
         mapping.attributeName = null;
@@ -5721,6 +5784,7 @@ export const sttmBuilderSlice = createSlice({
         contextHash: string;
         scriptSql?: string | null;
         ready?: boolean;
+        explainValidated?: boolean;
         validatedRows?: Array<{id:string;definitionSignature:string}>;
         validationContext?: string;
       }>,
@@ -5730,7 +5794,7 @@ export const sttmBuilderSlice = createSlice({
       state.compiledMappingReady = action.payload.ready ?? false;
       state.compiledMappingPreviewSql = action.payload.previewSql;
       state.compiledMappingContextHash = action.payload.contextHash;
-      if (action.payload.ready && action.payload.validationContext === selectionValidationSignature(state)) {
+      if (action.payload.explainValidated && action.payload.ready && action.payload.validationContext === selectionValidationSignature(state)) {
         for (const proof of action.payload.validatedRows ?? []) {
           const row = state.mappings.find(item => item.id === proof.id);
           if (!row) continue;
@@ -6361,6 +6425,7 @@ export const sttmBuilderSlice = createSlice({
         const sheetRows = state.mappings.filter(row => reviewedTargetNames.some(name => normalizeTargetKey(name) === normalizeTargetKey(row.targetColumn)));
         const sheetReview = action.payload.sheetReviewV1 || sheetRows.some(row => row.aiCandidates?.length);
         if (sheetReview) {
+          if (!action.payload.failedTargets.length) state.autoMapStatusMessage = `${sheetRows.filter(hasMappingDefinition).length} mapped, ${sheetRows.filter(row => !hasMappingDefinition(row)).length} unmapped.`;
           state.chatMessages.push({id: createChatMessageId(), role: "assistant",
             content: mappingReviewSummary(sheetRows, reviewedBaseline, resolveSelectedSourceTables(state), state.derivedSources, state.activeSttmId),
             status: "completed"});
@@ -7018,7 +7083,7 @@ export const sttmBuilderSlice = createSlice({
                   .map((value) => rewriteLegacyAliasReference(value.trim(), legacyAliasRewrites))
                   .filter(Boolean)
               : sourceColumns;
-          const ruleRaw = String(row.rule ?? row.preprocessing_rule ?? row.PREPROCESSING_RULE ?? 'Direct') || 'Direct';
+          const ruleRaw = String(row.rule ?? row.preprocessing_rule ?? row.PREPROCESSING_RULE ?? 'Direct');
           const statusRaw = String(row.status ?? row.STATUS ?? '').toUpperCase();
           const confidenceRaw = row.confidence ?? row.CONFIDENCE;
           const parsedConfidence = confidenceRaw == null || confidenceRaw === ""
@@ -7045,11 +7110,13 @@ export const sttmBuilderSlice = createSlice({
           return {
             id: String(row.id ?? row.mapping_row_id ?? row.MAPPING_ROW_ID ?? row.attribute_id ?? ''),
             ...savedMappingEvidence(row),
+            ...(missingSourceDependencies.length && (row.validation as MappingState['validation'])?.result === 'valid'
+              ? {validation: null} : {}),
             targetColumn: String(row.target_column ?? row.TARGET_COLUMN ?? row.ATTRIBUTE_NAME ?? ''),
             targetSqlName: typeof row.target_sql_name === 'string' ? row.target_sql_name : undefined,
             targetType: String(row.target_type ?? row.TARGET_DATA_TYPE ?? row.DATA_TYPE ?? ''),
             sourceColumn: sourceColumns.length ? sourceColumns.join(", ") : null,
-            sourceType: null,
+            sourceType: (row.source_type ?? null) as string | null,
             sourceColumns,
             sourceDependencies,
             mappingMode,
@@ -7057,13 +7124,10 @@ export const sttmBuilderSlice = createSlice({
               (row.constant_value ?? row.CONSTANT_VALUE ?? null) as string | null,
             attributeName:
               (row.attribute_name ?? row.ATTRIBUTE_NAME_ATTR ?? null) as string | null,
-            expression:
-              mappingMode === "constant" || mappingMode === "attribute"
-                ? null
-                : rewriteLegacyAliasReference(
-                    String(row.expression ?? row.TRANSFORMATION_EXPR ?? row.TRANSFORMATION_LOGIC ?? ''),
-                    legacyAliasRewrites,
-                  ) || null,
+            expression: rewriteLegacyAliasReference(
+              String(row.expression ?? row.TRANSFORMATION_EXPR ?? row.TRANSFORMATION_LOGIC ?? ''),
+              legacyAliasRewrites,
+            ) || null,
             rule: ruleRaw as MappingRuleType,
             status: (wasMapped ? 'MAPPED' : statusRaw === 'VALIDATION_FAILED' ? 'VALIDATION_FAILED' : statusRaw === 'NEEDS_VALIDATION' ? 'NEEDS_VALIDATION' : 'UNMAPPED') as MappingStatus,
             nlRule: (row.natural_language_rule ?? row.NATURAL_LANGUAGE_RULE ?? null) as string | null,
@@ -7073,9 +7137,10 @@ export const sttmBuilderSlice = createSlice({
             confidenceScore: parsedConfidence != null && Number.isFinite(parsedConfidence)
               ? parsedConfidence
               : null,
-            confidenceReason: missingSourceDependencies.length
-              ? `Needs source reconciliation: ${missingSourceDependencies.join(', ')}`
-              : (row.confidence_reason ?? row.CONFIDENCE_REASON ?? null) as string | null,
+            confidenceReason: (row.confidence_reason ?? row.CONFIDENCE_REASON ?? null) as string | null,
+            reconciliationWarnings: missingSourceDependencies.length
+              ? [`Needs source reconciliation: ${missingSourceDependencies.join(', ')}`]
+              : [],
             manuallySaved: Boolean(row.manually_saved ?? row.MANUALLY_SAVED ?? false),
             learningOrigin: origin?.kind === "assistant_apply" ? {
               kind: "assistant_apply", requestId: typeof origin.requestId === 'string' ? origin.requestId : null,
@@ -7260,9 +7325,9 @@ export const sttmBuilderSlice = createSlice({
           ?? null;
         const savedAuthoredKey = String(snapshot?.authored_sql_semantic_key ?? "") || null;
         state.authoredSqlSemanticKey = state.mappingSql.trim()
-          // Legacy snapshots carry authored SQL without a key; it stays
-          // authoritative for the workspace exactly as it was saved.
-          ? savedAuthoredKey ?? authoredSqlKeyFromState(state)
+          // Keep legacy SQL recoverable, but never rebind an unverified artifact
+          // to the current rows just because the snapshot has no key.
+          ? savedAuthoredKey
           : null;
 
         // Semantic identity is snapshot-scoped. Never retain the previous
@@ -7363,8 +7428,7 @@ export const sttmBuilderSlice = createSlice({
         state.openSttmRequestId = null;
       })
       .addMatcher((action) => action.type.startsWith('sttmBuilder/'), (state) => {
-        const context = selectionValidationSignature(state);
-        for (const row of state.mappings) row.status = rowMappingStatus(row, context);
+        for (const row of state.mappings) row.status = rowMappingStatus(row);
       });
   },
 });

@@ -21,6 +21,7 @@ PROFILE = ROOT / 'infra/snowflake/env/parallel.uat.json'
 VALIDATE = 'Validate parallel UAT profile and render before provisioning'
 GENERATE = 'Prepare parallel UAT infrastructure SQL offline'
 PROVISION = 'Provision and validate parallel UAT infrastructure in order'
+BOOTSTRAP = 'Bootstrap Metadata Infrastructure'
 DEPLOY = 'Deploy Single-Service SPCS Webapp'
 WORKFLOW_STAGES = {
     'true': ('create', 'validate-agent', 'initialize-pool', 'validate-pool'),
@@ -72,24 +73,41 @@ def test_one_time_provisioning_opt_in_is_event_scoped_and_defaults_off():
     assert 'concurrency' not in job  # one gate for normal and parallel runs, no branch/run-id split
 
 
-def test_validation_always_precedes_deploy_without_general_bootstrap():
+def test_validation_always_precedes_bootstrap_and_deploy():
     steps = workflow()['jobs']['deploy-workbench']['steps']
     names = [item['name'] for item in steps]
     order = ['Guardrail: Require UAT deployment destinations', 'Configure Snow CLI Connection',
-             VALIDATE, GENERATE, PROVISION, DEPLOY]
+             'Install reviewed recovery runtime', VALIDATE, GENERATE, PROVISION, BOOTSTRAP, DEPLOY]
     assert [names.index(name) for name in order] == sorted(names.index(name) for name in order)
-    for name in (VALIDATE, GENERATE, PROVISION):
+    for name in (VALIDATE, GENERATE, PROVISION, BOOTSTRAP):
         assert 'if' not in step(name)
         assert step(name)['shell'] == 'pwsh'
         assert 'continue-on-error' not in step(name)
-    assert 'Bootstrap Metadata Infrastructure' not in names
-    assert 'bootstrap_sttm_metadata_infra' not in WORKFLOW.read_text()
+    assert names.count(BOOTSTRAP) == 1
     assert 'if' not in step(DEPLOY)
     provisioning = step(PROVISION)['run']
     assert 'Initial pool provisioning ONLY' in provisioning
     assert 'stopped dispatchers' in provisioning
     assert 'for security DDL' in provisioning
     assert 'First release push needs [parallel-automap]' in provisioning
+
+
+def test_bootstrap_step_updates_repo_agents_with_jwt_secrets_only():
+    bootstrap = step(BOOTSTRAP)
+    assert bootstrap['run'] == './scripts/bootstrap_sttm_metadata_infra.ps1'
+    assert bootstrap['env'] == {
+        'PKCS8_KEY_CONTENT': '${{ secrets.FFP_HDP_AI_ML_PROD_01_PKCS8 }}',
+        'KEY_PASSPHRASE': '${{ secrets.FFP_HDP_AI_ML_PROD_01_PP }}',
+        'PRIVATE_KEY_PASSPHRASE': '${{ secrets.FFP_HDP_AI_ML_PROD_01_PP }}',
+    }
+    assert 'FIR_RECOVER_REVIEWED_UAT' not in WORKFLOW.read_text()
+    env_file = ROOT / 'infra/snowflake/env/client.env'
+    if not env_file.is_file():
+        return  # Environment files are branch-specific; develop has none.
+    values = dotenv_values(env_file, interpolate=False)
+    # Bootstrap must preserve the external semantic registry and keep every FIR task running.
+    assert values['PRESERVE_SEMANTIC_REGISTRY'] == 'true'
+    assert values['FIR_TASK_POLICY'] == 'enable-all'
 
 
 def test_keep_private_env_and_jwt_path_and_publication_recovery():
@@ -128,10 +146,11 @@ def test_checked_in_profile_matches_real_validator_and_four_slot_contract(host_s
     assert values['AUTOMAP_PARALLEL_POOL_CAPACITY'] == values['AUTOMAP_PARALLEL_MAX_WORKERS'] == '4'
     assert values['AUTOMAP_CONTEXT_BATCH_COUNT'] == '4'
     assert values['AUTOMAP_FAST_PATH_V1'] == validated['AUTOMAP_FAST_PATH_V1'] == 'true'
-    assert values['AUTOMAP_FAST_PROJECT_IDS'] == validated['AUTOMAP_FAST_PROJECT_IDS'] == '501'
+    assert values['AUTOMAP_FAST_PROJECT_IDS'] == validated['AUTOMAP_FAST_PROJECT_IDS'] == '*'
     assert values['AUTOMAP_FAST_CANARY_REVISION'] == 'uat-source-mapping-v3'
     assert validated['AUTOMAP_PARALLEL_CONTEXT_V1'] == 'true'
-    assert values['AUTO_MAPPING_PROXY_MAX_IN_FLIGHT'] == values['AUTO_MAPPING_WORKER_MAX_CONCURRENCY'] == '8'
+    assert values['AUTO_MAPPING_PROXY_MAX_IN_FLIGHT'] == values['AUTO_MAPPING_WORKER_MAX_CONCURRENCY'] == '12'
+    assert values['AUTOMAP_FAST_MAX_IN_FLIGHT'] == '12'  # the fast path ignores the proxy cap
     assert values['AUTOMAP_PARALLEL_MAX_CALLS'] == '32'
     assert values['AUTOMAP_PARALLEL_MAX_REDUCTION_ROUNDS'] == '16'
     assert validated['SNOWFLAKE_WRITE_LEASE_POOL_V1'] == 'true'
@@ -168,7 +187,7 @@ def test_checked_in_profile_renders_both_services_without_losing_recovery(name):
     containers = yaml.safe_load(rendered)['spec']['containers']
     actual = containers[0]['env']
     assert actual['AUTOMAP_PARALLEL_POOL_CAPACITY'] == actual['AUTOMAP_PARALLEL_MAX_WORKERS'] == '4'
-    assert actual['AUTO_MAPPING_PROXY_MAX_IN_FLIGHT'] == '8'
+    assert actual['AUTO_MAPPING_PROXY_MAX_IN_FLIGHT'] == actual['AUTOMAP_FAST_MAX_IN_FLIGHT'] == '12'
     assert actual['AUTOMAP_PARALLEL_CONTEXT_V1'] == 'true'
     assert 'SNOWFLAKE_ACCOUNT' not in actual
     assert '${' not in rendered
@@ -273,8 +292,9 @@ def run_actual_deploy_render(tmp_path, *, enabled='false', settings=None, omit_e
         profile_path.write_bytes(PROFILE.read_bytes())
     else:
         document = json.loads(PROFILE.read_text())
+        toggles = {'AUTOMAP_FAST_PATH_V1', 'AUTOMAP_FAST_PROJECT_IDS', 'AUTOMAP_FAST_CANARY_REVISION'}
         document['settings'] = {key: value for key, value in document['settings'].items()
-                                if not key.startswith('AUTOMAP_FAST_')}
+                                if key not in toggles}
         document['settings'].update(fast_settings)
         profile_path.write_text(json.dumps(document), encoding='utf-8')
     values = dict(dotenv_values(ROOT / 'infra/snowflake/env/client.env.example', interpolate=False))
@@ -360,7 +380,7 @@ def test_actual_deploy_step_always_applies_profile_and_preserves_recovery(tmp_pa
             assert backend['env'][key] == (str(value).lower() if isinstance(value, bool) else str(value))
         assert rendered_canary_receipt(backend['env']) == {
             'revision': 'uat-source-mapping-v3', 'image_version': 'offline-test',
-            'enabled': True, 'project_ids': '501', 'eligible_501': True, 'eligible_502': False,
+            'enabled': True, 'project_ids': '*', 'eligible_301': True, 'eligible_501': True, 'eligible_502': True,
         }
         assert backend['env']['AUTO_MAP_PIPELINE_V2'] == 'false'
         assert 'SNOWFLAKE_ACCOUNT' not in backend['env']
@@ -383,6 +403,7 @@ def rendered_canary_receipt(environment):
         'image_version': actual.app_version,
         'enabled': actual.automap_fast_path_v1,
         'project_ids': actual.automap_fast_project_ids,
+        'eligible_301': fast_project_enabled(actual, '301'),
         'eligible_501': fast_project_enabled(actual, '501'),
         'eligible_502': fast_project_enabled(actual, '502'),
     }
@@ -395,9 +416,11 @@ def test_actual_deploy_fast_canary_and_rollback_change_only_three_env_fields(tmp
     baseline = {}
     fast_fields = {'AUTOMAP_FAST_PATH_V1', 'AUTOMAP_FAST_PROJECT_IDS', 'AUTOMAP_FAST_CANARY_REVISION'}
     for variant, overrides, expected in [
-        ('on', None, (True, '501', 'uat-source-mapping-v3')),
-        ('off', {'AUTOMAP_FAST_PATH_V1': False, 'AUTOMAP_FAST_PROJECT_IDS': '501',
-                 'AUTOMAP_FAST_CANARY_REVISION': 'rollback-501'}, (False, '501', 'rollback-501')),
+        ('on', None, (True, '*', 'uat-source-mapping-v3')),
+        ('restricted', {'AUTOMAP_FAST_PATH_V1': True, 'AUTOMAP_FAST_PROJECT_IDS': '501',
+                        'AUTOMAP_FAST_CANARY_REVISION': 'restricted-501'}, (True, '501', 'restricted-501')),
+        ('off', {'AUTOMAP_FAST_PATH_V1': False, 'AUTOMAP_FAST_PROJECT_IDS': '*',
+                 'AUTOMAP_FAST_CANARY_REVISION': 'rollback-all'}, (False, '*', 'rollback-all')),
         ('defaults', {}, (False, '', '')),
     ]:
         result = run_actual_deploy_render(tmp_path / variant, fast_settings=overrides, ambient={
@@ -412,9 +435,10 @@ def test_actual_deploy_fast_canary_and_rollback_change_only_three_env_fields(tmp
             receipt = rendered_canary_receipt(backend['env'])
             assert (receipt['enabled'], receipt['project_ids'], receipt['revision']) == expected
             assert receipt['eligible_501'] is expected[0]
-            assert receipt['eligible_502'] is False
+            assert receipt['eligible_301'] is (expected[0] and expected[1] == '*')
+            assert receipt['eligible_502'] is (expected[0] and expected[1] == '*')
             config = Settings(_env_file=None, **backend['env'])
-            for project in ('501', '502', '1501', '5010', '0501'):
+            for project in ('301', '501', '502', '1501', '5010', '0501'):
                 for opt_in in (True, False):
                     request = _request(1)
                     request.context.project_id = project
@@ -422,7 +446,8 @@ def test_actual_deploy_fast_canary_and_rollback_change_only_three_env_fields(tmp
                     if opt_in:
                         request.meta['auto_map_resolution_mode'] = 'preserve_and_complete'
                     accepted = AutoMappingProxyClient(config)._accept_resolution(request)
-                    assert ('auto_map_fast_path' in accepted.meta) == (expected[0] and project == '501' and opt_in)
+                    eligible = expected[0] and (expected[1] == '*' and project != '0501' or project == '501')
+                    assert ('auto_map_fast_path' in accepted.meta) == (eligible and opt_in)
             for container in containers[1:]:
                 assert not fast_fields & container.get('env', {}).keys()
             for key in fast_fields:

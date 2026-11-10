@@ -70,8 +70,11 @@ def test_large_source_is_read_in_blocks_on_guarded_runtime_and_returned_for_revi
     assert req.model_dump()==before
     assert final.result.mappings[target].transformation_classification == 'unresolved'
     assert final.result.mappings[target].unmatched_reason
-    assert len(h.state.models) <= 3
-    assert len(models)==1
+    from app.core.automap_evidence_blocks import MAX_EVIDENCE_REVIEW_CALLS
+    assert len(blocks) <= MAX_EVIDENCE_REVIEW_CALLS
+    assert len(h.state.models) - len(blocks) <= 3
+    assert len(models) == 1
+    assert len(h.state.models) == 1 and not blocks  # selection precedes oversized recovery; no futile reviews
     assert all(slot['STATE']=='FREE' for slot in h.database.slots)
     for index in range(1,len(h.state.models)+1):
         message=models[0].request_for(index).message
@@ -150,7 +153,7 @@ def test_uncertain_block_read_does_not_replay_model_or_release_its_permit(transp
     h = transport_harness
     builder, models, _, _ = setup(h, 1)
     value = fast_payload()
-    value['data']['message'] = 'Mandatory synthetic rule. ' * 20000
+    value['data']['message'] = 'Mandatory exact rule. ' * 4000
     req = prepared_request(value)
     calls = []
     def hook(outgoing):
@@ -208,3 +211,121 @@ def test_preflight_sizes_block_messages_without_claiming_reviews_or_reading_the_
     assert manifest['max_block_message_bytes'] <= plan.max_bytes
     assert manifest['model_calls'] == 0 and manifest['evidence_review_completed'] is False
     assert not plan.blocks.reviews and store.reads == before
+
+
+@pytest.mark.parametrize('required_calls', [0, 1, 2, 3, 4])
+def test_manifest_declares_review_feasibility_and_one_shared_repair_allowance(required_calls):
+    from types import SimpleNamespace
+    from app.core.automap_admission_context import AdmissionContext
+    from app.core.automap_evidence_blocks import MAX_EVIDENCE_REVIEW_CALLS
+    blocks = EvidenceBlocks('snapshot', 120000, 120000)
+    blocks.enabled = True
+    blocks.begin()
+    for index in range(required_calls):
+        blocks.ref(f'Exact rule {index}', encoding='text', path=('business_rules', index))
+    plan = SimpleNamespace(blocks=blocks, _check_deadline=lambda: None,
+                           required_pending_blocks=lambda: blocks.pending)
+    manifest = AdmissionContext.evidence_read_manifest(plan)
+    assert manifest['required_block_calls'] == required_calls
+    assert manifest['max_evidence_review_calls'] == MAX_EVIDENCE_REVIEW_CALLS == 3
+    assert manifest['evidence_review_feasible'] is (required_calls <= 3)
+    assert manifest['format_repair_calls_available'] == (1 if 0 < required_calls < 3 else 0)
+    assert manifest['model_calls'] == 0 and not blocks.reviews
+
+
+@pytest.mark.parametrize('repair', [False, True])
+def test_two_required_blocks_open_local_gate_only_after_verified_reads_and_bounded_repair(repair):
+    from app.core.automap_evidence_blocks import MAX_EVIDENCE_REVIEW_CALLS
+    from tests.unit.core.test_automap_fast_context import plan_for, unpack
+    value = fast_payload()
+    value['data']['message'] = 'Mandatory exact rule. ' * 7500
+    store, plan = plan_for(value)
+    plan.messages([])
+    manifest = plan.evidence_read_manifest()
+    assert manifest['required_block_calls'] == 2
+    assert manifest['evidence_review_feasible'] and manifest['format_repair_calls_available'] == 1
+    reads = deepcopy(store.reads)
+    deadline = plan.deadline
+    attempts = []
+    for identity in plan.required_pending_blocks():
+        message = plan.blocks.request(identity)
+        assert message is not None
+        block = plan.blocks.blocks[identity]
+        if repair and not attempts:
+            attempts.append(identity)
+            with pytest.raises(EvidenceBlockError):
+                plan.blocks.accept(identity, review(block, facts=[{'quote': 'fabricated rule'}]))
+            assert identity in plan.required_pending_blocks() and not plan.blocks.reviews
+        attempts.append(identity)
+        plan.blocks.accept(identity, review(block))
+    assert len(attempts) == 2 + int(repair) <= MAX_EVIDENCE_REVIEW_CALLS
+    assert not plan.required_pending_blocks()
+    packet = unpack(plan.messages([]))
+    assert packet['context']['selectable_sources']
+    assert packet['context']['auto_map_retrieval']['evidence_block_coverage']['review_only'] is True
+    assert store.reads == reads and plan.deadline == deadline
+
+
+def test_trimmed_inventory_root_is_not_a_mandatory_read_and_original_stays_archived():
+    from tests.unit.core.test_automap_fast_context import plan_for
+    from app.core.automap_context_packer import pack_context
+    _, plan = plan_for()
+    plan.blocks.enabled = True
+    plan.blocks.begin()
+    inventory = plan.blocks.ref('Inventory names. ' * 10000, encoding='text', path=('source_inventory',))
+    rule = plan.blocks.ref('Exact mandatory population. ' * 10000, encoding='text', path=('data', 'message'))
+    packet = {'data': {'message': rule}, 'context': {'table_records': [],
+        'auto_map_retrieval': {}, 'archived_source_inventory': inventory}}
+    def measure(value):
+        plan.refresh_packed_evidence(value)
+        return 200 if 'archived_source_inventory' in value['context'] else 0
+    packed = pack_context(packet, max_bytes=100, measure=measure)
+    assert inventory['exact_evidence_root'] not in plan.global_evidence_roots
+    assert plan.global_evidence_roots == {rule['exact_evidence_root']}
+    assert plan.required_pending_blocks() == plan.blocks.pending_for_roots({rule['exact_evidence_root']})
+    assert plan.blocks.roots[inventory['exact_evidence_root']]
+    assert packed['context']['evidence_graph']['mandatory_evidence_roots'] == [rule['exact_evidence_root']]
+
+
+def test_packed_source_roster_matches_trimmed_sample_read_obligations():
+    from tests.unit.core.test_automap_fast_context import plan_for
+    _, plan = plan_for()
+    plan.blocks.enabled = True
+    plan.blocks.begin()
+    identity = plan.binding_admissions()[0].record_id
+    sample = plan.blocks.ref('Optional samples. ' * 10000, encoding='text', path=('semantics', 'sample_values'))
+    cards = [card._payload() for card in plan.admitted_records()]
+    source = next(card for card in cards if card['record_id'] == identity)
+    source['body']['sample_values'] = sample
+    packet = {'data': {}, 'context': {'table_records': cards, 'auto_map_retrieval': {},
+        'selectable_sources': [], 'target_candidates': {'NAME0': []}}}
+    plan.refresh_packed_evidence(packet)
+    assert identity not in {item['record_id'] for item in packet['context']['selectable_sources']}
+    source['body'].pop('sample_values')
+    plan.refresh_packed_evidence(packet)
+    assert identity in {item['record_id'] for item in packet['context']['selectable_sources']}
+    assert identity in {item['record_id'] for item in packet['context']['target_candidates']['NAME0']}
+    assert source['body']['eligible'] is True
+    assert not plan.blocks.pending and plan.blocks.roots[sample['exact_evidence_root']]
+
+
+def test_trimmed_sample_reference_does_not_erase_identical_required_business_rule():
+    from tests.unit.core.test_automap_fast_context import plan_for
+    from app.core.automap_context_packer import pack_context, ContextBudgetError
+    _, plan = plan_for()
+    plan.blocks.enabled = True
+    plan.blocks.begin()
+    text = 'Exact shared constraint. ' * 10000
+    sample = plan.blocks.project(text, path=('semantics', 'sample_values'))
+    rule = plan.blocks.project(text, path=('business_rules',))
+    packet = {'data': {}, 'context': {'table_records': [], 'auto_map_retrieval': {},
+        'samples': {'sample_values': sample}, 'business_rules': rule}}
+    def measure(value):
+        plan.refresh_packed_evidence(value)
+        return 200
+    with pytest.raises(ContextBudgetError) as caught:
+        pack_context(packet, max_bytes=100, measure=measure)
+    assert caught.value.packet['context']['samples'] == {}
+    assert caught.value.packet['context']['business_rules'] == rule
+    assert plan.global_evidence_roots == {rule['exact_evidence_root']}
+    assert plan.required_pending_blocks()

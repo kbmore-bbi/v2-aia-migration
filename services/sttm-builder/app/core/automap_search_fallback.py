@@ -3,10 +3,14 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from copy import deepcopy
 
+# Upper bound for one fallback fan-out; also the largest caller lease pool.
+FALLBACK_MAX_WORKERS = 8
+
 
 def discover_fallback(service, *, target_columns, **options):
     from app.core.mapping_search import MappingSearchService
     settings = service._settings
+    workers = max(1, min(getattr(settings, 'automap_fast_max_in_flight', 8), len(target_columns), FALLBACK_MAX_WORKERS))
     factory = getattr(service, '_parallel_session_factory', None)
     if factory is None and getattr(settings, 'automap_local_sso_enabled', False):
         from app.core.automap_local_session import local_session
@@ -19,8 +23,10 @@ def discover_fallback(service, *, target_columns, **options):
             from app.core.warehouse_routing import WarehouseWorkload
             @contextmanager
             def factory():
+                # Size the caller pool to this fan-out; a smaller pool made the
+                # workers time out waiting on each other ("lease capacity exhausted").
                 with caller_write_lease(settings, context['token'], context['role'],
-                                        WarehouseWorkload.CONTROL, reusable=True) as client:
+                                        WarehouseWorkload.CONTROL, reusable=True, maximum=workers) as client:
                     yield client.session
     if factory is None or len(target_columns) <= 1:
         result = MappingSearchService(service._session, settings).discover(target_columns=target_columns, **options)
@@ -28,10 +34,16 @@ def discover_fallback(service, *, target_columns, **options):
         return result
 
     def one(target):
-        with factory() as session:
-            return MappingSearchService(session, settings).discover(target_columns=[target], **options)
+        try:
+            with factory() as session:
+                return MappingSearchService(session, settings).discover(target_columns=[target], **options)
+        except Exception as exc:
+            # Fallback Search is optional evidence: a lease or Search failure
+            # degrades only this target instead of failing the whole Auto-map job.
+            return {'evidence': [], 'source_candidates': {},
+                    'diagnostics': {'errors': [f'{target}: {type(exc).__name__}: {exc}'[:300]]}}
 
-    with ThreadPoolExecutor(max_workers=min(getattr(settings, 'automap_fast_max_in_flight', 8), len(target_columns))) as executor:
+    with ThreadPoolExecutor(max_workers=workers) as executor:
         results = list(executor.map(one, target_columns))
     evidence, candidates = {}, {}
     diagnostics = {'parallel_fallback': True, 'errors': [], 'rejected_ids': [],

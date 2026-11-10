@@ -219,7 +219,8 @@ def test_full_37_target_parent_and_four_workers_reach_decisions_with_normal_revi
     def send(http,outgoing,**kwargs):
         assert outgoing.headers['X-Workbench-OAuth-User']=='OFFLINE_CALLER'
         incoming=STTMBuilderEnvelopeRequest.model_validate(json.loads(outgoing.content))
-        response=worker.invoke(incoming);responses.append(response)
+        from app.core.automap_row_candidates import validate_row_candidates
+        response=validate_row_candidates(worker,incoming,worker.invoke(incoming));responses.append(response)
         return httpx.Response(200,json=response.model_dump(mode='json'),request=outgoing)
     monkeypatch.setattr(httpx.Client,'send',send)
     final=client._invoke_with_headers(restored,headers=headers)
@@ -263,7 +264,9 @@ def test_model_can_explicitly_navigate_optional_profile_roots_on_owning_guarded_
     h.state.hook=hook
     final=asyncio.run(builder.invoke_auto_map_parallel(prepared_request(profile_value())))
     assert calls[0]=='auto_map_fast_path_v1'
-    assert len(calls) <= 3
+    from app.core.automap_evidence_blocks import MAX_EVIDENCE_REVIEW_CALLS
+    assert calls.count('auto_map_exact_evidence_block_v1') <= MAX_EVIDENCE_REVIEW_CALLS
+    assert calls.count('auto_map_fast_path_v1') <= 3
     assert final.result.mappings['NAME0'].transformation_classification == 'unresolved'
     assert all(slot['STATE']=='FREE' for slot in h.database.slots)
 

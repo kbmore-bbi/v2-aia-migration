@@ -94,6 +94,7 @@ FIR_SQL_FILES = [
     ROOT_DIR / "infra/snowflake/fir_system/procedures/sp-fir-score-recommendations.sql",
     ROOT_DIR / "infra/snowflake/fir_system/procedures/sp-fir-invoke-agent.sql",
     ROOT_DIR / "infra/snowflake/fir_system/procedures/sp-fir-process-learning-queue.sql",
+    ROOT_DIR / "infra/snowflake/fir_system/procedures/sp-fir-stream-keepalive.sql",
     ROOT_DIR / "infra/snowflake/fir_system/cortex_search/workbench_rag_search_service.sql",
     ROOT_DIR / "infra/snowflake/fir_system/cortex_search/fir_search_services.sql",
     ROOT_DIR / "infra/snowflake/automap_recipe_search.sql",
@@ -112,6 +113,21 @@ PERFORMANCE_R13_SQL_FILES = [
 POST_AGENT_SQL_FILES = [
     ROOT_DIR / "infra/snowflake/fir_system/tasks/fir_tasks.sql",
 ]
+
+# preserve: restore prior states; enable-core: core consumers; enable-all: every FIR task.
+FIR_TASK_POLICIES = ("preserve", "enable-core", "enable-all")
+
+# Ready-signal streams whose source table is the durable work inventory
+# (scripts/fir_stream_recovery.CONTRACTS "durable_signal"): name -> (source, APPEND_ONLY).
+FIR_SIGNAL_STREAMS = {
+    "STM_FIR_LEARNING_WORK_ITEMS": ("TBL_FIR_LEARNING_WORK_ITEMS", False),
+    "STM_FIR_360_CHANGES": ("TBL_AGENT_FIR_360", False),
+    "STM_FIR_CONTEXT_EVIDENCE": ("TBL_FIR_CONTEXT_EVIDENCE", True),
+    "STM_FIR_RECOMMENDATIONS": ("TBL_FIR_AGENT_RECOMMENDATIONS", True),
+    "STM_FIR_PRECOMPUTE_SEM_TABLE_VIEWS": ("SEM_TABLE_VIEWS", False),
+    "STM_FIR_PRECOMPUTE_SEM_COLUMN_VIEWS": ("SEM_COLUMN_VIEWS", False),
+    "STM_FIR_PRECOMPUTE_SEMANTIC_VERSIONS": ("TBL_SEMANTIC_VIEW_VERSIONS", True),
+}
 
 AGENT_SPECS = [
     ("AGT_SOURCE_MAPPING", ROOT_DIR / "infra/snowflake/agents/agent_spec_source_mapping.yaml"),
@@ -216,7 +232,7 @@ def parse_args() -> argparse.Namespace:
         "--preserve-semantic-registry", action="store_true",
         help="Validate existing registry tables without replacing its semantic objects or agent.",
     )
-    parser.add_argument("--fir-task-policy", choices=("preserve", "enable-core"), default="preserve",
+    parser.add_argument("--fir-task-policy", choices=FIR_TASK_POLICIES, default="preserve",
                         help="Restore task states; optionally enable the five core FIR processing tasks.")
     parser.add_argument("--fir-queue-interval-minutes", type=int, default=None,
                         help="Override bounded learning queue polling interval (1-1440 minutes).")
@@ -904,9 +920,20 @@ def capture_fir_task_states(connection, namespace: str) -> dict[str, str]:
             if re.fullmatch(r"TSK_FIR_[A-Z0-9_]+", str(row.get("name", "")))}
 
 
+def _show_fir_streams(connection, namespace: str) -> list[dict]:
+    with connection.cursor() as cursor:
+        cursor.execute(f"SHOW STREAMS LIKE 'STM_FIR%' IN SCHEMA {namespace}")
+        columns = [str(item[0]).lower() for item in cursor.description or []]
+        return [dict(zip(columns, row)) for row in cursor.fetchall()]
+
+
+def _stale(row: dict) -> bool:
+    return str(row.get("stale")).lower() == "true"
+
+
 def preflight_fir_activation(connection, namespace: str, role: str, prior: dict[str, str], policy: str) -> None:
     """Fail before suspension if the requested activation cannot safely proceed."""
-    if policy != "enable-core" and not any(state == "started" for state in prior.values()):
+    if policy == "preserve" and not any(state == "started" for state in prior.values()):
         return
     if not role:
         raise RuntimeError("FIR activation requires an explicitly configured owner role")
@@ -941,24 +968,71 @@ def preflight_fir_activation(connection, namespace: str, role: str, prior: dict[
                 pending.append(str(grant["name"]))
     if not can_execute:
         raise RuntimeError(f"FIR activation blocked: EXECUTE TASK not verified for owner role {role}; obtain administrator review before deployment")
+    # Stale ready-signal streams are refreshed after task suspension. A stale
+    # data-carrying stream lost unconsumed changes and needs a reviewed replay.
+    unsafe = sorted(str(row.get("name")) for row in _show_fir_streams(connection, namespace)
+                    if _stale(row) and str(row.get("name")) not in FIR_SIGNAL_STREAMS)
+    if unsafe:
+        raise RuntimeError("FIR activation blocked: stale streams require a reviewed backfill/cutover; "
+                           f"no task was suspended: {unsafe}")
+
+
+def refresh_stale_signal_streams(connection, namespace: str) -> list[str]:
+    """Recreate stale ready-signal streams while every FIR task is suspended.
+
+    A stale offset is unreadable, and these sources are the durable work
+    inventory, so nothing is replayed. SHOW_INITIAL_ROWS re-signals existing
+    work once so each consumer catches up through its own bounded procedure.
+    """
+    stale = [row for row in _show_fir_streams(connection, namespace) if _stale(row)]
+    if not stale:
+        return []
+    unsafe = sorted(str(row.get("name")) for row in stale if str(row.get("name")) not in FIR_SIGNAL_STREAMS)
+    if unsafe:
+        raise RuntimeError(f"Stale data-carrying FIR streams require a reviewed replay: {unsafe}")
+    started = sorted(name for name, state in capture_fir_task_states(connection, namespace).items() if state == "started")
+    if started:
+        raise RuntimeError(f"FIR stream refresh requires every FIR task suspended: {started}")
+    refreshed = []
+    for row in stale:
+        name = str(row["name"])
+        source, append_only = FIR_SIGNAL_STREAMS[name]
+        if str(row.get("table_name") or "").upper() != f"{namespace}.{source}".upper():
+            raise RuntimeError(f"FIR stream {name} source does not match its contract")
+        comment = str(row.get("comment") or "").replace("'", "''")
+        with connection.cursor() as cursor:
+            cursor.execute(
+                f"CREATE OR REPLACE STREAM {namespace}.{name} ON TABLE {namespace}.{source} "
+                f"APPEND_ONLY = {'TRUE' if append_only else 'FALSE'} SHOW_INITIAL_ROWS = TRUE COMMENT = '{comment}'"
+            )
+        refreshed.append(name)
+    remaining = sorted(str(row.get("name")) for row in _show_fir_streams(connection, namespace) if _stale(row))
+    if remaining:
+        raise RuntimeError(f"FIR streams still stale after refresh: {remaining}")
+    print(f"[bootstrap-sttm-metadata] Refreshed stale FIR signal streams: {', '.join(refreshed)}")
+    return refreshed
+
+
+def run_fir_stream_keepalive(connection, namespace: str) -> None:
+    """Run the keepalive once so near-stale data streams are captured immediately."""
     with connection.cursor() as cursor:
-        cursor.execute(f"SHOW STREAMS LIKE 'STM_FIR%' IN SCHEMA {namespace}")
-        columns = [str(item[0]).lower() for item in cursor.description or []]
-        streams = [dict(zip(columns, row)) for row in cursor.fetchall()]
-    if any(str(row.get("stale")).lower() == "true" for row in streams):
-        raise RuntimeError("FIR activation blocked: stale streams require a reviewed backfill/cutover; no task was suspended")
+        cursor.execute(f"CALL {namespace}.SP_FIR_STREAM_KEEPALIVE(4)")
+        row = cursor.fetchone()
+    report = row[0] if row else None
+    print(f"[bootstrap-sttm-metadata] FIR stream keepalive: {report}")
 
 
 def restore_fir_task_states(connection, namespace: str, prior: dict[str, str],
                             policy: str, queue_interval: int | None = None) -> None:
-    if policy not in {"preserve", "enable-core"}:
+    if policy not in FIR_TASK_POLICIES:
         raise ValueError("Invalid FIR task policy")
     if queue_interval is not None and not 1 <= queue_interval <= 1440:
         raise ValueError("FIR queue interval must be between 1 and 1440 minutes")
-    required = {"TSK_FIR_CAPTURE", "TSK_FIR_ENRICH_CONTEXT", "TSK_FIR_PROCESS_BATCH",
-                "TSK_FIR_PROMOTE_INDEX", "TSK_FIR_LEARNING_QUEUE"} if policy == "enable-core" else set()
-    desired = required | {name for name, state in prior.items() if state == "started"}
     installed = capture_fir_task_states(connection, namespace)
+    required = (set(installed) if policy == "enable-all" else
+                {"TSK_FIR_CAPTURE", "TSK_FIR_ENRICH_CONTEXT", "TSK_FIR_PROCESS_BATCH",
+                 "TSK_FIR_PROMOTE_INDEX", "TSK_FIR_LEARNING_QUEUE"} if policy == "enable-core" else set())
+    desired = required | {name for name, state in prior.items() if state == "started"}
     missing = desired - installed.keys()
     if missing:
         raise RuntimeError(f"Required FIR tasks missing after bootstrap: {sorted(missing)}")
@@ -1111,9 +1185,11 @@ def main() -> int:
             with connect(args, paramstyle="qmark") as recovery_connection:
                 recovery_session = Session.builder.config("connection", recovery_connection).create()
                 recover_reviewed_uat(recovery_session)
+        refresh_stale_signal_streams(connection, namespace)
         restore_fir_task_states(connection, namespace, prior_fir_tasks,
                                 getattr(args, "fir_task_policy", "preserve"),
                                 getattr(args, "fir_queue_interval_minutes", None))
+        run_fir_stream_keepalive(connection, namespace)
         if args.restore_bundle_analyst_tools:
             restore_bundle_analyst_tools(
                 connection, namespace=namespace, warehouse=args.warehouse,

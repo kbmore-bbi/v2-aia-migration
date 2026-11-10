@@ -269,6 +269,8 @@ test('transient processing does not dirty durable semantics but edits and outcom
   assert.notEqual(fingerprint(state), before);
   delete state.mappings[0].expression;
   state.mappings[0].status = 'MAPPED';
+  assert.equal(fingerprint(state), before, 'status alone is not a mapping definition');
+  state.mappings[0].sourceColumns = ['a.NAME'];
   assert.notEqual(fingerprint(state), before);
 });
 
@@ -301,6 +303,8 @@ function load(relative) {
 const selection = load('../src/features/sttm/shared/sttm-selection-utils.ts');
 const authored = load('../src/features/sttm/mapping/authored-sql-key.ts');
 const derived = load('../src/features/sttm/shared/derived-source-columns.ts');
+const validation = {...load('../src/features/sttm/shared/row-validation-state.ts'),
+  ...load('../src/features/sttm/shared/validation-context.ts')};
 const helpers = compileHelpers();
 function compileHelpers() {
   const declarations = [];
@@ -313,11 +317,11 @@ function compileHelpers() {
   }
   collect(ast);
   const loaded = new Module(filename, module);
-  loaded._compile(ts.transpileModule(`module.exports = dependencies => { const {${Object.keys({...selection,...authored,...derived}).join(',')}} = dependencies;
+  loaded._compile(ts.transpileModule(`module.exports = dependencies => { const {${Object.keys({...selection,...authored,...derived,...validation}).join(',')}} = dependencies;
     ${declarations.join('\n')}; return {semanticWorkspaceFingerprint, criticalWorkspaceFingerprint, persistedWorkspaceSession, durableWorkspaceState}; };`, {
     compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2020},
   }).outputText, filename);
-  return loaded.exports({...selection,...authored,...derived});
+  return loaded.exports({...selection,...authored,...derived,...validation});
 }
 const fingerprint = helpers.semanticWorkspaceFingerprint;
 const emptyState = () => ({sources:[],targets:[],sourceDatabases:[],targetDatabases:[],mappings:[],
@@ -454,6 +458,22 @@ test('backend autosave uses the fingerprint committed projection without discard
   assert.deepEqual(payloads[2].workspace_snapshot.mapping_rows[0].source_columns,['a.ID']);
 });
 
+test('draft-only evidence schedules persistence but pending manual evidence remains on its baseline', () => {
+  const state={...emptyState(),chatMessages:[],mappings:[{id:'draft',targetColumn:'A',sourceColumns:['missing.ID'],
+    status:'NEEDS_VALIDATION',confidenceScore:.49,confidenceReason:'Original',aiCandidates:[],validation:null}]};
+  const before=helpers.criticalWorkspaceFingerprint(state);
+  const changes=[row=>row.proposedSqlSource='SELECT missing.ID',row=>row.draftIssues=[{code:'value',message:'Missing'}],
+    row=>row.aiCandidates=[{candidate_id:'candidate',original_confidence_score:null,adjusted_confidence_score:null}],
+    row=>row.reconciliationWarnings=['Missing source'],row=>row.validation={result:'failed'}];
+  for(const change of changes) {
+    const edited=structuredClone(state);change(edited.mappings[0]);
+    assert.notEqual(helpers.criticalWorkspaceFingerprint(edited),before);
+    edited.pendingManualEditSnapshots={draft:structuredClone(state.mappings[0])};
+    assert.equal(helpers.criticalWorkspaceFingerprint(edited),before);
+    assert.deepEqual(helpers.durableWorkspaceState(edited).mappings,state.mappings);
+  }
+});
+
 function immediateFlushHarness() {
   const {configureStore, createSlice} = require('@reduxjs/toolkit');
   const sliceFile = path.resolve(__dirname, '../src/features/sttm/store/sttm-builder-slice.ts');
@@ -471,11 +491,12 @@ function immediateFlushHarness() {
     && ['cloneMappingSnapshot', 'captureManualEditSnapshot', 'snapshotFromState'].includes(node.name?.text));
   const loaded = new Module(sliceFile, module);
   loaded._compile(ts.transpileModule(`module.exports = dependencies => {
-    const {resolveSelectedSourceTables, resolveSelectedTargetTable, buildWorkbenchContextSnapshot} = dependencies;
+    const {resolveSelectedSourceTables, resolveSelectedTargetTable, buildWorkbenchContextSnapshot,
+      rowValidationIsCurrent, selectionValidationSignature} = dependencies;
     ${declarations.map(node => node.getText(sliceAst).replace(/^export\s+/, '')).join('\n')}
     return {snapshotFromState, reducers: {${Object.entries(reducers).map(([name, text]) => `${name}: ${text}`).join(',')}}};
   };`, {compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2020}}).outputText, sliceFile);
-  const real = loaded.exports({...selection, ...load('../src/features/sttm/context/workbench-context.ts')});
+  const real = loaded.exports({...selection, ...validation, ...load('../src/features/sttm/context/workbench-context.ts')});
   const initialState = {...emptyState(), activeProjectId:'p', activeSttmId:'10301', activeSnapshotId:'snapshot',
     pendingAiMappingReviews:[], mappingSuggestions:[], chatMessages:[], assistantSignals:[], assistantInferences:[],
     mappings:[{id:'a',targetColumn:'A',sourceColumns:['a.ID'],status:'MAPPED'}]};
@@ -700,7 +721,7 @@ async function runHydrationLifecycle(state) {
     authoredIsCurrent:authored.authoredSqlIsCurrent(state.mappingSql,state.authoredSqlSemanticKey,state),fallbackSql:'draft',fallbackPreviewSql:'draft'});
   const pending=[]; let compiles=0;
   const autoInput={autoCompile:true,mappingLoading:false,savedWorkspaceHydrating:false,isLoadingProjectAttributes:false,
-    pendingManualEditSnapshots:{},currentSqlArtifact:artifact(),isCompilingSql:false,reviewLoading:false,mappedCount:35,
+    pendingManualEditSnapshots:{},currentSqlArtifact:artifact(),isCompilingSql:false,reviewLoading:false,draftCount:35,
     lastAutomaticCompileHash:{current:null},compilerContextHash:'hydrated',compileCurrentMappingSql:()=>compiles++,
     window:{setTimeout:run=>{pending.push(run);return 1;},clearTimeout:()=>{}}};
   callback('autoEffect',autoInput)(); assert.equal(pending.length,0); assert.equal(artifact().source,'authored');

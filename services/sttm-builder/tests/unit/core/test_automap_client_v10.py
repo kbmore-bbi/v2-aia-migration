@@ -66,7 +66,7 @@ def test_whitespace_handling_matches_existing_application_normalizer():
 @pytest.mark.parametrize('alias',ALIASES,ids=['canonical','enum','short'])
 def test_actual_alias_reviews_reach_decision_on_owning_guarded_runtime_without_format_retries(transport_harness,alias):
     h=transport_harness;builder,models,_,_=setup(h,1)
-    value=fast_payload();value['data']['message']='Mandatory synthetic population rule. '*10000
+    value=fast_payload();value['data']['message']='Mandatory exact rule. '*4000
     reviews=[];decisions=[]
     def hook(outgoing):
         packet=unpack(json.loads(outgoing.content)['messages'])
@@ -81,9 +81,11 @@ def test_actual_alias_reviews_reach_decision_on_owning_guarded_runtime_without_f
     h.state.hook=hook
     final=asyncio.run(builder.invoke_auto_map_parallel(prepared_request(value)))
     assert all(count==1 for count in Counter(reviews).values())
-    assert len(reviews) + len(decisions) <= 3
-    assert final.result.mappings['NAME0'].transformation_classification == 'unresolved'
-    assert final.result.mappings['NAME0'].source_attributes == []
+    assert len(reviews) == 2 and len(decisions) == 1
+    assert final.result.mappings['NAME0'].transformation_classification == 'direct'
+    assert final.result.mappings['NAME0'].source_attributes == ['a.X47']
+    assert models[0]._stage_calls == {'source_mapping': 1, 'transformation_rule': 0, 'evidence_review': 2}
+    assert len({models[0].request_for(index).deadline for index in range(1, 4)}) == 1
     assert all(slot['STATE']=='FREE' for slot in h.database.slots)
 
 

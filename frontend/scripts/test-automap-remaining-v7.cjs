@@ -101,7 +101,7 @@ test('changed current Values allow reconsideration; old outcomes without revisio
 function runHarness({missingOnly=false,resultMissing=false,resultReview=false,priorMissing=false,newValues=values}={}){
   const state=stateFor(blank('VALUE'),blank('FORMAT'));
   if(missingOnly)state.mappings=state.mappings.slice(0,1);
-  Object.assign(state,{sources:[{qualifiedName:'D.S.SOURCE',isSelected:true}],targets:[{qualifiedName:'D.T.TARGET',isSelected:true}],
+  Object.assign(state,{sources:[{tableId:'D.S.SOURCE',tableName:'SOURCE',qualifiedName:'D.S.SOURCE',isSelected:true}],targets:[{qualifiedName:'D.T.TARGET',isSelected:true}],
     derivedSources:[],sourceAttributeGroups:[{columns:[{name:'Name'}]}],relationships:[],
     targetAttributeGroup:{qualifiedName:'D.T.TARGET',columns:state.mappings.map(row=>({name:row.targetColumn}))},
     semanticBundleId:'bundle',semanticContextItems:[{}]});

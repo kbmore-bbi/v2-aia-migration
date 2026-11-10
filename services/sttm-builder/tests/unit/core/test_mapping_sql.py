@@ -503,6 +503,62 @@ class _PreviewSession:
         return _PreviewQuery()
 
 
+@pytest.mark.parametrize("approved", [False, True])
+def test_preview_explains_exact_resolved_query_before_execution_even_with_browser_approval(approved):
+    statements = []
+    class Session:
+        def sql(self, sql, params=None):
+            statements.append(sql)
+            return _PreviewQuery()
+    body = MappingSqlPreviewRequest(source_query_sql="SELECT 1", preview_sql="SELECT 0 AS VALUE",
+        generated_sql="SELECT 0 AS VALUE", approved_preview_sql="SELECT $Firm AS VALUE" if approved else None)
+    body.relation_graph = MappingSqlService.with_project_values(None, [SimpleNamespace(
+        attribute_name="Firm", attribute_value=0, attribute_type="NUMBER")])
+    MappingSqlService.resolve_payload_sql(body)
+    MappingSqlService(session=Session(), analyst_client=None).preview(body)
+    assert statements[0] == "EXPLAIN USING TEXT SELECT 0 AS VALUE"
+    assert statements[1] == "SELECT * FROM (\nSELECT 0 AS VALUE\n) AS MAPPING_PREVIEW LIMIT 5"
+
+
+@pytest.mark.parametrize("case", ["source", "rule", "missing-value", "omitted"])
+def test_preview_invalid_included_mapping_cannot_hide_behind_approved_sql(case):
+    calls = []
+    class Session:
+        def sql(self, sql, params=None):
+            calls.append(sql)
+            return _PreviewQuery()
+    graph = RelationGraphContext(nodes=[RelationNode(relation_id="D.S.A", alias="a", kind="PHYSICAL_TABLE",
+        table=TableRef(database="D", schema="S", table="A"), output_columns=[{"name": "NAME"}])])
+    mapping = MappingSqlMappingItem(target_column="NAME", source_columns=["a.NAME"], rule="Direct")
+    if case == "source": mapping.source_columns = ["foreign.NAME"]
+    if case == "rule": mapping.rule = "Custom"
+    if case == "missing-value": mapping.mapping_mode = "constant"
+    body = MappingSqlPreviewRequest(source_query_sql="SELECT NAME FROM D.S.A", preview_sql="SELECT a.NAME AS NAME FROM D.S.A a",
+        generated_sql="SELECT a.NAME AS NAME FROM D.S.A a", relation_graph=graph, mappings=[mapping],
+        approved_preview_sql="SELECT 1 AS OTHER" if case == "omitted" else "SELECT a.NAME AS NAME FROM D.S.A a")
+    with pytest.raises(ValueError):
+        MappingSqlService(session=Session(), analyst_client=None).preview(body)
+    assert all(sql.startswith("EXPLAIN") for sql in calls)
+
+
+def test_preview_failed_explain_and_unresolved_values_never_execute():
+    calls = []
+    class Session:
+        def sql(self, sql, params=None):
+            calls.append(sql)
+            raise RuntimeError("compile failed")
+    service = MappingSqlService(session=Session(), analyst_client=None)
+    body = MappingSqlPreviewRequest(source_query_sql="SELECT 1", preview_sql="SELECT 1", generated_sql="SELECT 1")
+    with pytest.raises(RuntimeError, match="compile failed"):
+        service.preview(body)
+    assert calls == ["EXPLAIN USING TEXT SELECT 1"]
+    calls.clear()
+    body.approved_preview_sql = "SELECT $Missing"
+    with pytest.raises(ValueError, match="Values"):
+        service.preview(body)
+    assert calls == []
+
+
 def test_preview_without_source_alias_comparison_returns_rows_contract() -> None:
     service = MappingSqlService(session=_PreviewSession(), analyst_client=_Analyst())
 

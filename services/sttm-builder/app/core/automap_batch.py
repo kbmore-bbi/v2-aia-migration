@@ -87,7 +87,7 @@ def _batch_response_warnings(service, *groups):
     return service._auto_map_response_warnings(normalized)
 
 
-FAST_INTEGRATION_VERSION = "authored-proxy-fast-v2"
+FAST_INTEGRATION_VERSION = "authored-proxy-fast-v3-draft-caps"
 
 
 class _FastInvariantError(ValueError):
@@ -131,14 +131,41 @@ def _fast_failure_diagnostics(runtime, call_index):
 
     try:
         metadata = FastModelRuntime.failure_diagnostics.fget(runtime)
-        from app.core.automap_fast_context import MAX_FAST_MODEL_CALLS
+        from app.core.automap_fast_transport import MAX_RUNTIME_CALLS, RuntimeFailureKind
+        from app.core.automap_scan import RuntimePhase, ScanStopReason
         if (type(metadata) is not dict or type(metadata.get("call_index")) is not int
-                or metadata["call_index"] != call_index or not 1 <= call_index <= MAX_FAST_MODEL_CALLS):
+                or metadata["call_index"] != call_index or not 1 <= call_index <= MAX_RUNTIME_CALLS):
             return None
         safe = {"call_index": call_index, "job_id": hash_value(metadata["job_id"], 32)}
         for key in ("generation", "shard_id", "request_digest", "snapshot_archive_ref", "request_archive_ref"):
             safe[key] = hash_value(metadata[key])
         safe["failure_code"] = enum_value(metadata["failure_code"], ScanTransportReason, DiagnosticReason).value
+        for key, kind in (("runtime_phase", RuntimePhase), ("stop_reason", ScanStopReason), ("failure_kind", RuntimeFailureKind)):
+            if key in metadata:
+                safe[key] = enum_value(metadata[key], kind).value
+        if "cleanup_failure_code" in metadata:
+            cleanup = metadata["cleanup_failure_code"]
+            if type(cleanup) is not str or cleanup not in {"admission_unavailable", "admission_claim_uncertain", "admission_contended", "admission_invariant", "admission_cleanup_failed"}:
+                return None
+            safe["cleanup_failure_code"] = cleanup
+        for key in ("runtime_attempts", "thread_post_attempts", "model_post_attempts", "terminal_responses", "archived_responses"):
+            if key in metadata:
+                value = metadata[key]
+                if type(value) is not int or value not in (0, 1):
+                    return None
+                safe[key] = value
+        import math
+        def duration(value):
+            if type(value) not in (int, float) or not math.isfinite(value) or not 0 <= value <= 86400:
+                raise ValueError("Invalid runtime duration")
+            return value
+        if "runtime_seconds" in metadata:
+            safe["runtime_seconds"] = duration(metadata["runtime_seconds"])
+        if "phase_seconds" in metadata:
+            phases = metadata["phase_seconds"]
+            if type(phases) is not dict or len(phases) > len(RuntimePhase):
+                return None
+            safe["phase_seconds"] = {enum_value(key, RuntimePhase).value: duration(value) for key, value in phases.items()}
         status = metadata["failure_archive_status"]
         if type(status) is not str or status not in ("acknowledged", "unavailable"):
             return None
@@ -229,13 +256,16 @@ class _FastAutoMapContext(AutoMapContext):
 
 
 def fast_project_enabled(settings, project_id):
-    """Fail closed for missing flags, malformed lists and non-exact project IDs."""
+    """Allow an explicit global scope or exact project membership; missing flags fail closed."""
     if getattr(settings, "automap_fast_path_v1", False) is not True:
         return False
     projects = getattr(settings, "automap_fast_project_ids", "")
+    if projects == "*":
+        return isinstance(project_id, str) and re.fullmatch(r"[1-9][0-9]{0,37}", project_id) is not None
     if isinstance(projects, str):
         projects = projects.split(",")
-    if not isinstance(projects, (list, tuple)) or any(not isinstance(item, str) for item in projects):
+    if not isinstance(projects, (list, tuple)) or any(
+            not isinstance(item, str) or "*" in item for item in projects):
         return False
     return bool(project_id) and str(project_id) in {item.strip() for item in projects if item.strip()}
 
@@ -378,6 +408,8 @@ def invoke_batch(service, req, decision=None):
     eligibility_repair_attempted = False
     format_repair_attempted = False
     repair_targets = None
+    from app.core.automap_row_candidates import record_proposal, requested_target
+    retained_proposals = {}
     last_unresolved = {}
     recovery_attempts = {}
     outcome_codes = {}
@@ -425,7 +457,8 @@ def invoke_batch(service, req, decision=None):
             factory = getattr(service, "_fast_model_runtime_factory", build_fast_model_runtime)
             if not callable(factory):
                 raise ValueError("Fast model runtime factory is unavailable; fallback is forbidden")
-            fast_runtime = factory(service, req, decision, store, deadline - FINAL_RESERVE_SECONDS)
+            factory_options = {"finalization_deadline": deadline} if factory is build_fast_model_runtime else {}
+            fast_runtime = factory(service, req, decision, store, deadline - FINAL_RESERVE_SECONDS, **factory_options)
             from app.core.automap_fast_transport import FastModelRuntime
             if not isinstance(fast_runtime, FastModelRuntime) and getattr(fast_runtime, "is_test_runtime", False) is not True:
                 raise TypeError("Fast factory must return the durable adapter or an explicitly declared test runtime")
@@ -543,13 +576,15 @@ def invoke_batch(service, req, decision=None):
                 break
             messages = bounded_messages()
             if fast_enabled:
-                from app.core.automap_evidence_blocks import EvidenceBlockError
+                from app.core.automap_evidence_blocks import EvidenceBlockError, MAX_EVIDENCE_REVIEW_CALLS
                 block_failed = None
-                while fast_plan.required_pending_blocks():
+                block_manifest = fast_plan.evidence_read_manifest()
+                if block_manifest["required_block_calls"] > MAX_EVIDENCE_REVIEW_CALLS - block_review_calls:
+                    block_failed = "Mandatory exact evidence exceeds the remaining review-call budget; replan the batch. No absence was established."
+                while block_failed is None and fast_plan.required_pending_blocks():
                     stage = "evidence_block_review"
                     runtime_for_blocks = owning_fast_runtime()
-                    call_limit = min(MAX_FAST_MODEL_CALLS, getattr(runtime_for_blocks, "_max_calls", MAX_FAST_MODEL_CALLS))
-                    if remaining() <= 1 or model_calls >= call_limit - 2:
+                    if remaining() <= 1 or block_review_calls >= MAX_EVIDENCE_REVIEW_CALLS:
                         block_failed = "Exact evidence blocks remain unread because the shared call or time budget ended. Resume or rerun with sufficient resources; no absence was established."
                         break
                     identity = fast_plan.required_pending_blocks()[0]
@@ -559,20 +594,20 @@ def invoke_batch(service, req, decision=None):
                     accepted = False
                     block_error = ""
                     for block_attempt in range(2):
-                        if remaining() <= 1 or model_calls >= call_limit - 2:
+                        if remaining() <= 1 or block_review_calls >= MAX_EVIDENCE_REVIEW_CALLS:
                             break
                         if block_attempt:
                             # Explicit format repair after a completed response;
                             # transport failures never enter this retry path.
                             block_messages = deepcopy(block_messages)
-                            block_messages[0]["content"][0]["text"] += "\nFormat correction: " + block_error + ". Return the exact completed evidence_review response_template with valid verbatim quotes only; facts may be empty. No observations or extra fact fields."
-                        model_calls += 1
+                            block_messages[0]["content"].append({"type": "text", "text": "Format correction: " + block_error + ". Return the exact completed evidence_review response_template with valid verbatim quotes only; facts may be empty. No observations or extra fact fields."})
                         block_review_calls += 1
+                        call_index = model_calls + block_review_calls
                         model_started = time.monotonic()
                         try:
-                            block_raw, _, _ = runtime_for_blocks.run(block_messages, call_index=model_calls)
+                            block_raw, _, _ = runtime_for_blocks.run(block_messages, call_index=call_index, stage="evidence_review")
                         except Exception:
-                            fast_failure = _fast_failure_diagnostics(runtime_for_blocks, model_calls)
+                            fast_failure = _fast_failure_diagnostics(runtime_for_blocks, call_index)
                             raise
                         finally:
                             timings["model"] += time.monotonic() - model_started
@@ -608,11 +643,11 @@ def invoke_batch(service, req, decision=None):
                     model_calls += 1
                     try:
                         try:
-                            raw, final_thread, final_payload = fast_runtime.run(messages, call_index=model_calls)
+                            raw, final_thread, final_payload = fast_runtime.run(messages, call_index=model_calls + block_review_calls)
                         finally:
                             timings["model"] += time.monotonic() - model_started
                     except Exception:
-                        fast_failure = _fast_failure_diagnostics(fast_runtime, model_calls)
+                        fast_failure = _fast_failure_diagnostics(fast_runtime, model_calls + block_review_calls)
                         # Do not retain a previous parse-repair response as this
                         # failed operation's payload, or trust exception fields.
                         final_payload = {"fast_diagnostics": fast_failure} if fast_failure is not None else {}
@@ -625,6 +660,8 @@ def invoke_batch(service, req, decision=None):
                     )
                     model_calls += 1
                     timings["model"] += time.monotonic() - model_started
+                if remaining() <= 0 or (runtime is not None and runtime.cancellation is not None and runtime.cancellation.is_set()):
+                    raise _BatchReadBudgetError("Batch response arrived after deadline or cancellation")
                 parsed = None
                 try:
                     if fast_enabled and (not isinstance(raw, str) or len(raw) > 120_000
@@ -729,9 +766,28 @@ def invoke_batch(service, req, decision=None):
                 raise ValueError("Agent did not return a successful structured batch result")
             candidates = {}
             for name, candidate in result.mappings.items():
-                target = target_name(name)
-                if target not in attributes or target in candidates:
-                    raise ValueError("Agent returned a foreign or duplicate batch target")
+                try:
+                    target = requested_target(attributes.values(), name)
+                except ValueError:
+                    target = None
+                if target is None or target not in attributes:
+                    # A malformed or foreign key (e.g. "A, B") answers no requested
+                    # target; the omitted-target path below keeps the rest of the batch.
+                    agent_warnings.append(ApiWarning(code="auto_map_foreign_target_ignored",
+                        message=f"Ignored agent result key that is not one requested target: {str(name)[:120]}"))
+                    continue
+                if target in candidates:
+                    raise ValueError("Agent returned a duplicate batch target")
+                if target in completed or (response_targets is not None and target not in response_targets):
+                    continue
+                from app.schema.sttm_builder import CandidateScoringIssue
+                candidate = candidate.model_copy(update={"candidates": [option.model_copy(update={
+                    "scoring_policy_version": None, "scoring_issues": [CandidateScoringIssue(
+                        code="capture_validation", category="validation", severity="error",
+                        message="Alternative requires exact admission and evidence validation.")]})
+                    for option in candidate.candidates]})
+                retained_proposals[target] = record_proposal(candidate, retained_proposals.get(target),
+                    messages=["Required admission and evidence validation is incomplete."])
                 if candidate.rule_intent:
                     candidate = candidate.model_copy(update={
                         "preprocessing_nl_rule": candidate.preprocessing_nl_rule or candidate.rule_intent.get("description"),
@@ -825,6 +881,7 @@ def invoke_batch(service, req, decision=None):
                     else:
                         completed[target] = candidate
                     continue
+                receipts = []
                 try:
                     if fast_plan is not None:
                         fast_plan.validate_candidate(candidate)
@@ -864,10 +921,18 @@ def invoke_batch(service, req, decision=None):
                     from app.core.automap_feedback import compiler_feedback
                     detail = (str(validation_error) if isinstance(validation_error, CandidateAdmissionError) else
                               encoded(getattr(validation_error, "feedback", None) or compiler_feedback(validation_error, stage="mapping_compile")))
+                    retained_proposals[target] = record_proposal(candidate, retained_proposals.get(target),
+                        messages=[detail], category="source" if isinstance(validation_error, CandidateAdmissionError) else "sql")
                     deficits[target] = [detail]
                     reasons[target] = detail
                     recovery_requests[target] = (code, list(getattr(validation_error, "references", ())), candidate)
                     continue
+                citation_notes = receipts
+                if block_review_calls and target in review_only_targets:
+                    citation_notes = [*citation_notes, "Exact evidence was examined in blocks; review the original contract."]
+                retained_proposals[target] = record_proposal(candidate, retained_proposals.get(target),
+                    messages=missing or citation_notes, category="validation" if missing else "evidence",
+                    warning=not missing)
                 if not missing:
                     completed[target] = candidate
                 else:
@@ -1096,6 +1161,9 @@ def invoke_batch(service, req, decision=None):
                 "candidate_source_attributes": candidate.candidate_source_attributes or prior.candidate_source_attributes,
                 "confidence_reason": candidate.confidence_reason or prior.confidence_reason,
             })
+        if target in retained_proposals:
+            # Keep legacy outcome fields unresolved; only the draft roster retains rejected definitions.
+            candidate = candidate.model_copy(update={"candidates": retained_proposals[target].candidates})
         if target in review_only_targets and candidate.transformation_classification != "unresolved":
             if block_review_calls:
                 candidate = candidate.model_copy(update={"confidence_reason": (candidate.confidence_reason or "") +
@@ -1179,7 +1247,7 @@ def invoke_batch(service, req, decision=None):
         "auto_map_retrieval": {
             **({"auto_map_fast_path": fast_meta, "warnings": fast_meta["warnings"]} if fast_enabled else {}),
             **({"parallel_preparation": parallel_meta, "warnings": parallel_meta["warnings"]} if parallel_enabled else {}),
-            "strategy": STRATEGY_VERSION, "target_count": len(mappings), "model_call_count": model_calls,
+            "strategy": STRATEGY_VERSION, "target_count": len(mappings), "model_call_count": model_calls + block_review_calls,
             "operation_count": operation_count, "peak_message_bytes": peak_bytes, "targets": audits,
             "source_preparation_issues": preparation_issues,
             "search_work": store.search_work, "additional_search_rounds": store.search_rounds,

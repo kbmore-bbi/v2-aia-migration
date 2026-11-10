@@ -84,6 +84,17 @@ def test_physical_search_work_counted_once_and_excess_rejected():
         context._record_search_work({"NAME0": {"diagnostics": {"returned_id_count": 13}}}, 1)
 
 
+def test_parallel_fallback_reads_scale_with_targets_but_stay_bounded():
+    context = store()
+    fanout = {"parallel_fallback": True, "query_count": 6, "canonical_read_count": 4 * 3 + 1}
+    context._record_search_work({"NAME0": {"diagnostics": dict(fanout)}}, 3)
+    assert context.search_work["canonical_read_count"] == 13
+    with pytest.raises(ValueError, match="Physical Search"):
+        context._record_search_work({"NAME0": {"diagnostics": {**fanout, "canonical_read_count": 14}}}, 3)
+    with pytest.raises(ValueError, match="Physical Search"):
+        context._record_search_work({"NAME0": {"diagnostics": {"canonical_read_count": 6}}}, 3)
+
+
 def test_search_scope_and_snapshot_cannot_be_widened_and_query_is_optional():
     from app.core.automap_tools import normalize_delegation
     context = store()

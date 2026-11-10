@@ -18,8 +18,10 @@ from uuid import UUID
 PARALLEL_DEFAULTS = {
     "AUTOMAP_FAST_BATCH_TARGETS": "4",
     "AUTOMAP_FAST_MAX_IN_FLIGHT": "8",
-    "AUTOMAP_FAST_BATCH_SECONDS": "60",
-    "AUTOMAP_FAST_JOB_SECONDS": "180",
+    # A 4-target batch needs up to five model calls (source mapping, repair,
+    # specialist); 60s/180s expired real 37-target jobs before the last batch.
+    "AUTOMAP_FAST_BATCH_SECONDS": "150",
+    "AUTOMAP_FAST_JOB_SECONDS": "600",
     "AUTOMAP_FAST_PATH_V1": "false",
     "AUTOMAP_FAST_PROJECT_IDS": "",
     "AUTOMAP_FAST_CANARY_REVISION": "",
@@ -52,8 +54,9 @@ PARALLEL_INTEGER_BOUNDS = {
     "AUTOMAP_PARALLEL_MAX_CALLS": (1, 64),
     "AUTOMAP_PARALLEL_MAX_REDUCTION_ROUNDS": (0, 32),
     "AUTOMAP_CONTEXT_BATCH_COUNT": (3, 4),
-    "AUTO_MAPPING_WORKER_MAX_CONCURRENCY": (1, 8),
-    "AUTO_MAPPING_PROXY_MAX_IN_FLIGHT": (1, 8),
+    # 44-45 target sheets at 4 targets per batch need 12 concurrent batches.
+    "AUTO_MAPPING_WORKER_MAX_CONCURRENCY": (1, 16),
+    "AUTO_MAPPING_PROXY_MAX_IN_FLIGHT": (1, 16),
     "AUTO_MAPPING_PROXY_BATCH_SIZE": (1, 16),
 }
 PARALLEL_FIELDS = set(PARALLEL_DEFAULTS) | PARALLEL_BOOLEAN_FIELDS | set(PARALLEL_INTEGER_BOUNDS)
@@ -127,7 +130,7 @@ def validate_parallel_settings(values: dict[str, str]) -> None:
     projects = values.get("AUTOMAP_FAST_PROJECT_IDS", "")
     if not isinstance(projects, str):
         raise ValueError("AUTOMAP_FAST_PROJECT_IDS must be a CSV string")
-    if projects:
+    if projects and projects != "*":
         if len(projects) > 1247 or not re.fullmatch(r"[1-9][0-9]{0,37}(?:,[1-9][0-9]{0,37}){0,31}", projects):
             raise ValueError("AUTOMAP_FAST_PROJECT_IDS requires at most 32 canonical positive decimal IDs of at most 38 digits")
         if len(projects.split(",")) != len(set(projects.split(","))):

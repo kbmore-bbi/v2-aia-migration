@@ -66,6 +66,160 @@ def test_historical_sql_bodies_are_last_and_current_cte_sql_is_atomic():
     assert projected['derived_dependencies'][0]['sql_body_deferred_to_transformation']
 
 
+def test_inline_shortlist_ladder_finishes_before_any_block_projection(monkeypatch):
+    from app.core.automap_admission_context import AdmissionContext
+    from tests.unit.core.test_automap_fast_context import plan_for
+    original = AdmissionContext._replace_optional
+    trials = []
+    def measured(plan, ids, **kwargs):
+        trials.append((plan.candidate_cap, kwargs.get('allow_blocks', True), plan.blocks.enabled))
+        fits = original(plan, ids, **kwargs)
+        return fits and plan.candidate_cap == 6
+    monkeypatch.setattr(AdmissionContext, '_replace_optional', measured)
+    _, plan = plan_for()
+    assert trials == [(15, False, False), (10, False, False), (6, False, False)]
+    assert not plan.blocks.enabled and not plan.required_pending_blocks()
+    assert plan.candidate_cap == 6 and not plan.mandatory_oversized
+
+
+def test_all_inline_trials_precede_blocked_trials_even_when_required_globals_overflow(monkeypatch):
+    from app.core.automap_admission_context import AdmissionContext
+    from tests.unit.core.test_automap_fast_context import plan_for, fast_payload
+    original = AdmissionContext._replace_optional
+    trials = []
+    def measured(plan, ids, **kwargs):
+        trials.append((plan.candidate_cap, kwargs.get('allow_blocks', True), plan.blocks.enabled))
+        return original(plan, ids, **kwargs)
+    monkeypatch.setattr(AdmissionContext, '_replace_optional', measured)
+    value = fast_payload()
+    value['data']['message'] = 'Mandatory exact rule. ' * 7500
+    _, plan = plan_for(value)
+    assert trials[:3] == [(15, False, False), (10, False, False), (6, False, False)]
+    assert any(allow_blocks for _, allow_blocks, _ in trials[3:])
+    assert plan.required_pending_blocks()
+
+
+def test_packer_preserves_correction_and_current_graph_provenance_and_local_trim_markers():
+    history = pattern('prior', derived_dependencies=[{'sql_text': 'x' * 10000}])
+    correction = pattern('correction', derived_dependencies=[{'sql_text': 'required correction body'}],
+                         provenance={'evidence_class': 'explicit_user_correction'})
+    untouched = pattern('no_body')
+    packet = {'context': {'patterns': [history, correction, untouched],
+        'business_rules': {'sample_values': ['required literal']},
+        'relation_graph': {'mapping_recipe': {}, 'required_ctes': [{'sql_text': 'current authored SQL'}]}}}
+    packed = pack_context(packet, max_bytes=2500, trim_precedent_sql=True)
+    assert packed['context']['patterns'][1] == correction
+    assert packed['context']['patterns'][2] == untouched
+    assert packed['context']['business_rules'] == packet['context']['business_rules']
+    assert packed['context']['relation_graph'] == packet['context']['relation_graph']
+    assert packed['context']['patterns'][0]['derived_dependencies'][0]['sql_body_deferred_to_transformation']
+
+
+@pytest.mark.parametrize('classification', ['negative_conditions', 'incorrect_rule', 'mandatory_evidence', 'mandatory'])
+@pytest.mark.parametrize('mapping_shape', ['list', 'target_map'])
+def test_p1_mapping_precedent_wrappers_keep_negative_and_mandatory_bodies(classification, mapping_shape):
+    mapping = pattern('negative', required_ctes=[{'name': 'required_population', 'sql_text': 'SELECT ' + 'x' * 10000}],
+                      sample_values=['required example ' * 1000])
+    if classification == 'negative_conditions':
+        mapping['negative_conditions'] = {'sample_values': ['must not match ' * 1000]}
+    elif classification == 'incorrect_rule':
+        mapping['incorrect_rule'] = 'Previous rule excluded required population'
+    mappings = [mapping] if mapping_shape == 'list' else {'NAME': mapping}
+    record = {'record_id': 'fir:negative', 'kind': 'learning_evidence', 'body': {
+        'target_id': 'NAME', 'category': 'mapping_precedents', 'evidence': {'mappings': mappings}}}
+    if classification == 'mandatory_evidence':
+        record['kind'] = 'mandatory_evidence'
+    elif classification == 'mandatory':
+        record['body']['evidence']['mandatory'] = True
+    packet = {'context': {'global_records': [record]}}
+    before = deepcopy(packet)
+    with pytest.raises(ContextBudgetError) as caught:
+        pack_context(packet, max_bytes=2000, trim_precedent_sql=True)
+    assert caught.value.packet['context'] == before['context']
+    assert packet == before
+    assert 'precedent_sql_bodies' not in caught.value.packet['context_manifest']['trimmed_sections']
+
+
+@pytest.mark.parametrize('protection', [
+    'mandatory_kind', 'mandatory_category', 'mandatory_flag', 'correction_provenance',
+    'correction_history', 'business_rules', 'mandatory_negative_evidence', 'source_graph',
+])
+@pytest.mark.parametrize('dependency_field', ['required_ctes', 'derived_dependencies'])
+def test_p1_recursive_dependency_deferral_honors_classifications_and_protected_fields(protection, dependency_field):
+    protected_body = {'sql_text': 'required body ' * 1000, 'sample_values': ['required literal']}
+    if protection == 'mandatory_kind':
+        protected_body['kind'] = 'mandatory_evidence'
+    elif protection == 'mandatory_category':
+        protected_body['category'] = 'mandatory_evidence'
+    elif protection == 'mandatory_flag':
+        protected_body['mandatory'] = True
+    elif protection == 'correction_provenance':
+        protected_body['provenance'] = {'evidence_class': 'explicit_user_correction'}
+    else:
+        protected_body = {protection: protected_body}
+    recipe = pattern('prior', **{dependency_field: [{'nested': [protected_body]}, {'sql_text': 'optional body ' * 1000}]})
+    packet = {'context': {'mapping_precedents': [{'mappings': [recipe]}]}}
+    before = deepcopy(packet)
+    with pytest.raises(ContextBudgetError) as caught:
+        pack_context(packet, max_bytes=2000, trim_precedent_sql=True)
+    projected = caught.value.packet['context']['mapping_precedents'][0]['mappings'][0]
+    assert projected[dependency_field][0] == recipe[dependency_field][0]
+    assert projected[dependency_field][1] == {'sql_body_deferred_to_transformation': True}
+    assert projected['mapping_recipe'] == recipe['mapping_recipe']
+    assert packet == before
+
+
+def test_p1_negative_wrapper_does_not_prevent_safe_sibling_trimming():
+    negative = pattern('negative', negative_conditions={'sample_values': ['required excluded literal']},
+                       required_ctes=[{'sql_text': 'required population SQL'}])
+    optional = pattern('optional', required_ctes=[{'sql_text': 'optional body ' * 1000}],
+                       sample_values=['optional samples ' * 1000])
+    records = [{'body': {'category': 'mapping_precedents', 'evidence': {'mappings': [item]}}}
+               for item in (negative, optional)]
+    packet = {'context': {'table_records': records}}
+    packed = pack_context(packet, max_bytes=2000, trim_precedent_sql=True)
+    assert packed['context']['table_records'][0] == records[0]
+    projected = packed['context']['table_records'][1]['body']['evidence']['mappings'][0]
+    assert 'sample_values' not in projected
+    assert projected['required_ctes'] == [{'sql_body_deferred_to_transformation': True}]
+
+
+@pytest.mark.parametrize('container', ['shared_list', 'target_map', 'learning', 'receipt'])
+def test_negative_mapping_protection_does_not_propagate_to_optional_siblings(container):
+    negative = pattern('negative', negative_conditions={'sample_values': ['excluded literal']},
+                       required_ctes=[{'sql_text': 'required population SQL'}])
+    optional = pattern('optional', sample_values=['optional example ' * 2000],
+                       required_ctes=[{'sql_text': 'optional body ' * 2000}])
+    mappings = {'NAME': negative, 'OTHER': optional} if container == 'target_map' else [negative, optional]
+    body = {'mapping_precedents': [{'mappings': mappings}]}
+    if container == 'learning':
+        body = {'learning_context': body}
+    if container == 'receipt':
+        body = {'receipts': [{'result': {'data': body}}]}
+    packet = {'context': body}
+    before = deepcopy(packet)
+    packed = pack_context(packet, max_bytes=2500, trim_precedent_sql=True)
+    projected = packed['context']
+    if container == 'learning':
+        projected = projected['learning_context']
+    if container == 'receipt':
+        projected = projected['receipts'][0]['result']['data']
+    actual = projected['mapping_precedents'][0]['mappings']
+    required, trimmed = (actual['NAME'], actual['OTHER']) if container == 'target_map' else actual
+    assert required == negative
+    assert 'sample_values' not in trimmed
+    assert trimmed['required_ctes'] == [{'sql_body_deferred_to_transformation': True}]
+    assert packet == before
+
+
+def test_no_sample_trim_is_claimed_when_only_mandatory_samples_exist():
+    packet = {'context': {'business_rules': {'sample_values': ['must retain ' * 2000]}}}
+    with pytest.raises(ContextBudgetError) as caught:
+        pack_context(packet, max_bytes=1000)
+    assert 'sample_values' not in caught.value.packet['context_manifest']['trimmed_sections']
+    assert caught.value.packet['context'] == packet['context']
+
+
 def test_benchmark_uses_actual_nested_recipe_packets_and_batch_metrics():
     packet = {'data': {'attributes': [{'target_attribute': 'NAME'}]}, 'context': {
         'citation_ids': ['src:a.ID', 'fir:prior'],
@@ -173,3 +327,72 @@ def test_parallel_search_uses_separate_leased_sessions(monkeypatch):
     assert len(leased) == len(released) == 3 and len({id(s) for s in leased}) == 3
     assert result['diagnostics']['query_count'] == 3
     assert result['evidence'][0]['target_columns'] == ['A', 'B', 'C']
+
+
+def test_spcs_fallback_pool_matches_fan_out_and_never_exhausts(monkeypatch):
+    """37 slow targets on the real caller lease pool: no 'lease capacity exhausted'."""
+    import time
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from app.core import snowflake
+    from app.core.automap_search_fallback import discover_fallback
+    from app.core.config import Settings
+    from app.core.mapping_search import MappingSearchService
+
+    def create(**_kwargs):
+        session = Mock()
+        session.sql.return_value.collect.return_value = [('ROLE', 'WH', 'DB', 'SCHEMA')]
+        return SimpleNamespace(session=session, close=Mock())
+    monkeypatch.setattr(snowflake, 'SnowflakeClient', create)
+    monkeypatch.setattr(MappingSearchService, 'discover', lambda self, *, target_columns, **_: (
+        time.sleep(0.05), {'evidence': [], 'source_candidates': {}, 'diagnostics': {'query_count': 1}})[1])
+    snowflake.close_write_pools()
+    settings = Settings(_env_file=None, snowflake_write_lease_pool_v1=True, local_dev_auth_enabled=False,
+                        auth_mode='custom_oauth', automap_fast_max_in_flight=8)
+    service = SimpleNamespace(_settings=settings, _session=SimpleNamespace(
+        _workbench_search_context={'token': 'caller-token', 'role': 'ROLE'}))
+    # Make any wait on the pool fail immediately, as an exhausted pool would.
+    original = snowflake.SnowflakeSessionLeasePool.lease
+    def strict_lease(self, **kwargs):
+        assert self._limit._value > 0, 'fallback workers exceeded the caller lease pool'
+        return original(self, **kwargs)
+    monkeypatch.setattr(snowflake.SnowflakeSessionLeasePool, 'lease', strict_lease)
+    try:
+        result = discover_fallback(service, target_columns=[f'T{i}' for i in range(37)])
+    finally:
+        snowflake.close_write_pools()
+    assert result['diagnostics']['parallel_fallback'] is True
+    assert result['diagnostics']['errors'] == []
+    assert result['diagnostics']['query_count'] == 37
+
+
+def test_one_failing_fallback_target_degrades_instead_of_failing_the_job(monkeypatch):
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+    from app.core.automap_search_fallback import discover_fallback
+    from app.core.mapping_search import MappingSearchService
+    @contextmanager
+    def factory():
+        yield object()
+    def discover(self, *, target_columns, **kwargs):
+        if target_columns == ['B']:
+            raise RuntimeError('Snowflake session lease capacity is exhausted')
+        return {'evidence': [], 'source_candidates': {target_columns[0]: ['src.X']}, 'diagnostics': {'query_count': 1}}
+    monkeypatch.setattr(MappingSearchService, 'discover', discover)
+    service = SimpleNamespace(_settings=SimpleNamespace(automap_fast_max_in_flight=8),
+                              _session=object(), _parallel_session_factory=factory)
+    result = discover_fallback(service, target_columns=['A', 'B', 'C'])
+    assert result['diagnostics']['status'] == 'degraded'
+    assert len(result['diagnostics']['errors']) == 1 and result['diagnostics']['errors'][0].startswith('B: RuntimeError')
+    assert set(result['source_candidates']) == {'A', 'C'}
+
+
+def test_caller_lease_pool_capacity_is_validated():
+    import pytest
+    from app.core import snowflake
+    from app.core.config import Settings
+    settings = Settings(_env_file=None, snowflake_write_lease_pool_v1=True)
+    for bad in (0, 9, True, 2.0):
+        with pytest.raises(snowflake.SnowflakeConnectionError):
+            with snowflake.caller_write_lease(settings, 'token', 'ROLE', reusable=True, maximum=bad):
+                pass

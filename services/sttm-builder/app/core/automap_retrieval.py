@@ -14,6 +14,7 @@ from typing import Any, Callable
 
 import yaml
 from sqlglot import exp, parse_one
+from sqlglot.errors import ParseError, TokenError
 
 from app.core.agent_payload_budget import AgentPayloadBudgetError
 from app.core.mapping_context import _targets
@@ -91,7 +92,11 @@ def table_name(value: Any) -> str:
 
 
 def reference_parts(value: str) -> tuple[str, str]:
-    tree = parse_one(value, read="snowflake")
+    try:
+        tree = parse_one(value, read="snowflake")
+    except (ParseError, TokenError) as exc:
+        # Callers handle ValueError; a raw sqlglot error used to fail whole batches.
+        raise ValueError("Expected one exact column reference") from exc
     if not isinstance(tree, exp.Column):
         raise ValueError("Expected one exact column reference")
     return ".".join(part.sql(dialect="snowflake") for part in tree.parts[:-1]), tree.parts[-1].sql(dialect="snowflake")
@@ -207,6 +212,7 @@ class AutoMapContext:
         self.tables: dict[str, list[Any]] = {}
         self.columns: dict[str, dict[str, list[Any]]] = {}
         self.aliases: dict[str, set[str]] = {}
+        self.node_owners: dict[str, str] = {}
         self.dependencies: dict[str, Any] = {}
         self.evidence: dict[str, dict[str, list[Any]]] = {}
         self.reads: set[tuple[str, ...]] = set()
@@ -247,6 +253,14 @@ class AutoMapContext:
                     model = item.get("semantic_model")
                     if isinstance(model, dict) and model.get("derived_source_id") == derived_id:
                         self.aliases.setdefault(str(node["relation_id"]), set()).add(table_name(item.get("table")))
+            # Every handle of one node (relation, relation_id, SQL alias) names the
+            # same relation, so exact reads through any handle satisfy citations
+            # through any other (e.g. CTE alias vs derived relation id).
+            names = {str(name) for name in (relation, node.get("relation_id"), node.get("alias")) if name}
+            owners = set().union(*(self.aliases.get(name, set()) for name in names))
+            for name in names:
+                self.aliases[name] = set(owners)
+                self.node_owners.setdefault(name, relation)
             for column in node.get("output_columns") or []:
                 if isinstance(column, dict) and column.get("name"):
                     name = str(column["name"])
@@ -819,8 +833,11 @@ class AutoMapContext:
         # Service diagnostics are shared by every target in one physical call.
         diagnostics = next((result.get("diagnostics", {}) for result in discovered.values()
                             if result.get("diagnostics", {}).get("route") != "selected_precedent"), {})
+        # The per-target parallel Search fallback sums one hydration pass per target
+        # (up to four kinds each) plus one shared read; one physical call keeps five.
+        reads = 4 * target_count + 1 if diagnostics.get("parallel_fallback") is True else 5
         ceilings = {"query_count": 3 * target_count, "returned_hit_count": 24 * target_count,
-                    "returned_id_count": 12 * target_count, "canonical_read_count": 5}
+                    "returned_id_count": 12 * target_count, "canonical_read_count": reads}
         for key, ceiling in ceilings.items():
             count = int(diagnostics.get(key) or 0)
             if count < 0 or count > ceiling:
@@ -1217,12 +1234,28 @@ class AutoMapContext:
         return sorted(set(missing))
 
     def _has_column_read(self, owners: set[str], column: str) -> bool:
-        return any(identity[0] in {"column", "columns"}
+        # Owners lacking the column (e.g. a sparse semantic projection) cannot
+        # contradict a read; at least one owner must resolve it identically.
+        resolving = [owner for owner in owners if self._column_name(owner, column) is not None]
+        return bool(resolving) and any(identity[0] in {"column", "columns"}
                    and set(self._relations(identity[1])) == owners
                    and (identity[0] == "columns" or all(
-                       self._column_name(owner, column) is not None
-                       and self._column_name(owner, identity[2]) == self._column_name(owner, column)
-                       for owner in owners)) for identity in self.reads)
+                       self._column_name(owner, identity[2]) == self._column_name(owner, column)
+                       for owner in resolving)) for identity in self.reads)
+
+    def primary_owner(self, relation: str) -> str:
+        """The graph node relation behind a handle that also has semantic owners."""
+        owners = self._relations(relation)
+        if len(owners) == 1:
+            return owners[0]
+        primary = self.node_owners.get(relation)
+        if primary is None and '"' not in relation:
+            matches = {value for name, value in self.node_owners.items()
+                       if '"' not in name and name.upper() == relation.upper()}
+            primary = matches.pop() if len(matches) == 1 else None
+        if primary not in owners:
+            raise ValueError("Ambiguous transformation source")
+        return primary
 
     def active_evidence_ids(self, target: str) -> set[str]:
         from app.core.automap_policy import record_identity

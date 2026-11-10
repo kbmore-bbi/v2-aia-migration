@@ -46,11 +46,40 @@ def upload():
                 import_preview=dict(sql=text, table_references=references))
 
 
-def run_frontend(uploaded, expected_error=None):
+@pytest.mark.parametrize('cte_name', ['CUSTOMERS', '"Customers"'])
+def test_synthetic_66_target_upload_completeness_roundtrip_without_validation(cte_name):
+    # Real parser and frontend importer, realistic CTE/quoted/constant/custom projections.
+    projections = [f'c."CustomerName" AS "CustomerField{index:02d}"' for index in range(60)]
+    projections += ["0 AS ZERO_VALUE", "FALSE AS FALSE_VALUE", "'' AS EMPTY_VALUE",
+                    "$MissingFirm AS FIRM_VALUE", 'UPPER(c."CustomerName") AS DISPLAY_NAME',
+                    "CURRENT_TIMESTAMP() AS LOADED_AT"]
+    text = f'WITH {cte_name} AS (SELECT NAME AS "CustomerName" FROM D.S.CONTACTS)\nSELECT\n' + ',\n'.join(projections) + f'\nFROM {cte_name} c'
+    parsed = parse_sql_document(text).to_dict()
+    uploaded = dict(asset_id='synthetic-66', parsed_summary=parsed,
+                    import_preview=dict(sql=text, table_references=[dict(raw_identifier='D.S.CONTACTS',
+                        resolved_fqn='D.S.CONTACTS', reference_role='source', resolution_status='resolved', catalog_status='available')]))
+    result = run_frontend(uploaded, completeness_lifecycle=True)
+    assert result['completenessLifecycle'] == dict(mapped=66, total=66, reopenRounds=3, validReceipts=0, sqlVisible=True)
+
+
+@pytest.mark.parametrize('prefix', ['', 'USE DATABASE D; USE SCHEMA S; '])
+def test_quoted_cte_scope_excludes_only_bound_alias_not_case_distinct_physical_source(prefix):
+    text = prefix + '''WITH "Customers" AS (SELECT ID FROM D.S.CONTACTS),
+      output AS (SELECT ID FROM "Customers")
+      SELECT c.ID FROM "Customers" c JOIN CUSTOMERS p ON c.ID = p.ID
+      JOIN D.S."Customers" physical ON c.ID = physical.ID'''
+    parsed = parse_sql_document(text).to_dict()
+    assert set(parsed['source_tables']) == {'D.S.CONTACTS', 'D.S."Customers"', 'D.S.CUSTOMERS' if prefix else 'CUSTOMERS'}
+    output = next(cte for cte in parsed['ctes'] if cte['name'] == 'output')
+    assert output['tables_referenced'] == []
+    assert output['dependencies'] == ['"Customers"']
+
+
+def run_frontend(uploaded, expected_error=None, completeness_lifecycle=False):
     node = shutil.which('node')
     assert node and (ROOT / 'frontend/node_modules/typescript').exists(), 'Install frontend test dependencies'
     result = subprocess.run([node, str(SCRIPT), '--upload-json'],
-                            input=json.dumps(dict(uploaded=uploaded, expectedError=expected_error)),
+                            input=json.dumps(dict(uploaded=uploaded, expectedError=expected_error, completenessLifecycle=completeness_lifecycle)),
                             capture_output=True, text=True, timeout=60)
     assert result.returncode == 0, result.stdout + result.stderr
     return json.loads(next(line.split(':', 1)[1] for line in result.stdout.splitlines()

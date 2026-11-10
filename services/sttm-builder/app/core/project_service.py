@@ -106,8 +106,6 @@ class ProjectService:
     _MEANINGFUL_AUTOSAVE_FIR_EVENTS = {
         "import.completed",
         "historical_import",
-        "mapping.accepted",
-        "mapping.corrected",
         "mapping.edited",
         "join.accepted",
         "derived_source.accepted",
@@ -115,8 +113,6 @@ class ProjectService:
         "sql.applied",
         "sql.validation_passed",
         "sql.validation_failed",
-        "mapping.published",
-        "sttm.published",
     }
 
     def __init__(
@@ -301,12 +297,14 @@ class ProjectService:
                     {
                         "target_column": text(row.get("target_column")).upper(),
                         "source_columns": [text(value) for value in row.get("source_columns") or []],
+                        "source_dependencies": row.get("source_dependencies") or [],
+                        "value_binding_ids": row.get("value_binding_ids") or [],
                         "mapping_mode": text(row.get("mapping_mode") or "source"),
                         "constant_value": row.get("constant_value"),
                         "attribute_name": text(row.get("attribute_name")),
                         "expression": sql_identity(row.get("expression")),
                         "rule": sql_identity(row.get("rule")),
-                        "status": text(row.get("status")).upper(),
+                        "natural_language_rule": row.get("natural_language_rule"),
                     },
                     sort_keys=True,
                 )
@@ -2227,7 +2225,10 @@ class ProjectService:
                     "message": "Template mapping targets cannot be changed.",
                 }],
             )
-        self._validate_project_value_bindings(sttm.project_id, snapshot)
+        if str(payload.action or "").strip().lower() == "sttm.publish_autosave":
+            self._validate_project_value_bindings(sttm.project_id, snapshot)
+        else:
+            self._annotate_draft_value_issues(sttm.project_id, snapshot)
         validation_keys = [
             self._snapshot_hash(item)
             for item in snapshot.get("validation_history") or []
@@ -2302,6 +2303,12 @@ class ProjectService:
         )
         snapshot["snapshot_id"] = snapshot_id
         if content_unchanged:
+            if sttm.has_unpublished_draft and snapshot.get("mapping_rows") != previous_snapshot.get("mapping_rows"):
+                self._replace_mapping_rows(
+                    project_id=sttm.project_id, sttm_id=sttm_id, snapshot=snapshot,
+                    session_id=payload.session_id, semantic_bundle_id=semantic_bundle_id,
+                    semantic_bundle_hash=semantic_bundle_hash, user_id=user_id,
+                )
             self._update_sttm_draft_payload(
                 sttm_id=sttm_id,
                 snapshot=snapshot,
@@ -2613,37 +2620,77 @@ class ProjectService:
             return None
         return self._async_jobs.status(job_id=job_id, sttm_id=sttm_id)
 
+    def _project_value_issues(
+        self, project_id: str, snapshot: dict[str, Any],
+    ) -> list[tuple[dict[str, Any], list[dict[str, str]]]]:
+        from app.core.mapping_sql import MappingSqlService
+
+        references = []
+        for row in snapshot.get("mapping_rows") or []:
+            if not isinstance(row, dict):
+                continue
+            names = set()
+            if str(row.get("mapping_mode") or "").lower() == "attribute":
+                name = str(row.get("attribute_name") or "").strip().lstrip("$").upper()
+                if name:
+                    names.add(name)
+            for field in ("expression", "rule", "constant_value"):
+                names.update(value.lstrip("$").upper() for value in
+                             MappingSqlService._placeholders_in_sql(str(row.get(field) or "")))
+            references.append((row, names))
+        if not any(names for _, names in references):
+            return [(row, []) for row, _ in references]
+        # A failed lookup is not an empty roster. Never create Values on save.
+        available = {item.attribute_name.strip().upper() for item in self.list_project_attributes(project_id)}
+        return [(row, [{"code": "missing_project_value", "category": "value", "severity": "error",
+                        "message": f"Project Value ${name} is missing; create or import it before validation.",
+                        "source": "draft_value_check"} for name in sorted(names - available)])
+                for row, names in references]
+
+    def _annotate_draft_value_issues(self, project_id: str, snapshot: dict[str, Any]) -> None:
+        from app.core.mapping_contracts import has_mapping_definition
+
+        for row, issues in self._project_value_issues(project_id, snapshot):
+            row["status"] = "MAPPED" if has_mapping_definition(row) else "UNMAPPED"
+            previous = row.get("draft_issues") or []
+            retained = [issue for issue in previous if isinstance(issue, dict)
+                        and issue.get("source") != "draft_value_check"]
+            if issues or previous:
+                row["draft_issues"] = retained + issues
+            if issues:
+                validation = row.get("validation")
+                if not isinstance(validation, dict) or validation.get("result") != "failed":
+                    row["validation"] = None
+                row["accepted"] = False
+
     def _validate_project_value_bindings(
         self,
         project_id: str,
         snapshot: dict[str, Any],
     ) -> None:
-        rows = snapshot.get("mapping_rows") or []
-        requested = {
-            str(row.get("attribute_name") or "").strip().upper()
-            for row in rows
-            if isinstance(row, dict)
-            and str(row.get("mapping_mode") or "").strip().lower() == "attribute"
-        }
-        requested.discard("")
-        if not requested:
-            return
-        available = {
-            item.attribute_name.strip().upper()
-            for item in self.list_project_attributes(project_id)
-        }
-        missing = sorted(requested - available)
-        if missing:
+        """Strict interface retained for creation/execution/publication callers."""
+        issues = [issue for _, row_issues in self._project_value_issues(project_id, snapshot)
+                  for issue in row_issues]
+        if issues:
             raise AppValidationError(
                 message="One or more Project Value mappings reference missing project metadata.",
-                details=[
-                    {
-                        "field": "mapping_rows.attribute_name",
-                        "message": f"Create or import the project value before saving: {name}",
-                    }
-                    for name in missing
-                ],
+                details=[{"field": "mapping_rows.attribute_name", "message": issue["message"]}
+                         for issue in issues],
             )
+
+    def _validate_publication(self, project_id: str, snapshot: dict[str, Any]) -> None:
+        from app.core.mapping_sql import MappingSqlService
+
+        self._validate_project_value_bindings(project_id, snapshot)
+        try:
+            validated = MappingSqlService(session=self._session, analyst_client=None, settings=self._settings).validate_publication(
+                snapshot, project_id=project_id, project_attributes=self.list_project_attributes(project_id),
+            )
+            # Preserve authored placeholder text, and capture the exact resolved SQL
+            # actually checked against current Values for historical reproducibility.
+            snapshot["_publication_validation"] = validated
+        except ValueError as exc:
+            raise AppValidationError(message=str(exc)) from exc
 
     def publish_sttm(
         self,
@@ -2674,6 +2721,7 @@ class ProjectService:
         existing = self._published_capture(sttm, capture_id, capture_hash)
         if existing is not None:
             return existing
+        self._validate_publication(sttm.project_id, snapshot_payload)
         snapshot_id: str | None = None
         if snapshot_payload:
             autosave = self.autosave_sttm(
@@ -2720,6 +2768,7 @@ class ProjectService:
         raw_mapping_sql = str(
             snapshot_payload.get("raw_mapping_sql")
             or snapshot_payload.get("mapping_sql")
+            or snapshot_payload.get("compiled_mapping_sql")
             or ""
         )
         # Resolve schema metadata before BEGIN; no DDL or projection may commit capture early.
@@ -3445,6 +3494,19 @@ class ProjectService:
             count += 1
         return count
 
+    @staticmethod
+    def _draft_row_metadata(row: dict[str, Any]) -> dict[str, Any]:
+        # Explicit recovery fields only: client approval/publication flags are not evidence.
+        fields = (
+            "expression", "target_sql_name", "target_ordinal", "source_type", "source_dependencies",
+            "value_binding_ids", "manually_saved", "manually_edited_after_auto_map", "description_edited",
+            "learning_origin", "draft_issues", "reconciliation_warnings", "proposed_sql_source",
+            "unmatched_reason", "candidate_source_attributes", "transformation_classification",
+            "precedent_decision", "precedent_mapping_id", "override_evidence",
+            "used_inference_ids", "used_recommendation_ids", "used_learning_ids",
+        )
+        return {field: row[field] for field in fields if field in row}
+
     def _replace_mapping_rows(
         self,
         *,
@@ -3528,7 +3590,7 @@ class ProjectService:
                     "DATA_TYPE": self._quote_literal(str(item.get("target_type") or item.get("target_data_type") or "")),
                     "TRANSFORMATION_LOGIC": self._quote_literal(str(transformation_logic)),
                     "DESCRIPTION": self._quote_literal(item.get("description") or ""),
-                    "CONDITION": "PARSE_JSON(" + self._json_literal({
+                    "CONDITION": "PARSE_JSON(" + self._quote_literal(json.dumps(self._normalize_json_value({
                         "mapping_row_id": str(item.get("id") or item.get("mapping_row_id") or uuid.uuid4()),
                         "project_id": project_id,
                         "session_id": session_id or "",
@@ -3555,7 +3617,8 @@ class ProjectService:
                         "semantic_bundle_id": semantic_bundle_id or "",
                         "semantic_bundle_hash": semantic_bundle_hash or "",
                         "fir_context_key": item.get("fir_context_key") or "",
-                    }) + ")",
+                        **self._draft_row_metadata(item),
+                    }), default=str, allow_nan=False).replace("\\", "\\\\")) + ")",
                     "CALCULATION": "PARSE_JSON(" + self._json_literal(item.get("calculation") or {}) + ")",
                     "MEASURE": "PARSE_JSON(" + self._json_literal(item.get("measure") or {}) + ")",
                     "AGGREGATION": "PARSE_JSON(" + self._json_literal(item.get("aggregation") or {}) + ")",
@@ -3647,6 +3710,7 @@ class ProjectService:
                         "semantic_bundle_id": semantic_bundle_id or "",
                         "semantic_bundle_hash": semantic_bundle_hash or "",
                         "fir_context_key": item.get("fir_context_key") or "",
+                        **self._draft_row_metadata(item),
                     },
                     "calculation": item.get("calculation") or {},
                     "measure": item.get("measure") or {},
@@ -4468,6 +4532,7 @@ class ProjectService:
                         "semantic_bundle_id": condition.get("semantic_bundle_id"),
                         "semantic_bundle_hash": condition.get("semantic_bundle_hash"),
                         "attribute_id": str(data.get("ATTRIBUTE_ID") or ""),
+                        **self._draft_row_metadata(condition),
                     }
                 )
             return mapping_rows

@@ -15,7 +15,7 @@ from app.schema.project import STTMAutosaveRequest
 def snapshots():
     before = {"snapshot_id": "old", "target_table": "D.S.T", "source_tables": ["D.S.A"],
               "mapping_rows": [{"target_column": "NAME", "source_columns": ["a.NAME"],
-                                "expression": "a.NAME", "status": "MAPPED", "manually_saved": False}]}
+                                "expression": "a.NAME", "status": "MAPPED", "manually_saved": True}]}
     after = deepcopy(before)
     after["snapshot_id"] = "new"
     after["mapping_rows"][0].update(expression="TRIM(a.NAME)", manually_saved=True)
@@ -103,6 +103,80 @@ def test_postsave_event_and_learning_share_authoritative_receipt_and_changed_tar
     for call in service._knowledge_projector.project.call_args_list:
         assert call.kwargs["rows_only"]
         assert [row["target_column"] for row in call.kwargs["snapshot"]["mapping_rows"]] == ["NAME"]
+
+
+@pytest.mark.parametrize("prior", [
+    {"manually_saved": False, "ai_review_status": "unreviewed"},
+    {"manually_saved": False, "learning_origin": {"kind": "sql_import"}},
+    {"manually_saved": False, "validation": {"result": "valid", "definitionSignature": "validated-only"}},
+    {"manually_saved": True, "manually_edited_after_auto_map": True},
+    {"manually_saved": True, "accepted": False},
+    {"manually_saved": True, "validation": {"result": "failed"}},
+    {"manually_saved": True, "validation": {"result": "valid", "definitionSignature": "stale", "contextSignature": "old"}},
+])
+def test_postsave_accepts_replacement_without_rejecting_unaccepted_or_stale_draft(prior):
+    before, after = snapshots()
+    before["mapping_rows"][0].update(prior)
+    before["mapping_rows"][0]["source_columns"] = ["a.REJECTED_ONLY_IF_ACCEPTED"]
+    service = ProjectService.__new__(ProjectService)
+    service._record_agent_artifacts = Mock(return_value=0)
+    service._record_fir = Mock()
+    service._knowledge_projector = Mock()
+    service._agent_learning = Mock()
+    service._record_target_mapping_patterns = Mock()
+    service._memory = Mock()
+    service._build_fir_features = Mock(return_value={})
+    service._run_postsave_projections(project_id="p", sttm_id="m", projection_payload={
+        "request": STTMAutosaveRequest(workspace_snapshot={}).model_dump(),
+        "snapshot": after, "previous_snapshot": before, "user_id": "actor",
+    })
+    assert service._record_fir.call_args.kwargs["event_type"] == "mapping.accepted"
+    assert service._knowledge_projector.project.call_args.kwargs["evidence"]["stage"] == "accepted"
+    service._agent_learning.record_learning.assert_not_called()
+    decision = decisions(before, after)[0]
+    assert decision["before"] is None
+    assert not repeats_rejected_decision({"incorrect_decision": decision["before"],
+        "correct_decision": decision["after"], "scope_hash": decision["scope_hash"]}, before["mapping_rows"][0], after)
+
+
+@pytest.mark.parametrize("proof_state", ["current", "definition_changed", "context_changed", "revoked"])
+def test_definition_bound_saved_acceptance_requires_current_proof(proof_state):
+    import hashlib
+    import json
+    before, after = snapshots()
+    row = before["mapping_rows"][0]
+    definition = {"target": "NAME", "source": ["a.NAME"], "mode": "source", "constant": None,
+                  "attribute": None, "rule": "Direct", "expression": "a.NAME", "nlRule": None,
+                  "dependencies": [], "values": []}
+    row["validation"] = {"result": "valid", "contextSignature": "source-context",
+        "definitionSignature": hashlib.sha256(json.dumps(definition, sort_keys=True,
+            separators=(",", ":")).encode()).hexdigest()}
+    before["validation_history"] = [{"kind": "source_selection_validation", "valid": True,
+        "synced": True, "contextSignature": "source-context"}]
+    if proof_state == "definition_changed":
+        row["expression"] = "LOWER(a.NAME)"
+    elif proof_state == "context_changed":
+        before["validation_history"][0]["contextSignature"] = "new-source-context"
+    elif proof_state == "revoked":
+        before["validation_history"][0]["valid"] = False
+    result = decisions(before, after)[0]
+    assert result["receipt"]["stage"] == ("corrected" if proof_state == "current" else "accepted")
+
+
+@pytest.mark.parametrize("source", ["omitted", None])
+def test_accepted_source_free_constant_preserves_definition_bound_correction(source):
+    import hashlib
+    import json
+    before, after = snapshots()
+    row = before["mapping_rows"][0]
+    row.update(source_columns=[], expression=None, mapping_mode="constant", constant_value="a  b")
+    definition = {"target": "NAME", "mode": "constant", "constant": "a  b", "attribute": None,
+                  "rule": "Direct", "expression": None, "nlRule": None, "dependencies": [], "values": []}
+    if source is None:
+        definition["source"] = None
+    row["validation"] = {"result": "valid", "contextSignature": "context", "definitionSignature":
+        hashlib.sha256(json.dumps(definition, sort_keys=True, separators=(",", ":")).encode()).hexdigest()}
+    assert decisions(before, after)[0]["receipt"]["stage"] == "corrected"
 
 
 def test_fir_failure_prevents_trusted_projection():

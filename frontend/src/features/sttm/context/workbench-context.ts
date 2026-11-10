@@ -1,3 +1,4 @@
+import { rowMappingStatus } from '../shared/row-validation-state';
 import { sqlTableReference } from '@/features/sttm/shared/sql-identifiers';
 import type {
   MappingIntent,
@@ -392,6 +393,10 @@ export function buildWorkbenchContextSnapshot(
       load_order: mapping.loadOrder,
       confidence: mapping.confidenceScore,
       confidence_reason: mapping.confidenceReason,
+      proposed_sql_source: mapping.proposedSqlSource ?? null,
+      draft_issues: mapping.draftIssues ?? [],
+      reconciliation_warnings: mapping.reconciliationWarnings ?? [],
+      description_edited: mapping.descriptionEdited ?? false,
       unmatched_reason: mapping.unmatchedReason ?? null,
       candidate_source_attributes: mapping.candidateSourceColumns ?? [],
       ai_candidates: mapping.aiCandidates ?? [],
@@ -412,7 +417,7 @@ export function buildWorkbenchContextSnapshot(
       used_inference_ids: mapping.usedInferenceIds ?? [],
       used_recommendation_ids: mapping.usedRecommendationIds ?? [],
       used_learning_ids: mapping.usedLearningIds ?? [],
-      status: mapping.status === "PROCESSING" ? "UNMAPPED" : mapping.status,
+      status: rowMappingStatus(mapping),
     })),
     checked_mapping_row_ids: input.selectedMappingIds ?? [],
     active_mapping_row_id: input.activeMappingId ?? null,

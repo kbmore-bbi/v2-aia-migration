@@ -74,7 +74,7 @@ type ConfidenceGroupInput = {
 
 /**
  * Resolve confidence band for sorting/grouping.
- * Manually saved mapped rows always belong in high confidence.
+ * A manual save never overrides an existing measured confidence score.
  */
 export function getConfidenceGroup(
   mappingOrScore:
@@ -88,7 +88,7 @@ export function getConfidenceGroup(
     mappingOrScore != null
     && typeof mappingOrScore === 'object'
   ) {
-    if (mappingOrScore.manuallySaved && mappingOrScore.status === 'MAPPED') {
+    if (mappingOrScore.manuallySaved && mappingOrScore.status === 'MAPPED' && mappingOrScore.confidenceScore == null) {
       return 'high';
     }
     const percent = normalizeConfidencePercent(mappingOrScore.confidenceScore);
@@ -111,7 +111,7 @@ export function getConfidenceGroup(
 }
 
 function mappingSortScore(mapping: MappingState): number {
-  if (mapping.manuallySaved && mapping.status === 'MAPPED') {
+  if (mapping.manuallySaved && mapping.status === 'MAPPED' && mapping.confidenceScore == null) {
     return 100;
   }
   return normalizeConfidencePercent(mapping.confidenceScore) ?? -1;

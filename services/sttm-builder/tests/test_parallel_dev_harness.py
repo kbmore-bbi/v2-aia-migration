@@ -96,7 +96,7 @@ class HTTP:
 def offline(monkeypatch):
     sessions = []
     native = automap_runtime.RuntimeCaller("SYNTHETIC_USER", "SYNTHETIC_USER", harness.EXPECTED_ROLE, harness.EXPECTED_ACCOUNT)
-    monkeypatch.setattr(automap_runtime, "_session_identity", lambda session: native)
+    monkeypatch.setattr(automap_runtime, "_session_identity", lambda session, **kwargs: native)
     from snowflake.snowpark import Session as SnowparkSession
     def create(_builder):
         session = Session()

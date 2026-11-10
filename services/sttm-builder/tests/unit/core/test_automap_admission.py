@@ -807,6 +807,190 @@ def test_completion_commit_ack_loss_never_retries_remote_and_old_fence_stays_inv
     assert database.rows[0]["FENCE"] == 2
 
 
+@pytest.mark.parametrize("primary_type", [TimeoutError, admission.RemoteCallCompleted, KeyboardInterrupt])
+@pytest.mark.parametrize("cleanup_mode", ["update", "commit_before", "commit_after"])
+def test_cleanup_failure_preserves_primary_and_safe_secondary_code(primary_type, cleanup_mode):
+    import traceback
+
+    primary = primary_type("primary backend failure")
+    database = Database()
+    gate = adapter(database)
+    req = request()
+    terminal = isinstance(primary, admission.RemoteCallCompleted)
+    def backend(_):
+        if cleanup_mode == "update":
+            database.fail_update = True
+        else:
+            database.commit_failure = cleanup_mode.removeprefix("commit_")
+        raise primary
+
+    with pytest.raises(type(primary)) as caught:
+        with gate(req):
+            gate.wrap_backend(backend)(req)
+    assert caught.value is primary
+    assert primary.admission_cleanup_failure_code is (
+        admission.AdmissionCleanupFailureCode.UNAVAILABLE if cleanup_mode == "update"
+        else admission.AdmissionCleanupFailureCode.CLAIM_UNCERTAIN)
+    assert "unavailable" not in "".join(traceback.format_exception(caught.value))
+    assert "acknowledgement lost" not in "".join(traceback.format_exception(caught.value))
+    expected = ("FREE" if terminal else "QUARANTINED") if cleanup_mode == "commit_after" else "HELD"
+    assert database.rows[0]["STATE"] == expected
+    assert database.rows[0]["FENCE"] == (2 if expected == "FREE" else 1)
+    assert gate._current.get() is None
+
+
+def test_cleanup_failure_without_primary_is_raised_with_safe_secondary_code():
+    database = Database()
+    gate = adapter(database)
+    req = request()
+    def backend(_):
+        database.fail_update = True
+        return "completed"
+    with pytest.raises(admission.AdmissionUnavailable) as caught:
+        with gate(req):
+            gate.wrap_backend(backend)(req)
+    assert caught.value.admission_cleanup_failure_code is admission.AdmissionCleanupFailureCode.UNAVAILABLE
+    assert database.rows[0]["STATE"] == "HELD"
+    assert database.rows[0]["FENCE"] == 1
+
+
+@pytest.mark.parametrize("fail_cleanup", [False, True])
+def test_unwrapped_primary_is_not_replaced_by_unreported_completion(fail_cleanup):
+    database = Database()
+    gate = adapter(database)
+    req = request()
+    primary = ValueError("primary validation failure")
+    with pytest.raises(ValueError) as caught:
+        with gate(req):
+            database.fail_update = fail_cleanup
+            raise primary
+    assert caught.value is primary
+    assert database.rows[0]["STATE"] == ("HELD" if fail_cleanup else "QUARANTINED")
+    if fail_cleanup:
+        assert primary.admission_cleanup_failure_code is admission.AdmissionCleanupFailureCode.UNAVAILABLE
+    else:
+        assert not hasattr(primary, "admission_cleanup_failure_code")
+
+
+def test_predispatch_start_failure_preserved_when_not_dispatched_cleanup_fails(monkeypatch):
+    database = Database()
+    gate = adapter(database)
+    primary = RuntimeError("primary thread start failure")
+    class NoStart:
+        ident = None
+        def __init__(self, **kwargs):
+            pass
+        def start(self):
+            database.fail_update = True
+            raise primary
+    monkeypatch.setattr(admission, "Thread", NoStart)
+    with pytest.raises(RuntimeError) as caught:
+        with gate(request()):
+            pytest.fail("thread start failed")
+    assert caught.value is primary
+    assert primary.admission_cleanup_failure_code is admission.AdmissionCleanupFailureCode.UNAVAILABLE
+    assert database.rows[0]["STATE"] == "HELD"
+    assert gate._current.get() is None
+
+
+def test_heartbeat_join_has_short_ceiling_even_with_long_lease(monkeypatch):
+    database = Database()
+    gate = adapter(database, heartbeat_seconds=20)
+    joined = []
+    class InFlight:
+        ident = None
+        def __init__(self, **kwargs):
+            pass
+        def start(self):
+            self.ident = 123
+        def join(self, timeout):
+            joined.append(timeout)
+    monkeypatch.setattr(admission, "Thread", InFlight)
+    req = request()
+    with gate(req):
+        gate.wrap_backend(lambda _: "completed")(req)
+    assert len(joined) == 1 and 0 < joined[0] <= 0.1
+    assert database.rows[0]["STATE"] == "FREE"
+
+
+@pytest.mark.parametrize("has_primary", [False, True])
+def test_failed_heartbeat_join_still_resets_context_and_fences_cleanup(monkeypatch, has_primary):
+    database = Database()
+    gate = adapter(database)
+    primary = TimeoutError("primary backend timeout")
+    join_error = RuntimeError("heartbeat join failed")
+    class FailedJoin:
+        ident = None
+        def __init__(self, **kwargs):
+            pass
+        def start(self):
+            self.ident = 123
+        def join(self, timeout):
+            raise join_error
+    monkeypatch.setattr(admission, "Thread", FailedJoin)
+    req = request()
+    def backend(_):
+        if has_primary:
+            raise primary
+        return "terminal"
+    with pytest.raises(TimeoutError if has_primary else RuntimeError) as caught:
+        with gate(req):
+            gate.wrap_backend(backend)(req)
+    assert caught.value is (primary if has_primary else join_error)
+    assert caught.value.admission_cleanup_failure_code is admission.AdmissionCleanupFailureCode.CLEANUP_FAILED
+    assert database.rows[0]["STATE"] == ("QUARANTINED" if has_primary else "FREE")
+    assert gate._current.get() is None
+
+
+@pytest.mark.parametrize("terminal", [False, True])
+def test_late_heartbeat_after_bounded_join_cannot_change_reused_or_quarantined_permit(monkeypatch, terminal):
+    database = Database()
+    gate = adapter(database, heartbeat_seconds=0.01)
+    blocked, unblock, finished = Event(), Event(), Event()
+    main_thread = get_ident()
+    original_renew = gate.store.renew
+    original_quarantine = gate.store.quarantine
+    old_permits = []
+    def renew(permit):
+        if get_ident() != main_thread:
+            old_permits.append(permit)
+            blocked.set()
+            assert unblock.wait(3)
+        original_renew(permit)
+    def quarantine(permit):
+        try:
+            original_quarantine(permit)
+        finally:
+            if get_ident() != main_thread:
+                finished.set()
+    monkeypatch.setattr(gate.store, "renew", renew)
+    monkeypatch.setattr(gate.store, "quarantine", quarantine)
+    req = request()
+    def backend(_):
+        assert blocked.wait(2)
+        if not terminal:
+            raise TimeoutError("uncertain remote")
+        return "terminal"
+    try:
+        if terminal:
+            with gate(req):
+                gate.wrap_backend(backend)(req)
+            successor = gate.store.try_claim(replace(IDENTITY, generation="successor"))
+            assert successor.fence > old_permits[0].fence
+            assert successor.owner != old_permits[0].owner
+        else:
+            with pytest.raises(TimeoutError):
+                with gate(req):
+                    gate.wrap_backend(backend)(req)
+            assert database.rows[0]["STATE"] == "QUARANTINED"
+        before = deepcopy(database.rows[0])
+    finally:
+        unblock.set()
+    assert finished.wait(2)
+    assert database.rows[0] == before
+    assert gate._current.get() is None
+
+
 def test_unwrapped_backend_with_swallowed_failure_is_not_treated_as_completion():
     database = Database()
     gate = adapter(database)

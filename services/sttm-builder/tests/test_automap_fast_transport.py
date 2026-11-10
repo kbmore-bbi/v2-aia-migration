@@ -167,10 +167,61 @@ def test_exact_single_post_source_agent_and_archive_before_consumer(harness):
     assert diagnostic["job_id"] != harness.req.request_id
     assert diagnostic["request_digest"] == request_digest(model.request_for(1))
     assert diagnostic["transport"][-1]["status"] == "completed"
+    assert diagnostic["thread_post_attempts"] == diagnostic["model_post_attempts"] == 1
+    assert diagnostic["terminal_responses"] == diagnostic["archived_responses"] == 1
+    assert diagnostic["runtime_phase"] == "final_check"
+    assert diagnostic["phase_seconds"]["admission_cleanup"] >= 0
     assert len(harness.state.models) == len(harness.database.requests_threads) == 1
     assert json.loads(model.bundle.archive.get(diagnostic["response_archive_ref"]))["value"]["raw"] == raw
     assert harness.service._model_guard.assert_model_target_allowed.call_args.kwargs["decision"] is harness.decision
     assert all(session.closed for session in harness.clients)
+
+
+@pytest.mark.parametrize("session_mode", [False, True])
+def test_evidence_reviews_do_not_consume_source_or_rule_budget(harness, session_mode):
+    from app.core.automap_fast_transport import FastSessionModelRuntime
+    if session_mode:
+        harness.service._settings.automap_fast_max_in_flight = 4
+        harness.service._agent.run_detailed = Mock(return_value=("{}", None, {}))
+        model = FastSessionModelRuntime(service=harness.service, req=harness.req,
+            decision=harness.decision, store=harness.store, deadline=harness.deadline)
+    else:
+        model = build(harness)
+    stages = ["evidence_review"] * 3 + ["source_mapping"] * 3 + ["transformation_rule"] * 2
+    for index, stage in enumerate(stages, 1):
+        model.run(MESSAGES, index, stage=stage)
+    assert model._stage_calls == {"evidence_review": 3, "source_mapping": 3, "transformation_rule": 2}
+    assert model.next_call_index == 9
+    with pytest.raises(ValueError, match="budget"):
+        model.run(MESSAGES, 9, stage="evidence_review")
+    if not session_mode:
+        assert len(harness.state.models) == 8
+        assert {model.request_for(index).deadline for index in range(1, 9)} == {harness.deadline}
+        assert all(slot["STATE"] == "FREE" for slot in harness.database.slots)
+
+
+@pytest.mark.parametrize("mode", ["timeout", "http500"])
+def test_session_runtime_never_replays_uncertain_post(harness, monkeypatch, mode):
+    from app.core import snowflake_agent
+    from app.core.automap_fast_transport import FastSessionModelRuntime
+    calls = []
+
+    def respond(request):
+        calls.append(request)
+        if mode == "timeout":
+            raise httpx.ReadTimeout("PRIVATE timeout")
+        return reply({"error": "PRIVATE"}, 500)
+
+    harness.service._settings.automap_fast_max_in_flight = 4
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        monkeypatch.setattr(snowflake_agent, "_shared_http_client", lambda _: client)
+        model = FastSessionModelRuntime(service=harness.service, req=harness.req,
+            decision=harness.decision, store=harness.store, deadline=harness.deadline)
+        with pytest.raises(snowflake_agent.SnowflakeAgentError):
+            model.run(MESSAGES, 1, stage="evidence_review")
+        with pytest.raises(ValueError, match="must not be retried"):
+            model.run(MESSAGES, 2)
+    assert len(calls) == 1
 
 
 def test_source_and_specialist_have_separate_v3_call_caps(harness):
@@ -484,9 +535,10 @@ def test_release_failure_retains_safe_transport_reason_without_claiming_release(
     model = build(harness)
     with pytest.raises(Exception) as caught:
         model.run(MESSAGES, 1)
-    assert not isinstance(caught.value, RemoteCallCompleted)
+    assert isinstance(caught.value, RemoteCallCompleted)
     metadata = model.failure_diagnostics
-    assert metadata["failure_code"] == "unknown_failure"
+    assert metadata["failure_code"] == "terminal_response"
+    assert metadata["cleanup_failure_code"] == "admission_claim_uncertain"
     assert metadata["transport"][-1]["response_reason"] == "invalid_content_kind"
     assert any(slot["STATE"] in ("HELD", "QUARANTINED") for slot in harness.database.slots)
     assert len(harness.state.models) == 1
@@ -505,6 +557,138 @@ def test_baseexception_still_stops_and_quarantines_without_retry(harness):
     with pytest.raises(ValueError, match="must not be retried"):
         model.run(MESSAGES, 2)
     assert len(harness.state.models) == 1
+
+
+@pytest.mark.parametrize("phase,protocol,readback,posts", [
+    ("snapshot_write", "automap_exact_snapshot_v1", False, 0),
+    ("snapshot_readback", "automap_exact_snapshot_v1", True, 0),
+    ("request_write", "automap_fast_model_request_v1", False, 0),
+    ("request_readback", "automap_fast_model_request_v1", True, 0),
+    ("response_write", "automap_fast_model_response_v1", False, 1),
+    ("response_readback", "automap_fast_model_response_v1", True, 1),
+])
+def test_all_archive_boundaries_report_safe_failure_phase(harness, phase, protocol, readback, posts):
+    model = build(harness)
+    archive = model.bundle.archive
+    original_put, original_get = archive.put, archive.get
+    failing = set()
+
+    def put(reference, text):
+        if json.loads(text)["value"]["protocol"] == protocol:
+            failing.add(reference)
+            if not readback:
+                raise RuntimeError("PRIVATE archive failure")
+        return original_put(reference, text)
+
+    def get(reference):
+        return None if readback and reference in failing else original_get(reference)
+
+    archive.put, archive.get = put, get
+    with pytest.raises((RuntimeError, ValueError)):
+        model.run(MESSAGES, 1)
+    metadata = model.failure_diagnostics
+    assert metadata["runtime_phase"] == phase
+    assert metadata["thread_post_attempts"] == metadata["model_post_attempts"] == posts
+    assert metadata["terminal_responses"] == posts
+    assert metadata["archived_responses"] == 0
+    assert metadata["failure_archive_status"] == "acknowledged"
+    assert "PRIVATE" not in json.dumps(metadata)
+    assert all(slot["STATE"] == "FREE" for slot in harness.database.slots)
+
+
+@pytest.mark.parametrize("phase,posts", [("admission_wait", 0), ("permit_renewal", 0), ("lifecycle_bind", 0), ("thread_persist", 1)])
+def test_predispatch_failure_phase_does_not_invent_model_posts(harness, phase, posts):
+    from app.core.automap_admission import AdmissionUnavailable
+    model = build(harness)
+    gate = model.bundle.admission
+    failure = Mock(side_effect=AdmissionUnavailable("PRIVATE failure"))
+    if phase == "admission_wait":
+        gate.store.try_claim = failure
+    elif phase == "permit_renewal":
+        gate.store.renew = failure
+    elif phase == "lifecycle_bind":
+        gate.bind_lifecycle = failure
+    else:
+        gate.store.record_reconciliation = failure
+    with pytest.raises(AdmissionUnavailable):
+        model.run(MESSAGES, 1)
+    metadata = model.failure_diagnostics
+    assert metadata["runtime_phase"] == phase
+    assert metadata["thread_post_attempts"] == posts
+    assert metadata["model_post_attempts"] == metadata["terminal_responses"] == 0
+    assert metadata["failure_kind"] == "admission_unavailable"
+    assert metadata["failure_archive_status"] == "acknowledged"
+    assert "PRIVATE" not in json.dumps(metadata)
+    assert not harness.state.models
+    if phase in {"lifecycle_bind", "thread_persist"}:
+        assert any(slot["STATE"] == "QUARANTINED" for slot in harness.database.slots)
+
+
+def test_admission_wait_reports_zero_posts_and_uses_only_reserved_finalization(harness):
+    from app.core.automap_admission import CallIdentity
+    deadline = time.monotonic() + .25
+    finalization = deadline + 2
+    model = runtime.build_fast_model_runtime(harness.service, harness.req, harness.decision,
+        harness.store, deadline, finalization_deadline=finalization)
+    for index in range(4):
+        model.bundle.admission.store.try_claim(CallIdentity("other", CALLER.native_user, "generation", f"shard-{index}"))
+    with pytest.raises(ScanStopped):
+        model.run(MESSAGES, 1)
+    metadata = model.failure_diagnostics
+    assert metadata["runtime_phase"] == "admission_wait"
+    assert metadata["stop_reason"] == "deadline_expired"
+    assert metadata["model_post_attempts"] == metadata["thread_post_attempts"] == 0
+    assert metadata["failure_archive_status"] == "acknowledged"
+    assert model.request_for(1).deadline == model.bundle.archive._deadline == deadline
+    assert model._failure_archive._deadline == finalization
+    assert not harness.wire
+    assert all(slot["STATE"] == "HELD" for slot in harness.database.slots)
+
+
+@pytest.mark.parametrize("extra", [-1, 21, float("inf"), float("nan")])
+def test_factory_rejects_finalization_outside_reserved_parent_budget(harness, extra):
+    with pytest.raises(runtime.RuntimeConfigurationError):
+        runtime.build_fast_model_runtime(harness.service, harness.req, harness.decision,
+            harness.store, harness.deadline, finalization_deadline=harness.deadline + extra)
+    assert not harness.wire and not harness.database.blobs
+
+
+@pytest.mark.parametrize("kind,reason", [("cancel", "canceled"), ("deadline", "deadline_expired"), ("internal", "internal_stop")])
+def test_stop_diagnostics_distinguish_cancellation_deadline_and_internal_stop(harness, kind, reason, monkeypatch):
+    model = build(harness)
+    if kind == "deadline":
+        clock = time.monotonic
+        harness.state.hook = lambda _: monkeypatch.setattr(time, "monotonic", lambda: clock() + 60)
+    else:
+        event = model._cancel if kind == "cancel" else model._stop
+        harness.state.hook = lambda _: event.set()
+    with pytest.raises(ScanStopped):
+        model.run(MESSAGES, 1)
+    assert model.failure_diagnostics["stop_reason"] == reason
+    assert model.failure_diagnostics["model_post_attempts"] == 1
+    assert any(slot["STATE"] in {"HELD", "QUARANTINED"} for slot in harness.database.slots)
+
+
+def test_expired_failure_finalization_skips_archive_acquisition(harness):
+    model = build(harness)
+    archive = model.bundle.archive
+    original = archive.put
+    writes = []
+
+    def put(reference, text):
+        writes.append(json.loads(text)["value"]["protocol"])
+        archive._deadline = time.monotonic() - 1
+        original(reference, text)
+
+    archive.put = put
+    archive._factory = Mock(side_effect=AssertionError("expired archive must not acquire a session"))
+    with pytest.raises(runtime.ArchiveDeadlineExpired):
+        model.run(MESSAGES, 1)
+    assert writes == ["automap_exact_snapshot_v1"]
+    assert model.failure_diagnostics["failure_kind"] == "archive_deadline"
+    assert model.failure_diagnostics["failure_archive_status"] == "unavailable"
+    archive._factory.assert_not_called()
+    assert not harness.wire
 
 
 def test_snapshot_commit_failure_prevents_any_thread_or_model(harness):

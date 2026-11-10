@@ -5,7 +5,6 @@ import { selectionValidationSignature } from "../shared/validation-context";
 import { sttmSelectTablesTitleSx } from '@/features/sttm/layout/sttm-sidebar-text-styles';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { JOIN_REVIEW_KEY, joinReviewDraft, readJoinReview, rowReviewUrl, type JoinReviewIntent } from '../mapping/review-navigation';
-import { reviewCatalog } from '../mapping/mapping-review-model';
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   AllInclusiveIcon,
@@ -1310,8 +1309,6 @@ export default function SttmTableRelationshipFlow({
 
       <JoinModal
         requireJoinTypeSelection={Boolean(rowJoinIntent)}
-        reviewTarget={rowJoinIntent?.targetColumn}
-        reviewPurpose={rowJoinIntent ? reviewCatalog(sources,derivedSources).display(rowJoinIntent.purpose) : undefined}
         isOpen={isJoinModalOpen}
         onClose={() => {
           setIsJoinModalOpen(false);

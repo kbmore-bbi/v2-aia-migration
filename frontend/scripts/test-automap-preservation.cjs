@@ -77,7 +77,7 @@ test('unresolved proposals preserve imported inputs exactly without certifying v
   for (const field of ['expression', 'sourceColumn', 'sourceColumns', 'rule', 'sourceDependencies', 'description', 'targetOrdinal']) {
     assert.deepEqual(row[field], original[field], field);
   }
-  assert.equal(row.status, 'UNMAPPED');
+  assert.equal(row.status, 'MAPPED');
   assert.equal(row.unmatchedReason, unresolved.unmatched_reason);
   assert.equal(row.transformationClassification, 'unresolved');
   assert.equal(state.mappingSuggestions[0].unmatchedReason, unresolved.unmatched_reason);
@@ -92,7 +92,7 @@ test('bare MAPPED, missing constant values and invalid bindings are not protecte
     {...blank(), status: 'MAPPED', mappingMode: 'attribute', attributeName: 'MissingFirmValue', constantValue: null}]) {
     const state = stateFor(row);
     helpers.applyAutoMapResponseToState(state, response(unresolved));
-    assert.equal(row.status, 'UNMAPPED');
+    assert.equal(row.status, helpers.hasMappingDefinition(row) ? 'MAPPED' : 'UNMAPPED');
     assert.equal(row.expression, null);
   }
 });
@@ -105,7 +105,7 @@ test('empty and malformed custom proposals cannot erase row inputs', () => {
     helpers.applyAutoMapResponseToState(stateFor(row), response(proposal));
     assert.equal(row.expression, expression);
     assert.equal(row.sourceColumn, 'src.Name');
-    assert.equal(row.status, 'UNMAPPED');
+    assert.equal(row.status, helpers.hasMappingDefinition(row) ? 'MAPPED' : 'UNMAPPED');
   }
 });
 
@@ -251,7 +251,7 @@ test('preserved reference scalars never rewrite literal SQL, functions, zero or 
       helpers.applyAutoMapResponseToState(state, result);
       helpers.applyAutoMapResponseToState(state, result);
       finish(state);
-      assert.deepEqual(state.mappings[0], original);
+      assert.deepEqual(state.mappings[0], {...original,status:'MAPPED'});
       assert.equal(state.mappingSql, fullSql);
       assert.equal(state.rawMappingSql, fullSql);
       assert.equal(state.compiledMappingReady, false);
@@ -273,7 +273,7 @@ test('preserved Values retain exact empty/zero/false bindings and unresolved cus
       ...direct, preprocessing_rule_type: 'Custom', preprocessing_rule: "COALESCE(src.Id, 'INVENTED')",
     }, {values: ['$AccountID']}));
     finish(state);
-    assert.deepEqual(state.mappings[0], original);
+    assert.deepEqual(state.mappings[0], {...original,status:'MAPPED'});
     assert.equal(state.mappingSuggestions.length, 0);
   }
 });
@@ -290,7 +290,7 @@ test('unproven pending baseline is retained and replacement proposal requires ex
     helpers.applyAutoMapResponseToState(state, result);
     helpers.applyAutoMapResponseToState(state, result);
     finish(state);
-    assert.deepEqual(state.mappings[0], original);
+    assert.deepEqual(state.mappings[0], {...original,status:'MAPPED'});
     assert.equal(state.pendingAiMappingReviews.length, 1);
     assert.equal(state.pendingAiMappingReviews[0].mappingId, original.id);
     assert.deepEqual(state.pendingAiMappingReviews[0].sourceAttributes, ['src.NewName']);
@@ -305,7 +305,7 @@ test('unproven missing proposals and preserved partial references do not certify
     begin(state);
     helpers.applyAutoMapResponseToState(state, preservationResponse(unresolved, options));
     finish(state);
-    assert.deepEqual(state.mappings[0], original);
+    assert.deepEqual(state.mappings[0], {...original,status:'MAPPED'});
     assert.equal(state.pendingAiMappingReviews.length, 0);
   }
 });
@@ -316,7 +316,7 @@ test('server-pending proposals cannot downgrade an unchanged validated baseline'
   begin(state);
   helpers.applyAutoMapResponseToState(state, preservationResponse(direct, {status: 'pending'}));
   finish(state);
-  assert.deepEqual(state.mappings[0], original);
+  assert.deepEqual(state.mappings[0], {...original,status:'MAPPED'});
   assert.equal(state.pendingAiMappingReviews.length, 1);
 });
 
@@ -338,9 +338,9 @@ test('terminal diagnostics correct legacy diagnostic-free partials only inside t
     apply(preservationResponse(unresolved, {status: 'pending'}));
     apply(preservationResponse(unresolved, {status: 'pending'}));
     if (guard === 'unchanged') {
-      assert.equal(state.mappings[0].status, 'NEEDS_VALIDATION');
+      assert.equal(state.mappings[0].status, 'MAPPED');
       finish(state);
-      assert.deepEqual(state.mappings[0], {...original, status: 'NEEDS_VALIDATION'});
+      assert.deepEqual(state.mappings[0], {...original, status: 'MAPPED'});
     } else assert.deepEqual(state.mappings[0], beforeTerminal, guard);
   }
 });
@@ -355,7 +355,7 @@ test('partial and terminal baseline proposals never replace explicit empty, nume
         completedMappingIds: ['NAME'], processedCount: 1, totalCount: 1}});
     }
     finish(state);
-    assert.deepEqual(state.mappings[0], original);
+    assert.deepEqual(state.mappings[0], {...original,status:'MAPPED'});
     assert.equal(state.pendingAiMappingReviews.length, 1);
   }
 });
@@ -380,8 +380,8 @@ test('only listed targets are preserved regardless of checked selection, and new
   result.result.mappings.NEW = direct;
   helpers.applyAutoMapResponseToState(state, result);
   finish(state);
-  assert.deepEqual(state.mappings[0], original);
-  assert.equal(state.mappings[1].status, 'NEEDS_VALIDATION');
+  assert.deepEqual(state.mappings[0], {...original,status:'MAPPED'});
+  assert.equal(state.mappings[1].status, 'MAPPED');
   assert.deepEqual(state.selectedMappingIds, ['NEW']);
   assert.deepEqual(state.mappingSuggestions.map(item => item.targetAttribute), ['NEW']);
 });
@@ -409,7 +409,7 @@ test('client reevaluation hints cannot override preservation but server-excluded
   const result = preservationResponse(direct);
   result.context = {meta: {auto_map_resolution_mode: 'reeval_all'}};
   helpers.applyAutoMapResponseToState(state, result);
-  assert.deepEqual(state.mappings[0], original);
+  assert.deepEqual(state.mappings[0], {...original,status:'MAPPED'});
   result.meta.automap_preserved_targets = [];
   result.meta.automap_resolution.mode = 'reeval_selected';
   helpers.applyAutoMapResponseToState(state, result);
@@ -426,7 +426,7 @@ test('unsaved meaningful edits through the real update reducer fence partial and
     helpers.applyAutoMapResponseToState(state, response(direct));
     helpers.applyAutoMapResponseToState(state, preservationResponse(unresolved));
     finish(state);
-    assert.deepEqual(state.mappings[0], edited);
+    assert.deepEqual(state.mappings[0], {...edited,status:'MAPPED'});
   }
 });
 
@@ -448,7 +448,7 @@ test('partial then terminal cannot overwrite a new unsaved edit after a successf
   const edited = structuredClone(state.mappings[0]);
   helpers.applyAutoMapResponseToState(state, response(direct));
   finish(state);
-  assert.deepEqual(state.mappings[0], {...edited,status:'NEEDS_VALIDATION'});
+  assert.deepEqual(state.mappings[0], {...edited,status:'MAPPED'});
 });
 
 test('completion, batch failure and rejection restore only unchanged processing rows', () => {
@@ -522,12 +522,12 @@ visitProjection(snapshot);
 const snapshotFromState = compile(`${functions(slice, ['snapshotFromState'])}; return snapshotFromState;`, {
   resolveSelectedSourceTables: state => state.sources,
   resolveSelectedTargetTable: state => state.targets[0],
-  buildWorkbenchContextSnapshot: input => compile(`return {mapping_rows: ${rowProjection}, checked_mapping_row_ids: ${checkedProjection}};`, {input}),
+  buildWorkbenchContextSnapshot: input => compile(`return {mapping_rows: ${rowProjection}, checked_mapping_row_ids: ${checkedProjection}};`, {input,...helpers}),
 });
 
 test('durable and compatibility requests carry mode, full inventory and selected workspace rows', async () => {
   for (const compatibility of [false, true]) {
-    const state = {...stateFor({...imported(), manuallySaved: true}, blank('NEW')), sources: [{qualifiedName: 'D.S.SOURCE'}],
+    const state = {...stateFor({...imported(), manuallySaved: true}, blank('NEW')), sources: [{tableId:'D.S.SOURCE',tableName:'SOURCE',qualifiedName: 'D.S.SOURCE'}],
       targets: [{qualifiedName: 'D.T.TARGET'}], derivedSources: [], sourceAttributeGroups: [{columns: [{name: 'Name'}]}],
       targetAttributeGroup: {qualifiedName: 'D.T.TARGET', columns: [{name: 'NAME'}, {name: 'NEW'}, {name: 'EXTRA'}]},
       semanticBundleId: 'bundle', semanticContextItems: [{}], relationships: [], activeSttmId: 'one', activeProjectId: 'project'};
@@ -574,7 +574,7 @@ test('durable and compatibility requests carry mode, full inventory and selected
     }
     assert.deepEqual(state.selectedMappingIds, []);
     assert.deepEqual(state.mappings[0], {...imported(), manuallySaved: true});
-    assert.equal(state.mappings[1].status, 'NEEDS_VALIDATION');
+    assert.equal(state.mappings[1].status, 'MAPPED');
     assert.equal(state.autoMapOutcome.resolution.execution_status, 'not_validated');
   }
   assert.deepEqual(toEnvelope({interface: 'CHAT'}).meta, {}, 'do not enable Auto-map policy on chat requests');

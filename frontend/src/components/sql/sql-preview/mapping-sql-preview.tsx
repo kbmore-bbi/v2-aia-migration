@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, type ReactNode } from 'react';
+import { useEffect, useState, type ReactNode } from 'react';
 import { AiaBox, AiaButton, AiaCircularProgress, AiaPaper, AiaSwitch, AiaTooltip } from '@/components/ui';
 import { TOUR_TARGETS } from '@/features/tour/constants/tour-targets';
 
@@ -36,6 +36,7 @@ export type MappingSqlPreviewProps = {
   readOnly?: boolean;
   statusPanel?: ReactNode;
   editableSql?: string;
+  editRequestId?: number;
   onEditableSqlChange?: (sql: string) => void;
   onReviewSqlChanges?: () => void | boolean | Promise<void | boolean>;
   reviewSqlChangesLoading?: boolean;
@@ -68,11 +69,15 @@ export function MappingSqlPreview({
   readOnly = false,
   statusPanel,
   editableSql,
+  editRequestId = 0,
   onEditableSqlChange,
   onReviewSqlChanges,
   reviewSqlChangesLoading = false,
 }: MappingSqlPreviewProps) {
   const [editing, setEditing] = useState(false);
+  useEffect(() => {
+    if (editRequestId > 0) setEditing(true);
+  }, [editRequestId]);
   return (
     <AiaBox
       sx={{

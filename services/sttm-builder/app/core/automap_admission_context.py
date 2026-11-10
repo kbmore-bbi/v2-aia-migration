@@ -135,7 +135,7 @@ class AdmissionContext:
                 and (targets is None or item.get("request", {}).get("operation") not in {"discover", "evidence"}
                      or item["request"].get("target") in targets)]
 
-    def _preview_fits(self, *, targets=None, missing=None, issues=()):
+    def _preview_fits(self, *, targets=None, missing=None, issues=(), allow_blocks=True):
         self._close_pins()
         self.read_operations = self.selection_operations()
         self._refresh_allowed()
@@ -144,7 +144,7 @@ class AdmissionContext:
         self._preview_mode = True
         try:
             messages = self._render(receipts, targets=targets, missing=missing, issues=issues)
-            if not self._fits(messages):
+            if allow_blocks and not self._fits(messages):
                 self.blocks.enabled = True
                 messages = self._render(receipts, targets=targets, missing=missing, issues=issues)
                 while not self._fits(messages) and self.blocks.threshold > 512:
@@ -175,11 +175,11 @@ class AdmissionContext:
             self.shown[target].update(ids)
         self._refresh_coverage()
 
-    def _replace_optional(self, ids, *, targets=None, missing=None, issues=()):
+    def _replace_optional(self, ids, *, targets=None, missing=None, issues=(), allow_blocks=True):
         self.selected = set(self.required_groups)
         self.pinned = set(self.required_pins) | set(ids)
         self.read_operations = list(self.base_operations)
-        return self._preview_fits(targets=targets, missing=missing, issues=issues)
+        return self._preview_fits(targets=targets, missing=missing, issues=issues, allow_blocks=allow_blocks)
 
     def recover_references(self, references, *, targets, missing=None, issues=()):
         from app.core.automap_fast_context import _reference_key
@@ -307,6 +307,53 @@ class AdmissionContext:
         self.blocks.required_roots.update(roots)
         return True
 
+    def refresh_packed_evidence(self, packet):
+        """Bind read obligations to surviving typed references, not trial archives."""
+        context = packet.get('context') or {}
+        cards = context.get('table_records') or []
+        for card in cards:
+            self.blocks.record_roots[card['record_id']] = self.blocks.referenced_roots(card)
+        # Graph root IDs are an index, not authority to keep a removed body alive.
+        self.global_evidence_roots = self.blocks.referenced_roots({
+            'context': {key: value for key, value in context.items()
+                        if key not in {'table_records', 'evidence_graph'}},
+            'data': packet.get('data'),
+            'retrieved_auto_map_context': packet.get('retrieved_auto_map_context')})
+        roots = self.global_evidence_roots | self.blocks.referenced_roots(cards)
+        self.blocks.active = {identity for root in roots for identity in self.blocks.roots[root]}
+        if 'selectable_sources' in context:
+            selectable = [{"record_id": item.record_id, "source_ref": item.source_ref,
+                           "data_type": self.records[item.record_id].body.get("data_type")}
+                          for item in self.binding_admissions() if item.record_id in self.rendered_record_ids]
+            by_record = {item['record_id']: item for item in selectable}
+            context['selectable_sources'] = selectable
+            for card in cards:
+                if card['kind'] != 'source_column':
+                    continue
+                if card['record_id'] in by_record:
+                    card['body']['eligible'] = True
+                    card['body'].pop('admission_status', None)
+                elif self.records[card['record_id']].body.get('eligible') is True:
+                    card['body'].pop('eligible', None)
+                    card['body']['admission_status'] = 'requires_evidence_read'
+            for target in context.get('target_candidates', {}):
+                context['target_candidates'][target] = [
+                    {**by_record[identity], 'rank_reason': self.candidate_reasons[target][identity]}
+                    for identity in self.column_rankings[target] if identity in by_record]
+            from app.core.automap_citations import source_record_id
+            context['citation_ids'] = sorted(set(context.get('citation_ids', ()))
+                | {'src:' + item['source_ref'] for item in selectable}
+                | {source_record_id(item['source_ref']) for item in selectable})
+            self._refresh_allowed()
+        context['evidence_graph'] = self.evidence_graph()
+        pending = set(self.blocks.pending)
+        context['auto_map_retrieval']['evidence_block_coverage'] = {
+            'active_blocks': len(self.blocks.active),
+            'reviewed_blocks': len(self.blocks.active & self.blocks.reviews.keys()),
+            'pending_blocks': len(pending),
+            'optional_unread_blocks': len(self.blocks.active - self.blocks.reviews.keys() - pending),
+            'review_only': bool(roots & self.blocks.required_roots)}
+
     def evidence_read_manifest(self):
         """Size required block calls without issuing a model call or marking reads."""
         from app.core.automap_input_budget import wire_text
@@ -321,7 +368,12 @@ class AdmissionContext:
                 if message is not None:
                     text = wire_text(message)
                     measured[identity] = (len(text), len(text.encode('utf-8')))
-        return {"required_block_calls": len(measured),
+        from app.core.automap_evidence_blocks import MAX_EVIDENCE_REVIEW_CALLS
+        required_calls = len(measured)
+        return {"required_block_calls": required_calls,
+            "max_evidence_review_calls": MAX_EVIDENCE_REVIEW_CALLS,
+            "format_repair_calls_available": min(1, max(0, MAX_EVIDENCE_REVIEW_CALLS - required_calls)) if required_calls else 0,
+            "evidence_review_feasible": required_calls <= MAX_EVIDENCE_REVIEW_CALLS,
             "max_block_message_chars": max((size[0] for size in measured.values()), default=0),
             "max_block_message_bytes": max((size[1] for size in measured.values()), default=0),
             "model_calls": 0, "evidence_review_completed": False}

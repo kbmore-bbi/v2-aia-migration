@@ -515,6 +515,10 @@ class SnowflakeScanTransport:
     def __call__(self, request: ScanRequest) -> str:
         # Per-call state, never shared across worker threads. Diagnostics are
         # best-effort: neither construction nor sink errors affect the outcome.
+        from app.core.automap_scan import RuntimePhase
+        trace = request.runtime_trace if isinstance(request, ScanRequest) else None
+        if trace is not None:
+            trace.enter(RuntimePhase.LIFECYCLE_BIND)
         diagnostic = None
         lifecycle = self._admission.bind_lifecycle(request) if self._admission is not None else None
         sink = lifecycle.record_diagnostic if lifecycle is not None else self._diagnostic_sink
@@ -574,8 +578,13 @@ class SnowflakeScanTransport:
                 pass  # No fallback logs/files, retry, or completion inference.
 
         try:
-            return self._exchange(request, emit, lifecycle)
+            result = self._exchange(request, emit, lifecycle)
+            if trace is not None:
+                trace.terminal_responses = 1
+            return result
         except Exception as error:
+            if trace is not None and isinstance(error, RemoteCallCompleted):
+                trace.terminal_responses = 1
             emit(DiagnosticPhase.FAILURE, error=error)
             if isinstance(error, TerminalResponseError):
                 try:
@@ -610,6 +619,8 @@ class SnowflakeScanTransport:
             outgoing = httpx.Request(method, url, headers=headers,
                 content=b"{}" if thread_id is None else b"", extensions={"timeout": timeouts})
             request.check_active()
+            if thread_id is None and request.runtime_trace is not None:
+                request.runtime_trace.thread_post_attempts += 1
             response = self._http_client.send(outgoing, stream=True, auth=None, follow_redirects=False)
             try:
                 if emit is not None:
@@ -684,6 +695,9 @@ class SnowflakeScanTransport:
         request.check_active()
         body = _request_body(request, new_thread=lifecycle is not None)
         if lifecycle is not None:
+            if request.runtime_trace is not None:
+                from app.core.automap_scan import RuntimePhase
+                request.runtime_trace.enter(RuntimePhase.THREAD_CREATE)
             emit(None, operation=DiagnosticOperation.THREAD_CREATE)
             data = self._thread_exchange(request, emit=lambda phase, **values: emit(
                 phase, operation=DiagnosticOperation.THREAD_CREATE, **values))
@@ -691,6 +705,9 @@ class SnowflakeScanTransport:
                 reference = ThreadReference(data["thread_id"], self._config.agent, request_digest(request))
             except (KeyError, TypeError, ValueError):
                 raise ScanTransportError("Invalid created thread metadata") from None
+            if request.runtime_trace is not None:
+                from app.core.automap_scan import RuntimePhase
+                request.runtime_trace.enter(RuntimePhase.THREAD_PERSIST)
             lifecycle.record_reconciliation(reference)
             # Preserve the immutable messages array byte-for-byte. No history,
             # repair, content reserialization or model-side thread creation.
@@ -706,6 +723,10 @@ class SnowflakeScanTransport:
             if lifecycle is not None:
                 lifecycle.check_dispatch()
             request.check_active()
+            if request.runtime_trace is not None:
+                from app.core.automap_scan import RuntimePhase
+                request.runtime_trace.enter(RuntimePhase.MODEL_RUN)
+                request.runtime_trace.model_post_attempts += 1
             response = self._http_client.send(outgoing, stream=True, auth=None, follow_redirects=False)
             try:
                 emit(DiagnosticPhase.BEFORE_PARSE, response=response, operation=DiagnosticOperation.MODEL_RUN)

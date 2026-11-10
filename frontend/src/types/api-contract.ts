@@ -362,6 +362,7 @@ export type STTMBuilderRequestData = {
 };
 
 export type MappingOption = {
+  original_confidence_score?: number | null;
   source_attributes: string[];
   confidence_score: number;
   confidence_reason?: string | null;
@@ -387,8 +388,19 @@ export type MappingOption = {
   override_evidence?: string[];
 };
 
+export type CandidateScoringIssue = {
+  code: string;
+  message: string;
+  category: "source" | "sql" | "value" | "validation" | "evidence";
+  severity: "error" | "warning";
+};
+
 export type AutoMapCandidate = Omit<MappingOption, "confidence_score"> & {
   confidence_score: number | null;
+  // Adjusted by the backend policy; null never means zero.
+  adjusted_confidence_score?: number | null;
+  scoring_issues?: CandidateScoringIssue[];
+  scoring_policy_version?: string | null;
   previously_applied?: boolean;
   origin?: "manual" | "ai";
   candidate_id: string;
@@ -411,6 +423,8 @@ export type AutoMapSuggestion = {
 export type AttributeMapping = MappingOption & {
   candidates?: AutoMapCandidate[];
   selected_candidate_id?: string | null;
+  // Preferred concrete draft, not a claim of successful validation.
+  draft_candidate_id?: string | null;
   suggestions?: AutoMapSuggestion[];
 };
 

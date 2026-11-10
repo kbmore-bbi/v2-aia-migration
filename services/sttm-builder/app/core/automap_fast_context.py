@@ -486,24 +486,34 @@ class FastContextPlan(AdmissionContext):
         self.oversized_optional_groups = set()
         self._refresh_coverage()
         self.read_operations = self.selection_operations()
-        self.mandatory_oversized = not self._preview_fits()
-        if not self.mandatory_oversized:
-            before = self.admission_state()
+        before = self.admission_state()
+        shortlisted = False
+        # Exhaust the deterministic inline shortlist ladder before creating any
+        # review obligations. Each trial starts at the same projection threshold.
+        for allow_blocks in (False, True):
+            self.restore_admission(before)
+            self.mandatory_oversized = not self._preview_fits(allow_blocks=allow_blocks)
+            if self.mandatory_oversized and allow_blocks:
+                continue
+            baseline = self.admission_state()
             for count in (15, 10, 6):
                 self.candidate_cap = count
-                self.restore_admission(before)
+                self.restore_admission(baseline)
                 ids = {identity for ranked in self.column_rankings.values() for identity in ranked[:count]}
                 ids.update(identity for values in self.forced_candidates.values() for identity in values)
-                if self._replace_optional(ids):
+                if self._replace_optional(ids, allow_blocks=allow_blocks):
                     if count == 6 or not (getattr(self, "context_manifest", None) or {}).get("mandatory_over_soft_budget"):
+                        shortlisted = True
+                        self.mandatory_oversized = False
                         break
-            else:
-                self.restore_admission(before)
+            if shortlisted:
+                break
+            if allow_blocks:
+                self.restore_admission(baseline)
                 self.fit_fallback(self.column_rankings)
-            self.target_groups = {target: tuple(sorted({self.record_group[identity]
-                for identity in self.column_rankings[target] if identity in self.pinned})) for target in rankings}
-        else:
-            self.target_groups = {target: () for target in rankings}
+        self.target_groups = {target: tuple(sorted({self.record_group[identity]
+            for identity in self.column_rankings[target] if identity in self.pinned}))
+            if not self.mandatory_oversized else () for target in rankings}
         self.read_operations = self.selection_operations()
         self._refresh_allowed()
         self._refresh_coverage()
@@ -875,9 +885,12 @@ class FastContextPlan(AdmissionContext):
             packet["data"]["attributes"] = [item for item in packet["data"].get("attributes", [])
                 if target_name(item["target_attribute"]) in targets]
         from app.core.automap_context_packer import pack_context, ContextBudgetError
+        def measure_packed(value):
+            self.refresh_packed_evidence(value)
+            return len(wire_text(batch_messages(value)).encode("utf-8"))
         try:
             packet = pack_context(packet, max_bytes=min(80_000, self.max_bytes),
-                measure=lambda value: len(wire_text(batch_messages(value)).encode("utf-8")),
+                measure=measure_packed,
                 trim_precedent_sql=getattr(self, "candidate_cap", 15) <= 6)
         except ContextBudgetError as budget_error:
             # Keep completed trimming stages; admission alone owns source removal.

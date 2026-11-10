@@ -143,7 +143,8 @@ def test_all_overlay_fields_reach_both_containers(tmp_path, environment, capacit
     ("AUTOMAP_CONTEXT_BATCH_COUNT", 5),
     ("AUTOMAP_CONTEXT_BATCH_COUNT", 2),
     ("AUTO_MAPPING_PROXY_MAX_IN_FLIGHT", 0),
-    ("AUTO_MAPPING_WORKER_MAX_CONCURRENCY", 9),
+    ("AUTO_MAPPING_WORKER_MAX_CONCURRENCY", 17),
+    ("AUTO_MAPPING_PROXY_MAX_IN_FLIGHT", 17),
     ("AUTOMAP_PARALLEL_CONTEXT_V1", "true"),
     ("SNOWFLAKE_WRITE_LEASE_POOL_V1", False),
     ("AUTOMAP_CONTEXT_RETRIEVAL_V1", False),
@@ -194,7 +195,7 @@ def test_off_overlay_discards_ambient_parallel_and_write_lease(tmp_path):
     ("AUTOMAP_FAST_PATH_V1", value) for value in ("true", 1, 0, None, [], {})
 ] + [
     ("AUTOMAP_FAST_PROJECT_IDS", value) for value in
-    (None, 501, ["501"], "*", "501,*", "0", "0501", "+501", "-501", "501.0", "5e2",
+    (None, 501, ["501"], ["*"], "501,*", "*,501", "**", " *", "* ", "*\n", "0", "0501", "+501", "-501", "501.0", "5e2",
      "\u0665\u0660\u0661", "\uff15\uff10\uff11", " 501", "501 ", "501\n", "501,,502", "501,", ",501", "501,501",
      "test-project", "501;502", "501\"\nINJECT: true", "${SECRET}", "[501]", "9" * 39,
      ",".join(str(number) for number in range(1, 34)))
@@ -212,7 +213,7 @@ def test_fast_profile_rejects_bad_types_injection_and_unknown_fields(tmp_path, k
 @pytest.mark.parametrize("key,value", [
     ("AUTOMAP_FAST_PATH_V1", "TRUE"), ("AUTOMAP_FAST_PATH_V1", "1"),
     ("AUTOMAP_FAST_PATH_V1", True), ("AUTOMAP_FAST_PATH_V1", []),
-    ("AUTOMAP_FAST_PROJECT_IDS", "*"), ("AUTOMAP_FAST_PROJECT_IDS", "501\"\nINJECT: true"),
+    ("AUTOMAP_FAST_PROJECT_IDS", "*,501"), ("AUTOMAP_FAST_PROJECT_IDS", "501\"\nINJECT: true"),
     ("AUTOMAP_FAST_PROJECT_IDS", "501\n"), ("AUTOMAP_FAST_PROJECT_IDS", "${SECRET}"),
     ("AUTOMAP_FAST_CANARY_REVISION", "\"\nINJECT: true"),
 ])
@@ -235,6 +236,30 @@ def test_fast_profile_csv_matches_runtime_parser(tmp_path, projects):
     assert actual.automap_fast_path_v1 is True
     assert actual.automap_fast_project_ids == projects
     assert actual.automap_fast_canary_revision == "canary_1.0-a"
+
+
+@pytest.mark.parametrize("environment", ["DEV", "UAT"])
+@pytest.mark.parametrize("enabled", [False, True])
+def test_standalone_global_scope_renders_identically_for_backend_and_worker(tmp_path, environment, enabled):
+    from app.core.automap_batch import fast_project_enabled
+    from app.core.config import Settings
+
+    document = profile(environment)
+    document["settings"].update(AUTOMAP_FAST_PATH_V1=enabled, AUTOMAP_FAST_PROJECT_IDS="*")
+    path = write_profile(tmp_path, document)
+    values = render_values(environment)
+    values.update(AUTOMAP_DEPLOY_PROFILE_FILE=str(path), AUTOMAP_DEPLOY_ENVIRONMENT=environment,
+                  AUTOMAP_FAST_PROJECT_IDS="501", **DEV_REQUIRED_EXPORTS,
+                  SNOWFLAKE_WORKBENCH_CONVERSATION_AGENT="D.S.AGENT",
+                  AUTO_MAPPING_SERVICE_URL="http://worker.internal:8000")
+    for name in ("webapp", "automap-worker"):
+        rendered = render_template((SPECS / f"{name}.yaml.tmpl").read_text(), values)
+        container_env = yaml.safe_load(rendered)["spec"]["containers"][0]["env"]
+        actual = Settings(_env_file=None, **container_env)
+        assert actual.automap_fast_project_ids == "*"
+        assert actual.automap_fast_path_v1 is enabled
+        for project in ("301", "501", "502"):
+            assert fast_project_enabled(actual, project) is enabled
 
 
 def test_fast_enabled_profile_cannot_inherit_ambient_project_allowlist(tmp_path):

@@ -8,6 +8,7 @@ import { InfoOutlinedIcon } from '@/utils/icons';
 import type { SxProps, Theme } from '@mui/material/styles';
 import type { ReactNode } from 'react';
 
+import { businessReviewText } from '../mapping-review-model';
 import { getConfidenceGroup, normalizeConfidencePercent } from '../mapping-confidence-groups';
 
 type MappingConfidenceCellProps = {
@@ -116,13 +117,13 @@ export function MappingConfidenceCell({
   const percent = normalizeConfidencePercent(confidenceScore);
   const tooltipContent = buildTooltipContent({
     confidenceScore,
-    reason,
-    businessMeaning,
+    reason: businessReviewText(reason),
+    businessMeaning: businessReviewText(businessMeaning),
     manuallyEditedAfterAutoMap,
     manuallySaved,
   });
 
-  if (manuallySaved && status === 'MAPPED') {
+  if (manuallySaved && status === 'MAPPED' && confidenceScore == null) {
     return (
       <AiaTableCellPrimitive sx={aiaTableCellSx({ width, minWidth, sx })}>
         <AiaBox

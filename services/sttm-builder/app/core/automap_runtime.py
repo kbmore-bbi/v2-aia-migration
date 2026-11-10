@@ -40,7 +40,7 @@ from app.core.automap_scan_transport import (
     ThreadTerminalEvidence, ThreadTerminalStatus,
 )
 from app.core.automap_shards import MessageBudget, SnapshotScope
-from app.core.snowflake import caller_write_lease
+from app.core.snowflake import SnowflakeLeaseDeadlineExpired, caller_write_lease
 from app.core.snowflake_agent import SnowflakeAgentClient, _shared_http_client
 from app.core.warehouse_routing import WarehouseWorkload
 
@@ -106,12 +106,28 @@ class RuntimeCaller:
             separators=(",", ":"), ensure_ascii=False).encode("utf-8")).hexdigest()
 
 
-def _session_identity(session):
-    rows = session.sql(
-        "SELECT CURRENT_USER() AS NATIVE_USER, CURRENT_ROLE() AS ROLE_NAME, "
-        "CURRENT_ORGANIZATION_NAME() || '.' || CURRENT_ACCOUNT_NAME() AS ACCOUNT_NAMESPACE, "
-        "CURRENT_TRANSACTION() AS TRANSACTION_ID"
-    ).collect(statement_params={"STATEMENT_TIMEOUT_IN_SECONDS": "5", "LOCK_TIMEOUT": "1"})
+def _deadline_params(deadline):
+    remaining = 5 if deadline is None else deadline - time.monotonic()
+    if remaining <= 0:
+        raise ArchiveDeadlineExpired("Parallel archive deadline expired")
+    # Snowflake SQL timeouts have whole-second granularity; synchronous collect
+    # and connection creation cannot guarantee wall-clock cancellation. Recheck
+    # after returning, and never apply the work deadline to required cleanup.
+    return {"STATEMENT_TIMEOUT_IN_SECONDS": str(max(1, min(5, math.ceil(remaining)))), "LOCK_TIMEOUT": "1"}
+
+
+def _session_identity(session, *, deadline=None):
+    statement_params = _deadline_params(deadline)
+    try:
+        rows = session.sql(
+            "SELECT CURRENT_USER() AS NATIVE_USER, CURRENT_ROLE() AS ROLE_NAME, "
+            "CURRENT_ORGANIZATION_NAME() || '.' || CURRENT_ACCOUNT_NAME() AS ACCOUNT_NAMESPACE, "
+            "CURRENT_TRANSACTION() AS TRANSACTION_ID"
+        ).collect(statement_params=statement_params)
+    except Exception:
+        _deadline_params(deadline)
+        raise
+    _deadline_params(deadline)
     if len(rows) != 1:
         raise RuntimeConfigurationError("Missing authenticated Snowflake session identity")
     row = rows[0].as_dict() if hasattr(rows[0], "as_dict") else dict(rows[0])
@@ -132,38 +148,61 @@ _ACTIVE_SESSIONS = set()
 _ACTIVE_LOCK = Lock()
 
 
-def _checked_sessions(provider, caller, forbidden):
+def _checked_sessions(provider, caller, forbidden, *, deadline_provider=None):
     @contextmanager
-    def lease():
+    def lease(*, deadline=None):
+        _deadline_params(deadline)
         failed = False
         entered = False
+        operation_failure = None
         try:
-            with provider() as session:
+            context = deadline_provider(deadline) if deadline is not None and deadline_provider is not None else provider()
+            with context as session:
+                _deadline_params(deadline)
                 key = id(session)
                 with _ACTIVE_LOCK:
                     if any(session is existing for existing in forbidden) or key in _ACTIVE_SESSIONS:
                         raise RuntimeConfigurationError("An exclusive independent caller session is required")
                     _ACTIVE_SESSIONS.add(key)
                 try:
-                    _same_native(_session_identity(session), caller)
+                    _same_native(_session_identity(session, deadline=deadline), caller)
                     entered = True
                     yield session
-                except BaseException:
+                except BaseException as exc:
                     failed = True
+                    if entered:
+                        operation_failure = exc
                     raise
                 finally:
                     with _ACTIVE_LOCK:
                         _ACTIVE_SESSIONS.remove(key)
+            _deadline_params(deadline)
             if failed or not entered:
                 raise RuntimeConfigurationError("Caller session provider suppressed a failure")
+        except SnowflakeLeaseDeadlineExpired:
+            raise ArchiveDeadlineExpired("Parallel archive deadline expired") from None
         except (RuntimeConfigurationError, AdmissionError):
             raise
-        except Exception:
-            raise RuntimeConfigurationError("Exclusive caller session unavailable") from None
+        except Exception as exc:
+            _deadline_params(deadline)
+            failure = RuntimeConfigurationError("Exclusive caller session unavailable")
+            # Only allowlisted operation metadata may cross this secrecy boundary.
+            # Acquisition, identity checks and provider exit are never contention.
+            code = getattr(exc, "errno", None)
+            if exc is operation_failure and type(code) in (int, str):
+                normalized = str(code).lstrip("0")
+                if normalized in {"627", "630"}:
+                    failure.errno = int(normalized)
+            raise failure from None
+    # SessionFactory remains a no-argument callable for admission and injected
+    # providers. Archives opt into this explicit deadline-aware extension.
+    lease.with_deadline = lambda deadline: lease(deadline=deadline)
     return lease
 
 
-def _resolve_caller(service, account_namespace, expected_host):
+def _resolve_caller(service, account_namespace, expected_host, *, deadline=None):
+    _deadline_params(deadline)
+    deadline_provider = None
     supplied = getattr(service, "_parallel_caller", None)
     provider = getattr(service, "_parallel_session_factory", None)
     if (supplied is None) != (provider is None):
@@ -191,7 +230,7 @@ def _resolve_caller(service, account_namespace, expected_host):
             raise RuntimeConfigurationError("SNOWFLAKE_WRITE_LEASE_POOL_V1 is required for reusable caller sessions")
         # This read is before launching workers. The request session is never lent.
         try:
-            caller = _session_identity(service._session)
+            caller = _session_identity(service._session, deadline=deadline)
         except RuntimeConfigurationError:
             raise
         except Exception:
@@ -200,32 +239,35 @@ def _resolve_caller(service, account_namespace, expected_host):
             raise RuntimeConfigurationError("Caller OAuth role differs from active session")
 
         @contextmanager
-        def provider():
+        def provider(deadline=None):
             with caller_write_lease(settings, token, role, WarehouseWorkload.CONTROL,
-                                    reusable=True) as client:
+                                    reusable=True, deadline=deadline) as client:
                 yield client.session
+
+        deadline_provider = provider
 
     if caller.account_namespace != account_namespace:
         raise RuntimeConfigurationError("Caller account differs from configured admission account")
     if supplied is not None:
         # Injection is trusted, but still reject a provider for another caller.
         try:
-            _same_native(_session_identity(service._session), caller)
-            _same_native(_session_identity(getattr(service, "_query_session", service._session)), caller)
+            _same_native(_session_identity(service._session, deadline=deadline), caller)
+            _same_native(_session_identity(getattr(service, "_query_session", service._session), deadline=deadline), caller)
         except RuntimeConfigurationError:
             raise
         except Exception:
             raise RuntimeConfigurationError("Could not verify injected caller identity") from None
     factory = _checked_sessions(provider, caller,
-        (service._session, getattr(service, "_query_session", service._session)))
+        (service._session, getattr(service, "_query_session", service._session)),
+        deadline_provider=deadline_provider or getattr(provider, "with_deadline", None))
     # Fail before archive/model work when the injected provider is not same-caller.
-    with factory():
+    with factory(deadline=deadline):
         pass
     return caller, factory
 
 
 class ArchiveDeadlineExpired(RuntimeConfigurationError):
-    """The shared preparation deadline elapsed before an archive statement."""
+    """The shared work budget elapsed during archive acquisition or operation."""
 
 
 class ArchiveStorageFailure(RuntimeConfigurationError):
@@ -261,15 +303,40 @@ class SnowflakeReductionArchive:
         if scope.owner_id != caller.native_user:
             raise RuntimeConfigurationError("Archive owner must be the authenticated native user")
 
+    def check_active(self):
+        """Reject new archive/finalization work after this absolute deadline."""
+        _deadline_params(self._deadline)
+
+    @contextmanager
+    def _session(self):
+        self.check_active()
+        bounded = getattr(self._factory, "with_deadline", None)
+        try:
+            # Legacy injected factories cannot bound acquisition internally;
+            # checked factories guard identity, and this wrapper guards archive SQL.
+            with (bounded(self._deadline) if bounded is not None else self._factory()) as session:
+                self.check_active()
+                yield session
+            self.check_active()
+        except Exception:
+            self.check_active()
+            raise
+
     def _sql(self, session, sql, params=None):
-        remaining = self._deadline - time.monotonic()
-        if remaining <= 0:
-            raise ArchiveDeadlineExpired("Parallel archive deadline expired")
+        return self._collect_sql(session, sql, params, statement_params=_deadline_params(self._deadline))
+
+    def _collect_sql(self, session, sql, params=None, *, statement_params):
         # Snowpark AST otherwise embeds another encoded copy of every bound
         # snapshot in query metadata. Keep large single binds and batch budgets
         # about the actual SQL request, without changing caller/session settings.
-        return session.sql(sql, params=params, _emit_ast=False).collect(_emit_ast=False, statement_params={
-            "STATEMENT_TIMEOUT_IN_SECONDS": str(max(1, min(5, math.ceil(remaining)))), "LOCK_TIMEOUT": "1"})
+        try:
+            rows = session.sql(sql, params=params, _emit_ast=False).collect(
+                _emit_ast=False, statement_params=statement_params)
+        except Exception:
+            self.check_active()
+            raise
+        self.check_active()
+        return rows
 
     def _params(self, reference):
         if type(reference) is not str or not re.fullmatch(r"[0-9a-f]{64}", reference):
@@ -418,20 +485,24 @@ class SnowflakeReductionArchive:
         return self.get_many((reference,))[reference]
 
     def get_many(self, references):
+        self.check_active()
         references = self._references(references)
         result = None
         try:
-            with self._factory() as session:
+            with self._session() as session:
                 result = self._read_many(session, references)
                 if set(result) != set(references):
                     raise RuntimeConfigurationError("Scoped archive references unavailable")
             if result is None or set(result) != set(references):
                 raise RuntimeConfigurationError("Archive provider suppressed a read failure")
             return result
+        except ArchiveDeadlineExpired:
+            raise
         except Exception as exc:
             raise ArchiveStorageFailure("Scoped archive read failed", cause_type=type(exc).__name__) from None
 
     def put(self, reference, text):
+        self.check_active()
         self._params(reference)
         self._validate(reference, text)
         with self.checkpoint() as checkpoint:
@@ -439,6 +510,7 @@ class SnowflakeReductionArchive:
 
     def put_many(self, items):
         """Atomically persist one bounded batch; plain put remains durable too."""
+        self.check_active()
         if not self.can_put_many(items):
             raise RuntimeConfigurationError("Archive write batch exceeds request budget; use single put")
         items = dict(items)
@@ -458,10 +530,13 @@ class SnowflakeReductionArchive:
         committed = False
         body_error = None
         try:
-            with self._factory() as session:
+            with self._session() as session:
+                # Preflight outside rollback handling: no BEGIN was attempted if
+                # this fails. Once submitted, even an uncertain BEGIN needs cleanup.
+                statement_params = _deadline_params(self._deadline)
                 view = _ArchiveCheckpoint(self, session)
                 try:
-                    self._sql(session, "BEGIN TRANSACTION")
+                    self._collect_sql(session, "BEGIN TRANSACTION", statement_params=statement_params)
                     try:
                         yield view
                     except BaseException as exc:
@@ -482,6 +557,8 @@ class SnowflakeReductionArchive:
                     view.active = False
             if not committed:
                 raise RuntimeConfigurationError("Archive provider suppressed a write failure")
+        except ArchiveDeadlineExpired:
+            raise
         except Exception as exc:
             if exc is body_error:
                 raise
@@ -501,6 +578,9 @@ class _ArchiveCheckpoint:
             if not self.active or self.thread != get_ident() or self.failed:
                 raise RuntimeConfigurationError("Archive checkpoint is inactive or foreign")
             return operation(self.session, *args)
+        except ArchiveDeadlineExpired:
+            self.failed = True
+            raise
         except Exception as exc:
             self.failed = True
             raise ArchiveStorageFailure("Archive checkpoint operation failed", cause_type=type(exc).__name__) from None
@@ -779,7 +859,7 @@ def build_parallel_runtime(service, *, req, decision, store, deadline, fast=Fals
     if (service._agent._auth_mode not in ("oauth_bearer", "snowflake_token")
             or type(service._agent._token) is not str or not service._agent._token.strip()):
         raise RuntimeConfigurationError("Existing agent requires authenticated caller credentials")
-    caller, sessions = _resolve_caller(service, namespace, expected_host)
+    caller, sessions = _resolve_caller(service, namespace, expected_host, deadline=deadline)
     scope = SnapshotScope(caller.native_user, store.snapshot_hash)
     admission = RuntimeCallAdmission(session_factory=sessions, table=permit_table,
         account_namespace=namespace, pool_epoch=epoch, capacity=capacity)
@@ -795,9 +875,14 @@ def build_parallel_runtime(service, *, req, decision, store, deadline, fast=Fals
     return ParallelRuntimeBundle(scope, backend, gate, archive, limits)
 
 
-def build_fast_model_runtime(service, req, decision, store, deadline):
+def build_fast_model_runtime(service, req, decision, store, deadline, *, finalization_deadline=None):
     """Use trusted same-caller agents without constructing a scan runtime."""
     from app.core.automap_fast_transport import FastSessionModelRuntime
+    from app.core.automap_fast_context import FINAL_RESERVE_SECONDS
+    if finalization_deadline is not None and (type(finalization_deadline) not in (int, float)
+            or not math.isfinite(finalization_deadline)
+            or not deadline <= finalization_deadline <= deadline + FINAL_RESERVE_SECONDS):
+        raise RuntimeConfigurationError("Finalization must remain inside the reserved batch deadline")
     settings = service._settings
     if not math.isfinite(deadline) or deadline <= time.monotonic():
         raise RuntimeConfigurationError("A live finite Auto-map deadline is required")
@@ -824,7 +909,9 @@ def build_fast_model_runtime(service, req, decision, store, deadline):
         specialist = SnowflakeScanTransport(agent_client=service._agent,
             http_client=bundle.backend._http_client,
             config=ScanTransportConfig(agent=configured, max_response_bytes=120_000), admission=bundle.admission) if configured else None
+        failure_archive = bundle.archive.with_deadline(finalization_deadline) if finalization_deadline is not None else None
         return FastModelRuntime(bundle=replace(bundle, backend=backend), service=service,
-            req=req, decision=decision, store=store, deadline=deadline, specialist_backend=specialist)
+            req=req, decision=decision, store=store, deadline=deadline, specialist_backend=specialist,
+            failure_archive=failure_archive)
     return FastSessionModelRuntime(service=service, req=req, decision=decision, store=store,
         deadline=min(deadline, time.monotonic() + getattr(settings, "automap_fast_batch_seconds", 60)))

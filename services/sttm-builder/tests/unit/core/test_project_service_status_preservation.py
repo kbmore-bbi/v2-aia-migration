@@ -238,6 +238,126 @@ def test_real_edit_still_marks_the_mapping_in_progress() -> None:
     assert len(calls["sources"]) == 1
 
 
+@pytest.mark.parametrize("mode, expression", [("attribute", None), ("source", "cte_final.id || $MISSING")])
+def test_actual_autosave_missing_value_is_a_durable_manual_draft_not_learning(mode, expression):
+    service, calls = _autosave_service(_snapshot(), has_unpublished_draft=True)
+    service.list_project_attributes = Mock(return_value=[])
+    service.create_project_attribute = Mock(side_effect=AssertionError("no implicit Values"))
+    saved = {}
+    service._memory.save_workspace_snapshot = lambda **kwargs: saved.update(kwargs["snapshot_payload"]) or "snap-2"
+    edited = _snapshot()
+    edited["mapping_rows"][0].update(mapping_mode=mode, attribute_name="MISSING", expression=expression,
+        manually_saved=True, manually_edited_after_auto_map=True, accepted=True,
+        confidence_reason="Original model explanation", confidence=.49,
+        validation={"result": "valid"}, ai_candidates=[{"candidate_id": "c", "original_confidence_score": .95,
+        "adjusted_confidence_score": .49, "scoring_issues": [{"code": "value", "message": "Missing Value"}]}])
+    result = service.autosave_sttm("42", STTMAutosaveRequest(workspace_snapshot=edited), user_id="u")
+    row = saved["mapping_rows"][0]
+    assert row["status"] == "MAPPED" and row["validation"] is None and row["accepted"] is False
+    assert row["manually_saved"] and row["manually_edited_after_auto_map"]
+    assert row["confidence_reason"] == "Original model explanation" and row["confidence"] == .49
+    assert row["expression"] == expression and row["ai_candidates"] == edited["mapping_rows"][0]["ai_candidates"]
+    assert row["draft_issues"][0]["code"] == "missing_project_value"
+    assert calls["rows"][0]["snapshot"]["mapping_rows"] == saved["mapping_rows"]
+    assert result.post_save_job_id is None and result.recorded_fir_event_count == 0
+    service._async_jobs.enqueue.assert_not_called()
+    service.create_project_attribute.assert_not_called()
+    assert service._session.sql.call_args_list[-1].args[0] == "COMMIT"
+    service._latest_snapshot = lambda _: {**saved, "snapshot_id": "snap-2"}
+    service._async_jobs.for_snapshot.return_value = None
+    retry = service.autosave_sttm("42", STTMAutosaveRequest(workspace_snapshot=saved), user_id="u")
+    assert retry.snapshot_id == "snap-2" and len(calls["rows"]) == 1
+    assert len(saved["mapping_rows"][0]["draft_issues"]) == 1
+    from app.core.exceptions import AppValidationError
+    with pytest.raises(AppValidationError):
+        ProjectService._validate_project_value_bindings(service, "p1", saved)
+
+
+def test_value_lookup_failure_rolls_back_autosave_instead_of_claiming_an_empty_roster():
+    service, calls = _autosave_service(_snapshot())
+    service.list_project_attributes = Mock(side_effect=RuntimeError("roster unavailable"))
+    edited = _snapshot()
+    edited["mapping_rows"][0].update(mapping_mode="attribute", attribute_name="FIRM")
+    with pytest.raises(RuntimeError, match="roster unavailable"):
+        service.autosave_sttm("42", STTMAutosaveRequest(workspace_snapshot=edited), user_id="u")
+    assert calls["rows"] == [] and service._session.sql.call_args_list[-1].args[0] == "ROLLBACK"
+
+
+@pytest.mark.parametrize("value", [False, 0, ""])
+def test_value_issue_reconciliation_does_not_promote_or_erase_original_evidence(value):
+    service = ProjectService.__new__(ProjectService)
+    service.list_project_attributes = Mock(return_value=[SimpleNamespace(attribute_name="FIRM", attribute_value=value)])
+    snapshot = {"mapping_rows": [{"mapping_mode": "attribute", "attribute_name": "FIRM", "status": "NEEDS_VALIDATION",
+        "confidence": .49, "confidence_reason": "Original", "validation": None,
+        "draft_issues": [{"source": "draft_value_check", "code": "missing_project_value"},
+                         {"source": "manual", "code": "review"}]}]}
+    service._annotate_draft_value_issues("p1", snapshot)
+    service._validate_project_value_bindings("p1", snapshot)
+    row = snapshot["mapping_rows"][0]
+    assert row["draft_issues"] == [{"source": "manual", "code": "review"}]
+    assert row["status"] == "MAPPED" and row["validation"] is None
+    assert row["confidence"] == .49 and row["confidence_reason"] == "Original"
+
+
+def test_missing_value_annotation_preserves_failed_validation_and_exact_reason():
+    service = ProjectService.__new__(ProjectService)
+    service.list_project_attributes = lambda _: []
+    failed = {"result": "failed", "definitionSignature": "row", "contextSignature": "context", "error": "SQL incomplete"}
+    snapshot = {"mapping_rows": [{"mapping_mode": "source", "expression": "$MISSING +",
+        "validation": failed.copy(), "status": "VALIDATION_FAILED", "confidence_reason": "Original"}]}
+    service._annotate_draft_value_issues("p1", snapshot)
+    row = snapshot["mapping_rows"][0]
+    assert row["validation"] == failed and row["status"] == "MAPPED"
+    assert row["confidence_reason"] == "Original" and row["expression"] == "$MISSING +"
+
+
+def test_candidate_only_draft_change_refreshes_normalized_recovery_without_learning():
+    previous = _snapshot()
+    previous["mapping_rows"][0]["status"] = "NEEDS_VALIDATION"
+    service, calls = _autosave_service(previous, has_unpublished_draft=True)
+    edited = _snapshot()
+    edited["mapping_rows"][0].update(status="NEEDS_VALIDATION", ai_candidates=[{"candidate_id": "new", "original_confidence_score": None}])
+    result = service.autosave_sttm("42", STTMAutosaveRequest(workspace_snapshot=edited), user_id="u")
+    assert len(calls["rows"]) == 1 and calls["draft"][0]["preserve_status"] is True
+    assert result.post_save_job_id is None
+    service._async_jobs.enqueue.assert_not_called()
+
+
+@pytest.mark.parametrize('definition, mapped', [
+    ({'source_columns': ['missing.COLUMN']}, True), ({'expression': 'BROKEN('}, True),
+    ({'natural_language_rule': 'Use the household business name'}, True),
+    ({'mapping_mode': 'attribute', 'attribute_name': 'MissingFirm'}, True),
+    *[({'mapping_mode': 'constant', 'constant_value': value}, True) for value in [False, 0, '']],
+    ({'mapping_mode': 'constant', 'constant_value': None}, False), ({'mapping_mode': 'attribute'}, False),
+    ({'rule': 'Direct'}, False), ({'rule': 'Custom'}, False), ({'source_columns': [' ']}, False),
+    ({'candidate_source_attributes': ['src.NAME']}, False),
+])
+def test_backend_completeness_does_not_create_validation_or_acceptance(definition, mapped):
+    service = ProjectService.__new__(ProjectService)
+    service.list_project_attributes = lambda _: []
+    snapshot = {'mapping_rows': [{**definition, 'status': 'VALIDATION_FAILED'}]}
+    for _ in range(3):
+        service._annotate_draft_value_issues('p1', snapshot)
+        row = snapshot['mapping_rows'][0]
+        assert row['status'] == ('MAPPED' if mapped else 'UNMAPPED')
+        assert row.get('validation') is None and not row.get('accepted')
+
+
+def test_actual_autosave_preserves_66_mapped_definitions_without_validation_receipts():
+    rows = [{'id': f'upload:{index}', 'target_column': f'FIELD_{index}', 'source_columns': [f'cte_final.FIELD_{index}'],
+             'rule': 'Direct', 'status': 'NEEDS_VALIDATION', 'validation': None} for index in range(66)]
+    original = _snapshot(mapping_rows=rows)
+    service, calls = _autosave_service(_snapshot(), has_unpublished_draft=True)
+    saved = {}
+    service._memory.save_workspace_snapshot = lambda **kwargs: saved.update(kwargs['snapshot_payload']) or 'saved-66'
+    result = service.autosave_sttm('42', STTMAutosaveRequest(workspace_snapshot=original), user_id='u')
+    assert len(saved['mapping_rows']) == 66
+    assert all(row['status'] == 'MAPPED' and row.get('validation') is None and not row.get('accepted') for row in saved['mapping_rows'])
+    assert saved['raw_mapping_sql'] == original['raw_mapping_sql']
+    assert calls['rows'][0]['snapshot']['mapping_rows'] == saved['mapping_rows']
+    assert result.recorded_fir_event_count == 0 and result.post_save_job_id is None
+
+
 def _accepted_snapshot():
     snapshot = _snapshot(raw_mapping_sql="SELECT 2")
     snapshot["mapping_rows"][0].update(manually_saved=True, expression="TRIM(cte_final.id)")

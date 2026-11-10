@@ -1,3 +1,4 @@
+import { hasMappingDefinition, storedRuleExpression } from '../shared/row-validation-state';
 import type { ColumnGroup, DerivedSource, MappingMode, MappingState } from '@/features/sttm/types/sttm.types';
 import type { RelationGraphContext, RelationshipContextItem, SemanticContextItem, TableRef } from '@/types/api-contract';
 import type { JoinConfig } from '@/features/sttm/types/sttm.types';
@@ -1014,7 +1015,7 @@ export function buildCteDraft(params: CteDraftParams): CteDraftResult | null {
   const driver = graph.nodes.find(node => node.relation_id === drivingId);
   if (!driver || driver.kind !== 'DERIVED_SOURCE') return null;
   const connected = new Set([driver.relation_id]);
-  const mappedCount = mappings.filter(row => row.status === 'MAPPED').length;
+  const mappedCount = mappings.filter(hasMappingDefinition).length;
   const diagnostics: CteDraftResult['diagnostics'] = [];
   const comment = (text: string) => `-- ${text.replace(/[\r\n]/g, ' ')}`;
   const blocked = (blockers: string[]): CteDraftResult => ({status:'blocked', shownCount:0, mappedCount,
@@ -1090,7 +1091,7 @@ export function buildCteDraft(params: CteDraftParams): CteDraftResult | null {
     return depth === 0 ? rendered : null;
   };
   const selections: string[] = [];
-  for (const mapping of mappings.filter(row => row.status === 'MAPPED')) {
+  for (const mapping of mappings.filter(hasMappingDefinition)) {
     let expression: string | null = null;
     if (mapping.mappingMode === 'constant' || mapping.mappingMode === 'attribute') {
       expression = mapping.constantValue == null ? null : buildSnowflakeConstantExpression(mapping.constantValue, mapping.targetType);
@@ -1132,6 +1133,31 @@ export function buildCteDraft(params: CteDraftParams): CteDraftResult | null {
     mappedCount, diagnostics, blockers: []};
 }
 
+/** Working text only. Missing rules stay visibly incomplete, never invented NULL/direct mappings. */
+export function buildWorkingMappingSql(params: Parameters<typeof buildMappingSelectSql>[0]): string {
+  const rows = params.mappings.filter(hasMappingDefinition);
+  if (!rows.length) return '-- Map a target column to see SQL here.';
+  const comment = (value: string) => value.replace(/[\r\n]/g, ' ');
+  const definitions = rows.map(row => {
+    const sources = row.sourceColumns?.filter(source => source.trim()) ?? parseSourceColumns(row.sourceColumn);
+    let expression = row.expression?.trim() || storedRuleExpression(row);
+    if (row.mappingMode === 'attribute') expression = row.attributeName?.trim() ? `$${row.attributeName.replace(/^\$/, '')}` : null;
+    else if (row.mappingMode === 'constant') expression = row.constantValue == null ? null : buildSnowflakeConstantExpression(row.constantValue, row.targetType);
+    else if (!expression && sources.length === 1 && ['DIRECT', 'IDENTITY', 'SELECT...', ''].includes((row.rule ?? '').toUpperCase())) expression = sources[0];
+    else if (!expression && sources.length === 1 && ['UPPER', 'LOWER', 'TRIM'].includes((row.rule ?? '').toUpperCase())) expression = `${row.rule}(${sources[0]})`;
+    const target = row.targetSqlName || (/^[A-Z_][A-Z0-9_$]*$/.test(row.targetColumn) ? row.targetColumn : `"${row.targetColumn.replaceAll('"', '""')}"`);
+    return expression ? `  ${expression} AS ${target}`
+      : `  <missing expression> AS ${target} /* ${comment(row.nlRule || 'Provide the custom expression').replaceAll('*/', '* /')} */`;
+  });
+  const {withBlock, fromTail} = splitBaseQuerySql(params.sourceQuerySql);
+  if (!fromTail) return ['-- Working definitions - source SQL is not available; not executable.', ...definitions.map(comment).map(line => `-- ${line}`)].join('\n');
+  return ['-- Working SQL - not validated; execution requires current checks.', withBlock,
+    'SELECT', definitions.join(',\n'), fromTail,
+    params.sourceFilterSql ? `WHERE ${params.sourceFilterSql}` : '',
+    params.sourceGroupBySql ? `GROUP BY ${params.sourceGroupBySql}` : '',
+    params.sourceOrderBySql ? `ORDER BY ${params.sourceOrderBySql}` : ''].filter(Boolean).join('\n');
+}
+
 export function buildMappingSelectSql(params: {
   mappings: MappingState[];
   sourceQuerySql: string;
@@ -1163,7 +1189,7 @@ function buildUnresolvedMappingSelectSql(params: {
     sourceGroupBySql,
     sourceOrderBySql,
   } = params;
-  const activeMappings = mappings.filter((mapping) => mapping.status === 'MAPPED');
+  const activeMappings = mappings.filter(hasMappingDefinition);
   const { withBlock, fromTail } = splitBaseQuerySql(
     resolveLegacyDerivedReferences(sourceQuerySql, derivedSources),
   );
@@ -1242,7 +1268,7 @@ export function buildMappingInsertSql(params: {
     return selectSql;
   }
 
-  const activeMappings = mappings.filter((mapping) => mapping.status === 'MAPPED');
+  const activeMappings = mappings.filter(hasMappingDefinition);
   const insertColumns = activeMappings.map((mapping) => `  ${mapping.targetColumn}`).join(',\n');
   const today = new Date().toISOString().slice(0, 10);
 

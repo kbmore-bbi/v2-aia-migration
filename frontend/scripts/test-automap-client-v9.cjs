@@ -32,19 +32,19 @@ for(const[kind,make]of Object.entries(originals))for(const marked of[true,false]
   const original=make();const state=stateFor(structuredClone(original));begin(state,['NAME']);
   helpers.applyAutoMapResponseToState(state,reevaluation(direct,{marked}));
   helpers.applyAutoMapResponseToState(state,reevaluation(direct,{marked})); // progress then terminal
-  assert.deepEqual(state.mappings[0],original);
+  assert.deepEqual(state.mappings[0],{...original,status:'MAPPED'});
   assert.equal(state.pendingAiMappingReviews.length,1);
   const completion=helpers.autoMapCompletionCounts(state,['NAME'],'run-one',0);
   assert.deepEqual(completion,{newMappings:0,newProposals:0,replacementProposals:1,preservedDefinitions:1,unresolved:0});
-  assert.match(helpers.autoMapCompletionMessage(1,completion),/1 replacement proposals awaiting review, 1 existing definitions retained, 0 unresolved/);
-  finish(state);assert.deepEqual(state.mappings[0],original);
+  assert.match(helpers.autoMapCompletionMessage(1,completion),/1 replacement proposals available, 1 existing definitions retained, 0 with no suggestion returned/);
+  finish(state);assert.deepEqual(state.mappings[0],{...original,status:'MAPPED'});
 });
 for(const kind of['source','emptyConstant','attribute'])test(`failed/unresolved reevaluation keeps mapped ${kind} and alternatives`,()=>{
   const original=originals[kind]();const state=stateFor(structuredClone(original));begin(state,['NAME']);
   const outcome=reevaluation({source_attributes:[],confidence_score:0,transformation_classification:'unresolved',
     candidate_source_attributes:['src.Alternative'],confidence_reason:'Check the business meaning.',unmatched_reason:'Need a business decision'});
   helpers.applyAutoMapResponseToState(state,outcome);finish(state);
-  assert.deepEqual(state.mappings[0],original);assert.equal(state.pendingAiMappingReviews.length,0);
+  assert.deepEqual(state.mappings[0],{...original,status:'MAPPED'});assert.equal(state.pendingAiMappingReviews.length,0);
   assert.deepEqual(state.mappingSuggestions[0].candidateSourceAttributes,['src.Alternative']);
 });
 test('an invalid non-reevaluated baseline is still not certified by preservation',()=>{
@@ -54,7 +54,7 @@ test('an invalid non-reevaluated baseline is still not certified by preservation
   bad.meta.automap_resolution.targets[0].reevaluate=false;
   bad.meta.automap_preserved_targets=['NAME'];
   helpers.applyAutoMapResponseToState(state,bad);
-  assert.equal(state.mappings[0].status,'NEEDS_VALIDATION');
+  assert.equal(state.mappings[0].status,'MAPPED');
 });
 test('completion counts distinguish newly applied mappings from unaccepted evidence-review proposals',()=>{
   const state=stateFor(imported(),blank('NEW'),blank('REVIEW'),blank('UNKNOWN'));begin(state,['NAME','NEW','REVIEW','UNKNOWN']);
@@ -101,5 +101,5 @@ test('run-start reevaluation authority preserves mapped status even when older r
   result.meta.automap_preserved_targets=['NAME'];
   result.meta.auto_mapping_review.recommendations=[{category:'baseline_proposal',target_attribute:'NAME',severity:'action_required'}];
   helpers.applyAutoMapResponseToState(state,result);finish(state);
-  assert.deepEqual(state.mappings[0],original);assert.equal(state.pendingAiMappingReviews.length,1);
+  assert.deepEqual(state.mappings[0],{...original,status:'MAPPED'});assert.equal(state.pendingAiMappingReviews.length,1);
 });

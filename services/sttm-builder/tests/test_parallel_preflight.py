@@ -90,7 +90,8 @@ def test_host_worker_final_result_maps_good_table_with_partial_warning_no_data_c
 
     def worker(req, *, headers, batch_index):
         assert headers == {"Authorization": "Bearer unchanged-test-credential"}
-        response = builder.invoke(req, governance_decision=decision)
+        import asyncio
+        response = asyncio.run(builder.invoke_auto_map_parallel(req, governance_decision=decision))
         responses.append(response)
         return response
 
@@ -285,7 +286,7 @@ def test_fast_boolean_accepts_only_canonical_inputs(clean_fast_environment, valu
     (None, 0, 1, 1.0, "TRUE", "False", "yes", "1", " true", "true\n", [], {})
 ] + [
     ("AUTOMAP_FAST_PROJECT_IDS", value) for value in
-    (None, 501, ["501"], [501], "*", "501,*", "0", "0501", "+501", "-501", "501.0",
+    (None, 501, ["501"], [501], ["*"], "501,*", "*,501", "**", " *", "* ", "*\n", "0", "0501", "+501", "-501", "501.0",
      "5e2", "\u0665\u0660\u0661", "\uff15\uff10\uff11", " 501", "501 ", "501\n", "501,,502", "501,", ",501", "501,501",
      "test-project", "501;502", "501\"\nINJECT: true", "${SECRET}", "[501]", "9" * 39,
      ",".join(str(number) for number in range(1, 34)))
@@ -307,6 +308,87 @@ def test_fast_allowlist_is_a_bounded_exact_csv(clean_fast_environment, projects)
     assert actual.automap_fast_project_ids == projects
     assert all(fast_project_enabled(actual, project) for project in projects.split(","))
     assert not fast_project_enabled(actual, "999999")
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize("project", ["301", "501", "502", "9" * 38])
+def test_global_scope_capabilities_and_acceptance_agree(clean_fast_environment, monkeypatch, enabled, project):
+    import app.api as api
+    from fastapi import HTTPException, Request
+    from tests.unit.core.test_auto_mapping_proxy import _request
+
+    actual = settings(AUTOMAP_FAST_PATH_V1=enabled, AUTOMAP_FAST_PROJECT_IDS="*")
+    proxy = AutoMappingProxyClient(actual)
+    caller_request = Request({"type": "http", "headers": []})
+    checked_callers = []
+    monkeypatch.setattr(api, "get_current_principal", lambda request: checked_callers.append(request))
+    capabilities = api.auto_map_capabilities(caller_request, project, proxy).data
+    assert checked_callers == [caller_request]
+    assert capabilities == {
+        "selected_scope": enabled, "reevaluation": enabled,
+        "modes": ["preserve_and_complete", "reeval_selected", "reeval_all"] if enabled else ["preserve_and_complete"],
+    }
+    for mode in capabilities["modes"] if enabled else ["reeval_all", "reeval_selected", "preserve_and_complete"]:
+        request = _request(2)
+        request.context.project_id = project
+        request.meta = {"auto_map_resolution_mode": mode, "auto_map_target_scope": ["COL_0"]}
+        if mode == "reeval_selected":
+            request.meta["auto_map_reevaluate_targets"] = ["COL_0"]
+        before = request.model_dump(mode="json")
+        if enabled:
+            accepted = proxy._accept_resolution(request)
+            assert accepted.meta["auto_map_fast_path"] == "v1"
+            assert accepted.meta["auto_map_target_scope"] == ["COL_0"]
+        else:
+            with pytest.raises(HTTPException) as error:
+                proxy._accept_resolution(request)
+            assert error.value.status_code == 422
+        assert request.model_dump(mode="json") == before
+
+
+@pytest.mark.parametrize("project", [None, "", " ", "\t", 301, True, [], {},
+    "0", "-1", "+301", "0301", " 301", "301 ", "301\n", "3e2", "future-project", "9" * 39])
+def test_global_scope_requires_canonical_project_identity(clean_fast_environment, project):
+    from app.core.automap_batch import fast_project_enabled
+    actual = settings(AUTOMAP_FAST_PATH_V1=True, AUTOMAP_FAST_PROJECT_IDS="*")
+    assert not fast_project_enabled(actual, project)
+
+
+@pytest.mark.parametrize("projects", ["501,*", "*,501", " *", "* ", "*\n", "**", ["*"], ["501", "*"]])
+def test_unvalidated_mixed_wildcard_never_enables_project(projects):
+    from app.core.automap_batch import fast_project_enabled
+    actual = SimpleNamespace(automap_fast_path_v1=True, automap_fast_project_ids=projects)
+    assert not fast_project_enabled(actual, "501")
+    assert not fast_project_enabled(actual, "301")
+
+
+@pytest.mark.parametrize("target_scope", [[], ["COL_0", "COL_0"], ["FOREIGN"]])
+def test_global_scope_retains_target_scope_validation(clean_fast_environment, target_scope):
+    from fastapi import HTTPException
+    from tests.unit.core.test_auto_mapping_proxy import _request
+    proxy = AutoMappingProxyClient(settings(AUTOMAP_FAST_PATH_V1=True, AUTOMAP_FAST_PROJECT_IDS="*"))
+    request = _request(2)
+    request.context.project_id = "301"
+    request.meta = {"auto_map_resolution_mode": "reeval_all", "auto_map_target_scope": target_scope}
+    with pytest.raises(HTTPException) as error:
+        proxy._accept_resolution(request)
+    assert error.value.status_code == 422
+
+
+def test_global_scope_does_not_waive_worker_handoff_or_change_legacy_route(clean_fast_environment):
+    from app.core.automap_batch import validate_fast_request
+    from tests.unit.core.test_auto_mapping_proxy import _request
+    actual = settings(AUTOMAP_FAST_PATH_V1=True, AUTOMAP_FAST_PROJECT_IDS="*")
+    proxy = AutoMappingProxyClient(actual)
+    request = _request(1)
+    request.context.project_id = "301"
+    request.meta = {"auto_map_fast_path": "v1"}
+    assert "auto_map_fast_path" not in proxy._accept_resolution(request).meta
+    request.meta["auto_map_resolution_mode"] = "reeval_all"
+    accepted = proxy._accept_resolution(request)
+    assert accepted.meta["auto_map_fast_path"] == "v1"
+    with pytest.raises(ValueError):
+        validate_fast_request(accepted, actual)
 
 
 def test_fast_enabled_requires_explicit_nonempty_allowlist(clean_fast_environment):
@@ -350,12 +432,13 @@ def test_real_proxy_requires_flag_exact_project_and_frontend_opt_in(
     assert request.model_dump(mode="json") == before
 
 
-@pytest.mark.parametrize("enabled,projects", [(False, "501"), (False, ""), (True, "502")])
-def test_fast_flag_rollback_blocks_already_frozen_plan(clean_fast_environment, enabled, projects):
+@pytest.mark.parametrize("initial_projects", ["501", "*"])
+@pytest.mark.parametrize("enabled,projects", [(False, "501"), (False, "*"), (False, ""), (True, "502")])
+def test_fast_flag_rollback_blocks_already_frozen_plan(clean_fast_environment, enabled, projects, initial_projects):
     from app.core.automap_batch import validate_fast_request
     from app.core.exceptions import SnowflakeAgentError
     from tests.unit.core.test_auto_mapping_proxy import _request
-    proxy = AutoMappingProxyClient(settings(AUTOMAP_FAST_PATH_V1=True, AUTOMAP_FAST_PROJECT_IDS="501"))
+    proxy = AutoMappingProxyClient(settings(AUTOMAP_FAST_PATH_V1=True, AUTOMAP_FAST_PROJECT_IDS=initial_projects))
     request = _request(1)
     request.context.project_id = "501"
     request.meta = {"auto_map_resolution_mode": "preserve_and_complete"}

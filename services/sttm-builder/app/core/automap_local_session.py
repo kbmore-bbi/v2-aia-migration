@@ -12,17 +12,19 @@ def validate_local_settings(settings):
 def bind_local_agent(service):
     """Use the authenticated connector token as REST context, never as login credentials."""
     from copy import copy
-    from app.core.snowflake import get_local_rest_session_context
-    from app.core.warehouse_routing import WarehouseWorkload
+    from app.core.snowflake import rest_session_context_from_session
     validate_local_settings(service._settings)
-    auth = get_local_rest_session_context(service._settings, service._settings.snowflake_role, WarehouseWorkload.AUTOMAP)
     import hmac
-    from app.core.automap_runtime import _session_identity
+    from app.core.automap_runtime import _same_native, _session_identity
     caller = _session_identity(service._session)
     if caller.native_user != service._settings.snowflake_user.upper():
         raise ValueError('Local Auto-map caller must match the configured DEV user')
+    # The AGENT dependency owns this session for the lifetime of the request.
+    # A separate AUTOMAP login has a different token even for the same caller.
+    _same_native(_session_identity(service._query_session), caller)
+    auth = rest_session_context_from_session(service._query_session)
     if service._agent._auth_mode != 'snowflake_token' or not hmac.compare_digest(service._agent._token, auth.token):
-        raise ValueError('Local Auto-map agent must use the existing same-caller REST context')
+        raise ValueError('Local Auto-map agent must use its authenticated AGENT session context')
     if service._agent._role and service._agent._role != caller.role:
         raise ValueError('Local Auto-map agent role differs from the authenticated caller')
     agent = copy(service._agent)

@@ -73,7 +73,7 @@ import {
 } from './use-confirm-mapped-row-change';
 import { useMappingUndo } from './use-mapping-undo';
 import { MappingRowCandidates } from "./mapping-row-candidates";
-import { reviewCatalog } from './mapping-review-model';
+import { reviewCatalog, mappingDisplayStatus } from './mapping-review-model';
 import { useSearchParams } from 'next/navigation';
 import DirectSourcePickerModal from './direct-source-picker-modal';
 
@@ -225,8 +225,6 @@ const STATUS_FILTER_OPTIONS = [
   { label: 'All', value: '' },
   { label: 'Mapped', value: 'MAPPED' },
   { label: 'Unmapped', value: 'UNMAPPED' },
-  { label: 'Needs validation', value: 'NEEDS_VALIDATION' },
-  { label: 'Validation failed', value: 'VALIDATION_FAILED' },
 ];
 
 const headerCellSx = MAPPING_TABLE_HEADER_CELL_SX;
@@ -648,7 +646,7 @@ const SourceTargetAttributeMapping = () => {
       if (columnFilters.description && !includes(descriptionValue, columnFilters.description)) {
         return false;
       }
-      if (columnFilters.status && row.status !== columnFilters.status) {
+      if (columnFilters.status && mappingDisplayStatus(row) !== columnFilters.status) {
         return false;
       }
       return true;
@@ -1646,7 +1644,7 @@ const SourceTargetAttributeMapping = () => {
 
                   <MappingStatusCell
                     status={isProcessing ? 'PROCESSING' : row.status}
-                    details={row.status === 'VALIDATION_FAILED' ? row.validation?.error || 'The current mapping has a blocking validation error.' : row.status === 'NEEDS_VALIDATION' ? 'The definition is incomplete or needs validation against the current sources, joins and Values.' : undefined}
+                    displayStatus={mappingDisplayStatus(row)}
                     align="left"
                     width={columnWidths.status}
                     minWidth={MAPPING_COLUMN_MIN_WIDTH.status}
@@ -1778,7 +1776,7 @@ const SourceTargetAttributeMapping = () => {
             {autoMapCompletionNotice.message}
           </AiaText>
           {!!autoMapCompletionNotice.reviewCount && <AiaButton size="small" sx={{ color: '#93c5fd', flexShrink: 0 }}
-            onClick={() => { setPanelView('chat'); openChat(); }}>Review proposals</AiaButton>}
+            onClick={() => { setPanelView('chat'); openChat(); }}>View proposals</AiaButton>}
           <AiaIconButton
             size="small"
             aria-label="Dismiss auto-map status"
@@ -1854,7 +1852,7 @@ const SourceTargetAttributeMapping = () => {
         busy={isSavingManualEdits}
         targetColumn={`${manualSaveMappingCount} mapping${manualSaveMappingCount === 1 ? '' : 's'}`}
         leadIn="will be saved."
-        actionDescription="This persists your edits, marks mapped rows as Manual in high confidence, and clears auto-map confidence percentages for those rows."
+        actionDescription="This saves your mapping definitions. Existing confidence and execution checks remain separate."
         confirmLabel="Save"
         onClose={() => {
           if (!isSavingManualEdits) {

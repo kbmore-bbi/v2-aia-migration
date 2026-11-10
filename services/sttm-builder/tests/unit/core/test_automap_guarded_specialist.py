@@ -35,6 +35,39 @@ def rules(*targets, evidence=None, citation_field="learning_evidence"):
          citation_field: evidence or []} for target in targets]}}})
 
 
+@pytest.mark.parametrize("repair", [False, True])
+def test_review_calls_source_selection_and_rule_share_one_fenced_runtime(transport_harness, repair):
+    from tests.unit.core.test_automap_fast_context import unpack
+    h = transport_harness
+    builder, models, _, source = setup(h, 1)
+    value = fast_payload()
+    value["data"]["message"] = "Mandatory exact rule. " * 4000
+    req = prepared_request(value)
+    review_ids = []
+
+    def hook(outgoing):
+        packet = unpack(json.loads(outgoing.content)["messages"])
+        if packet.get("protocol") == "auto_map_exact_evidence_block_v1":
+            block = packet["context"]["evidence_block"]
+            review_ids.append(block["block_id"])
+            h.state.answer = "not JSON" if repair and len(review_ids) == 1 else json.dumps({
+                "agent": "AGT_SOURCE_MAPPING", "data": {"status": "completed", "result": {"mappings": {}}},
+                "meta": {"evidence_review": {"block_id": block["block_id"], "facts": []}}})
+        else:
+            h.state.answer = source if "AGT_SOURCE_MAPPING" in outgoing.url.path else rules("NAME0")
+
+    h.state.hook = hook
+    final = asyncio.run(builder.invoke_auto_map_parallel(req))
+    assert len(review_ids) == 2 + int(repair)
+    assert len(models) == 1
+    assert models[0]._stage_calls == {"source_mapping": 1, "transformation_rule": 1, "evidence_review": len(review_ids)}
+    assert final.result.mappings["NAME0"].preprocessing_rule == "TRIM(a.X47)"
+    assert "NAME0" in final.meta["automap_evidence_review_only_targets"]
+    assert final.meta["auto_map_retrieval"]["model_call_count"] == len(h.state.models)
+    assert len({models[0].request_for(index).deadline for index in range(1, len(h.state.models) + 1)}) == 1
+    assert all(slot["STATE"] == "FREE" for slot in h.database.slots)
+
+
 @pytest.mark.parametrize("failure", ["timeout", "lost_ack"])
 def test_native_specialist_shares_runtime_accounting_archive_and_partial_repair(transport_harness, failure):
     h = transport_harness
@@ -157,6 +190,32 @@ def test_valid_completed_model_envelope_with_null_errors_remains_accepted(transp
     h.state.hook = lambda outgoing: setattr(h.state, "answer", source if "AGT_SOURCE_MAPPING" in outgoing.url.path else json.dumps(valid))
     final = asyncio.run(builder.invoke_auto_map_parallel(req))
     assert final.result.mappings["NAME0"].transformation_classification == "complex"
+
+
+def test_specialist_retains_raw_invalid_rule_and_repaired_rule_without_stale_blockers(transport_harness):
+    h = transport_harness
+    builder, models, req, source = setup(h, 1)
+    posts = []
+    bad_rule = ' CASE WHEN a.X47 = '
+    def hook(outgoing):
+        if 'AGT_SOURCE_MAPPING' in outgoing.url.path:
+            h.state.answer = source
+            return
+        posts.append(outgoing)
+        answer = json.loads(rules('NAME0'))
+        if len(posts) == 1:
+            answer['data']['result']['rules'][0]['rule'] = bad_rule
+        h.state.answer = json.dumps(answer)
+    h.state.hook = hook
+    final = asyncio.run(builder.invoke_auto_map_parallel(req))
+    mapping = final.result.mappings['NAME0']
+    assert len(posts) == 2
+    assert mapping.selected_candidate_id
+    assert any(item.preprocessing_rule == bad_rule and item.validation_status == 'invalid' for item in mapping.candidates)
+    selected = next(item for item in mapping.candidates if item.candidate_id == mapping.selected_candidate_id)
+    assert selected.preprocessing_rule == 'TRIM(a.X47)'
+    assert selected.original_confidence_score == .9
+    assert not any(item.category in {'validation', 'sql'} for item in selected.scoring_issues)
 
 
 def test_duplicate_model_status_fields_are_rejected_before_normalization():

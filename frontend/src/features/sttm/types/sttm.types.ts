@@ -565,6 +565,7 @@ export type SttmBuilderContextValue = {
   setCompiledMappingResult: (payload: {
     scriptSql?: string | null;
     ready?: boolean;
+    explainValidated?: boolean;
     validatedRows?: Array<{id:string;definitionSignature:string}>;
     validationContext?: string;
     generatedSql: string;
@@ -614,6 +615,10 @@ export type MappingStatus = "MAPPED" | "UNMAPPED" | "PROCESSING" | "NEEDS_VALIDA
 export type MappingRuleType = "Direct" | "Select..." | "Custom" | string;
 
 export interface MappingState {
+  /** Draft diagnostics and ownership never establish publication approval. */
+  draftIssues?: Array<{ code: string; message: string; category: string; severity: string; source?: string }>;
+  reconciliationWarnings?: string[];
+  proposedSqlSource?: string | null;
   validation?: import("../shared/row-validation-state").RowValidation | null;
   aiCandidates?: AutoMapCandidate[];
   aiSuggestions?: AutoMapSuggestion[];
@@ -647,7 +652,7 @@ export interface MappingState {
    */
   manuallyEditedAfterAutoMap?: boolean;
   /**
-   * True after the user explicitly saved a manual mapping.
+   * True after the user explicitly saved a manual mapping, including an invalid draft.
    * Confidence % is cleared; row stays in the high-confidence group as "Manual".
    */
   manuallySaved?: boolean;

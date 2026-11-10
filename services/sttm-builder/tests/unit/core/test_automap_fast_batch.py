@@ -46,8 +46,8 @@ class TestRuntime:
     def __init__(self, agent, deadline):
         self.agent, self.deadline = agent, deadline
 
-    def run(self, messages, *, call_index):
-        return self.agent.run_detailed(messages, call_index=call_index,
+    def run(self, messages, *, call_index, stage="source_mapping"):
+        return self.agent.run_detailed(messages, call_index=call_index, stage=stage,
             request_timeout=self.deadline - time.monotonic())
 
 
@@ -87,6 +87,42 @@ def invoke(value=None, agent=None, builder=None):
     builder = builder or service(agent or FinalAgent())
     req = prepared_request(value)
     return builder, req, invoke_batch(builder, req, SimpleNamespace())
+
+
+@pytest.mark.parametrize('defect', ['source', 'sql', 'value'])
+def test_rejected_concrete_proposals_survive_batch_fallback_with_original_confidence(defect):
+    from app.core.automap_row_candidates import validate_row_candidates
+    changes = {'source': {'source_attributes': ['a.MISSING']},
+        'sql': {'preprocessing_rule': 'CASE WHEN a.X47 =', 'preprocessing_rule_type': 'Custom'},
+        'value': {'source_attributes': [], 'mapping_mode': 'attribute', 'attribute_name': 'MISSING',
+                  'constant_value': '$MISSING', 'value_binding_ids': ['missing'], 'transformation_classification': 'value'}}[defect]
+    answer = answer_for(['NAME0'], NAME0=changes)
+    builder, req, (raw, _, _) = invoke(fast_payload(1), agent=FinalAgent([answer, answer]))
+    mapping = builder._parse_envelope(raw)[1].mappings['NAME0']
+    assert mapping.candidates
+    assert all(item.original_confidence_score == .9 for item in mapping.candidates)
+    response = STTMBuilderResponse.from_invocation(req, thread_id=None, parent_message_id=None,
+        agent=SubAgent.SOURCE_MAPPING_AGENT, result=builder._parse_envelope(raw)[1], message=None, status=STTMStatus.COMPLETED)
+    scored = validate_row_candidates(SimpleNamespace(_query_session=None), req, response).result.mappings['NAME0']
+    assert scored.draft_candidate_id and not scored.selected_candidate_id
+    assert scored.candidates[0].adjusted_confidence_score == .49
+    if defect == 'sql':
+        assert scored.candidates[0].preprocessing_rule == changes['preprocessing_rule']
+
+
+def test_repair_clears_admission_blocker_and_retains_original_invalid_alternative():
+    from app.core.automap_row_candidates import validate_row_candidates
+    first = answer_for(['NAME0'], NAME0={'source_attributes': ['a.MISSING']})
+    second = answer_for(['NAME0'], NAME0={'confidence_reason': 'Exact supported source'})
+    builder, req, (raw, _, _) = invoke(fast_payload(1), agent=FinalAgent([first, second]))
+    result = builder._parse_envelope(raw)[1]
+    response = STTMBuilderResponse.from_invocation(req, thread_id=None, parent_message_id=None,
+        agent=SubAgent.SOURCE_MAPPING_AGENT, result=result, message=None, status=STTMStatus.COMPLETED)
+    scored = validate_row_candidates(SimpleNamespace(_query_session=None), req, response).result.mappings['NAME0']
+    assert scored.selected_candidate_id, [(item.source_attributes, item.scoring_issues) for item in scored.candidates]
+    assert any(item.source_attributes == ['a.MISSING'] and item.adjusted_confidence_score == .49 for item in scored.candidates)
+    selected = next(item for item in scored.candidates if item.candidate_id == scored.selected_candidate_id)
+    assert not any(issue.category in {'source', 'sql', 'value', 'validation'} for issue in selected.scoring_issues)
 
 
 def test_single_final_call_no_scan_reducer_complete_exact_reads_and_none_thread(monkeypatch):
@@ -234,6 +270,34 @@ def test_thirty_seven_target_country_control_keeps_unrelated_targets_unresolved(
     assert result["BILLINGCOUNTRY"]["source_attributes"] == ['cc."COUNTRY_CODE"']
     assert sum(item["transformation_classification"] == "unresolved" for item in result.values()) == 36
     assert metadata["auto_map_retrieval"]["peak_message_bytes"] < 120_000
+
+
+@pytest.mark.parametrize("repair", [False, True])
+def test_two_evidence_blocks_and_format_repair_leave_mapping_budget_available(repair):
+    value = fast_payload()
+    value["data"]["message"] = "Mandatory exact rule. " * 4000
+
+    class ReviewAgent(FinalAgent):
+        def run_detailed(self, messages, **kwargs):
+            if repair and not self.calls:
+                self.calls.append((deepcopy(messages), kwargs))
+                return "not JSON", None, None
+            return super().run_detailed(messages, **kwargs)
+
+    agent = ReviewAgent()
+    _, _, (raw, _, payload) = invoke(value, agent=agent)
+    reviews = [options for _, options in agent.calls if options["stage"] == "evidence_review"]
+    decisions = [options for _, options in agent.calls if options["stage"] == "source_mapping"]
+    assert len(reviews) == 2 + int(repair)
+    assert decisions
+    assert [options["call_index"] for _, options in agent.calls] == list(range(1, len(agent.calls) + 1))
+    assert all(options["request_timeout"] > 0 for _, options in agent.calls)
+    assert all(later[1]["request_timeout"] <= earlier[1]["request_timeout"] for earlier, later in zip(agent.calls, agent.calls[1:]))
+    fast = payload["auto_map_retrieval"]["auto_map_fast_path"]
+    assert fast["evidence_review_calls"] == len(reviews)
+    assert payload["auto_map_retrieval"]["model_call_count"] == len(agent.calls)
+    assert json.loads(raw)["data"]["result"]["mappings"]["NAME0"]["source_attributes"] == ["a.X47"]
+    assert "NAME0" in payload["automap_evidence_review_only_targets"]
 
 
 @pytest.mark.parametrize("kind", ["table", "global"])
@@ -430,6 +494,21 @@ def test_fast_preflight_uses_same_bounded_packet_not_scan_plan(monkeypatch):
     assert projected.diagnostics["fast_preflight"]["runtime_ready"] is False
     assert projected.diagnostics["fast_preflight"]["complete_message_chars"] < 50_000
     assert not builder._agent.calls
+
+
+@pytest.mark.parametrize("key,value", [
+    ("runtime_phase", "PRIVATE"), ("failure_kind", "PRIVATE"), ("stop_reason", "PRIVATE"),
+    ("cleanup_failure_code", "PRIVATE"), ("model_post_attempts", True), ("thread_post_attempts", 2),
+    ("runtime_seconds", float("nan")), ("phase_seconds", {"PRIVATE": 1}),
+    ("phase_seconds", {"model_run": -1}),
+])
+def test_runtime_phase_projection_rejects_noncanonical_diagnostics(key, value):
+    from app.core.automap_batch import _fast_failure_diagnostics
+    from app.core.automap_fast_transport import FastModelRuntime
+    model = FastModelRuntime.__new__(FastModelRuntime)
+    model._failure_diagnostics = failure_metadata_fixture()
+    model._failure_diagnostics[key] = value
+    assert _fast_failure_diagnostics(model, 1) is None
 
 
 def test_read_limit_blocks_before_model_and_does_not_claim_table_was_scanned():
@@ -1039,7 +1118,7 @@ def test_native_terminal_failure_metadata_survives_batch_and_full_service(transp
 
 @pytest.mark.parametrize("mode,code,posts", [
     ("lost_ack", "scan_transport_http_read_error", 1), ("thread_lost_ack", "unknown_failure", 0),
-    ("release_lost_ack", "unknown_failure", 1), ("unknown_status", "scan_transport_unknown_status", 1),
+    ("release_lost_ack", "terminal_response", 1), ("unknown_status", "scan_transport_unknown_status", 1),
 ])
 def test_native_failure_metadata_does_not_relabel_or_release_unknown_outcome(transport_harness, mode, code, posts):
     transport_harness.state.mode = mode
@@ -1235,7 +1314,8 @@ def test_repair_runtime_failure_drops_previous_success_payload(transport_harness
     assert diagnostic["call_index"] == payload["auto_map_retrieval"]["model_call_count"] == 2
     assert diagnostic["failure_code"] == "terminal_response"
     assert "response_archive_ref" not in diagnostic
-    assert "model_post_attempts" not in diagnostic
+    assert diagnostic["model_post_attempts"] == 1
+    assert diagnostic["archived_responses"] == 0
     assert len(transport_harness.state.models) == 2
 
 

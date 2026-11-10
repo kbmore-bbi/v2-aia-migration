@@ -1506,11 +1506,15 @@ class STTMBuilderService:
             try:
                 repaired = await asyncio.to_thread(self.invoke, repair_req, governance_decision=governance_decision)
                 repaired_result = repaired.data.result if repaired.data else repaired.result
-                if isinstance(repaired_result, SourceMappingResult):
-                    repaired_mappings = {target.rsplit(".", 1)[-1].upper(): mapping
-                                         for target, mapping in repaired_result.mappings.items()}
+                if isinstance(repaired_result, SourceMappingResult) and not repaired.error:
+                    from app.core.automap_row_candidates import requested_target
+                    if not req.meta.get("_automap_deadline") or time.time() < req.meta["_automap_deadline"]:
+                        repaired_mappings = {target.rsplit(".", 1)[-1].upper(): mapping
+                            for target, mapping in repaired_result.mappings.items()
+                            if requested_target(attributes, target) is not None}
             except Exception as exc:
                 logger.warning("Direct source repair failed request_id=%s error_type=%s", req.request_id, type(exc).__name__)
+        from app.core.automap_row_candidates import retain_proposals
         merged = dict(result.mappings)
         for target, error in failures.items():
             candidate = repaired_mappings.get(target.rsplit(".", 1)[-1].upper())
@@ -1535,6 +1539,7 @@ class STTMBuilderService:
                     "transformation_classification": "unresolved",
                     "unmatched_reason": f"Source binding does not fit the prepared graph: {error}",
                 })
+            merged[target] = retain_proposals(merged[target], original, *([candidate] if candidate else []))
         validated = SourceMappingResult(mappings=merged)
         return response.model_copy(update={"result": validated,
             "data": response.data.model_copy(update={"result": validated}) if response.data else None,
@@ -1581,6 +1586,8 @@ class STTMBuilderService:
                 "override_evidence": sorted({*selected.override_evidence, *rule.override_evidence}),
             })
 
+        from app.core.automap_row_candidates import retain_proposals, record_proposal
+        retained_rules = {}
         rule_feedback = {}
         specialist_reviews = []
         review_targets = set(response.meta.get("automap_evidence_review_only_targets") or [])
@@ -1749,6 +1756,8 @@ class STTMBuilderService:
             return answer
 
         def keep_valid(answer, requested):
+            if answer.error or (answer.data and answer.data.status == STTMStatus.FAILED):
+                return
             rules = answer.data.result if answer.data else answer.result
             if not isinstance(rules, TransformationResult):
                 return
@@ -1758,11 +1767,25 @@ class STTMBuilderService:
                 key = identity(rule.target_attribute)
                 counts[key] = counts.get(key, 0) + 1
             for rule in rules.rules:
+                from app.core.automap_row_candidates import requested_target
+                if requested_target(req.data.attributes or [], rule.target_attribute) is None:
+                    continue
                 key = identity(rule.target_attribute)
                 check_deadline()
+                if key in requested and counts[key] == 1 and key not in valid_rules:
+                    selected = mappings_by_leaf[key]
+                    captured = apply_rule(selected, rule)
+                    retained_rules[key] = retain_proposals(captured, retained_rules.get(key, selected))
                 valid = (key in requested and counts[key] == 1 and key not in valid_rules
                          and usable_rule(rule, specialist=True))
                 check_deadline()
+                if key in requested and counts[key] == 1 and key not in valid_rules:
+                    feedback = rule_feedback.get(key) or {}
+                    captured = apply_rule(mappings_by_leaf[key], rule)
+                    retained_rules[key] = record_proposal(captured, retained_rules.get(key),
+                        messages=[] if valid else [json.dumps(feedback, separators=(",", ":"))],
+                        category="validation" if "evidence" in str(feedback) else
+                            "source" if any(code in str(feedback) for code in ("out_of_scope_binding", "selection_mismatch")) else "sql")
                 if valid:
                     valid_rules[key] = rule
 
@@ -1809,9 +1832,11 @@ class STTMBuilderService:
                     "transformation_classification": "unresolved",
                     "unmatched_reason": "A valid transformation expression is still required for this target. " + detail,
                 })
+                merged[target] = retain_proposals(merged[target], retained_rules.get(identity(target), result.mappings[target]))
                 continue
             current = merged[target]
-            merged[target] = apply_rule(current, rule)
+            merged[target] = record_proposal(apply_rule(current, rule),
+                retain_proposals(current, retained_rules.get(identity(target), current)))
         merged_result = SourceMappingResult(mappings=merged)
         unresolved = any(mapping.transformation_classification == "unresolved" for mapping in merged.values())
         merged_data = response.data.model_copy(update={"result": merged_result,
@@ -1821,7 +1846,10 @@ class STTMBuilderService:
         if fast and runtime is not None:
             from app.core.automap_batch import _fast_failure_diagnostics
             diagnostics = _fast_failure_diagnostics(runtime, runtime.next_call_index - 1) if failure else None
-            retrieval_meta.update(source_model_call_count=retrieval_meta.get("model_call_count", 0),
+            stage_calls = getattr(runtime, "_stage_calls", {})
+            retrieval_meta.update(source_model_call_count=stage_calls.get("source_mapping", retrieval_meta.get("model_call_count", 0)),
+                                  evidence_review_call_count=stage_calls.get("evidence_review", 0),
+                                  transformation_model_call_count=stage_calls.get("transformation_rule", 0),
                                   model_call_count=runtime.next_call_index - 1)
         return response.model_copy(
             update={
@@ -2223,10 +2251,8 @@ class STTMBuilderService:
         try:
             attributes = self._load_project_firm_values(project_id)
         except Exception as exc:
-            logger.warning("Project firm values unavailable project_id=%s: %s", project_id, exc)
-            if getattr(self._settings, "automap_context_retrieval_v1", False):
-                raise ContextPrecedentUnavailableError("Authoritative project Values could not be loaded") from exc
-            return relation_graph
+            logger.warning("Project firm values unavailable project_id=%s", project_id)
+            raise ContextPrecedentUnavailableError("Authoritative project Values could not be loaded") from exc
         return MappingSqlService.with_project_values(relation_graph, attributes)
 
     def _load_project_firm_values(self, project_id):
@@ -5490,6 +5516,9 @@ class STTMBuilderService:
                     raise AgentPayloadBudgetError("Required exact-read preparation exceeds the operation budget") from exc
                 messages = plan.messages(results, issues=source_preparation_issues(raw.get("context") or {}))
                 block_manifest = plan.evidence_read_manifest()
+                if not block_manifest['evidence_review_feasible']:
+                    from app.core.automap_evidence_blocks import EvidenceReviewBudgetError
+                    raise EvidenceReviewBudgetError(block_manifest)
                 messages = plan.messages(results, issues=source_preparation_issues(raw.get("context") or {}))
                 result = budget_agent_payload(json.loads(messages[0]["content"][0]["text"]),
                     max_chars=plan.max_chars, max_bytes=plan.max_bytes, enabled=False)
@@ -5497,7 +5526,8 @@ class STTMBuilderService:
                     "exact_reads_included": True, "discovery_complete": discovered, "exact_read_count": len(results),
                     "model_calls": 0, "complete_message_chars": len(encoded(messages)),
                     "complete_message_bytes": len(encoded(messages).encode("utf-8")), "complete_message_digest": digest(messages),
-                    "evidence_review_required": bool(plan.blocks.active), "pending_evidence_blocks": len(plan.blocks.pending),
+                    "evidence_review_required": bool(block_manifest["required_block_calls"]),
+                    "pending_evidence_blocks": block_manifest["required_block_calls"],
                     "evidence_read_sizing": block_manifest}
                 return result
             if getattr(settings, "automap_parallel_context_v1", False) is True:
@@ -6678,19 +6708,51 @@ def _normalize_source_mappings(raw_result: dict[str, Any]) -> dict[str, Attribut
         (item.get("target") or item.get("target_attribute"), item)
         for item in raw_mappings if isinstance(item, dict)
     )
+    from app.core.automap_row_candidates import capture_raw_proposals, retain_proposals, source_bindings
     for target, row in entries:
         if not isinstance(target, str) or not target:
             continue
+        captured = capture_raw_proposals(row, target)
+        clean_row = {key: value for key, value in row.items() if key != "candidates"} if isinstance(row, dict) else row
+        if isinstance(raw_mappings, list) and isinstance(clean_row, dict) and not clean_row.get("candidate_source_attributes"):
+            raw_shortlist = row.get("candidates")
+            clean_row["candidate_source_attributes"] = [item for item in (raw_shortlist if isinstance(raw_shortlist, list) else [])
+                if isinstance(item, str) or (isinstance(item, dict) and set(item) <= {"table", "column", "attribute"})]
         try:
-            single = {target: row} if isinstance(raw_mappings, dict) else [row]
+            if isinstance(clean_row, dict):
+                references = source_bindings(clean_row)
+                if isinstance(raw_mappings, dict):
+                    clean_row["source_attributes"] = references
+            single = {target: clean_row} if isinstance(raw_mappings, dict) else [clean_row]
             result.update(_normalize_source_mapping_rows({"mappings": single}))
+            if isinstance(row, dict):
+                mapping = result[target]
+                source_scores = isinstance(row.get("sources"), list) and any(
+                    isinstance(item, dict) and any(type(item.get(key)) in (int, float)
+                        for key in ("confidence", "confidence_score"))
+                    for item in row["sources"])
+                original_score = row.get("original_confidence_score", row.get("confidence_score",
+                    mapping.confidence_score if source_scores else None))
+                mapping.original_confidence_score = (original_score if type(original_score) in (int, float)
+                    and 0 <= original_score <= 1 else None)
+                raw_rule = row.get("preprocessing_rule", row.get("rule"))
+                if isinstance(raw_rule, str):
+                    mapping.preprocessing_rule = raw_rule
+                    mapping.preprocessing_rule_type = row.get("preprocessing_rule_type", row.get("rule_type"))
+                result[target] = retain_proposals(mapping, *captured)
         except (ValidationError, TypeError, ValueError) as exc:
             fields = sorted({".".join(str(part) for part in error["loc"])
-                             for error in exc.errors()}) if isinstance(exc, ValidationError) else ["mapping record"]
+                             for error in exc.errors()}) if isinstance(exc, ValidationError) else [
+                                 field for field in ("sources", "source_attributes") if str(exc).startswith(field)
+                             ] or ["mapping record"]
             result[target] = AttributeMapping(
                 source_attributes=[], confidence_score=0,
                 transformation_classification="unresolved",
                 unmatched_reason="Agent mapping failed schema validation for: " + ", ".join(fields),
+                candidates=captured,
+                suggestions=[{"kind": "evidence", "message": "Unusable proposal fields (not executable): "
+                    + json.dumps({key: row.get(key) for key in {field.split('.')[0] for field in fields}},
+                                 default=str)[:2000]}] if isinstance(row, dict) else [],
             )
     return result
 
@@ -6714,21 +6776,13 @@ def _normalize_source_mapping_rows(raw_result: dict[str, Any]) -> dict[str, Attr
         target = item.get("target") or item.get("target_attribute")
         if not isinstance(target, str) or not target:
             continue
-        sources = item.get("sources") or item.get("source_attributes") or []
-        source_attributes: list[str] = []
+        from app.core.automap_row_candidates import source_bindings
+        source_attributes = source_bindings(item)
+        sources = item["sources"] if "sources" in item else item.get("source_attributes", [])
         confidences: list[float] = []
         for source in sources:
-            if isinstance(source, str):
-                source_attributes.append(source)
-                continue
             if not isinstance(source, dict):
                 continue
-            table_name = source.get("table")
-            column_name = source.get("column") or source.get("attribute")
-            if table_name and column_name:
-                source_attributes.append(f"{table_name}.{column_name}")
-            elif column_name:
-                source_attributes.append(str(column_name))
             if "confidence_score" in source:
                 confidences.append(float(source["confidence_score"]))
             elif "confidence" in source:
@@ -6787,7 +6841,7 @@ def _normalize_source_mapping_rows(raw_result: dict[str, Any]) -> dict[str, Attr
             pattern_decision=item.get("pattern_decision"),
             precedent_mapping_id=item.get("precedent_mapping_id"),
             override_evidence=item.get("override_evidence") or [],
-            confidence_score=max(confidences) if confidences else 0.0,
+            confidence_score=item.get("confidence_score", max(confidences) if confidences else 0.0),
             confidence_reason=item.get("confidence_reason") or item.get("reason") or item.get("explanation"),
             candidate_source_attributes=candidate_source_attributes,
             suggestions=item.get("suggestions") or [],
@@ -6822,9 +6876,7 @@ def _normalize_transformation_result(raw_result: dict[str, Any]) -> Transformati
         rules.append(
             TransformationRule(
                 target_attribute=str(item.get("target_attribute") or item.get("target_id") or ""),
-                rule=_sanitize_attribute_level_rule(
-                    str(item.get("rule") or item.get("transformation_rule") or "")
-                ),
+                rule=str(item.get("rule") or item.get("transformation_rule") or ""),
                 description=item.get("description"),
                 used_inference_ids=item.get("used_inference_ids") or item.get("learning_evidence") or [],
                 used_recommendation_ids=item.get("used_recommendation_ids") or [],

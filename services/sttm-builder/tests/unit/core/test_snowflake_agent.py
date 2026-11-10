@@ -2,6 +2,7 @@ import json
 from typing import Any
 
 import httpx
+import pytest
 
 from app.core.snowflake_agent import SnowflakeAgentClient
 
@@ -49,6 +50,30 @@ class _FakeHttpClient:
                 "metadata": {"thread_id": 123},
             },
         )
+
+
+@pytest.mark.parametrize("retry_options,expected_calls", [({}, 2), ({"allow_retries": False}, 1)])
+def test_single_attempt_opt_out_does_not_change_shared_client_default(monkeypatch, retry_options, expected_calls):
+    from app.core.snowflake_agent import SnowflakeAgentError
+    calls = []
+
+    def respond(request):
+        calls.append(request)
+        return httpx.Response(503, json={"error": "synthetic unavailable"}) if len(calls) == 1 else httpx.Response(
+            200, json={"message": {"content": [{"type": "text", "text": "ok"}]}})
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as http:
+        monkeypatch.setattr("app.core.snowflake_agent._shared_http_client", lambda _: http)
+        client = SnowflakeAgentClient(token="synthetic", host="acct.snowflakecomputing.com")
+        client._retry_attempts = 2
+        client._retry_backoff_seconds = 0
+        if retry_options:
+            with pytest.raises(SnowflakeAgentError):
+                client.run_detailed([{"role": "user", "content": "synthetic"}], **retry_options)
+        else:
+            assert client.run_detailed([{"role": "user", "content": "synthetic"}])[0] == "ok"
+        assert client._retry_attempts == 2
+    assert len(calls) == expected_calls
 
 
 def test_oauth_agent_object_call_uses_object_endpoint_and_content_blocks(monkeypatch) -> None:
