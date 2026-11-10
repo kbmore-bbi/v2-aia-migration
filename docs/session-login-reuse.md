@@ -2,7 +2,7 @@
 
 A valid app session should take the user to `/dashboard`. The root URL already routes a session-bearing browser to that page, where the shared session gate verifies the identity. A missing or expired session goes to sign-in. Permission denial and service unavailability stay distinct.
 
-The home page now uses the existing shared five-minute in-memory session cache instead of forcing another network check. The gate, header and page consumers share the same pending request on a cold load. No authentication state is newly persisted in browser storage.
+The home page uses the shared verified in-memory session instead of forcing another network check. Cached identity stays available for the session; five minutes schedules non-blocking background revalidation rather than expiring it. The gate, header and page consumers share the same pending request on a cold load. No authentication state is newly persisted in browser storage.
 
 The backend login endpoint now checks an existing app session before creating an OAuth state or redirecting to the provider. It refreshes an expiring token through the existing flow when needed, verifies that the stored access token can be decrypted, then redirects directly to the sanitized local destination. Missing, revoked or expired sessions still use the existing PKCE login. Database, permission and provider failures are not silently treated as an expired login. Redirect responses are not cacheable.
 
@@ -18,3 +18,5 @@ Verification:
 - A temporary table in this system's separate Snowflake test account verified real SQL session reuse, UTC activity touches and immediate revocation. It used a fake OAuth grant, performed no real OAuth exchange and changed no real user session. The temporary table was removed by closing its connection.
 
 The saved work is committed to CodeCommit with the earlier 12-slot Auto-map implementation. No `.env` file, credential, OAuth client configuration or UI styling is changed. Client SPCS/IdP latency and the complete interactive SSO round-trip require confirmation in the client environment.
+
+Session-wide navigation and data-cache retention are described in `session-cache-navigation.md`. That follow-up retains cached data through normal navigation, narrows invalidation after saves, and handles confirmed expiry and cross-tab identity changes.

@@ -1,4 +1,5 @@
-import { onCacheIdentityChange, cacheScope, setCacheIdentity } from '@/services/session-cache-scope';
+import { onCacheIdentityChange, cacheScope, setCacheIdentity, reportSessionFailure } from '@/services/session-cache-scope';
+import { AppError } from '@/api/errors/app-error';
 import { getApiData } from '@/api/axiosInstance';
 import { API_ROUTES } from '@/api/routes';
 import type { PermissionSet, UserSession } from '@/types/user';
@@ -10,9 +11,11 @@ const STTM_BUILDER_SESSION_STORAGE_KEY = "sttm-builder-session-v4";
 const AUTH_DISPLAY_NAME_STORAGE_KEY = "sttm-auth-display-name";
 /** Persists the session role label (e.g. "Admin") across reloads until logout. */
 const AUTH_ROLE_STORAGE_KEY = "sttm-auth-role";
-const AUTH_SESSION_CACHE_TTL_MS = 5 * 60 * 1000;
+// Refresh verified identity in the background; this does not expire cached data
+// or sign the user out. Backend authorization remains authoritative on every API.
+const AUTH_SESSION_REFRESH_INTERVAL_MS = 5 * 60 * 1000;
 
-let cachedUserSession: { value: UserSession; expiresAt: number } | null = null;
+let cachedUserSession: { value: UserSession; refreshAt: number } | null = null;
 let pendingUserSession: Promise<UserSession> | null = null;
 let sessionGeneration = 0;
 
@@ -134,8 +137,20 @@ export type UserRolesResponse = {
 
 export const authService = {
   getSession: async (forceRefresh = false): Promise<UserSession> => {
-    if (!forceRefresh && cachedUserSession && cachedUserSession.expiresAt > Date.now()) {
-      return cachedUserSession.value;
+    if (!forceRefresh && cachedUserSession && cacheScope()) {
+      const cached = cachedUserSession;
+      if (cached.refreshAt <= Date.now() && !pendingUserSession) {
+        void authService.getSession(true).catch((error: unknown) => {
+          if (cachedUserSession !== cached) return; // A prior login must not evict a newer one.
+          if (error instanceof AppError && [401,403].includes(error.payload.statusCode ?? 0)) {
+            setCacheIdentity(null);
+            reportSessionFailure(error);
+          } else if (cachedUserSession === cached) {
+            cached.refreshAt = Date.now()+30_000; // Bounded retry after a transient outage.
+          }
+        });
+      }
+      return cached.value;
     }
     if (pendingUserSession) return pendingUserSession;
     const generation = sessionGeneration;
@@ -158,7 +173,7 @@ export const authService = {
         persistRole(value);
         cachedUserSession = {
           value,
-          expiresAt: Date.now() + AUTH_SESSION_CACHE_TTL_MS,
+          refreshAt: Date.now() + AUTH_SESSION_REFRESH_INTERVAL_MS,
         };
         return value;
       })
@@ -203,3 +218,14 @@ onCacheIdentityChange(() => {
   cachedUserSession = null;
   pendingUserSession = null;
 });
+
+// Another tab can log out or select a different user/role. Drop this tab's
+// verified reads and Redux state without rewriting the other tab's new identity.
+if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+  window.addEventListener('storage', (event) => {
+    if (event.key !== 'sttm-cache-identity' || (event.storageArea && event.storageArea !== window.localStorage)) return;
+    if ((cacheScope() !== null && event.newValue === cacheScope()) || (!cacheScope() && !pendingUserSession)) return;
+    setCacheIdentity(null);
+    window.location.reload();
+  });
+}

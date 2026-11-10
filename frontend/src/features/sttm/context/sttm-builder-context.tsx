@@ -11,7 +11,7 @@ import type { RootState } from "@/store/store";
 import { workbenchService } from "@/services/workbenchService";
 import { dbService } from "@/services/dbService";
 import { preparedContextService } from "@/services/preparedContextService";
-import { authService } from "@/services/authService";
+import { authService, getAuthenticatedReadScope } from "@/services/authService";
 import { isEmptyTargetPlaceholder } from "@/features/sttm/mapping/authored-sql-key";
 import { durableDerivedColumns } from "@/features/sttm/shared/derived-source-columns";
 import { workspaceDerivedSources } from "@/features/sttm/shared/derived-source-closure";
@@ -100,7 +100,7 @@ import type {
   SttmBuilderContextValue as ContextValue,
 } from "@/features/sttm/types/sttm.types";
 import type { SemanticLevel } from "@/types/api-contract";
-import { consumeExplicitNewDraftIntent } from "./sttm-session-intent";
+import { consumeExplicitNewDraftIntent, hasExplicitNewDraftIntent } from "./sttm-session-intent";
 
 const SttmBuilderContext = createContext<ContextValue | null>(null);
 // v7 scopes browser drafts by user + project + mapping + immutable snapshot.
@@ -696,6 +696,19 @@ export function SttmBuilderProvider({
         setSessionHydrated(true);
         return;
       }
+      // Moving between Selection/Mapping/Summary of the active workspace is
+      // navigation, not a reopen. Preserve edits and loaded column contracts.
+      const routeId = pathname.match(/^\/sttm\/builder\/([^/]+)/)?.[1];
+      const workspace = store.getState().sttmBuilder;
+      const hasWorkspace = Boolean(workspace.activeSttmId || workspace.mappings.length
+        || workspace.sourceAttributeGroups.length || workspace.targetAttributeGroup);
+      if (getAuthenticatedReadScope() && hasWorkspace && !hasExplicitNewDraftIntent()
+          && (!state.activeSttmId || state.openSttmStatus === "success")
+          && (!routeId || routeId === "new" || routeId === state.activeSttmId)) {
+        setSessionHydrated(true);
+        void authService.getSession().catch(() => {}); // May revalidate in the background.
+        return;
+      }
       setSessionHydrated(false);
       let userId: string | null = null;
       try {
@@ -800,13 +813,15 @@ export function SttmBuilderProvider({
     isInSttmBuilder,
     isNewSession,
     pathname,
+    store,
     state.activeProjectId,
     state.activeSttmId,
     state.openSttmStatus,
   ]);
 
   // Parallel data fetching - dispatch both thunks simultaneously
-  // The thunks themselves check cache freshness and skip if data is < 5 minutes old
+  // Loaded metadata is retained for the verified session; relevant edits and
+  // explicit refresh invalidate it. Step navigation must not reload catalogs.
   useEffect(() => {
     if (!sessionHydrated || !isInSttmBuilder) {
       return;

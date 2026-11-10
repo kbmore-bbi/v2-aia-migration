@@ -82,6 +82,8 @@ export type STTMAutosaveResult = {
   sttm_id: string;
   snapshot_id: string;
   has_unpublished_draft: boolean;
+  semantic_bundle_id?: string | null;
+  semantic_bundle_hash?: string | null;
   post_save_job_id?: string | null;
   post_save_job_status?: string | null;
   [key: string]: unknown;
@@ -167,6 +169,8 @@ export type ProjectAttributeRecord = {
 // Keep project lists, summaries, and immutable STTM snapshot pointers warm across
 // normal navigation, while periodically revalidating changes made by other tabs
 // or service instances. Local mutations patch or invalidate affected entries.
+// A freshness deadline schedules background work; cached values stay usable
+// for the verified session until a relevant mutation or identity invalidation.
 const PROJECT_METADATA_CACHE_TTL_MS = 5 * 60 * 1000;
 const PROJECTS_SESSION_CACHE_KEY = "aia-workbench:projects:list:v2";
 const PROJECT_SUMMARY_SESSION_CACHE_KEY = "aia-workbench:projects:summary:v2";
@@ -189,7 +193,7 @@ const sttmDetailBySnapshotId = new Map<string, STTMDetail>();
 const sttmLatestPointers = new Map<string, { snapshotId: string; expiresAt: number }>();
 const sttmDetailRequests = new Map<string, Promise<STTMDetail>>();
 
-function isFresh<T>(entry: { data: T; expiresAt: number } | null): entry is { data: T; expiresAt: number } {
+function hasSessionEntry<T>(entry: { data: T; expiresAt: number } | null): entry is { data: T; expiresAt: number } {
   return Boolean(entry && cacheScope());
 }
 
@@ -203,13 +207,12 @@ function readSessionCache<T>(key: string): { data: T; expiresAt: number } | null
       return null;
     }
     const parsed = JSON.parse(raw) as { data?: T; expiresAt?: number };
-    if (!parsed || typeof parsed.expiresAt !== "number" || !cacheScope()) {
+    if (!parsed || !("data" in parsed) || !Number.isFinite(parsed.expiresAt) || !cacheScope()) {
       window.sessionStorage.removeItem(scopedStorageKey(key));
       return null;
     }
-    return { data: parsed.data as T, expiresAt: parsed.expiresAt };
+    return { data: parsed.data as T, expiresAt: parsed.expiresAt! };
   } catch {
-    window.sessionStorage.removeItem(scopedStorageKey(key));
     return null;
   }
 }
@@ -252,13 +255,38 @@ export function invalidateProjectMetadataCache() {
   clearSessionProjectCaches();
 }
 
+/** Structural changes refresh lists without discarding unrelated opened mappings. */
+export function invalidateProjectSummaries() {
+  summaryMutationRevision++;
+  projectsInFlight = null;
+  summaryInFlight = null;
+  getCachedProjectsSummary();
+  if (summaryCache) {
+    summaryCache = {...summaryCache, expiresAt: 0};
+    writeSessionCache(PROJECT_SUMMARY_SESSION_CACHE_KEY,summaryCache);
+  }
+  if (projectsCache) {
+    projectsCache = {...projectsCache, expiresAt: 0};
+    writeSessionCache(PROJECTS_SESSION_CACHE_KEY,projectsCache);
+  }
+}
+
+function invalidateMappingDetail(sttmId: string) {
+  sttmDetailRevisions.set(sttmId,(sttmDetailRevisions.get(sttmId) ?? 0)+1);
+  const pointer=sttmLatestPointers.get(sttmId);
+  if (pointer) sttmDetailBySnapshotId.delete(pointer.snapshotId);
+  sttmLatestPointers.delete(sttmId);
+  sttmDetailRequests.delete(sttmId);
+  try { window.sessionStorage.removeItem(scopedStorageKey(`${STTM_DETAIL_SESSION_PREFIX}${sttmId}`)); } catch { /* Optional storage. */ }
+}
+
 /** Return the already-loaded project/STTM summary without starting a request. */
 export function getCachedProjectsSummary(): ProjectsSummary | null {
-  if (isFresh(summaryCache)) {
+  if (hasSessionEntry(summaryCache)) {
     return summaryCache.data;
   }
   const cachedSummary = readSessionCache<ProjectsSummary>(PROJECT_SUMMARY_SESSION_CACHE_KEY);
-  if (!isFresh(cachedSummary)) {
+  if (!hasSessionEntry(cachedSummary)) {
     return null;
   }
   summaryCache = cachedSummary;
@@ -343,33 +371,13 @@ export function projectRecordToItem(record: ProjectRecord): ProjectItem {
 }
 
 export async function listProjects(refresh = false): Promise<ProjectRecord[]> {
-  if (!refresh && projectsCache && cacheScope()) {
+  if (!refresh && !hasSessionEntry(projectsCache)) {
+    const summary=getCachedProjectsSummary();
+    if (!summary) projectsCache=readSessionCache<ProjectRecord[]>(PROJECTS_SESSION_CACHE_KEY);
+  }
+  if (!refresh && hasSessionEntry(projectsCache)) {
     if (projectsCache.expiresAt <= Date.now()) void listProjects(true).catch(() => {});
     return projectsCache.data;
-  }
-  if (!refresh && isFresh(projectsCache)) {
-    return projectsCache.data;
-  }
-  if (!refresh && isFresh(summaryCache)) {
-    projectsCache = {
-      data: summaryCache.data.projects,
-      expiresAt: Date.now() + PROJECT_METADATA_CACHE_TTL_MS,
-    };
-    return projectsCache.data;
-  }
-  const cachedSummary = readSessionCache<ProjectsSummary>(PROJECT_SUMMARY_SESSION_CACHE_KEY);
-  if (!refresh && isFresh(cachedSummary)) {
-    summaryCache = cachedSummary;
-    projectsCache = {
-      data: cachedSummary.data.projects,
-      expiresAt: cachedSummary.expiresAt,
-    };
-    return projectsCache.data;
-  }
-  const cachedProjects = readSessionCache<ProjectRecord[]>(PROJECTS_SESSION_CACHE_KEY);
-  if (!refresh && isFresh(cachedProjects)) {
-    projectsCache = cachedProjects;
-    return cachedProjects.data;
   }
   if (projectsInFlight) {
     return projectsInFlight;
@@ -437,7 +445,7 @@ export async function createProject(params: {
     ),
     { timeout: 90000 },
   );
-  invalidateProjectMetadataCache();
+  invalidateProjectSummaries();
   return project;
 }
 
@@ -493,7 +501,7 @@ export async function createProjectFromTemplate(params: {
     // project can exceed the generic 90-second write budget on a cold warehouse.
     { timeout: 300000 },
   );
-  invalidateProjectMetadataCache();
+  invalidateProjectSummaries();
   return result;
 }
 
@@ -642,12 +650,22 @@ export async function getAllProjectsSummary(refresh = false): Promise<ProjectsSu
   const revision = cacheRevision();
   const metadataRevision = projectMetadataRevision;
   const mutationRevision = summaryMutationRevision;
+  const detailVersions = new Map(sttmDetailRevisions);
   summaryInFlight = getApiData<ProjectsSummary>(API_ROUTES.projects.summary, {
     skipGlobalError: true,
     timeout: 45000,
   })
     .then((summary) => {
       if (revision !== cacheRevision() || metadataRevision !== projectMetadataRevision || mutationRevision !== summaryMutationRevision) throw new Error("Session changed during summary retrieval.");
+      // A newer server snapshot invalidates only its detail cache. Never use a
+      // late aggregate read to discard a local save made while it was in flight.
+      for (const row of summary.sttms) {
+        const pointer=sttmLatestPointers.get(row.sttm_id);
+        if (pointer && row.last_snapshot_id && pointer.snapshotId !== row.last_snapshot_id
+            && (detailVersions.get(row.sttm_id) ?? 0)===(sttmDetailRevisions.get(row.sttm_id) ?? 0)) {
+          invalidateMappingDetail(row.sttm_id);
+        }
+      }
       summaryCache = {
         data: summary,
         expiresAt: Date.now() + PROJECT_METADATA_CACHE_TTL_MS,
@@ -677,7 +695,7 @@ export async function createProjectSttm(
     buildApiEnvelope("projects.sttms.create", payload, { project_id: projectId }),
     { timeout: 90000, signal },
   );
-  invalidateProjectMetadataCache();
+  invalidateProjectSummaries();
   return sttm;
 }
 
@@ -704,7 +722,7 @@ export async function getSttm(
   const sessionDetail = options?.forceRefresh
     ? null
     : readSessionCache<STTMDetail>(`${STTM_DETAIL_SESSION_PREFIX}${sttmId}`);
-  if (isFresh(sessionDetail)) {
+  if (hasSessionEntry(sessionDetail)) {
     const snapshot = sessionDetail.data.latest_snapshot ?? {};
     const snapshotId = String(
       sessionDetail.data.sttm.last_snapshot_id ?? snapshot.snapshot_id ?? `draft:${sttmId}`,
@@ -755,9 +773,8 @@ export async function autosaveSttm(
     { skipGlobalError: true, timeout: 120_000 },
   );
   if (identityRevision !== cacheRevision()) throw new Error("Session changed during autosave.");
-  summaryMutationRevision++; // Fence pre-save aggregate reads without cancelling unrelated mapping reads.
   sttmDetailRevisions.set(sttmId,(sttmDetailRevisions.get(sttmId) ?? 0)+1);
-  summaryInFlight = null; projectsInFlight = null; sttmDetailRequests.delete(sttmId);
+  sttmDetailRequests.delete(sttmId);
   const pointer = sttmLatestPointers.get(sttmId);
   const priorDetail = pointer ? sttmDetailBySnapshotId.get(pointer.snapshotId) : null;
   if (priorDetail) {
@@ -767,6 +784,8 @@ export async function autosaveSttm(
         ...priorDetail.sttm,
         last_snapshot_id: result.snapshot_id,
         has_unpublished_draft: result.has_unpublished_draft,
+        ...('semantic_bundle_id' in result ? {semantic_bundle_id:result.semantic_bundle_id} : {}),
+        ...('semantic_bundle_hash' in result ? {semantic_bundle_hash:result.semantic_bundle_hash} : {}),
       },
       latest_snapshot: {
         ...(payload.workspace_snapshot ?? {}),
@@ -810,6 +829,8 @@ export async function autosaveSttm(
           const next = {
             ...sttm,
             has_unpublished_draft:result.has_unpublished_draft,
+            ...('semantic_bundle_id' in result ? {semantic_bundle_id:result.semantic_bundle_id} : {}),
+            ...('semantic_bundle_hash' in result ? {semantic_bundle_hash:result.semantic_bundle_hash} : {}),
             mapping_count:mappingRows?.length ?? sttm.mapping_count,
             mapped_count:mappedCount ?? sttm.mapped_count,
             coverage_percent:mappingRows?.length ? Math.round(((mappedCount ?? 0)/mappingRows.length)*100)
@@ -821,6 +842,8 @@ export async function autosaveSttm(
     };
     const changed = nextSummaryCache.data.sttms.some((row,index) => row !== summaryCache!.data.sttms[index]);
     if (changed) {
+      summaryMutationRevision++; // Only changed summary fields fence older aggregate reads.
+      summaryInFlight = null; projectsInFlight = null;
       const affected = nextSummaryCache.data.sttms.find(row=>row.sttm_id===sttmId);
       const prior = summaryCache.data.sttms.find(row=>row.sttm_id===sttmId);
       nextSummaryCache.data.projects = summaryCache.data.projects.map(project => {
@@ -836,6 +859,10 @@ export async function autosaveSttm(
       writeSessionCache(PROJECTS_SESSION_CACHE_KEY, projectsCache);
       notifyProjectMetadata();
     }
+  }
+  else {
+    // No baseline exists to prove that a pending aggregate is unaffected.
+    summaryMutationRevision++; summaryInFlight=null; projectsInFlight=null;
   }
   return result;
 }
@@ -855,8 +882,8 @@ export async function publishSttm(
     API_ROUTES.sttms.publish(sttmId),
     buildApiEnvelope("sttms.publish", payload, { sttm_id: sttmId }),
   );
-  invalidateProjectMetadataCache();
-  sttmLatestPointers.delete(sttmId);
+  invalidateProjectSummaries();
+  invalidateMappingDetail(sttmId);
   return result;
 }
 

@@ -13,9 +13,11 @@ import { AiaSearchbox } from "@/components/ui/aia-searchbox";
 import { useAppDispatch, useAppSelector } from "@/store/hooks";
 import {
   getAllProjectsSummary,
+  getCachedProjectsSummary,
   subscribeProjectMetadata,
   type ProjectRecord,
   type STTMRecord,
+  type ProjectsSummary,
 } from "@/services/projectService";
 import {
   clearOpenSttmNavigation,
@@ -144,6 +146,15 @@ function mappingItemFromSttm(
   };
 }
 
+function summaryMappingRows({projects,sttms}: ProjectsSummary): AllMappingListItem[] {
+  const projectById=new Map(projects.map(project=>[project.project_id,project]));
+  return sttms.map(record=>({record,project:projectById.get(record.project_id)}))
+    .filter((item): item is {record:STTMRecord;project:ProjectRecord}=>Boolean(item.project))
+    .sort((a,b)=>new Date(b.record.updated_at ?? b.record.created_at ?? 0).getTime()
+      -new Date(a.record.updated_at ?? a.record.created_at ?? 0).getTime())
+    .map(({record,project},index)=>mappingItemFromSttm(record,project,index+1));
+}
+
 export default function AllMappingsPage() {
   const router = useRouter();
   const searchParams = useSearchParams();
@@ -171,10 +182,15 @@ export default function AllMappingsPage() {
   const [projectAnchor, setProjectAnchor] = useState<null | HTMLElement>(null);
   const [page, setPage] = useState(0);
   const [rowsPerPage, setRowsPerPage] = useState(DEFAULT_ROWS_PER_PAGE);
-  const [mappingRows, setMappingRows] = useState<AllMappingListItem[]>([]);
-  const [isLoadingMappings, setIsLoadingMappings] = useState(true);
+  const [initialSummary] = useState(() => getCachedProjectsSummary());
+  const [mappingRows, setMappingRows] = useState<AllMappingListItem[]>(() =>
+    initialSummary ? summaryMappingRows(initialSummary) : []);
+  const [isLoadingMappings, setIsLoadingMappings] = useState(!initialSummary);
   const [projectOptions, setProjectOptions] =
-    useState<ProjectFilterOption[]>(DEFAULT_PROJECT_FILTER_OPTIONS);
+    useState<ProjectFilterOption[]>(() => initialSummary ? [
+      {value:PROJECT_FILTER_ALL,label:"All Projects"},
+      ...initialSummary.projects.map(project=>({value:project.project_id,label:project.project_name})),
+    ] : DEFAULT_PROJECT_FILTER_OPTIONS);
 
   useEffect(() => {
     dispatch(clearOpenSttmNavigation());
@@ -187,10 +203,6 @@ export default function AllMappingsPage() {
       const { projects, sttms } = await getAllProjectsSummary();
       if (cancelled) return;
 
-      const projectById = new Map<string, ProjectRecord>(
-        projects.map((project) => [project.project_id, project]),
-      );
-
       setProjectOptions([
         { value: PROJECT_FILTER_ALL, label: "All Projects" },
         ...projects.map((project) => ({
@@ -199,20 +211,7 @@ export default function AllMappingsPage() {
         })),
       ]);
 
-      const rows = sttms
-        .map((record) => {
-          const project = projectById.get(record.project_id);
-          return project ? { project, record } : null;
-        })
-        .filter((item): item is { project: ProjectRecord; record: STTMRecord } => item !== null)
-        .sort((a, b) => {
-          const aTime = new Date(a.record.updated_at ?? a.record.created_at ?? 0).getTime();
-          const bTime = new Date(b.record.updated_at ?? b.record.created_at ?? 0).getTime();
-          return bTime - aTime;
-        })
-        .map(({ project, record }, index) => mappingItemFromSttm(record, project, index + 1));
-
-      setMappingRows(rows);
+      setMappingRows(summaryMappingRows({projects,sttms}));
       setIsLoadingMappings(false);
     }
 

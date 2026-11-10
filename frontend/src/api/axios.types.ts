@@ -2,6 +2,8 @@ import 'axios';
 
 declare module 'axios' {
   export interface AxiosRequestConfig {
+    /** Browser-only fence; never sent as a header or credential. */
+    workbenchSessionRevision?: number;
     /** When true, suppresses the global error dialog for this request. */
     skipGlobalError?: boolean;
     /** Optional title override for the global error dialog. */

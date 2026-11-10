@@ -11,3 +11,9 @@ export function consumeExplicitNewDraftIntent(): boolean {
   if (requested) window.sessionStorage.removeItem(NEW_DRAFT_INTENT_KEY);
   return requested;
 }
+
+export function hasExplicitNewDraftIntent(): boolean {
+  if (typeof window === "undefined") return false;
+  try { return window.sessionStorage.getItem(NEW_DRAFT_INTENT_KEY) !== null; }
+  catch { return false; }
+}

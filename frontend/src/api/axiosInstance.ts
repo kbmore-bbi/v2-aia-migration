@@ -1,4 +1,4 @@
-import { setCacheIdentity } from '@/services/session-cache-scope';
+import { cacheRevision, reportSessionFailure, setCacheIdentity } from '@/services/session-cache-scope';
 import axios from 'axios';
 import type { AxiosRequestConfig } from 'axios';
 import type { ApiEnvelope } from '@/types/api-contract';
@@ -31,6 +31,11 @@ const api = axios.create({
   headers: { 'Content-Type': 'application/json' }
 });
 
+api.interceptors.request.use((config) => {
+  config.workbenchSessionRevision = cacheRevision();
+  return config;
+});
+
 // Response interceptor for global error handling
 api.interceptors.response.use(
   (response) => response,
@@ -42,7 +47,9 @@ api.interceptors.response.use(
       console.error('Global API Error:', error.response?.data || error.message);
     }
 
-    if (error.response?.status === 401) setCacheIdentity(null);
+    const obsoleteSession = error.config?.workbenchSessionRevision !== undefined
+      && error.config.workbenchSessionRevision !== cacheRevision();
+    if (error.response?.status === 401 && !obsoleteSession) setCacheIdentity(null);
     const appError = handleApiClientError(
       error,
       {
@@ -50,8 +57,9 @@ api.interceptors.response.use(
         subHeader: error.config?.errorSubHeader,
         fallbackMessage: error.config?.fallbackErrorMessage,
       },
-      { silent: Boolean(error.config?.skipGlobalError) },
+      { silent: Boolean(error.config?.skipGlobalError || obsoleteSession) },
     );
+    if (error.response?.status === 401 && !obsoleteSession) reportSessionFailure(appError);
 
     return Promise.reject(appError);
   },

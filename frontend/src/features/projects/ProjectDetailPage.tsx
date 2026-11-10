@@ -14,6 +14,7 @@ import { AiaSearchbox } from "@/components/ui/aia-searchbox";
 import { useAppDispatch, useAppSelector } from "@/store/hooks";
 import {
   getAllProjectsSummary,
+  getCachedProjectsSummary,
   subscribeProjectMetadata,
   type ProjectRecord,
   type STTMRecord,
@@ -146,9 +147,16 @@ export default function ProjectDetailPage({ projectId }: ProjectDetailPageProps)
   const openSttmStatus = useAppSelector((s) => s.sttmBuilder.openSttmStatus);
   const openSttmTargetPage = useAppSelector((s) => s.sttmBuilder.openSttmTargetPage);
 
-  const [project, setProject] = useState<ProjectRecord | null>(null);
-  const [mappingRows, setMappingRows] = useState<AllMappingListItem[]>([]);
-  const [isLoading, setIsLoading] = useState(true);
+  const [initialSummary] = useState(() => getCachedProjectsSummary());
+  const [project, setProject] = useState<ProjectRecord | null>(() =>
+    initialSummary?.projects.find(item => item.project_id === projectId) ?? null);
+  const [mappingRows, setMappingRows] = useState<AllMappingListItem[]>(() => {
+    const owner=initialSummary?.projects.find(item => item.project_id === projectId);
+    return owner ? (initialSummary?.sttms ?? []).filter(item => item.project_id === projectId)
+      .sort((a,b)=>new Date(b.updated_at ?? b.created_at ?? 0).getTime()-new Date(a.updated_at ?? a.created_at ?? 0).getTime())
+      .map((record,index)=>mappingItemFromSttm(record,owner,index+1)) : [];
+  });
+  const [isLoading, setIsLoading] = useState(!initialSummary);
   const [isOpening, setIsOpening] = useState(false);
   const [isNewMappingOpen, setIsNewMappingOpen] = useState(false);
   const [mappingUpload, setMappingUpload] = useState<{
@@ -170,7 +178,7 @@ export default function ProjectDetailPage({ projectId }: ProjectDetailPageProps)
     let cancelled = false;
 
     async function loadData() {
-      setIsLoading(true);
+      setIsLoading(!getCachedProjectsSummary());
       const { projects, sttms } = await getAllProjectsSummary();
       if (cancelled) return;
 
@@ -188,7 +196,7 @@ export default function ProjectDetailPage({ projectId }: ProjectDetailPageProps)
           })
           .map((record, index) => mappingItemFromSttm(record, found, index + 1));
         setMappingRows(rows);
-      }
+      } else setMappingRows([]);
 
       setIsLoading(false);
     }

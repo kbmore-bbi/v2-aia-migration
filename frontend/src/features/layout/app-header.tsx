@@ -44,7 +44,7 @@ import {
   getSttm,
   getPostSaveJobStatus,
   listProjects,
-  invalidateProjectMetadataCache,
+  invalidateProjectSummaries,
   publishSttm,
   type ProjectRecord,
 } from "@/services/projectService";
@@ -976,7 +976,7 @@ export default function AppHeader({
         onConfirm={() => {
           setPublishedSuccess(null);
           // Drop cached project/mapping lists so Mappings shows the new publication.
-          invalidateProjectMetadataCache();
+          invalidateProjectSummaries();
           router.push("/mappings");
         }}
       />

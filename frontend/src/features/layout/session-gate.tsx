@@ -6,6 +6,7 @@ import { AiaText } from "@/components/ui/aia-text";
 import { textStyleCssVars } from "@/config/typography-tokens";
 import { AppError } from "@/api/errors/app-error";
 import { authService, clearBrowserWorkbenchSession } from "@/services/authService";
+import { onSessionFailure } from "@/services/session-cache-scope";
 
 type SessionStatus = "checking" | "ready" | "signed-out" | "denied" | "unavailable";
 
@@ -27,28 +28,33 @@ export default function SessionGate({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     let cancelled = false;
+    let signingOut = false;
+    const handleFailure = async (error: unknown) => {
+      if (cancelled || signingOut) return;
+      if (isNotSignedIn(error)) {
+        signingOut = true;
+        setStatus("signed-out");
+        clearBrowserWorkbenchSession();
+        try {
+          await fetch(`/api/v1/auth/clear-session`, {method: "POST", signal: AbortSignal.timeout(8000)});
+        } catch {
+          // Sign in remains reachable even if cookie clearing is unavailable.
+        }
+        if (!cancelled) window.location.replace("/home");
+        return;
+      }
+      setStatus(error instanceof AppError && error.payload.statusCode === 403 ? "denied" : "unavailable");
+    };
+    const unsubscribe = onSessionFailure(handleFailure);
     authService
       .getSession()
       .then(() => {
-        if (!cancelled) setStatus("ready");
+        if (!cancelled && !signingOut) setStatus("ready");
       })
-      .catch(async (error) => {
-        if (cancelled) return;
-        if (isNotSignedIn(error)) {
-          setStatus("signed-out");
-          clearBrowserWorkbenchSession();
-          try {
-            await fetch(`/api/v1/auth/clear-session`, {method: "POST", signal: AbortSignal.timeout(8000)});
-          } catch {
-            // Sign in remains reachable even if cookie clearing is unavailable.
-          }
-          if (!cancelled) window.location.replace("/home");
-          return;
-        }
-        setStatus(error instanceof AppError && error.payload.statusCode === 403 ? "denied" : "unavailable");
-      });
+      .catch(handleFailure);
     return () => {
       cancelled = true;
+      unsubscribe();
     };
   }, []);
 
