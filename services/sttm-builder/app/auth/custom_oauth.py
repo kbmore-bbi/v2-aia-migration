@@ -159,7 +159,8 @@ def _decode_state_cookie(raw_cookie: str, settings: Settings) -> dict[str, Any]:
 
 def _sanitize_next_path(value: str | None, settings: Settings) -> str:
     candidate = (value or "").strip()
-    if not candidate.startswith("/"):
+    if (not candidate.startswith("/") or candidate.startswith("//")
+            or '\\' in candidate or any(ord(char)<32 for char in candidate)):
         return settings.auth_post_login_redirect_path
     return candidate
 
@@ -315,6 +316,8 @@ def _session_select_row(session_id: str, settings: Settings, *, touch: bool = Fa
                     REFRESH_TOKEN_EXPIRES_AT,
                     CREATED_AT,
                     LAST_ACCESSED_AT,
+                    (LAST_ACCESSED_AT IS NULL OR LAST_ACCESSED_AT <=
+                        DATEADD('second', -60, CONVERT_TIMEZONE('UTC', CURRENT_TIMESTAMP())::TIMESTAMP_NTZ)) AS ACTIVITY_TOUCH_DUE,
                     LAST_REFRESHED_AT,
                     IS_ACTIVE
                 FROM {settings.qualified_oauth_sessions_table}
@@ -324,13 +327,14 @@ def _session_select_row(session_id: str, settings: Settings, *, touch: bool = Fa
                 (session_id,),
             )
             row = cursor.fetchone()
-            if row and touch:
-                # Keep the live revocation read on every request, but reuse its
-                # connection for access bookkeeping rather than logging in again.
+            if row and touch and row.get('ACTIVITY_TOUCH_DUE',True):
+                # Revocation is read on EVERY request. Activity timestamps are
+                # bookkeeping, so avoid a write+commit on every page/API check.
                 cursor.execute(
                     f"UPDATE {settings.qualified_oauth_sessions_table} "
-                    "SET LAST_ACCESSED_AT = CURRENT_TIMESTAMP() "
-                    "WHERE SESSION_ID = %s AND IS_ACTIVE = TRUE",
+                    "SET LAST_ACCESSED_AT = CONVERT_TIMEZONE('UTC', CURRENT_TIMESTAMP())::TIMESTAMP_NTZ "
+                    "WHERE SESSION_ID = %s AND IS_ACTIVE = TRUE "
+                    "AND (LAST_ACCESSED_AT IS NULL OR LAST_ACCESSED_AT <= DATEADD('second', -60, CONVERT_TIMEZONE('UTC', CURRENT_TIMESTAMP())::TIMESTAMP_NTZ))",
                     (session_id,),
                 )
                 connection.commit()
@@ -464,7 +468,7 @@ def _touch_session(session_id: str, settings: Settings) -> None:
             cursor.execute(
                 f"""
                 UPDATE {settings.qualified_oauth_sessions_table}
-                SET LAST_ACCESSED_AT = CURRENT_TIMESTAMP()
+                SET LAST_ACCESSED_AT = CONVERT_TIMEZONE('UTC', CURRENT_TIMESTAMP())::TIMESTAMP_NTZ
                 WHERE SESSION_ID = %s
                 """,
                 (session_id,),
@@ -482,7 +486,7 @@ def invalidate_session(session_id: str, settings: Settings) -> None:
                 f"""
                 UPDATE {settings.qualified_oauth_sessions_table}
                 SET IS_ACTIVE = FALSE,
-                    LAST_ACCESSED_AT = CURRENT_TIMESTAMP()
+                    LAST_ACCESSED_AT = CONVERT_TIMEZONE('UTC', CURRENT_TIMESTAMP())::TIMESTAMP_NTZ
                 WHERE SESSION_ID = %s
                 """,
                 (session_id,),
@@ -541,9 +545,28 @@ def _refresh_session_if_needed(record: OAuthSessionRecord, settings: Settings, *
 
 
 def build_login_redirect(request: Request, settings: Settings) -> RedirectResponse:
+    next_path = _sanitize_next_path(request.query_params.get("next"), settings)
+    session_id = request.cookies.get(settings.auth_session_cookie_name, "").strip()
+    if session_id:
+        record = _session_select_row(session_id, settings)
+        if record and record.is_active:
+            try:
+                record = _refresh_session_if_needed(record, settings, touch=False)
+                if not record.is_active:
+                    raise HTTPException(status_code=401, detail='Session revoked')
+                decrypt_access_token(record, settings)
+            except HTTPException as exc:
+                if exc.status_code != 401:
+                    raise
+            except OAuthTokenExchangeError as exc:
+                # Only a rejected grant needs reauthentication. Configuration or
+                # provider failures must not masquerade as an expired login.
+                if not any(item.get('message') in {'invalid_grant','invalid_token'} for item in (exc.details or [])):
+                    raise
+            else:
+                return RedirectResponse(next_path,status_code=302,headers={'Cache-Control':'no-store'})
     state = secrets.token_urlsafe(32)
     code_verifier = secrets.token_urlsafe(64)
-    next_path = _sanitize_next_path(request.query_params.get("next"), settings)
     params = {
         "client_id": settings.snowflake_oauth_client_id,
         "response_type": "code",
@@ -556,6 +579,7 @@ def build_login_redirect(request: Request, settings: Settings) -> RedirectRespon
     response = RedirectResponse(
         url=f"{settings.snowflake_oauth_authorize_url}?{urlencode(params)}",
         status_code=302,
+        headers={"Cache-Control": "no-store"},
     )
     response.set_cookie(
         settings.auth_state_cookie_name,

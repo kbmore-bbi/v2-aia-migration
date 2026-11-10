@@ -48,8 +48,17 @@ const deferred=()=>{let resolve;const promise=new Promise(r=>resolve=r);return {
  const auth=load('services/authService.ts');
  let role='ROLE_ONE';getHandler=()=>({user_id:7,app_persona:'VIEWER',snowflake_role:role,email:'user@example.test'});
  await auth.authService.getSession();localValues.set('sttm-builder-session-v4','old-role-draft');
+ const verifiedCalls=calls.length;
+ await Promise.all([auth.authService.getSession(),auth.authService.getSession(),auth.authService.getSession()]);
+ assert.equal(calls.length,verifiedCalls,'home, session gate and header reuse one verified in-memory session');
  role='ROLE_TWO';await auth.authService.getSession(true);
  assert.equal(reloads,1);assert.ok(scope.cacheScope().includes('ROLE_TWO'));assert.ok(!localValues.has('sttm-builder-session-v4'));
  auth.clearBrowserWorkbenchSession();assert.equal(scope.cacheScope(),null);
+ const initial=deferred();getHandler=()=>initial.promise;const initialCalls=calls.length;
+ const concurrent=[auth.authService.getSession(),auth.authService.getSession(),auth.authService.getSession()];
+ assert.equal(calls.length,initialCalls+1,'cold page consumers share one pending session request');
+ initial.resolve({user_id:8,app_persona:'VIEWER',snowflake_role:'ROLE_ONE',email:'next@example.test'});
+ await Promise.all(concurrent);
+ auth.clearBrowserWorkbenchSession();
  console.log('Session caches: immediate stale display, background refresh, detail retention, correct TTL, identity fencing and logout purge pass.');
 })().catch(e=>{console.error(e);process.exitCode=1}).finally(()=>Date.now=realNow);

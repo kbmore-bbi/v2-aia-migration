@@ -227,3 +227,88 @@ def test_spcs_renderer_rejects_insecure_oauth_cookie(monkeypatch) -> None:
 
     with pytest.raises(SystemExit, match="AUTH_SESSION_COOKIE_SECURE must be true"):
         _validate_spcs_oauth_config(Path("webapp.yaml.tmpl"))
+
+
+def _login_request_with_cookie(settings, query='next=%2Fdashboard'):
+    scope=dict(_request(query).scope)
+    scope['headers']=[(b'cookie',f'{settings.auth_session_cookie_name}=existing-session'.encode())]
+    return Request(scope)
+
+
+@pytest.mark.parametrize('next_path,expected',[('next=%2Fdashboard','/dashboard'),('next=%2F%2Fevil.example','/home'),('next=%2F%5Cevil.example','/home')])
+def test_login_reuses_verified_session_without_new_oauth_state(monkeypatch,next_path,expected):
+    from app.auth import custom_oauth as oauth
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    settings=_settings();record=SimpleNamespace(is_active=True)
+    lookup=Mock(return_value=record);refresh=Mock(return_value=record)
+    monkeypatch.setattr(oauth,'_session_select_row',lookup)
+    monkeypatch.setattr(oauth,'_refresh_session_if_needed',refresh)
+    monkeypatch.setattr(oauth,'decrypt_access_token',Mock(return_value='existing-token'))
+    response=oauth.build_login_redirect(_login_request_with_cookie(settings,next_path),settings)
+    assert response.headers['location']==expected
+    assert response.headers['cache-control']=='no-store'
+    assert 'set-cookie' not in response.headers
+    lookup.assert_called_once_with('existing-session',settings)
+    refresh.assert_called_once_with(record,settings,touch=False)
+
+
+@pytest.mark.parametrize('kind',['unknown','revoked','expired','rejected_grant'])
+def test_unusable_existing_session_starts_normal_pkce_login(monkeypatch,kind):
+    from app.auth import custom_oauth as oauth
+    from fastapi import HTTPException
+    from types import SimpleNamespace
+    settings=_settings();record=None if kind=='unknown' else SimpleNamespace(is_active=kind!='revoked')
+    monkeypatch.setattr(oauth,'_session_select_row',lambda *a:record)
+    def refresh(*a,**k):
+        if kind=='expired':raise HTTPException(401,'Expired session')
+        if kind=='rejected_grant':raise OAuthTokenExchangeError('Rejected',details=[{'field':'oauth','message':'invalid_grant'}])
+        pytest.fail('Unknown/revoked session must not refresh')
+    monkeypatch.setattr(oauth,'_refresh_session_if_needed',refresh)
+    response=oauth.build_login_redirect(_login_request_with_cookie(settings),settings)
+    query=parse_qs(urlparse(response.headers['location']).query)
+    assert query['code_challenge_method']==['S256']
+    assert settings.auth_state_cookie_name in response.headers['set-cookie']
+
+
+@pytest.mark.parametrize('kind',['database','permission','provider'])
+def test_auth_infrastructure_failures_do_not_silently_restart_oauth(monkeypatch,kind):
+    from app.auth import custom_oauth as oauth
+    from fastapi import HTTPException
+    from types import SimpleNamespace
+    settings=_settings()
+    def lookup(*a):
+        if kind=='database':raise RuntimeError('Database unavailable')
+        return SimpleNamespace(is_active=True)
+    def refresh(*a,**k):
+        if kind=='permission':raise HTTPException(403,'Access denied')
+        raise OAuthTokenExchangeError('Provider unavailable',details=[{'field':'oauth','message':'temporarily_unavailable'}])
+    monkeypatch.setattr(oauth,'_session_select_row',lookup)
+    monkeypatch.setattr(oauth,'_refresh_session_if_needed',refresh)
+    with pytest.raises((RuntimeError,HTTPException,OAuthTokenExchangeError)):
+        oauth.build_login_redirect(_login_request_with_cookie(settings),settings)
+
+
+@pytest.mark.parametrize('age_seconds,expected_writes',[(30,0),(61,1)])
+def test_activity_bookkeeping_is_throttled_but_revocation_is_always_read(monkeypatch,age_seconds,expected_writes):
+    from app.auth import custom_oauth as oauth
+    from contextlib import contextmanager
+    from datetime import datetime,timedelta,UTC
+    from unittest.mock import Mock
+    cursor=Mock();now=datetime.now(UTC)
+    cursor.fetchone.return_value={'SESSION_ID':'session','SNOWFLAKE_USER':'user','EMAIL':'user@example.test',
+        'APP_USER_ID':'user','ACCESS_TOKEN_ENCRYPTED':'encrypted','ACCESS_TOKEN_EXPIRES_AT':now+timedelta(hours=1),
+        'IS_ACTIVE':True,'LAST_ACCESSED_AT':now-timedelta(seconds=age_seconds),
+        'ACTIVITY_TOUCH_DUE':age_seconds>=60}
+    connection=Mock();connection.cursor.return_value=cursor
+    @contextmanager
+    def connect(settings):yield connection
+    monkeypatch.setattr(oauth,'get_service_connection',connect)
+    settings=_settings()
+    oauth._session_select_row('session',settings,touch=True)
+    assert cursor.execute.call_count==1+expected_writes
+    assert "CONVERT_TIMEZONE('UTC', CURRENT_TIMESTAMP())::TIMESTAMP_NTZ" in cursor.execute.call_args_list[0].args[0]
+    assert connection.commit.call_count==expected_writes
+    cursor.execute.reset_mock();cursor.fetchone.return_value=None
+    assert oauth._session_select_row('session',settings,touch=True) is None
+    assert cursor.execute.call_count==1  # Revoked on next call, never served from cache.
