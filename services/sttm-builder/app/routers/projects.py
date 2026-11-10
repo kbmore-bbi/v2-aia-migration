@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Annotated
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request, Response
 
 from app.api.deps import get_project_service, get_transactional_project_service, get_postsave_projection_runner
 from app.auth.dependencies import get_current_principal
@@ -220,9 +220,11 @@ def create_project_from_template(
 def list_project_attributes(
     request: Request,
     project_id: str,
+    response: Response,
     service: Annotated[ProjectService, Depends(get_project_service)],
 ) -> ApiResponseEnvelope[list[ProjectAttributeRecord]]:
     get_current_principal(request)
+    response.headers["Cache-Control"] = "no-store"
     return build_response_envelope(
         operation="projects.attributes.list",
         request=request,

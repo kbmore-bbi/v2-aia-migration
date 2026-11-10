@@ -1,6 +1,6 @@
 'use client';
 
-import React from 'react';
+import React, { useState } from 'react';
 import {
   FormControl,
   InputLabel,
@@ -9,13 +9,21 @@ import {
   OutlinedInput,
   ListItemText,
   Checkbox,
+  ListSubheader,
 } from '@mui/material';
 import type { SelectChangeEvent } from '@mui/material/Select';
 import type { SxProps, Theme } from '@mui/material/styles';
 
+import { AiaButton } from './aia-button';
+import { AiaInput } from './aia-input';
+import { AiaTooltip } from './aia-tooltip';
+import { AddRoundedIcon } from '@/utils/icons';
+
 export interface AiaSelectOption {
   label: string;
   value: string;
+  /** Shown beside the option while the pointer is on it. */
+  hint?: string;
 }
 
 export interface AiaSelectProps {
@@ -33,10 +41,24 @@ export interface AiaSelectProps {
   sx?: SxProps<Theme>;
   menuItemSx?: SxProps<Theme>;
   menuPlacement?: 'default' | 'above';
+  /** Show a search field at the top of the menu. Other selects stay unchanged. */
+  searchable?: boolean;
+  searchPlaceholder?: string;
+  noResultsMessage?: string;
+  emptyMessage?: string;
+  /** Keep this option visible as the primary action, outside the search results. */
+  pinnedOptionValue?: string;
 }
 
 const ITEM_HEIGHT = 48;
 const ITEM_PADDING_TOP = 8;
+const HINT_PREVIEW_LENGTH = 800;
+
+function optionHintTitle(hint: string): string {
+  const text = hint.trim();
+  if (!text) return 'No value';
+  return text.length > HINT_PREVIEW_LENGTH ? `${text.slice(0, HINT_PREVIEW_LENGTH)}…` : text;
+}
 
 const MenuProps = {
   sx: {
@@ -68,7 +90,25 @@ const AiaSelect = ({
   sx,
   menuItemSx,
   menuPlacement = 'default',
+  searchable = false,
+  searchPlaceholder = 'Search',
+  noResultsMessage = 'No matches found',
+  emptyMessage = 'No options found',
+  pinnedOptionValue,
 }: AiaSelectProps) => {
+  const [search, setSearch] = useState('');
+  const enhanced = searchable || Boolean(pinnedOptionValue);
+  const pinnedOption = pinnedOptionValue
+    ? options.find((option) => option.value === pinnedOptionValue)
+    : undefined;
+  const query = search.trim().toLowerCase();
+  const selectableOptions = pinnedOption
+    ? options.filter((option) => option.value !== pinnedOption.value)
+    : options;
+  const visibleOptions = searchable && query
+    ? selectableOptions.filter((option) => option.label.toLowerCase().includes(query))
+    : selectableOptions;
+
   const handleChange = (event: SelectChangeEvent<string | string[]>) => {
     const rawValue = event.target.value;
     onChange?.(
@@ -78,7 +118,31 @@ const AiaSelect = ({
           : (rawValue as string[])
         : (rawValue as string),
     );
+    if (searchable) setSearch('');
   };
+
+  const abovePlacement = menuPlacement === 'above'
+    ? {
+        anchorOrigin: { vertical: 'top' as const, horizontal: 'left' as const },
+        transformOrigin: { vertical: 'bottom' as const, horizontal: 'left' as const },
+      }
+    : {};
+  const menuProps = enhanced
+    ? {
+        ...MenuProps,
+        ...abovePlacement,
+        autoFocus: false,
+        disableAutoFocusItem: true,
+        slotProps: {
+          paper: {
+            sx: {
+              maxHeight: 360,
+              minWidth: 240,
+            },
+          },
+        },
+      }
+    : { ...MenuProps, ...abovePlacement };
 
   const select = (
     <Select
@@ -86,11 +150,17 @@ const AiaSelect = ({
       value={value}
       label={label || undefined}
       onChange={handleChange}
-      onOpen={onOpen}
+      onOpen={() => {
+        if (searchable) setSearch('');
+        onOpen?.();
+      }}
+      onClose={() => {
+        if (searchable) setSearch('');
+      }}
       disabled={disabled}
       IconComponent={iconComponent}
       input={label ? <OutlinedInput label={label} size={size} /> : <OutlinedInput size={size} />}
-      MenuProps={{ ...MenuProps, ...(menuPlacement === 'above' ? { anchorOrigin: { vertical: 'top', horizontal: 'left' }, transformOrigin: { vertical: 'bottom', horizontal: 'left' } } : {}) }}
+      MenuProps={menuProps}
       displayEmpty
       sx={[
         fullWidth ? { width: '100%' } : {},
@@ -120,18 +190,140 @@ const AiaSelect = ({
             })()
       }
     >
-      {options.map((opt) => {
+      {searchable ? (
+        <ListSubheader
+          sx={{
+            position: 'sticky',
+            top: 0,
+            zIndex: 2,
+            bgcolor: '#fff',
+            px: 1,
+            py: 1,
+            lineHeight: 'normal',
+          }}
+          onMouseDown={(event) => event.stopPropagation()}
+          onKeyDown={(event) => {
+            if (event.key !== 'Escape') event.stopPropagation();
+          }}
+        >
+          <AiaInput
+            value={search}
+            onChange={setSearch}
+            placeholder={searchPlaceholder}
+            size="small"
+            inputProps={{ autoFocus: true, 'aria-label': searchPlaceholder }}
+          />
+        </ListSubheader>
+      ) : null}
+      {selectableOptions.map((opt) => {
         const isSelected = multiple
           ? (value as string[] | undefined)?.includes(opt.value)
           : value === opt.value;
+        const hidden = Boolean(
+          searchable && query && !opt.label.toLowerCase().includes(query),
+        );
 
-        return (
-          <MenuItem key={opt.value} value={opt.value} sx={menuItemSx}>
+        const row = (
+          <>
             {multiple && <Checkbox checked={!!isSelected} size="medium" />}
             <ListItemText primary={opt.label} />
+          </>
+        );
+
+        return (
+          <MenuItem
+            key={opt.value}
+            value={opt.value}
+            sx={[
+              menuItemSx,
+              hidden ? { display: 'none' } : null,
+              opt.hint !== undefined ? { px: 0, py: 0 } : null,
+            ]}
+          >
+            {opt.hint === undefined ? row : (
+              <AiaTooltip
+                title={optionHintTitle(opt.hint)}
+                placement="right"
+                enterDelay={0}
+                enterNextDelay={0}
+                leaveDelay={0}
+                disableInteractive
+                slotProps={{
+                  transition: { timeout: 0 },
+                  popper: { sx: { zIndex: 1800 } },
+                  tooltip: {
+                    sx: {
+                      maxWidth: 360,
+                      whiteSpace: 'pre-wrap',
+                      overflowWrap: 'anywhere',
+                      fontSize: 12,
+                      lineHeight: 1.45,
+                    },
+                  },
+                }}
+              >
+                <span
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    width: '100%',
+                    minWidth: 0,
+                    padding: '6px 16px',
+                  }}
+                >
+                  {row}
+                </span>
+              </AiaTooltip>
+            )}
           </MenuItem>
         );
       })}
+      {searchable && visibleOptions.length === 0 ? (
+        <ListSubheader
+          disableSticky
+          sx={{
+            color: '#6B7280',
+            fontSize: 13,
+            fontWeight: 400,
+            lineHeight: '40px',
+            bgcolor: 'transparent',
+          }}
+        >
+          {query ? noResultsMessage : emptyMessage}
+        </ListSubheader>
+      ) : null}
+      {pinnedOption ? (
+        <MenuItem
+          value={pinnedOption.value}
+          sx={{
+            position: 'sticky',
+            bottom: 0,
+            zIndex: 2,
+            bgcolor: '#fff',
+            px: 1,
+            py: 1,
+            borderTop: '1px solid #E5E7EB',
+            '&.Mui-selected, &.Mui-selected:hover, &:hover, &.Mui-focusVisible': {
+              bgcolor: '#fff',
+            },
+            '&:hover .MuiButton-root': {
+              backgroundColor: 'var(--aia-button-hover-color)',
+            },
+          }}
+        >
+          <AiaButton
+            variant="contained"
+            color="primary"
+            size="medium"
+            fullWidth
+            tabIndex={-1}
+            startIcon={<AddRoundedIcon sx={{ fontSize: 18 }} />}
+            sx={{ pointerEvents: 'none' }}
+          >
+            {pinnedOption.label}
+          </AiaButton>
+        </MenuItem>
+      ) : null}
     </Select>
   );
 

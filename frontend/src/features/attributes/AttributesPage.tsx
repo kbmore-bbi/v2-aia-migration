@@ -13,6 +13,7 @@ import ImportAttributesModal from "./import-attributes-modal";
 import NewAttributeModal from "./new-attribute-modal";
 import {
   type HardcodedAttribute,
+  firmValueConflictMessage,
   type NewAttributeFormValues,
 } from "./attributes-data";
 import {
@@ -23,7 +24,7 @@ import {
   updateProjectAttribute,
   type ProjectAttributeRecord,
 } from "@/services/projectService";
-import { notifyProjectAttributesChanged } from "@/features/sttm/mapping/project-attribute-utils";
+import { belongsToProject, notifyProjectAttributesChanged, rememberFirmValueEdit, STTM_PROJECT_ATTRIBUTES_CHANGED_EVENT } from "@/features/sttm/mapping/project-attribute-utils";
 
 function toHardcodedAttribute(record: ProjectAttributeRecord): HardcodedAttribute {
   return {
@@ -72,7 +73,10 @@ function AttributesPageContent() {
     }
     setLoadError(null);
     try {
-      const records = await trackRequest("Loading firm values…", listProjectAttributes(projectId));
+      const records = await trackRequest(
+        "Loading firm values…",
+        listProjectAttributes(projectId, undefined, { bypassCache: true }),
+      );
       setAttributes(records.map(toHardcodedAttribute));
     } catch (error) {
       setAttributes([]);
@@ -92,10 +96,31 @@ function AttributesPageContent() {
     void loadAttributes();
   }, [loadAttributes, projectName, reloadToken]);
 
+  useEffect(() => {
+    if (!projectId) {
+      return;
+    }
+    const refresh = () => {
+      void loadAttributes();
+    };
+    const handleAttributesChanged = (event: Event) => {
+      const detail = (event as CustomEvent<{ projectId?: string }>).detail;
+      if (!detail?.projectId || detail.projectId === projectId) {
+        refresh();
+      }
+    };
+    window.addEventListener(STTM_PROJECT_ATTRIBUTES_CHANGED_EVENT, handleAttributesChanged);
+    window.addEventListener("pageshow", refresh);
+    return () => {
+      window.removeEventListener(STTM_PROJECT_ATTRIBUTES_CHANGED_EVENT, handleAttributesChanged);
+      window.removeEventListener("pageshow", refresh);
+    };
+  }, [loadAttributes, projectId]);
+
   const filteredAttributes = useMemo(
     () =>
       projectId
-        ? attributes.filter((item) => item.projectId === projectId)
+        ? attributes.filter((item) => belongsToProject({ project_id: item.projectId }, projectId))
         : attributes,
     [attributes, projectId],
   );
@@ -118,32 +143,46 @@ function AttributesPageContent() {
     setModalMode("create");
   };
 
-  const handleSubmitAttribute = (values: NewAttributeFormValues) => {
+  const handleSubmitAttribute = async (values: NewAttributeFormValues) => {
+    const conflict = firmValueConflictMessage(
+      filteredAttributes.map((item) => ({
+        id: item.id,
+        attributeName: item.attributeName,
+        attributeValue: item.attributeValue,
+      })),
+      {
+        attributeName: values.attributeName,
+        attributeValue: values.attributeValue,
+        ignoreId: modalMode === "edit" ? editingAttribute?.id : undefined,
+      },
+    );
+    if (conflict) {
+      throw new Error(conflict);
+    }
     if (modalMode === "edit" && editingAttribute) {
-      void trackRequest("Saving firm value…", updateProjectAttribute(projectId, editingAttribute.id, {
+      const record = await trackRequest("Saving firm value…", updateProjectAttribute(projectId, editingAttribute.id, {
         attribute_name: values.attributeName,
         attribute_type: values.attributeType,
         attribute_value: values.attributeValue,
-      })).then((record) => {
-        setAttributes((current) => current.map((item) =>
-          item.id === editingAttribute.id ? toHardcodedAttribute(record) : item,
-        ));
-        notifyProjectAttributesChanged(projectId);
-      }).catch((error) => {
-        setLoadError(error instanceof Error ? error.message : "Unable to update firm value.");
+      }));
+      setAttributes((current) => current.map((item) =>
+        item.id === editingAttribute.id ? toHardcodedAttribute(record) : item,
+      ));
+      rememberFirmValueEdit({
+        projectId,
+        previousName: editingAttribute.attributeName,
+        nextName: record.attribute_name,
       });
+      notifyProjectAttributesChanged(projectId);
       return;
     }
-    void trackRequest("Creating firm value…", createProjectAttribute(projectId, {
+    const record = await trackRequest("Creating firm value…", createProjectAttribute(projectId, {
       attribute_name: values.attributeName,
       attribute_type: values.attributeType,
       attribute_value: values.attributeValue,
-    })).then((record) => {
-      setAttributes((current) => [toHardcodedAttribute(record), ...current]);
-      notifyProjectAttributesChanged(projectId);
-    }).catch((error) => {
-      setLoadError(error instanceof Error ? error.message : "Unable to create firm value.");
-    });
+    }));
+    setAttributes((current) => [toHardcodedAttribute(record), ...current]);
+    notifyProjectAttributesChanged(projectId);
   };
 
   const handleImportAttributes = (rows: HardcodedAttribute[]) => {
@@ -160,7 +199,7 @@ function AttributesPageContent() {
             attribute_ids: attributeIds,
           }),
         ),
-      ).then(() => listProjectAttributes(projectId)),
+      ).then(() => listProjectAttributes(projectId, undefined, { bypassCache: true })),
     )
       .then((records) => {
         setAttributes(records.map(toHardcodedAttribute));

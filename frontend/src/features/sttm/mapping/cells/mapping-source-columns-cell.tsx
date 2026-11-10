@@ -34,6 +34,8 @@ export type SourceMappingType =
   | 'lower'
   | 'trim';
 
+export const CREATE_FIRM_VALUE_OPTION_VALUE = '+create-attribute';
+
 const DIRECT_LIKE_FUNCTION_LABELS: Partial<Record<SourceMappingType, string>> = {
   upper: 'UPPER',
   lower: 'LOWER',
@@ -62,8 +64,9 @@ type MappingSourceColumnsCellProps = {
   options: AiaAutocompleteOption[];
   onChange: (value: string) => void;
   attributeName?: string | null;
-  attributeOptions?: Array<{ label: string; value: string }>;
+  attributeOptions?: Array<{ label: string; value: string; hint?: string }>;
   onAttributeChange?: (value: string) => void;
+  onCreateAttribute?: () => void;
   onAttributeMenuOpen?: () => void;
   isLoadingAttributeOptions?: boolean;
   onPreProcess?: () => void;
@@ -191,6 +194,7 @@ export const MappingSourceColumnsCell = ({
   attributeName,
   attributeOptions = [],
   onAttributeChange,
+  onCreateAttribute,
   onAttributeMenuOpen,
   isLoadingAttributeOptions = false,
   onPreProcess,
@@ -331,8 +335,22 @@ export const MappingSourceColumnsCell = ({
             label=""
             fullWidth
             size="small"
+            searchable
+            searchPlaceholder="Search firm values"
+            noResultsMessage="No matching firm values"
+            emptyMessage={
+              isLoadingAttributeOptions ? 'Loading firm values...' : 'No firm values found'
+            }
+            pinnedOptionValue={onCreateAttribute ? CREATE_FIRM_VALUE_OPTION_VALUE : undefined}
             value={attributeName ?? ''}
-            options={attributeOptions}
+            options={
+              onCreateAttribute
+                ? [
+                    ...attributeOptions,
+                    { label: 'Create Attribute', value: CREATE_FIRM_VALUE_OPTION_VALUE },
+                  ]
+                : attributeOptions
+            }
             placeholder={
               isLoadingAttributeOptions
                 ? 'Loading firm values...'
@@ -341,9 +359,14 @@ export const MappingSourceColumnsCell = ({
                   : 'Select firm value...'
             }
             onOpen={onAttributeMenuOpen}
-            onChange={(next) => onAttributeChange?.(
-              Array.isArray(next) ? next[0] ?? '' : next,
-            )}
+            onChange={(next) => {
+              const value = Array.isArray(next) ? next[0] ?? '' : next;
+              if (value === CREATE_FIRM_VALUE_OPTION_VALUE) {
+                onCreateAttribute?.();
+                return;
+              }
+              onAttributeChange?.(value);
+            }}
             sx={{
               ...MAPPING_TABLE_SECONDARY_INPUT_SX,
               '& .MuiOutlinedInput-root': {
