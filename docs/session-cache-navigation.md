@@ -21,3 +21,7 @@ No UI styling, fonts, backend authorization rules, environment files or client a
 All 33 frontend regression scripts and TypeScript pass. Added/extended checks cover long-lived identity and data caches, restored stale project lists, background refresh/outages, request deduplication, autosave summary deltas, absolute detail timestamps, stale aggregate/save races, saved and unsaved step navigation, explicit new/upload handling, initial cached list rendering, same-user role changes, cross-tab identity changes and old-session 401 fencing. Existing mapping, assistant continuity, upload and persistence assertions remain intact, including the 34 persistence regressions.
 
 These are deterministic frontend/service tests; client browser/SPCS network timing is not inferred from them. No backend code changed in this follow-up.
+
+## Entry-screen correction
+
+The shell, header and navigation now render immediately for dashboard and mapping URLs. Identity bootstrap no longer replaces them with a full-screen “Checking your session” or “Redirecting to sign in” view. The shared identity request still prepares scoped page reads before their content mounts, avoiding an initial-response/cache-identity race; it is deduplicated with the header request. Permission and service errors remain visible, and rejected sessions retain backend cookie clearing. A new tab still needs normal identity/data initialization; this change removes the separate blocking session screen, not backend authentication.

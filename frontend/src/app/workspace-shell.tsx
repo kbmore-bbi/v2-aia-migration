@@ -18,16 +18,18 @@ export default function WorkspaceShell({ children }: { children: ReactNode }) {
     <div className="flex h-screen flex-col overflow-hidden">
       {showHeader ? <AppHeader /> : null}
       <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-        <AppShellGate>{children}</AppShellGate>
+        <AppShellGate>
+          {showHeader ? <SessionGate>{children}</SessionGate> : children}
+        </AppShellGate>
       </div>
     </div>
   );
 
   return (
     <WorkspaceProviders>
-      {/* Public pages (/home, /landing) have no session yet; every other screen
-          waits for /auth/session and sends signed-out users to /home. */}
-      {showHeader ? <SessionGate>{shell}</SessionGate> : shell}
+      {/* Render navigation immediately. Identity bootstrap only coordinates
+          scoped page reads; it must not replace the app with a session screen. */}
+      {shell}
     </WorkspaceProviders>
   );
 }

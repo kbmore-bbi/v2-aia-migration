@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useState, type ReactNode } from "react";
-import { AiaBox, AiaCircularProgress } from "@/components/ui";
+import { AiaBox } from "@/components/ui";
 import { AiaText } from "@/components/ui/aia-text";
 import { textStyleCssVars } from "@/config/typography-tokens";
 import { AppError } from "@/api/errors/app-error";
@@ -18,8 +18,8 @@ function isNotSignedIn(error: unknown) {
 }
 
 /**
- * Blocks signed-in screens until `/api/v1/auth/session` answers.
- * - While it loads: a spinner (screens would otherwise render with empty data).
+ * Coordinates identity-scoped page reads without blocking the app shell.
+ * - Bootstrap has no separate loading screen; header/navigation render immediately.
  * - 401 clears the rejected cookie before returning to the public sign-in page.
  * - Permission denial and temporary failures remain distinct, without redirecting.
  */
@@ -61,8 +61,9 @@ export default function SessionGate({ children }: { children: ReactNode }) {
   if (status === "ready") {
     return <>{children}</>;
   }
+  if (status === "checking" || status === "signed-out") return null;
 
-  // Checking, or on the way to /home: keep the screen behind a spinner.
+  // Only genuine permission/service failures need a page-level explanation.
   return (
     <AiaBox
       role="status"
@@ -78,11 +79,9 @@ export default function SessionGate({ children }: { children: ReactNode }) {
         backgroundColor: "var(--color-app-bg)",
       }}
     >
-      <AiaCircularProgress size={32} />
       <AiaText sx={{ ...textStyleCssVars("secondaryText") }}>
         {status === "denied" ? "Your account does not have permission to access this workspace. Contact your administrator."
-          : status === "unavailable" ? "Session verification is unavailable. Please reload to retry."
-          : status === "signed-out" ? "Redirecting to sign in…" : "Checking your session…"}
+          : "Session verification is unavailable. Please reload to retry."}
       </AiaText>
     </AiaBox>
   );

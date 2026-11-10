@@ -18,3 +18,10 @@ async function homeProbe(valid){
  for(let i=0;i<15;i++)await Promise.resolve();return events;
 }
 (async()=>{for(const fails of [false,true]){const events=await probe(401,fails);assert.ok(events.indexOf('cookie-clear')<events.indexOf('/home'));}assert.deepEqual(await probe(403),['denied']);assert.deepEqual(await probe(503),['unavailable']);assert.deepEqual(await probe(200,false,401),['ready','signed-out','local-clear','cookie-clear','/home']);assert.deepEqual(await probe(200,false,403),['ready','denied']);assert.deepEqual(await homeProbe(true),['/dashboard']);assert.deepEqual(await homeProbe(false),[false]);console.log('Session redirect: valid session goes to dashboard; expired cookie, backend clearing, offline clearing, permissions and service failures pass.');})().catch(e=>{console.error(e);process.exitCode=1});
+// The app shell must never be replaced by the initial token-check screen.
+const gateSource=fs.readFileSync(gateFile,'utf8');
+assert.doesNotMatch(gateSource,/Checking your session|Redirecting to sign in|AiaCircularProgress/);
+assert.match(gateSource,/status === "checking" \|\| status === "signed-out"\) return null/);
+const shellSource=fs.readFileSync(path.resolve(__dirname,'../src/app/workspace-shell.tsx'),'utf8');
+assert.match(shellSource,/<AppShellGate>\s*\{showHeader \? <SessionGate>\{children\}<\/SessionGate> : children\}/);
+assert.doesNotMatch(shellSource,/<SessionGate>\{shell\}<\/SessionGate>/);
