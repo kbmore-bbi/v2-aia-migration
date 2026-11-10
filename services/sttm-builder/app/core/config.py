@@ -748,7 +748,7 @@ class Settings(BaseSettings):
     automap_fast_path_v1: bool = Field(default=False, alias="AUTOMAP_FAST_PATH_V1")
     automap_fast_project_ids: str = Field(
         default="", alias="AUTOMAP_FAST_PROJECT_IDS",
-        description="Exact CSV allowlist: at most 32 unique positive decimal IDs, each at most 38 digits.",
+        description="Standalone * enables every project; otherwise an exact CSV allowlist of at most 32 unique positive decimal IDs, each at most 38 digits.",
     )
     automap_fast_canary_revision: str = Field(
         default="", alias="AUTOMAP_FAST_CANARY_REVISION",
@@ -769,7 +769,7 @@ class Settings(BaseSettings):
     def validate_fast_project_ids(cls, value):
         if not isinstance(value, str):
             raise ValueError("AUTOMAP_FAST_PROJECT_IDS must be a CSV string")
-        if value == "":
+        if value in {"", "*"}:
             return value
         if len(value) > 1247 or not re.fullmatch(r"[1-9][0-9]{0,37}(?:,[1-9][0-9]{0,37}){0,31}", value):
             raise ValueError("AUTOMAP_FAST_PROJECT_IDS requires at most 32 canonical positive decimal IDs of at most 38 digits")
@@ -795,7 +795,7 @@ class Settings(BaseSettings):
     automap_local_sso_enabled: bool = Field(default=False, alias="AUTOMAP_LOCAL_SSO_ENABLED")
     automap_fast_batch_targets: int = Field(default=4, ge=1, le=8, alias="AUTOMAP_FAST_BATCH_TARGETS")
     automap_fast_max_in_flight: int = Field(default=8, ge=1, le=32, alias="AUTOMAP_FAST_MAX_IN_FLIGHT")
-    automap_fast_batch_seconds: int = Field(default=60, ge=10, le=180, alias="AUTOMAP_FAST_BATCH_SECONDS")
+    automap_fast_batch_seconds: int = Field(default=60, ge=10, le=600, alias="AUTOMAP_FAST_BATCH_SECONDS")
     automap_fast_job_seconds: int = Field(default=180, ge=60, le=600, alias="AUTOMAP_FAST_JOB_SECONDS")
 
     @model_validator(mode="after")
