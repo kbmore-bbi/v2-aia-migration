@@ -8,6 +8,7 @@ import {
   LockOutlinedIcon,
 } from '@/utils/icons';
 
+import AdminResourceActions from '@/features/administration/resources/AdminResourceActions';
 import type { ProjectItem } from "./projects-data";
 import ProjectCardMeta from "./project-card-meta";
 import ProjectProgressBar from "./project-progress-bar";
@@ -52,7 +53,7 @@ export default function ProjectCard({
     >
       <AiaBox sx={{ p: 2 }}>
         <AiaBox sx={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 1.5 }}>
-          <AiaBox sx={{ display: "flex", alignItems: "flex-start", gap: 1.25, minWidth: 0 }}>
+          <AiaBox sx={{ display: "flex", alignItems: "flex-start", gap: 1.25, minWidth: 0, flex: 1 }}>
             <AiaBox
               sx={{
                 width: 40,
@@ -69,7 +70,7 @@ export default function ProjectCard({
               <FolderOutlinedIcon sx={{ fontSize: 20 }} />
             </AiaBox>
             <AiaBox sx={{ minWidth: 0 }}>
-              <AiaText sx={{ fontSize: 15, fontWeight: 700, color: "var(--aia-text-color)", lineHeight: 1.25 }}>
+              <AiaText title={project.name} sx={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", fontSize: 15, fontWeight: 700, color: "var(--aia-text-color)", lineHeight: 1.25 }}>
                 {project.name}
               </AiaText>
               <AiaText
@@ -88,7 +89,10 @@ export default function ProjectCard({
               </AiaText>
             </AiaBox>
           </AiaBox>
+          <AiaBox sx={{ display: "flex", alignItems: "center", ml: "auto", flexShrink: 0 }}>
+          <AdminResourceActions kind="project" id={project.id} name={project.name}/>
           <KeyboardArrowRightRoundedIcon sx={{ fontSize: 18, color: "#94A3B8", mt: 0.25, flexShrink: 0 }} />
+          </AiaBox>
         </AiaBox>
 
         <AiaBox sx={{ mt: 1.75 }} data-tour={tourTarget(TOUR_TARGETS.projectsCardCoverage)}>

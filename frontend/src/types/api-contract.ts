@@ -85,6 +85,8 @@ export type RelationNode = {
   physical_view_name?: string | null;
   sql_text?: string | null;
   original_cte_name?: string | null;
+  definition_sql?: string | null;
+  query_scope?: Record<string, unknown> | null;
   output_columns?: Array<Record<string, unknown>>;
   column_semantics?: Array<Record<string, unknown>>;
   grain?: string | null;
@@ -363,6 +365,13 @@ export type STTMBuilderRequestData = {
 
 export type MappingOption = {
   original_confidence_score?: number | null;
+  transformation_confidence_score?: number | null;
+  confidence_policy_version?: string | null;
+  confidence_provenance?: Record<string, unknown>;
+  rule_candidate_id?: string | null;
+  rule_stage?: string | null;
+  rule_stage_reason?: string | null;
+  rule_definition_hash?: string | null;
   source_attributes: string[];
   confidence_score: number;
   confidence_reason?: string | null;
@@ -412,9 +421,12 @@ export type AutoMapCandidate = Omit<MappingOption, "confidence_score"> & {
 export type AutoMapSuggestion = {
   recommendation_status?: "pending" | "saved";
   suggestion_id: string;
-  kind: "relationship" | "value" | "business_rule" | "source_data" | "outside_selection" | "evidence";
+  kind: "relationship" | "value" | "business_rule" | "source_data" | "outside_selection" | "evidence" | "cte" | "transformation";
   message: string;
   source_references: string[];
+  dependency_proposal?: {target_columns: string[]; evidence_ids: string[]; publication_version_id?: string | null;
+    ctes: Array<Record<string, unknown>>; joins: Array<Record<string, unknown>>;
+    transformation?: string | null; population?: unknown} | null;
   join_recommendation?: {left_relation_id?: string | null; right_relation_id?: string | null;
     join_type?: "INNER" | "LEFT" | "RIGHT" | "FULL" | null;
     conditions?: Array<{left_column?: string; right_column?: string; operator?: string; connector?: string}>} | null;
@@ -779,6 +791,8 @@ export type MappingSqlReviewResponse = {
 export type MappingSqlPreviewColumn = {
   name: string;
   data_type: string;
+  key?: string | null;
+  sql_name?: string | null;
 };
 
 export type MappingSqlPreviewRow = {

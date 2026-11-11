@@ -304,7 +304,7 @@ def _bindings(store: AutoMapContext, context: dict) -> tuple[dict, dict]:
         metadata["value_bindings"] = [{key: value for key, value in binding.items() if key != "resolved_value"}
                                       for binding in metadata["value_bindings"] or []]
     metadata["nodes"] = [{key: deepcopy(value) for key, value in node.items()
-                          if key not in {"output_columns", "column_semantics", "sql_text"}} for node in nodes]
+                          if key not in {"output_columns", "column_semantics", "sql_text", "definition_sql", "query_scope"}} for node in nodes]
     return bindings, {"graph": metadata, "legal_outer_relation_ids": sorted(connected),
                       "driving_relation_id": driver}
 
@@ -498,7 +498,7 @@ def prepare_scan_context(store: AutoMapContext, *, owner_id: str,
         if node.get("sql_text") or identity not in {item.get("relation_id") for item in graph["graph"]["nodes"]}:
             local_record("lineage", {"relation_id": identity, "eligible": False,
                                      "node": {key: value for key, value in node.items()
-                                              if key not in {"output_columns", "column_semantics"}}},
+                                              if key not in {"output_columns", "column_semantics", "definition_sql", "query_scope"}}},
                          canonical_owner(node))
     for value in context.get("derived_source_lineage") or []:
         local_record("context_lineage", {"eligible": False, "value": value}, canonical_owner(value))

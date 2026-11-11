@@ -3,13 +3,15 @@ const test=require('node:test');
 const fs=require('node:fs');const path=require('node:path');const ts=require('typescript');const Module=require('node:module');
 const root=path.resolve(__dirname,'../src');const cache=new Map();
 const mocks={};
+let attributesResult=async()=>[];
+let tablesResult=async()=>[];
 let compileResult=async()=>({valid:true,ready:true,unresolved_placeholders:[],warnings:[]});
 function load(file){
  if(cache.has(file))return cache.get(file).exports;
  const loaded=new Module(file,module);cache.set(file,loaded);
  loaded.require=request=>{
   if(request==='@/api/axiosInstance')return {getApiErrorMessage:(error,fallback)=>error.message||fallback};
-  if(request==='@/services/dbService')return {dbService:{compileMappingSql:payload=>compileResult(payload)}};
+  if(request==='@/services/dbService')return {dbService:{compileMappingSql:payload=>compileResult(payload),getTableAttributes:names=>attributesResult(names),getSchemaTables:(db,schema)=>tablesResult(db,schema)}};
   if(request==='@/services/projectService')return {listProjectAttributes:async()=>[]};
   if(request.startsWith('@/services/')){
    if(!mocks[request])mocks[request]=new Proxy({},{get:(_target,key)=> key==='then'?undefined:(...args)=>{const fn=mocks[`${request}:${String(key)}`];return fn?fn(...args):{};}});
@@ -368,7 +370,7 @@ test('unvalidated and partially invalid definitions remain visible working text 
   {...blankRow('value','VALUE'),mappingMode:'attribute',attributeName:'MissingFirm'},
   {...blankRow('custom','CUSTOM'),nlRule:'Use the business name',rule:'Custom'},blankRow('blank','BLANK')]});
  assert.match(sql,/src.NAME AS SOURCE/);assert.match(sql,/BROKEN\( AS INVALID/);assert.match(sql,/\$MissingFirm AS VALUE/);
- assert.match(sql,/<missing expression> AS CUSTOM/);assert.doesNotMatch(sql,/NULL AS|AS BLANK/);
+ assert.match(sql,/-- Pending CUSTOM: Use the business name/);assert.doesNotMatch(sql,/<missing expression>|NULL AS|AS BLANK/);
 });
 
 test('an untouched AI definition receives the new invalid draft without inheriting its old validation',()=>{
@@ -538,4 +540,68 @@ test('validation checks the exact legacy rule definition without silently rewrit
  compileResult=async payload=>{assert.equal(payload.mappings[0].expression,null);assert.equal(payload.mappings[0].rule,'CURRENT_TIMESTAMP()');return {valid:false,ready:false,unresolved_placeholders:[],warnings:['Rule requires an expression']};};
  await assert.rejects(currentStore.dispatch(slice.selectSheetCandidate({mappingId:'name',candidateId:'__current_definition__',validateOnly:true})).unwrap(),error=>/requires an expression/.test(error.message));
  assert.equal(currentStore.getState().sttmBuilder.mappings[0].status,'MAPPED');assert.equal(currentStore.getState().sttmBuilder.mappings[0].rule,'CURRENT_TIMESTAMP()');
+});
+
+test('working SQL keeps unresolved evidence IDs out of projections while preserving authored literal values',()=>{
+ const utils=load(path.join(root,'features/sttm/mapping/mapping-utils.ts'));
+ const sql=utils.buildWorkingMappingSql({sourceQuerySql:'SELECT * FROM D.S.SOURCE a',mappings:[
+  {...blankRow('id','ID'),sourceColumns:['src:unknown.NAME']},
+  {...blankRow('literal','LITERAL'),expression:"'src:customer'"},
+  {...blankRow('ready','READY'),sourceColumns:['a.NAME']} ]});
+ assert.match(sql,/-- Pending ID:/);assert.doesNotMatch(sql,/src:unknown\.NAME AS/);
+ assert.match(sql,/'src:customer' AS LITERAL/);assert.match(sql,/a.NAME AS READY/);
+});
+
+test('calculated confidence survives local revalidation without repeated caps or a model score',()=>{
+ const sheet=load(path.join(root,'features/sttm/mapping/sheet-candidates.ts'));
+ const candidate={...option(),original_confidence_score:null,confidence_score:.82,adjusted_confidence_score:.82,
+  confidence_policy_version:'evidence-v1',confidence_provenance:{score_source:'backend_evidence_fallback',evidence_estimate:.82},
+  scoring_policy_version:sheet.DRAFT_SCORING_POLICY,scoring_issues:[]};
+ assert.equal(sheet.candidateConfidence(candidate),.82);
+ const failed=sheet.refreshCandidateValidation(candidate,{reason:'missing source',category:'source'});
+ assert.equal(sheet.candidateConfidence(failed),.49);
+ const restored=sheet.refreshCandidateValidation(failed);
+ assert.equal(sheet.candidateConfidence(restored),.82);
+ assert.equal(sheet.refreshCandidateValidation(restored).confidence_score,.82);
+ assert.equal(restored.original_confidence_score,null);
+});
+
+
+test('source hydration bounds batches, retains partial successes and clears per-table errors after retry',async()=>{
+ const initial=state();initial.sources=Array.from({length:57},(_,i)=>table(`source${i}`,`T${i}`));
+ const current=store(initial);let active=0,maxActive=0;const sizes=[];let failing=true;
+ attributesResult=async names=>{sizes.push(names.length);active++;maxActive=Math.max(maxActive,active);try{
+  await new Promise(resolve=>setTimeout(resolve,1));
+  if(failing&&names.includes('D.S.T27'))throw new Error('inaccessible table');
+  return names.map(name=>({table:{database:'D',schema:'S',table:name.split('.')[2]},columns:[{column_name:'ID',data_type:'NUMBER'}]}));
+ }finally{active--;}};
+ await current.dispatch(slice.fetchAttributes({qualifiedNames:initial.sources.map(table=>table.qualifiedName),side:'source'}));
+ let result=current.getState().sttmBuilder;
+ assert.equal(result.sourceAttributeGroups.length,56);assert.equal(result.attributeErrors['D.S.T27'],'inaccessible table');
+ assert.ok(sizes.every(size=>size<=25));assert.ok(maxActive<=2);
+ failing=false;await current.dispatch(slice.fetchAttributes({qualifiedNames:['D.S.T27'],side:'source'}));
+ result=current.getState().sttmBuilder;assert.equal(result.sourceAttributeGroups.length,57);assert.equal(result.attributeErrors['D.S.T27'],undefined);
+});
+
+test('catalog count hydration preserves zero counts and ignores results after mapping changes',async()=>{
+ const current=store(state());let release;
+ tablesResult=async()=>[{table_name:'source',row_count:0,column_count:37}];
+ await current.dispatch(slice.fetchSelectedTableCounts(['D.S.source']));
+ assert.equal(current.getState().sttmBuilder.sources[0].rows,'0');assert.equal(current.getState().sttmBuilder.sources[0].columns,37);
+ const delayed=store(state());tablesResult=()=>new Promise(resolve=>{release=resolve;});
+ const task=delayed.dispatch(slice.fetchSelectedTableCounts(['D.S.source']));
+ delayed.dispatch(slice.openSttmFromBackend.pending('next',{sttmId:'different'}));
+ release([{table_name:'source',row_count:999,column_count:99}]);await task;
+ assert.equal(delayed.getState().sttmBuilder.sources.length,0);
+});
+
+test('metadata loading stays active until every concurrent request finishes',async()=>{
+ const current=store(state());const releases={};
+ attributesResult=names=>new Promise(resolve=>{releases[names[0]]=()=>resolve(names.map(name=>({table:{database:'D',schema:'S',table:name.split('.')[2]},columns:[{column_name:'ID',data_type:'NUMBER'}]})));});
+ const first=current.dispatch(slice.fetchAttributes({qualifiedNames:['D.S.first'],side:'source'}));
+ const second=current.dispatch(slice.fetchAttributes({qualifiedNames:['D.S.second'],side:'source'}));
+ releases['D.S.first']();await first;
+ assert.equal(current.getState().sttmBuilder.loadState.attributes,'loading');
+ releases['D.S.second']();await second;
+ assert.equal(current.getState().sttmBuilder.loadState.attributes,'success');
 });

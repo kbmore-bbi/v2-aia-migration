@@ -27,6 +27,7 @@ SKILLS_STAGE_NAME = "STTM_AGENT_SKILLS"
 BASE_SQL_FILES = [
     ROOT_DIR / "infra/snowflake/fir_system/tables/tbl_fir_agent_recommendations.sql",
     ROOT_DIR / "infra/snowflake/create-table-ddl.sql",
+    ROOT_DIR / "infra/snowflake/project-bootstrap-lock.sql",
     ROOT_DIR / "infra/snowflake/sql_upload_recovery_v1.sql",
     ROOT_DIR
     / "infra/snowflake/migrations/20260723_warehouse_routing_conversation_artifacts.sql",
@@ -584,6 +585,18 @@ def read_repository_text(path: Path) -> str:
     return path.read_text(encoding="utf-8-sig")
 
 
+def validate_project_bootstrap_lock(connection, namespace: str) -> None:
+    with connection.cursor() as cursor:
+        cursor.execute(f"SELECT LOCK_KEY, FENCE FROM {namespace}.TBL_PROJECT_BOOTSTRAP_LOCK")
+        rows = cursor.fetchall()
+    from decimal import Decimal
+    if (len(rows) != 1 or rows[0][0] != "project-bootstrap"
+            or isinstance(rows[0][1], bool)
+            or not isinstance(rows[0][1], (int, Decimal))
+            or rows[0][1] < 0 or rows[0][1] != int(rows[0][1])):
+        raise RuntimeError("Invalid project bootstrap lock inventory; expected one project-bootstrap row with a nonnegative integer fence. No automatic repair was performed.")
+
+
 def apply_sql_files(
     connection,
     paths: list[Path],
@@ -610,6 +623,8 @@ def apply_sql_files(
             semantic_native_object=semantic_native_object,
         )
         execute_multi_statement(connection, sql_text, str(path.relative_to(ROOT_DIR)))
+        if path.name == "project-bootstrap-lock.sql":
+            validate_project_bootstrap_lock(connection, namespace)
 
 
 def activate_session(connection, args: argparse.Namespace) -> None:

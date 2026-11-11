@@ -402,6 +402,10 @@ class TargetMappingPatternService:
                     or expression and _LITERAL.match(expression)
                 )
             )
+            # SQL NULL is a reusable expression, not a redacted project identifier.
+            if expression.strip().upper() == 'NULL' or str(constant).strip().upper() == 'NULL':
+                expression = 'NULL'
+                has_project_literal = False
             scope = (
                 "project"
                 if has_project_literal or evidence_class == "explicit_user_correction"
@@ -1896,6 +1900,7 @@ class TargetMappingPatternService:
         discovered_only: bool = False,
         eligible_pattern_ids: list[str] | None = None,
         hard_positive_limit: bool = False,
+        allow_incomplete_metadata: bool = False,
         diagnostics: dict[str, Any] | None = None,
     ) -> list[TargetMappingPatternCandidate]:
         def excluded(pattern_id, target_column, stage, reason, **details):
@@ -1923,6 +1928,7 @@ class TargetMappingPatternService:
                     discovered_only=discovered_only,
                     eligible_pattern_ids=eligible_pattern_ids,
                     hard_positive_limit=hard_positive_limit,
+                    allow_incomplete_metadata=allow_incomplete_metadata,
                     diagnostics=diagnostics,
                 ):
                     candidates.setdefault(candidate.pattern.pattern_id, candidate)
@@ -2136,8 +2142,8 @@ class TargetMappingPatternService:
                 )
             adapted_columns: list[str] = []
             missing_roles: list[str] = []
-            type_checks: list[bool] = []
-            grain_checks: list[bool] = []
+            type_checks: list[bool | None] = []
+            grain_checks: list[bool | None] = []
             historical_profiles = {
                 _semantic_role(str(item.get("physical_name") or "")): item
                 for item in pattern.source_system_profile.get("source_columns") or []
@@ -2159,20 +2165,19 @@ class TargetMappingPatternService:
                         or pattern.target_contract.get("type")
                     )
                     # Unknown is retained as unknown rather than all([]) == True.
-                    if current_type and expected_type:
-                        type_checks.append(
-                            _type_family(current_type) == _type_family(expected_type)
-                        )
+                    type_checks.append(
+                        _type_family(current_type) == _type_family(expected_type)
+                        if current_type and expected_type else None
+                    )
                     current_grain = current_profile.get("grain")
                     expected_grain = (
                         historical_profile.get("grain")
                         or pattern.target_contract.get("grain")
                     )
-                    if current_grain and expected_grain:
-                        grain_checks.append(
-                            str(current_grain).strip().upper()
-                            == str(expected_grain).strip().upper()
-                        )
+                    grain_checks.append(
+                        str(current_grain).strip().upper() == str(expected_grain).strip().upper()
+                        if current_grain and expected_grain else None
+                    )
                 else:
                     missing_roles.append(role)
             required_relationships = {
@@ -2199,13 +2204,19 @@ class TargetMappingPatternService:
                 required_derived <= current_derived if required_derived else True
             )
             roles_ok = not missing_roles if dependency_columns else False
-            types_ok = all(type_checks) if type_checks else None
-            grain_ok = all(grain_checks) if grain_checks else None
-            if exact:
+            # One known mismatch is false; every comparison must be known for true.
+            types_ok = False if False in type_checks else (True if type_checks and None not in type_checks else None)
+            grain_ok = False if False in grain_checks else (True if grain_checks and None not in grain_checks else None)
+            metadata_ok = (types_ok is not False and grain_ok is not False) if allow_incomplete_metadata else bool(types_ok and grain_ok)
+            neutral_value = not dependency_columns and pattern.mapping_recipe.get('expression') == 'NULL'
+            if neutral_value and allow_incomplete_metadata:
+                tier, score, decision = 1, 0.8, 'adapt_pattern'
+                reasons = ['Published intentional SQL NULL; review its applicability to the current target.']
+            elif exact:
                 tier, score = 1, 1.0
                 decision = (
                     "accept_exact_precedent"
-                    if types_ok and grain_ok and relationship_ok and derived_ok
+                    if metadata_ok and relationship_ok and derived_ok
                     else "unresolved"
                 )
                 reasons = ["The historical physical source set is available."]
@@ -2213,11 +2224,11 @@ class TargetMappingPatternService:
                 tier, score = 2, 0.86
                 decision = (
                     "adapt_pattern"
-                    if roles_ok and types_ok and grain_ok and relationship_ok and derived_ok
+                    if roles_ok and metadata_ok and relationship_ok and derived_ok
                     else "unresolved"
                 )
                 reasons = ["The source-system family matches; physical names require validation."]
-            elif roles_ok and types_ok and grain_ok and relationship_ok and derived_ok:
+            elif roles_ok and metadata_ok and relationship_ok and derived_ok:
                 tier, score, decision = 3, 0.72, "adapt_pattern"
                 reasons = [
                     "Historical physical names were replaced with compatible current semantic roles.",
@@ -2242,6 +2253,8 @@ class TargetMappingPatternService:
                 missing.append("compatible_source_types")
             if not grain_ok:
                 missing.append("compatible_source_grain")
+            if allow_incomplete_metadata and (types_ok is None or grain_ok is None):
+                reasons.append('Historical type/grain metadata is incomplete; retain this draft for review.')
             prepare_action = None
             if decision == "unresolved":
                 excluded(identifier, target_column, "applicability", "unresolved_dependencies",

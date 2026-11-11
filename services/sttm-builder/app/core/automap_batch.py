@@ -401,6 +401,11 @@ def invoke_batch(service, req, decision=None):
     started = time.monotonic()
     from app.core.automap_policy import focused_learning, retrieval_diagnostic_summary, source_preparation_issues
     raw_context = STTMAgentRequestEnvelope.from_builder_request(req).model_dump(mode="json", exclude_none=True)
+    if req.meta.get('automap_rules_policy') == 'rules-v2':
+        # The model envelope intentionally omits request metadata. Preserve the
+        # backend-owned policy marker in the private context planner; otherwise
+        # new jobs silently fall back to legacy quote-review and binding gates.
+        raw_context['meta'] = {'automap_generation_policy': 'draft-v3', 'automap_rules_policy': 'rules-v2'}
     raw_context["context"]["learning_context"] = focused_learning(raw_context["context"].get("learning_context") or {})
     store = _FastAutoMapContext(raw_context) if fast_enabled else AutoMapContext(raw_context)
     preparation_issues = source_preparation_issues(raw_context.get("context") or {})
@@ -794,6 +799,11 @@ def invoke_batch(service, req, decision=None):
                 retained_proposals[target] = record_proposal(candidate, retained_proposals.get(target),
                     messages=["Required admission and evidence validation is incomplete."])
                 if candidate.rule_intent:
+                    if req.meta.get('automap_rules_policy') == 'rules-v2':
+                        required_columns = candidate.rule_intent.get('required_columns') or []
+                        if isinstance(required_columns, list) and all(isinstance(reference, str) for reference in required_columns):
+                            candidate = candidate.model_copy(update={'source_dependencies':
+                                list(dict.fromkeys([*candidate.source_dependencies, *required_columns]))})
                     candidate = candidate.model_copy(update={
                         "preprocessing_nl_rule": candidate.preprocessing_nl_rule or candidate.rule_intent.get("description"),
                         "transformation_classification": "complex"})

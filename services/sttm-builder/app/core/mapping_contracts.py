@@ -23,6 +23,19 @@ def has_mapping_definition(row: dict[str, Any]) -> bool:
                 or (text(row.get("rule")) and row["rule"].strip().upper() not in named_rules))
 
 
+def mapping_transformation_text(row: dict[str, Any]) -> str:
+    """Persist actual draft content; category labels are never transformation text."""
+    labels = {'DIRECT', 'IDENTITY', 'VALUE', 'SELECT...', 'CUSTOM', 'UPPER', 'LOWER',
+              'TRIM', 'CAST', 'COALESCE', 'DATE_FORMAT', 'SUBSTRING', 'REPLACE', 'NULLIF', 'CONCATENATE'}
+    for field in ('expression', 'transformation_expr', 'natural_language_rule', 'rule', 'preprocessing_rule'):
+        value = row.get(field)
+        if isinstance(value, str) and value.strip() and value.strip().upper() not in labels:
+            return value
+    if row.get('mapping_mode') in {'constant', 'attribute'} and row.get('constant_value') is not None:
+        return f"CONSTANT({json.dumps(row['constant_value'])})"
+    return ''
+
+
 def optional_identifier(value: Any) -> str | None:
     if value is None:
         return None

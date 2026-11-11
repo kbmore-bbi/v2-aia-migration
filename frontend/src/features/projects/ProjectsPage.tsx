@@ -15,6 +15,7 @@ import { PROJECT_CARD_WIDTH } from "./projects-ui-styles";
 import { PROJECT_COLOR_OPTIONS } from "./project-color-options";
 import {
   createProjectFromTemplate,
+  invalidateProjectSummaries,
   getAllProjectsSummary,
   subscribeProjectMetadata,
   getCachedProjectsSummary,
@@ -87,8 +88,10 @@ export default function ProjectsPage() {
       setProjects((current) => [projectRecordToItem(result.project), ...current]);
       router.push(`/mappings?project=${encodeURIComponent(result.project.project_id)}`);
     } catch (error) {
+      invalidateProjectSummaries();
+      void getAllProjectsSummary(true).then(result=>setProjects(result.projects.map(projectRecordToItem))).catch(()=>{});
       if (process.env.NODE_ENV === "development") {
-        console.warn("Project creation failed; backend did not persist the project.", error);
+        console.warn("Project creation response failed; retry the retained request to recover its committed result.", error);
       }
       throw error;
     }

@@ -458,6 +458,7 @@ function renderReviewRow(row,{sourceCell=false,open=null,fullRow=false}={}) {
    if(request==='@/utils/icons')return new Proxy({},{get:()=>()=>null});
    if(request.includes('tour-targets'))return {TOUR_TARGETS:{}};
    if(request.endsWith('mapping-confidence-groups'))return h.loadPure(path.resolve(__dirname,'../src/features/sttm/mapping/mapping-confidence-groups.ts'));
+   if(request.endsWith('join-predicate'))return h.loadPure(path.resolve(__dirname,'../src/features/sttm/source-target/join-predicate.ts'));
    if(request.endsWith('sheet-candidates'))return sheet.exports;
    if(request.endsWith('mapping-review-model'))return review;
    if(request.endsWith('review-navigation'))return navigation;
@@ -483,7 +484,7 @@ test('historical candidates retain evidence and render disabled without diagnost
  const old=candidate('historical',{scoring_policy_version:undefined,confidence_score:.99,validation_status:'invalid',confidence_reason:'Historical business reason'});
  const row={...h.blank(),aiCandidates:[old]};
  const html=renderReviewRow(row,{open:'candidates'});
- assert.match(html,/Historical business reason/);assert.match(html,/Confidence: 99%/);
+ assert.match(html,/Historical business reason/);assert.match(html,/Estimated mapping confidence: 99%/);
  assert.match(html,/disabled=""[^>]*>Use candidate/);assert.match(html,/Generate a fresh candidate/);
  assert.doesNotMatch(html,/Technical diagnostics|Review needed/);
  const state=stateFor(row);begin(state);deliver(state,[candidate('fresh')]);
@@ -496,7 +497,7 @@ test('score provenance survives explicit switching and invalid alternatives keep
  const next=candidate('next',{source_attributes:['src.Next'],original_confidence_score:null,adjusted_confidence_score:null,confidence_score:0,validation_status:'invalid'});
  const row={...h.blank(),...sheet.exports.candidateRowUpdates(original),aiCandidates:[original,next]};const state=stateFor(row);
  const html=renderReviewRow(row,{open:'candidates'});
- assert.match(html,/Use candidate/);assert.doesNotMatch(html,/disabled=""[^>]*>Use candidate/);assert.match(html,/Confidence: not available/);assert.doesNotMatch(html,/Confidence: 0%/);
+ assert.match(html,/Use candidate/);assert.doesNotMatch(html,/disabled=""[^>]*>Use candidate/);assert.match(html,/Estimated mapping confidence: not available/);assert.doesNotMatch(html,/Confidence: 0%/);
  await selectionHarness(state).select({mappingId:'NAME',candidateId:'next'});
  const previous=review.alternativeCandidates(row)[0];
  assert.equal(previous.original_confidence_score,.95);assert.equal(previous.adjusted_confidence_score,.49);assert.equal(previous.scoring_policy_version,'draft-caps-v1');assert.deepEqual(previous.scoring_issues,original.scoring_issues);

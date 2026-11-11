@@ -132,7 +132,7 @@ def get_projects_summary(
         f"{principal.snowflake_user or principal.user_id}:"
         f"{principal.snowflake_role or ''}"
     )
-    if settings.backend_read_cache_v1:
+    if settings.backend_read_cache_v1 and request.headers.get('cache-control') != 'no-cache':
         projects, sttms = read_through(
             cache_key,
             ttl_seconds=settings.backend_project_summary_cache_seconds,
@@ -621,3 +621,92 @@ def publish_sttm(
         context={"sttm_id": sttm_id},
         data=data,
     )
+
+
+@router.get('/admin/resources/archived')
+@router.get('/admin/resources/removed')
+def archived_resources(request: Request,
+    service: Annotated[ProjectService, Depends(get_project_service)]):
+    from app.auth.models import AppPersona
+    if get_current_principal(request).app_persona is not AppPersona.ADMIN:
+        raise HTTPException(status_code=403, detail='Only the Admin persona can view archived resources.')
+    items = []
+    for kind, table, key, name in (
+        ('project', service._projects_table, 'PROJECT_ID', 'PROJECT_NAME'),
+        ('mapping', service._sttm_table, 'STTM_ID', 'STTM_NAME'),
+    ):
+        meta = 'PROJECT_METADATA' if kind == 'project' else 'STTM_METADATA'
+        rows = service._session.sql(f"""SELECT TO_VARCHAR({key}) AS ID, {name} AS NAME, STATUS,
+            {meta}:removal:at::VARCHAR AS REMOVED_AT,
+            IFF(UPPER(STATUS) = 'DELETED', DATEADD(day, 30, TRY_TO_TIMESTAMP_TZ({meta}:removal:at::VARCHAR)), NULL) AS RECOVERABLE_UNTIL
+            FROM {table} WHERE UPPER(STATUS) = 'ARCHIVED'
+            OR (UPPER(STATUS) = 'DELETED' AND TRY_TO_TIMESTAMP_TZ({meta}:removal:at::VARCHAR) >= DATEADD(day, -30, CURRENT_TIMESTAMP()))
+            ORDER BY {name}""").collect()
+        for row in rows:
+            data = row.as_dict() if hasattr(row, 'as_dict') else dict(row)
+            items.append({'id': data['ID'], 'name': data['NAME'] or data['ID'], 'kind': kind, 'status': data['STATUS'], 'removed_at': str(data.get('REMOVED_AT') or ''), 'recoverable_until': str(data.get('RECOVERABLE_UNTIL') or '')})
+    return build_response_envelope(operation='admin.resources.archived', request=request,
+        actor=_actor_from_request(request), data=items)
+
+
+@router.post('/admin/resources/{kind}/{resource_id}/{action}')
+def manage_resource(kind: str, resource_id: str, action: str, request: Request,
+                    service: Annotated[ProjectService, Depends(get_transactional_project_service)]):
+    from app.auth.models import AppPersona
+    if get_current_principal(request).app_persona is not AppPersona.ADMIN:
+        raise HTTPException(status_code=403, detail='Only the Admin persona can manage projects and mappings.')
+    if kind not in {'project', 'mapping'} or action not in {'archive', 'delete', 'restore'}:
+        raise HTTPException(status_code=422, detail='Unsupported resource action')
+    table = service._projects_table if kind == 'project' else service._sttm_table
+    key = 'PROJECT_ID' if kind == 'project' else 'STTM_ID'
+    meta = 'PROJECT_METADATA' if kind == 'project' else 'STTM_METADATA'
+    status = {'archive': 'ARCHIVED', 'delete': 'DELETED', 'restore': 'RESTORED'}[action]
+    service._session.sql('BEGIN').collect()
+    try:
+        if action == 'restore':
+            # Restore only rows with recorded pre-archive state. Never guess a
+            # published/draft status, or revive a separately removed child.
+            parent_guard = '' if kind == 'project' else f" AND EXISTS (SELECT 1 FROM {service._projects_table} P WHERE P.PROJECT_ID = RESOURCE.PROJECT_ID AND UPPER(P.STATUS) NOT IN ('ARCHIVED','DELETED'))"
+            sql = f"""UPDATE {table} AS RESOURCE SET STATUS = {meta}:removal:previous_status::VARCHAR,
+                RUNTIME_SUPPRESSED = COALESCE({meta}:removal:previous_suppressed::BOOLEAN, FALSE),
+                {meta} = OBJECT_DELETE({meta}, 'removal')
+                WHERE TO_VARCHAR({key}) = ? AND (UPPER(STATUS) = 'ARCHIVED' OR (UPPER(STATUS) = 'DELETED' AND TRY_TO_TIMESTAMP_TZ({meta}:removal:at::VARCHAR) >= DATEADD(day, -30, CURRENT_TIMESTAMP())))
+                AND {meta}:removal:previous_status IS NOT NULL {parent_guard}"""
+            params = [resource_id]
+        else:
+            sql = f"""UPDATE {table} SET STATUS = ?, RUNTIME_SUPPRESSED = TRUE,
+                {meta} = OBJECT_INSERT(COALESCE({meta}, OBJECT_CONSTRUCT()), 'removal',
+                    OBJECT_CONSTRUCT('action', ?, 'actor', ?, 'at', TO_VARCHAR(CURRENT_TIMESTAMP()),
+                        'previous_status', STATUS, 'previous_suppressed', COALESCE(RUNTIME_SUPPRESSED, FALSE)), TRUE)
+                WHERE TO_VARCHAR({key}) = ? AND UPPER(STATUS) NOT IN ('ARCHIVED','DELETED')"""
+            params = [status, action, _user_id(request), resource_id]
+        result = service._session.sql(sql, params=params).collect()
+        from app.core.async_jobs import AsyncJobService
+        if not AsyncJobService._changed(result):
+            raise HTTPException(status_code=409 if action == 'restore' else 404, detail='Resource is unavailable for this action. Restore its parent first; older archives without saved status require administrative recovery.')
+        if kind == 'project':
+            if action == 'restore':
+                child_sql = f"""UPDATE {service._sttm_table} SET STATUS = STTM_METADATA:removal:previous_status::VARCHAR,
+                    RUNTIME_SUPPRESSED = COALESCE(STTM_METADATA:removal:previous_suppressed::BOOLEAN, FALSE),
+                    STTM_METADATA = OBJECT_DELETE(STTM_METADATA, 'removal')
+                    WHERE TO_VARCHAR(PROJECT_ID) = ? AND (UPPER(STATUS) = 'ARCHIVED' OR (UPPER(STATUS) = 'DELETED' AND TRY_TO_TIMESTAMP_TZ(STTM_METADATA:removal:at::VARCHAR) >= DATEADD(day, -30, CURRENT_TIMESTAMP())))
+                    AND STTM_METADATA:removal:parent_project_id::VARCHAR = ?
+                    AND STTM_METADATA:removal:previous_status IS NOT NULL"""
+                child_params = [resource_id, resource_id]
+            else:
+                child_sql = f"""UPDATE {service._sttm_table} SET STATUS = ?, RUNTIME_SUPPRESSED = TRUE,
+                    STTM_METADATA = OBJECT_INSERT(COALESCE(STTM_METADATA, OBJECT_CONSTRUCT()), 'removal',
+                        OBJECT_CONSTRUCT('action', ?, 'parent_project_id', ?, 'actor', ?, 'at', TO_VARCHAR(CURRENT_TIMESTAMP()),
+                            'previous_status', STATUS, 'previous_suppressed', COALESCE(RUNTIME_SUPPRESSED, FALSE)), TRUE)
+                    WHERE TO_VARCHAR(PROJECT_ID) = ? AND UPPER(STATUS) NOT IN ('ARCHIVED','DELETED')"""
+                child_params = [status, action, resource_id, _user_id(request), resource_id]
+            service._session.sql(child_sql, params=child_params).collect()
+        service._session.sql('COMMIT').collect()
+    except Exception:
+        service._session.sql('ROLLBACK').collect()
+        raise
+    invalidate_read_cache('projects:', 'recommendations:')
+    from app.core.learning_retrieval import invalidate_learning_context_cache
+    invalidate_learning_context_cache()
+    return build_response_envelope(operation='admin.resource.' + action, request=request,
+        actor=_actor_from_request(request), data={'id': resource_id, 'status': status, 'history_retained': True})

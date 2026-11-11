@@ -26,6 +26,7 @@ import {
   fetchSchemas,
   fetchTables,
   fetchAttributes,
+  fetchSelectedTableCounts,
   fetchDerivedSources,
   fetchRelationships,
   runAutoMap as runAutoMapThunk,
@@ -833,6 +834,16 @@ export function SttmBuilderProvider({
     ]);
   }, [dispatch, sessionHydrated, isInSttmBuilder, state.activeProjectId]);
 
+  const selectedCountSignature = JSON.stringify([
+    state.activeSttmId,
+    [...state.sources, ...state.targets].filter(table => table.isSelected).map(table => table.qualifiedName).sort(),
+  ]);
+  useEffect(() => {
+    if (!sessionHydrated || !isInSttmBuilder || state.openSttmStatus === 'loading') return;
+    const [, names] = JSON.parse(selectedCountSignature) as [string | null, string[]];
+    if (names.length) void dispatch(fetchSelectedTableCounts(names));
+  }, [dispatch, selectedCountSignature, sessionHydrated, isInSttmBuilder, state.openSttmStatus]);
+
   // Backend snapshots persist selected table/column contracts, but not the
   // transient Redux attribute groups used by Selection and Derived Source UI.
   // Rehydrate only the missing groups when a saved mapping is reopened so a
@@ -853,6 +864,7 @@ export function SttmBuilderProvider({
     const missingSourceNames = selectedSourceNames.filter(
       (qualifiedName) =>
         !loadedSourceNames.has(qualifiedName)
+        && !state.attributeErrors?.[qualifiedName]
         && !sourceAttributesInFlightRef.current.has(qualifiedName),
     );
     const selectedTarget = resolveSelectedTargetTable(state);
@@ -861,7 +873,7 @@ export function SttmBuilderProvider({
       && state.targetAttributeGroup?.qualifiedName === selectedTarget.qualifiedName
       && state.targetAttributeGroup.columns.length > 0,
     );
-    const missingTargetNames = selectedTarget && !targetLoaded
+    const missingTargetNames = selectedTarget && !state.attributeErrors?.[selectedTarget.qualifiedName] && !targetLoaded
       && !targetAttributesInFlightRef.current.has(selectedTarget.qualifiedName)
       ? [selectedTarget.qualifiedName]
       : [];

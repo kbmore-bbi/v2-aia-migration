@@ -2373,7 +2373,7 @@ function MappingPageContent() {
                               <AiaTableCellPrimitive sx={{ fontSize: '0.8rem', color: '#64748b' }}>{row.index}</AiaTableCellPrimitive>
                               {validatedPreviewData.preview_columns.map((column) => (
                                 <AiaTableCellPrimitive key={`${row.index}-${column.name}`} sx={{ fontSize: '0.82rem', color: "var(--aia-text-color)", whiteSpace: 'nowrap' }}>
-                                  {stringifyPreviewValue(row[column.name])}
+                                  {stringifyPreviewValue(row[column.key ?? column.name])}
                                 </AiaTableCellPrimitive>
                               ))}
                             </AiaTableRowPrimitive>

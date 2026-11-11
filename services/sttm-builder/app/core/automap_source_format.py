@@ -1,5 +1,6 @@
 """Convert source objects only through an unambiguous admitted binding."""
 from copy import deepcopy
+import re
 
 from sqlglot.errors import ParseError, TokenError
 
@@ -11,8 +12,19 @@ def normalize_source_objects(envelope, plan):
     data = value.get("data") if isinstance(value.get("data"), dict) else value
     result = data.get("result") or value.get("result") or {}
     mappings = result.get("mappings") if isinstance(result, dict) else None
-    rows = mappings.values() if isinstance(mappings, dict) else mappings if isinstance(mappings, list) else []
-    cards = [card.body for card in plan.admitted_sources()]
+    rows = list(mappings.items()) if isinstance(mappings, dict) else [(item.get('target_attribute'), item) for item in mappings if isinstance(item, dict)] if isinstance(mappings, list) else []
+    admitted = list(plan.admitted_sources())
+    cards = [card.body for card in admitted]
+    identities = {}
+    for record in admitted:
+        body = record.body
+        reference = f'{body["binding"]["sql_qualifier"]}.{body["column"]}'
+        for identifier in (record.record_id, 'src:' + reference):
+            identities.setdefault(identifier, set()).add(reference)
+
+    def reference(value):
+        matches = identities.get(value, ()) if isinstance(value, str) else ()
+        return next(iter(matches)) if len(matches) == 1 else value
 
     def resolve(item):
         if (type(item) is not dict or set(item) - {"source_column", "source_table", "sql_qualifier"}
@@ -55,15 +67,37 @@ def normalize_source_objects(envelope, plan):
             raise ValueError("Source object does not uniquely match an admitted binding")
         return matches[0]
 
-    for row in rows:
+    rows = [(target, item) for target, row in rows if isinstance(row, dict)
+            for item in [row, *(row.get('candidates') if isinstance(row.get('candidates'), list) else [])]]
+    for target, row in rows:
         if not isinstance(row, dict):
             continue
-        for field in ("source_attributes", "candidate_source_attributes"):
+        if (getattr(getattr(plan, 'store', None), 'original', {}).get('meta') or {}).get('automap_generation_policy') == 'draft-v3':
+            for field in ('confidence_policy_version', 'confidence_provenance', 'transformation_confidence_score', 'rule_stage',
+                          'rule_stage_reason', 'rule_definition_hash', 'rule_candidate_id'):
+                row.pop(field, None)
+            store = getattr(plan, 'store', None)
+            requirements = getattr(store, 'targets', {}).get(target, {})
+            explicit_null = bool(re.search(r'\bSQL\s+NULL\b|\bintentional(?:ly)?\s+(?:SQL\s+)?NULL\b',
+                str(requirements.get('target_description') or ''), re.I))
+            history = getattr(store, 'evidence', {}).get(target, {})
+            published_null = any((record.get('pattern') or record).get('mapping_recipe', {}).get('expression') == 'NULL'
+                and (record.get('pattern') or record).get('validation_status') in {'published', 'validated', 'accepted'}
+                and record.get('applicable') is True
+                for category, records in history.items() if 'target_mapping_patterns' in category for record in records)
+            if (row.get('mapping_mode') in {'constant', 'value', 'literal'} and 'constant_value' in row
+                    and row['constant_value'] is None and (explicit_null or published_null)):
+                row['constant_value'] = 'NULL'
+            score = row.get('confidence_score')
+            row['original_confidence_score'] = score if type(score) in (int, float) and 0 <= score <= 1 else None
+            if row['original_confidence_score'] is None:
+                row['confidence_score'] = 0.0
+        for field in ("source_attributes", "candidate_source_attributes", "source_dependencies", "sources"):
             items = row.get(field)
-            if not isinstance(items, list) or not any(isinstance(item, dict) for item in items):
+            if not isinstance(items, list):
                 continue
             try:
-                converted = [resolve(item) if isinstance(item, dict) else item for item in items]
+                converted = [resolve(item) if isinstance(item, dict) else reference(item) for item in items]
                 if any(type(item) is not str for item in converted):
                     continue
                 row[field] = list(dict.fromkeys(converted))

@@ -1859,6 +1859,8 @@ export type SttmBuilderState = {
   openSttmTargetPage: string | null;
   openSttmErrorMessage: string | null;
   openSttmRequestId: string | null;
+  attributePendingRequests: Record<string, boolean>;
+  attributeErrors: Record<string, string>;
   attributeRequestIds: { source: string | null; target: string | null };
   relationshipRequestId: string | null;
   relationshipScopeKey?: string;
@@ -2470,6 +2472,8 @@ const initialState: SttmBuilderState = {
   openSttmTargetPage: null,
   openSttmErrorMessage: null,
   openSttmRequestId: null,
+  attributePendingRequests: {},
+  attributeErrors: {},
   attributeRequestIds: { source: null, target: null },
   relationshipRequestId: null,
 };
@@ -3105,15 +3109,47 @@ export const fetchTables = createAsyncThunk(
   }
 );
 
+export const fetchSelectedTableCounts = createAsyncThunk(
+  'sttmBuilder/fetchSelectedTableCounts',
+  async (qualifiedNames: string[], {getState}) => {
+    const sttmId = (getState() as {sttmBuilder: SttmBuilderState}).sttmBuilder.activeSttmId;
+    const schemas = new Map<string, {database: string; schema: string}>();
+    qualifiedNames.forEach(name => { const ref = qualifiedTableRefOrNull(name); if (ref) schemas.set(`${ref.database}.${ref.schema}`, ref); });
+    const counts: Array<{name: string; rows: string; columns: number}> = [];
+    const pending = [...schemas.values()]; let next = 0;
+    await Promise.all(Array.from({length: Math.min(2, pending.length)}, async () => {
+      while (next < pending.length) {
+        const ref = pending[next++];
+        try {
+          const tables = await dbService.getSchemaTables(ref.database, ref.schema);
+          tables.forEach(table => counts.push({name: `${ref.database}.${ref.schema}.${table.table_name}`, rows: table.row_count == null ? '--' : String(table.row_count), columns: table.column_count ?? 0}));
+        } catch (error) { console.warn('Catalog counts unavailable', {schema: ref.schema, error}); }
+      }
+    }));
+    return {sttmId, counts};
+  },
+);
+
 /** Fetch attributes/columns for selected source tables. */
 export const fetchAttributes = createAsyncThunk(
   "sttmBuilder/fetchAttributes",
   async (
     { qualifiedNames, side }: { qualifiedNames: string[]; side: "source" | "target" },
-    { getState, rejectWithValue }
+    { getState, rejectWithValue, dispatch }
   ) => {
     const sttmId = (getState() as { sttmBuilder: SttmBuilderState }).sttmBuilder.activeSttmId;
     if (!qualifiedNames.length) return { side, groups: [], sttmId };
+    // Two bounded workers commit each successful batch immediately. A failed
+    // batch is retried table-by-table, retaining successful siblings.
+    if (qualifiedNames.length > 25) {
+      const batches = Array.from({length: Math.ceil(qualifiedNames.length / 25)}, (_, i) => qualifiedNames.slice(i * 25, (i + 1) * 25));
+      let next = 0;
+      await Promise.all(Array.from({length: 2}, async () => {
+        while (next < batches.length && (getState() as {sttmBuilder: SttmBuilderState}).sttmBuilder.activeSttmId === sttmId) await dispatch(fetchAttributes({qualifiedNames: batches[next++], side}));
+      }));
+      return {side, groups: [], sttmId};
+    }
+    const started = performance.now();
     try {
       const attrs = await dbService.getTableAttributes(qualifiedNames);
       const groups: ColumnGroup[] = attrs.map(
@@ -3139,9 +3175,18 @@ export const fetchAttributes = createAsyncThunk(
           ),
         })
       );
+      console.info("Table columns loaded", {tables: qualifiedNames.length, elapsedMs: Math.round(performance.now() - started)});
       return { side, groups, sttmId };
     } catch (err) {
-      return rejectWithValue(getErrorMessage(err, "Unable to load attributes."));
+      if (qualifiedNames.length > 1) {
+        for (const name of qualifiedNames) {
+          if ((getState() as {sttmBuilder: SttmBuilderState}).sttmBuilder.activeSttmId !== sttmId) break;
+          await dispatch(fetchAttributes({qualifiedNames: [name], side}));
+        }
+        return {side, groups: [], sttmId};
+      }
+      console.warn("Table columns failed", {tables: qualifiedNames.length, elapsedMs: Math.round(performance.now() - started), error: getErrorMessage(err, "Metadata request failed")});
+      return rejectWithValue({sttmId, message: getErrorMessage(err, "Unable to load attributes.")});
     }
   }
 );
@@ -6165,9 +6210,18 @@ export const sttmBuilderSlice = createSlice({
         state.errorState.tablesBySchema[key] = p.message;
       });
 
+    builder.addCase(fetchSelectedTableCounts.fulfilled, (state, action) => {
+      if (action.payload.sttmId !== state.activeSttmId) return;
+      for (const table of [...state.sources, ...state.targets]) {
+        const count = action.payload.counts.find(item => sqlIdentifierKey(item.name) === sqlIdentifierKey(table.qualifiedName));
+        if (count) { table.rows = count.rows; if (count.columns > 0) table.columns = count.columns; }
+      }
+    });
+
     // ── fetchAttributes ──
     builder
       .addCase(fetchAttributes.pending, (state, action) => {
+        state.attributePendingRequests[action.meta.requestId] = true;
         state.loadState.attributes = "loading";
         state.attributeRequestIds[action.meta.arg.side] = action.meta.requestId;
         if (action.meta.arg.side === "target") {
@@ -6175,9 +6229,13 @@ export const sttmBuilderSlice = createSlice({
         }
       })
       .addCase(fetchAttributes.fulfilled, (state, action) => {
+        delete state.attributePendingRequests[action.meta.requestId];
+        state.loadState.attributes = Object.keys(state.attributePendingRequests).length ? "loading" : "idle";
         if (!action.payload) return;
         const { side, groups, sttmId } = action.payload;
         if (sttmId !== state.activeSttmId) return;
+        groups.forEach(group => { delete state.attributeErrors[group.qualifiedName]; });
+        state.errorState.attributes = undefined;
         // Source metadata is hydrated incrementally. A later request can cover
         // newly selected tables while an earlier request is still running, so
         // both valid result sets must be merged. Target selection remains
@@ -6203,17 +6261,22 @@ export const sttmBuilderSlice = createSlice({
           mergeColumnsIntoBranch(state.targetDatabases, groups);
         }
         state.attributeRequestIds[side] = null;
-        state.loadState.attributes = "success";
+        state.loadState.attributes = Object.keys(state.attributePendingRequests).length ? "loading" : "success";
       })
       .addCase(fetchAttributes.rejected, (state, action) => {
+        delete state.attributePendingRequests[action.meta.requestId];
+        state.loadState.attributes = Object.keys(state.attributePendingRequests).length ? "loading" : "idle";
         const side = action.meta.arg.side;
         if (
           side === "target"
           && state.attributeRequestIds[side] !== action.meta.requestId
         ) return;
         state.attributeRequestIds[side] = null;
-        state.loadState.attributes = "error";
-        state.errorState.attributes = action.payload as string;
+        state.loadState.attributes = Object.keys(state.attributePendingRequests).length ? "loading" : "idle";
+        const failure = action.payload as {sttmId: string | null; message: string} | undefined;
+        if (failure?.sttmId !== state.activeSttmId) return;
+        action.meta.arg.qualifiedNames.forEach(name => { state.attributeErrors[name] = failure?.message ?? 'Columns unavailable'; });
+        state.errorState.attributes = undefined;
       });
 
     // ── fetchRelationships ──
@@ -6868,6 +6931,8 @@ export const sttmBuilderSlice = createSlice({
             for (const table of schema.tables) table.isSelected = false;
           }
         }
+        state.attributePendingRequests = {};
+        state.attributeErrors = {};
         state.attributeRequestIds = { source: null, target: null };
         state.relationshipRequestId = null;
         state.workspaceContextId = null;

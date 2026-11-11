@@ -43,6 +43,7 @@ class AdmissionContext:
     def admitted_sources(self):
         return [record for record in self.admitted_records()
                 if record.kind == "source_column" and record.body.get("eligible") is True
+                and (record.body.get('binding') or {}).get('relation_id') not in getattr(self, 'unproved_derived', set())
                 and (self._preview_mode or self.source_evidence_ready(record.record_id))]
 
     def binding_admissions(self):
@@ -266,6 +267,8 @@ class AdmissionContext:
         return roots
 
     def source_evidence_ready(self, identity):
+        if (self.records[identity].body.get('binding') or {}).get('relation_id') in getattr(self, 'unproved_derived', set()):
+            return False
         if not self.blocks.enabled:
             return True
         # Resolve the exact projection locally without claiming a model read.

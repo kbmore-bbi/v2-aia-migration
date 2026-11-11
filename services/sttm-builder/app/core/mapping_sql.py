@@ -772,6 +772,13 @@ class MappingSqlService:
         graph = self.with_project_values(
             RelationGraphContext.model_validate(snapshot.get("relation_graph") or {}), project_attributes,
         )
+        # Older publication graphs can recover the import's exact lexical definition
+        # from the durable derived-source snapshot, without consulting a later draft.
+        imported = {str(item.get('id')): item for item in snapshot.get('derived_sources') or [] if isinstance(item, dict)}
+        graph = graph.model_copy(update={'nodes': [node.model_copy(update={
+            'definition_sql': node.definition_sql or imported.get(node.relation_id, {}).get('definition_sql'),
+            'query_scope': node.query_scope or imported.get(node.relation_id, {}).get('query_scope'),
+        }) for node in graph.nodes]})
         selected_sources = snapshot.get("source_tables") or []
         from app.schema.common import TableRef
         selected_names = set().union(*(self._physical_dependencies(
@@ -836,25 +843,25 @@ class MappingSqlService:
         if snapshot.get("raw_mapping_sql") and snapshot.get("mapping_sql"):
             if self._artifact_tree(snapshot["raw_mapping_sql"]) != self._artifact_tree(snapshot["mapping_sql"]):
                 raise ValueError("Raw and current publication SQL disagree.")
-        resolved = self.resolve_sql_placeholders(artifact, graph)
+        resolved = self._resolve_publication_sources(self.resolve_sql_placeholders(artifact, graph), allowed_names)
         if self._placeholders_in_sql(resolved):
             raise ValueError("Publication SQL contains unresolved project Values.")
         if not self._physical_dependencies(resolved).issubset(allowed_names):
             raise ValueError("Publication SQL reads a source outside the current selection and selected CTE lineage.")
         tree = self._artifact_tree(resolved)
-        expected = self._artifact_tree(compiled.generated_sql)
+        expected = self._artifact_tree(self._resolve_publication_sources(compiled.generated_sql, allowed_names))
         if isinstance(tree, exp.Insert):
             if tree != expected:
                 raise ValueError("Publication SQL does not match the current mapping and population. Recompile or synchronize SQL edits.")
             query_sql = parse_one(resolved, read="snowflake").expression.sql(dialect="snowflake")
         elif isinstance(tree, exp.Query):
-            if tree != self._artifact_tree(compiled.preview_sql):
+            if tree != self._artifact_tree(self._resolve_publication_sources(compiled.preview_sql, allowed_names)):
                 raise ValueError("Publication SQL does not match the current mapping and population. Recompile or synchronize SQL edits.")
             query_sql = resolved
         else:
             raise ValueError("Publication requires one mapping SELECT or INSERT statement.")
         preview = snapshot.get("mapping_preview_sql")
-        if preview and self._artifact_tree(self.resolve_sql_placeholders(preview, graph)) != self._artifact_tree(query_sql):
+        if preview and self._artifact_tree(self._resolve_publication_sources(self.resolve_sql_placeholders(preview, graph), allowed_names)) != self._artifact_tree(query_sql):
             raise ValueError("Publication preview SQL does not match the published SQL.")
         self._compile_preview_sql(query_sql)
         # Compile the actual INSERT too: SELECT EXPLAIN alone cannot check target types.
@@ -866,6 +873,31 @@ class MappingSqlService:
                 "context_hash": hashlib.sha256(json.dumps({"graph": graph.model_dump(mode="json"),
                     "mappings": [item.model_dump(mode="json") for item in mappings], "filters": filters,
                     "target": target, "project_id": project_id}, sort_keys=True).encode()).hexdigest()}
+
+    @staticmethod
+    def _resolve_publication_sources(sql: str, allowed_names: set[str], *, parent_aliases=()) -> str:
+        """Qualify only physical names with one verified selected catalog identity."""
+        from sqlglot.optimizer.normalize_identifiers import normalize_identifiers
+        from sqlglot.optimizer.scope import traverse_scope
+        tree = normalize_identifiers(parse_one(sql, read='snowflake'), dialect='snowflake')
+        catalog = [json.loads(name) for name in allowed_names]
+        changed = False
+        for scope in traverse_scope(tree):
+            for table in scope.tables:
+                if not isinstance(scope.sources.get(table.alias_or_name), exp.Table):
+                    continue
+                parts = [part.name for part in table.parts]
+                if len(parts) >= 3 or (len(parts) == 1 and parts[0] in parent_aliases):
+                    continue
+                matches = [candidate for candidate in catalog if candidate[-len(parts):] == parts]
+                if len(matches) != 1:
+                    raise ValueError('Publication source is absent or ambiguous in the selected catalog: ' + table.sql(dialect='snowflake'))
+                changed = True
+                qualified = exp.Table(this=exp.to_identifier(matches[0][-1], quoted=True),
+                    db=exp.to_identifier(matches[0][-2], quoted=True), catalog=exp.to_identifier(matches[0][-3], quoted=True))
+                for key in ('this', 'db', 'catalog'):
+                    table.set(key, qualified.args[key])
+        return tree.sql(dialect='snowflake') if changed else sql
 
     @staticmethod
     def _physical_dependencies(sql: str, *, parent_aliases: set[str] | None = None) -> set[str]:
@@ -928,7 +960,7 @@ class MappingSqlService:
                 if node.physical_view_name and node.physical_view_name == record.get("physical_view_name"):
                     branch_names.update(cls._physical_dependencies("SELECT 1 FROM " + node.physical_view_name))
             parent_aliases = {cls._sql_alias_key(nodes[parent].alias) for parent in node.parent_relation_ids if parent in nodes}
-            dependencies = cls._physical_dependencies(node.sql_text, parent_aliases=parent_aliases) if node.sql_text else set()
+            dependencies = cls._physical_dependencies(cls._resolve_publication_sources(node.sql_text, branch_names, parent_aliases=parent_aliases), parent_aliases=parent_aliases) if node.sql_text else set()
             if node.physical_view_name and not node.sql_text:
                 dependencies.update(cls._physical_dependencies("SELECT 1 FROM " + node.physical_view_name))
             if not dependencies.issubset(branch_names):
@@ -962,8 +994,7 @@ class MappingSqlService:
                     continue  # SELECT aliases in ORDER BY/GROUP BY are not sources.
                 owner = scope
                 if column.db or column.catalog:
-                    safe_alias_match = False
-                    break
+                    continue  # Physical qualified identifiers retain their exact ownership.
                 if column.table:
                     while column.table not in aliases[id(owner)]:
                         if not owner.can_be_correlated or owner.parent is None:
@@ -971,16 +1002,20 @@ class MappingSqlService:
                             break
                         owner = owner.parent
                     if owner is None:
-                        safe_alias_match = False
-                        break
+                        continue  # Keep unresolved references exact; EXPLAIN still checks them.
                     binding = aliases[id(owner)][column.table]
                 elif len(aliases[id(scope)]) == 1 and not scope.can_be_correlated:
                     binding = next(iter(aliases[id(scope)].values()))
                 else:
-                    # Without a column catalog an unqualified correlated/multi-source
-                    # reference cannot be safely attributed. Fall back to exact AST.
-                    safe_alias_match = False
-                    break
+                    # A CTE's explicit output schema can disambiguate an imported
+                    # unqualified projection. Original SQL is compiled before capture,
+                    # so a competing physical column still fails Snowflake validation.
+                    matches = [name for name, (_node, source) in sources[id(scope)].items()
+                               if getattr(source, 'expression', None) is not None
+                               and column.name in source.expression.named_selects]
+                    if len(matches) != 1 or scope.can_be_correlated:
+                        continue  # Leave unknown ownership unchanged, not bound to a driver.
+                    binding = aliases[id(scope)][matches[0]]
                 column_bindings.append((column, binding))
         if safe_alias_match:
             cte_names = {id(scope): f"_publication_cte_{index}"
@@ -1001,6 +1036,10 @@ class MappingSqlService:
                         node.set("this", exp.to_identifier(cte_names[id(source)]))
                 if id(scope) in cte_names:
                     scope.expression.parent.args["alias"].set("this", exp.to_identifier(cte_names[id(scope)]))
+        # Parentheses already determine the parsed operator tree. Removing their
+        # wrapper nodes preserves precedence while tolerating compiler formatting.
+        for node in list(tree.find_all(exp.Paren)):
+            node.replace(node.this)
         for node in tree.walk():
             node.comments = None
             if isinstance(node, exp.Identifier) and node.args.get("quoted") and re.fullmatch(r"[A-Z_][A-Z0-9_$]*", node.name):
@@ -1560,7 +1599,30 @@ class MappingSqlService:
             if dependencies and definition.args.get("with_"):
                 continue
             if dependencies:
-                definition.set("with_", exp.With(expressions=dependencies))
+                # Only a parser-captured original definition authorizes restoring
+                # its lexical WITH siblings. Generic self-contained CTEs stay nested.
+                original_definition = parse_one(node.definition_sql, read='snowflake') if node.definition_sql else None
+                hoist = bool(node.query_scope and original_definition == definition)
+                dep_keys = {MappingSqlService._sql_alias_key(cte.args['alias'].this) for cte in dependencies}
+                if hoist:
+                    for scope in traverse_scope(query):
+                        for table in scope.tables:
+                            if (not table.db and not table.catalog
+                                    and MappingSqlService._sql_alias_key(table.this) in dep_keys
+                                    and isinstance(scope.sources.get(table.alias_or_name), exp.Table)):
+                                hoist = False  # A new outer CTE could capture a physical name.
+                current_definitions = {MappingSqlService._sql_alias_key(cte.args['alias'].this): cte for cte in outer_ctes.expressions}
+                if hoist and any(key in current_definitions and current_definitions[key].this != cte.this
+                                 for cte in dependencies
+                                 for key in [MappingSqlService._sql_alias_key(cte.args['alias'].this)]):
+                    hoist = False
+                if hoist:
+                    position = outer_ctes.expressions.index(outer)
+                    additions = [cte for cte in dependencies
+                                 if MappingSqlService._sql_alias_key(cte.args['alias'].this) not in current_definitions]
+                    outer_ctes.set('expressions', [*outer_ctes.expressions[:position], *additions, *outer_ctes.expressions[position:]])
+                else:
+                    definition.set("with_", exp.With(expressions=dependencies))
             outer.set("this", definition)
             candidate = original.name.upper()
             # An unqualified physical table in any sibling/nested scope can be
@@ -2524,17 +2586,28 @@ class MappingSqlService:
         )
         dataframe = self._session.sql(preview_query)
         rows = dataframe.collect()
-        columns = [
-            MappingSqlPreviewColumn(name=field.name, data_type=str(field.datatype))
-            for field in dataframe.schema.fields
-        ]
-        serialized_rows = [
-            MappingSqlPreviewRow(
-                values=json.loads(json.dumps(row.as_dict(recursive=True), default=str))
-            )
-            for row in rows
-        ]
-        return _QueryExecutionResult(columns=columns, rows=serialized_rows)
+        return self._serialize_preview_result(dataframe.schema.fields, rows)
+
+    @staticmethod
+    def _serialize_preview_result(fields, rows) -> _QueryExecutionResult:
+        # Snowpark schema names use SQL quoting; Row.as_dict keys are output names.
+        # Remove exactly one SQL quoting layer and retain case, dots and embedded quotes.
+        columns = []
+        for field in fields:
+            sql_name = field.name
+            key = sql_name[1:-1].replace('""', '"') if sql_name.startswith('"') and sql_name.endswith('"') else sql_name
+            columns.append(MappingSqlPreviewColumn(name=key, key=key, sql_name=sql_name,
+                                                   data_type=str(field.datatype)))
+        keys = [column.key for column in columns]
+        if len(set(keys)) != len(keys):
+            raise ValueError('Preview output names are ambiguous; use unique column aliases.')
+        serialized = []
+        for row in rows:
+            values = row.as_dict(recursive=True)
+            if any(key not in values for key in keys):
+                raise ValueError('Preview output schema does not match the returned row keys.')
+            serialized.append(MappingSqlPreviewRow(values=json.loads(json.dumps(values, default=str))))
+        return _QueryExecutionResult(columns=columns, rows=serialized)
 
     @staticmethod
     def _assert_read_only_query(sql_text: str) -> None:
@@ -2575,17 +2648,7 @@ class MappingSqlService:
         self._assert_read_only_query(preview_query)
         dataframe = self._session.sql(preview_query)
         rows = dataframe.collect()
-        columns = [
-            MappingSqlPreviewColumn(name=field.name, data_type=str(field.datatype))
-            for field in dataframe.schema.fields
-        ]
-        serialized_rows = [
-            MappingSqlPreviewRow(
-                values=json.loads(json.dumps(row.as_dict(recursive=True), default=str))
-            )
-            for row in rows
-        ]
-        return _QueryExecutionResult(columns=columns, rows=serialized_rows)
+        return self._serialize_preview_result(dataframe.schema.fields, rows)
 
     @classmethod
     def _source_value_preview_query(
@@ -2604,11 +2667,43 @@ class MappingSqlService:
         nodes = {node.relation_id: node for node in (graph.nodes if graph else [])}
         aliases = {relation_id: node.alias for relation_id, node in nodes.items()}
         alias_to_id = {cls._sql_alias_key(alias): relation_id for relation_id, alias in aliases.items()}
+        from sqlglot.optimizer.scope import traverse_scope
+        scope = list(traverse_scope(query))[-1]
+        outer = scope.selected_sources
         expressions = []
         for source_expr, sample_alias in alias_map.items():
             expression = cls._normalize_expression_namespace(source_expr, nodes, aliases)
             expression = cls._normalize_legacy_expression_aliases(expression, nodes, alias_to_id, aliases)
-            expressions.append(exp.alias_(parse_one(expression, read="snowflake"), sample_alias))
+            tree = parse_one(expression, read="snowflake")
+            for column in tree.find_all(exp.Column):
+                qualifier = column.table
+                if not qualifier:
+                    continue
+                # Prefer an exact current scope binding; otherwise bind a graph alias
+                # through its original CTE or physical identity, never a guessed stem.
+                key = cls._sql_alias_key(column.args['table'])
+                def scope_identifier(table):
+                    alias = table.args.get('alias')
+                    return alias.this if alias is not None else table.this
+                direct = [name for name, (table, _) in outer.items() if cls._sql_alias_key(scope_identifier(table)) == key]
+                if len(direct) == 1:
+                    continue
+                owner = next((node for node in nodes.values() if cls._sql_alias_key(node.alias) == key), None)
+                matches = []
+                if owner is not None:
+                    for name, (table, _) in outer.items():
+                        if not isinstance(table, exp.Table):
+                            continue
+                        if owner.original_cte_name and cls._sql_alias_key(table.this) == cls._sql_alias_key(owner.original_cte_name):
+                            matches.append(name)
+                        elif owner.table and cls._physical_dependencies('SELECT 1 FROM ' + table.sql(dialect='snowflake')) == cls._physical_dependencies('SELECT 1 FROM ' + owner.table.qualified_name):
+                            matches.append(name)
+                if len(set(matches)) != 1:
+                    raise ValueError(f'Source comparison cannot resolve {qualifier} in the approved query scope.')
+                column.set('table', scope_identifier(outer[matches[0]][0]).copy())
+                column.set('db', None)
+                column.set('catalog', None)
+            expressions.append(exp.alias_(tree, sample_alias))
         query.set("expressions", expressions)
         return query.limit(limit).sql(dialect="snowflake")
 

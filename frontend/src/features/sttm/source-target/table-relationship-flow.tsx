@@ -1263,7 +1263,7 @@ export default function SttmTableRelationshipFlow({
       ) : null}
 
       <JoinDefinitionsModal
-        showRecommendations={Boolean(tables || onJoinsChange)}
+        showRecommendations={true}
         isOpen={isJoinDefinitionsOpen}
         onClose={() => {
           setIsJoinDefinitionsOpen(false);

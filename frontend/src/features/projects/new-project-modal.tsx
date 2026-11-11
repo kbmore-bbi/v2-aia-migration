@@ -1,4 +1,5 @@
 "use client";
+import {scopedStorageKey} from '@/services/session-cache-scope';
 import { AiaBox, AiaButton, AiaIconButton, AiaSelect, AiaStack, AiaInput } from '@/components/ui';
 import { AiaText } from '@/components/ui/aia-text';
 
@@ -81,7 +82,6 @@ export default function NewProjectModal({ open, onClose, onCreate, availableProj
   const [bootstrapMode, setBootstrapMode] = useState<"AUTO" | "EMPTY">("AUTO");
   const [selectedTargetTables, setSelectedTargetTables] = useState<string[]>([]);
   const [createError, setCreateError] = useState<string | null>(null);
-  const [bootstrapIdempotencyKey, setBootstrapIdempotencyKey] = useState(newBootstrapKey);
 
   useEffect(() => {
     if (!open) {
@@ -127,7 +127,6 @@ export default function NewProjectModal({ open, onClose, onCreate, availableProj
     setBootstrapMode("AUTO");
     setSelectedTargetTables([]);
     setCreateError(null);
-    setBootstrapIdempotencyKey(newBootstrapKey());
   };
 
   const selectedColor = useMemo(
@@ -146,7 +145,7 @@ export default function NewProjectModal({ open, onClose, onCreate, availableProj
 
   const handleClose = () => {
     onClose();
-    resetForm();
+    if (!createError && !isCreating) resetForm();
   };
 
   const handleCreate = async () => {
@@ -155,6 +154,9 @@ export default function NewProjectModal({ open, onClose, onCreate, availableProj
     }
 
     setIsCreating(true);
+    const pendingKey = scopedStorageKey('pending-project:' + JSON.stringify([projectName.trim(), description, domain, intendedOutcome, businessProcess, owner, linkedProjectIds, selectedColorId, templateId, sourceSystemKey, [...selectedTargetTables].sort(), bootstrapMode]));
+    const requestKey = window.sessionStorage.getItem(pendingKey) || newBootstrapKey();
+    window.sessionStorage.setItem(pendingKey, requestKey);
     try {
       await onCreate(
         createProjectItem({
@@ -170,9 +172,10 @@ export default function NewProjectModal({ open, onClose, onCreate, availableProj
           sourceSystemKey,
           bootstrapMode,
           selectedTargetTables: bootstrapMode === 'AUTO' ? selectedTargetTables : undefined,
-          bootstrapIdempotencyKey,
+          bootstrapIdempotencyKey: requestKey,
         }),
       );
+      window.sessionStorage.removeItem(pendingKey);
       onClose();
       resetForm();
     } catch (error) {

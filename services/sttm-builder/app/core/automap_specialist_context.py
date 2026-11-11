@@ -18,6 +18,9 @@ def specialist_messages(service, req, runtime):
         projected = service.project_agent_payload(req, service._settings)
         return [{'role': 'user', 'content': [{'type': 'text', 'text': projected.text}]}], None
     except AgentPayloadBudgetError:
+        if req.meta.get('automap_generation_policy') == 'draft-v3':
+            # The owning stage retries narrower target groups within the same budget.
+            raise
         pass
     runtime.check_active()
     raw = STTMAgentRequestEnvelope.from_builder_request(req).model_dump(mode='json', exclude_none=True)

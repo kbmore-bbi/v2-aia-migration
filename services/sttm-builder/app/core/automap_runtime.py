@@ -189,6 +189,8 @@ def _checked_sessions(provider, caller, forbidden, *, deadline_provider=None):
             # Only allowlisted operation metadata may cross this secrecy boundary.
             # Acquisition, identity checks and provider exit are never contention.
             if exc is operation_failure:
+                from app.core.sql_failure import sql_failure_details
+                failure.sql_failure = sql_failure_details(exc)
                 for code in (getattr(exc,'sql_error_code',None),getattr(exc,'errno',None)):
                     if type(code) in (int,str) and str(code).lstrip('0') in {'627','630'}:
                         failure.errno=int(str(code).lstrip('0'))

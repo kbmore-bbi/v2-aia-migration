@@ -277,8 +277,10 @@ def test_concurrent_draft_or_version_change_does_not_insert_version():
         return original(sql, params)
 
     service._session.sql = execute
-    with pytest.raises(SnowflakeQueryError, match="changed during publication"):
+    from app.core.exceptions import ConflictError
+    with pytest.raises(ConflictError, match="changed during publication") as error:
         service.publish_sttm("42", request(), user_id="u")
+    assert error.value.status_code == 409
     assert not any(sql.startswith("INSERT INTO") for sql, _ in statements)
     service._async_jobs.enqueue.assert_not_called()
     assert statements[-1][0] == "ROLLBACK"

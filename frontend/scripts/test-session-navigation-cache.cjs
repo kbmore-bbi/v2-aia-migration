@@ -70,6 +70,22 @@ function evaluate(text,context){return vm.runInNewContext(ts.transpileModule(`($
   assert.equal(evaluate(node.initializer.arguments[0].getText(tree),{initialSummary:{projects:[],sttms:[]}}),false);
  }
  let requestInterceptor,responseError;const events=[];const unsub=scope.onSessionFailure(error=>events.push(error));
+
+ getHandler=()=>({projects:[{project_id:'p',sttm_count:2,total_mappings:30,mapped_count:15,complete_count:0,partial_count:1,draft_count:1}],sttms:[{sttm_id:'m1',project_id:'p',status:'PARTIAL',mapping_count:20,mapped_count:15},{sttm_id:'m2',project_id:'p',status:'DRAFT',mapping_count:10,mapped_count:0}]});
+ await service.getAllProjectsSummary(true);
+ const staleRead=deferred();getHandler=()=>staleRead.promise;
+ const lateSummary=service.getAllProjectsSummary(true);const blocked=assert.rejects(lateSummary,/Session changed/);
+ const callCount=calls.length;let notifications=0;const unsubscribe=service.subscribeProjectMetadata(()=>notifications++);
+ service.removeResourceFromListings('mapping','m1');
+ assert.equal(calls.length,callCount,'removal patches the cache without fetching the page again');
+ assert.equal(service.getCachedProjectsSummary().sttms.length,1);
+ assert.equal(service.getCachedProjectsSummary().projects[0].total_mappings,10);
+ assert.equal(service.getCachedProjectsSummary().projects[0].partial_count,0);
+ staleRead.resolve({projects:[],sttms:[{sttm_id:'m1'}]});await blocked;
+ assert.equal(service.getCachedProjectsSummary().sttms[0].sttm_id,'m2','late reads cannot resurrect removed rows');
+ service.removeResourceFromListings('project','p');
+ assert.equal(service.getCachedProjectsSummary().projects.length,0);assert.equal(service.getCachedProjectsSummary().sttms.length,0);
+ assert.equal(notifications,2);unsubscribe();
  const apiFile=path.join(root,'api/axiosInstance.ts'),apiModule=new Module(apiFile,module);
  apiModule.require=dep=>{
   if(dep==='axios'){const client={create:()=>({interceptors:{request:{use:fn=>{requestInterceptor=fn}},response:{use:(_,fn)=>{responseError=fn}}}}),isCancel:()=>false};return {default:client,...client};}

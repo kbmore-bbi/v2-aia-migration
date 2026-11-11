@@ -551,7 +551,7 @@ class AutoMapContext:
         # Names/types belong to the registry; rich column meanings are exact
         # column/profile reads. Keep full SQL and node execution contracts.
         return {key: deepcopy(value) for key, value in node.items()
-                if key not in {"output_columns", "column_semantics", "dependency_hash"}}
+                if key not in {"output_columns", "column_semantics", "dependency_hash", "definition_sql", "query_scope"}}
 
     def _focused_manifest(self, result: dict[str, Any]) -> dict[str, Any]:
         from app.core.automap_policy import TASK, evidence_route
@@ -1109,6 +1109,7 @@ class AutoMapContext:
     def missing_reads(self, target: str, mapping: dict[str, Any], *,
                       source_reads: dict[str, tuple[str, str]] | None = None) -> list[str]:
         missing = []
+        draft_generation = (self.original.get('meta') or {}).get('automap_generation_policy') == 'draft-v3'
 
         def require_source(relation: str, column: str, reference: str) -> None:
             identity = f"source semantics:{reference}"
@@ -1141,9 +1142,9 @@ class AutoMapContext:
                             and not learning.get("linked_mapping_ids")
                             and not learning.get("linked_project_ids")
                             and diagnostics.get("route") == "search")
-            if not current_only:
+            if not current_only and not draft_generation:
                 missing.append("historical retrieval unavailable")
-        if any(isinstance(item, dict) and item.get("status") == "error"
+        if not draft_generation and any(isinstance(item, dict) and item.get("status") == "error"
                for item in (learning.get("retrieval_diagnostics") or {}).values()):
             missing.append("prepared evidence retrieval failed")
         for category in self.mandatory_categories(target):

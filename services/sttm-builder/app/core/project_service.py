@@ -17,7 +17,7 @@ from snowflake.snowpark import Session
 from app.core.config import Settings
 from app.core.join_connector import join_connector
 from app.core.conversation_memory import ConversationMemoryService
-from app.core.exceptions import AppValidationError, SnowflakeQueryError
+from app.core.exceptions import AppValidationError, ConflictError, SnowflakeQueryError
 from app.core.agent_learning_service import AgentLearningService
 from app.core.async_jobs import AsyncJobService
 from app.core.mapping_knowledge_projector import MappingKnowledgeProjector
@@ -877,12 +877,16 @@ class ProjectService:
                 "PROJECT_METADATA": f"PARSE_JSON({self._json_literal(project_metadata)})",
             },
         )
+        bootstrap_key = str(payload.metadata.get('bootstrap_idempotency_key') or '')
+        bootstrap_predicate = (f"AND PROJECT_METADATA:bootstrap_idempotency_key::STRING = {self._quote_literal(bootstrap_key)}"
+                               if bootstrap_key else '')
         project = self._session.sql(
             f"""
             SELECT *
             FROM {self._projects_table}
             WHERE PROJECT_NAME = {self._quote_literal(payload.project_name.strip())}
               AND COALESCE(TO_VARCHAR(CREATED_BY), '') = {self._quote_literal(created_by_value)}
+              {bootstrap_predicate}
             ORDER BY {self._order_by_expr(self._projects_table, ["CREATED_DATETIME", "PROJECT_ID"], "PROJECT_ID")} DESC
             LIMIT 1
             """
@@ -1115,22 +1119,37 @@ class ProjectService:
         display_name: str | None = None,
     ) -> ProjectBootstrapResponse:
         self.ensure_storage_exists()
+        # Resolve table metadata/DDL before taking transaction ownership.
+        snapshot_columns = self._table_columns(self._snapshots_table)
+        if not {'SNAPSHOT_ID', 'SNAPSHOT_PAYLOAD', 'STTM_ID'} <= snapshot_columns:
+            raise AppValidationError('Workspace snapshot storage must be provisioned before creating projects.')
+        started = time.perf_counter()
         self._session.sql("BEGIN").collect()
         try:
+            try:
+                locked = self._session.sql(f"UPDATE {self._qualified_name('TBL_PROJECT_BOOTSTRAP_LOCK')} SET FENCE = FENCE + 1 WHERE LOCK_KEY = 'project-bootstrap'").collect()
+            except Exception:
+                raise AppValidationError('Project initialization requires the project-bootstrap-lock.sql deployment step and caller SELECT/UPDATE grants.') from None
+            changed = locked[0].as_dict() if locked and hasattr(locked[0], 'as_dict') else dict(locked[0]) if locked else {}
+            if sum(int(value) for value in changed.values() if isinstance(value, (int, float))) != 1:
+                raise AppValidationError('Project bootstrap lock is not initialized. Run the deployment SQL before creating projects.')
             result = self._create_project_from_template(
                 payload,
                 user_id=user_id,
                 display_name=display_name,
             )
             self._session.sql("COMMIT").collect()
+            from app.core.read_cache import invalidate_read_cache
+            invalidate_read_cache('projects:', 'recommendations:')
             logger.info(
                 "project_template_bootstrap completed project_id=%s template=%s "
-                "source_system=%s mappings=%s idempotency_key=%s",
+                "source_system=%s mappings=%s idempotency_key=%s elapsed_ms=%.1f",
                 result.project.project_id,
                 result.template.template_id,
                 payload.source_system_key,
                 len(result.mappings),
                 payload.idempotency_key,
+                (time.perf_counter() - started) * 1000,
             )
             return result
         except Exception:
@@ -1139,6 +1158,10 @@ class ProjectService:
             except Exception:
                 logger.exception("Project-template bootstrap rollback failed")
             raise
+
+    def _initialize_blank_mappings(self, project, payloads, *, user_id, display_name):
+        from app.core.project_bootstrap import initialize_blank_mappings
+        return initialize_blank_mappings(self, project, payloads, user_id=user_id, display_name=display_name)
 
     def _create_project_from_template(
         self,
@@ -1174,15 +1197,21 @@ class ProjectService:
             raise AppValidationError(
                 f"Unsupported source CRM {payload.source_system_key!r}."
             )
-        existing_project = next(
-            (
-                item
-                for item in self.list_projects()
-                if str(item.metadata.get("bootstrap_idempotency_key") or "")
-                == payload.idempotency_key
-            ),
-            None,
-        )
+        existing_rows = self._session.sql(f"SELECT * FROM {self._projects_table} WHERE PROJECT_METADATA:bootstrap_idempotency_key::STRING = ?",
+            params=[payload.idempotency_key]).collect()
+        if len(existing_rows) > 1:
+            raise AppValidationError('This request has duplicate legacy projects; an administrator must review them. No records were changed.')
+        existing_project = self._project_from_row(existing_rows[0].as_dict(), counts={}) if existing_rows else None
+        request_contract = payload.model_dump(mode='json', exclude={'idempotency_key'})
+        if request_contract.get('selected_target_tables') is not None:
+            request_contract['selected_target_tables'] = sorted(request_contract['selected_target_tables'])
+        request_hash = self._snapshot_hash(request_contract)
+        if existing_project and (existing_project.status in {'ARCHIVED', 'DELETED'}
+                or str(existing_project.created_by or '') != str(user_id or '')
+                or existing_project.project_name != payload.project_name
+                or existing_project.metadata.get('source_system_key') != source_system
+                or existing_project.metadata.get('bootstrap_request_hash', request_hash) != request_hash):
+            raise AppValidationError('This request was already used with different project details or has been removed. Start a new request.')
         if existing_project and (
             existing_project.metadata.get('target_database') != template.target_database
             or existing_project.metadata.get('target_schema') != template.target_schema
@@ -1192,6 +1221,7 @@ class ProjectService:
         ):
             raise AppValidationError('This project creation request was already used with different targets. Start a new project request.')
         metadata = {
+            **(existing_project.metadata if existing_project else {}),
             **payload.metadata,
             "project_template_id": template.template_id,
             "project_template_version": template.template_version,
@@ -1202,8 +1232,9 @@ class ProjectService:
             "target_schema": template.target_schema,
             "selected_target_tables": [target.table_name for target in selected_targets] if payload.bootstrap_mode == "AUTO" else [],
             "bootstrap_mode": payload.bootstrap_mode,
-            "bootstrap_status": "COMPLETE",
+            "bootstrap_status": "INITIALIZING",
             "bootstrap_idempotency_key": payload.idempotency_key,
+            "bootstrap_request_hash": request_hash,
             "agent_external_key": f"project-template:{payload.idempotency_key}",
         }
         project = existing_project or self.create_project(
@@ -1223,6 +1254,7 @@ class ProjectService:
             str(item.metadata.get("logical_target_table_key") or "").upper()
             for item in mappings
         }
+        bootstrap_items = []
         if payload.bootstrap_mode == "AUTO":
             for target in selected_targets:
                 if target.logical_target_key.upper() in existing_target_keys:
@@ -1232,9 +1264,7 @@ class ProjectService:
                     schema=template.target_schema,
                     table=target.table_name,
                 )
-                mappings.append(
-                    self.create_sttm(
-                        project.project_id,
+                bootstrap_items.append(
                         STTMCreateRequest(
                             sttm_name=f"{source_system.title()} → {target.table_name.title()}",
                             description=f"Template mapping for {target.logical_target_key}",
@@ -1284,14 +1314,26 @@ class ProjectService:
                                     f"{target.logical_target_key.upper()}"
                                 ),
                             },
-                        ),
-                        user_id=user_id,
-                        session_id=None,
-                        thread_id=None,
-                        display_name=display_name,
-                        emit_fir=False,
-                    )
+                        )
                 )
+        if existing_project:
+            for mapping in mappings:
+                expected_columns = next((len(target.columns) for target in selected_targets if target.logical_target_key.upper() == str(mapping.metadata.get('logical_target_table_key') or '').upper()), 0)
+                if not mapping.last_snapshot_id or mapping.mapping_count < expected_columns:
+                    raise AppValidationError('An existing template mapping is incomplete. Review it before retrying; existing work was preserved.')
+        if existing_project and existing_project.metadata.get('bootstrap_status') == 'COMPLETE' and not bootstrap_items:
+            # Idempotent recovery of a lost response must not overwrite later
+            # project metadata or any mapping edits with the initial request.
+            return ProjectBootstrapResponse(project=existing_project, mappings=mappings, template=template,
+                bootstrap_status='COMPLETE', unavailable_target_tables=[item.table_name for item in template.missing_targets])
+        mappings.extend(self._initialize_blank_mappings(project, bootstrap_items, user_id=user_id, display_name=display_name))
+        metadata['bootstrap_status'] = 'COMPLETE'
+        self._session.sql(f"UPDATE {self._projects_table} SET PROJECT_METADATA = PARSE_JSON(?) WHERE TO_VARCHAR(PROJECT_ID) = ?",
+            params=[json.dumps(metadata), project.project_id]).collect()
+        project = project.model_copy(update={'metadata': metadata, 'sttm_count': len(mappings),
+            'draft_count': sum(item.status == 'DRAFT' for item in mappings),
+            'total_mappings': sum(item.mapping_count for item in mappings),
+            'mapped_count': sum(item.mapped_count for item in mappings)})
         return ProjectBootstrapResponse(
             project=project,
             mappings=mappings,
@@ -1311,7 +1353,7 @@ class ProjectService:
             row.as_dict()
             for row in self._session.sql(
                 f"SELECT * FROM {self._projects_table} "
-                "WHERE COALESCE(STATUS, 'ACTIVE') <> 'ARCHIVED' "
+                "WHERE COALESCE(STATUS, 'ACTIVE') NOT IN ('ARCHIVED', 'DELETED') "
                 f"ORDER BY {order_by} DESC"
             ).collect()
         ]
@@ -1323,7 +1365,7 @@ class ProjectService:
         rows = self._session.sql(
             f"SELECT * FROM {self._projects_table} "
             f"WHERE PROJECT_ID = {self._quote_literal(project_id)} "
-            "AND COALESCE(STATUS, 'ACTIVE') <> 'ARCHIVED'"
+            "AND COALESCE(STATUS, 'ACTIVE') NOT IN ('ARCHIVED', 'DELETED')"
         ).collect()
         if not rows:
             return None
@@ -2059,7 +2101,8 @@ class ProjectService:
             SELECT *
             FROM {self._sttm_table}
             WHERE PROJECT_ID = {self._quote_literal(project_id)}
-              AND COALESCE(STATUS, 'DRAFT') NOT IN ('SUPERSEDED', 'IMPORTING', 'IMPORT_FAILED')
+              AND COALESCE(RUNTIME_SUPPRESSED, FALSE) = FALSE
+              AND COALESCE(STATUS, 'DRAFT') NOT IN ('SUPERSEDED', 'IMPORTING', 'IMPORT_FAILED', 'ARCHIVED', 'DELETED')
             ORDER BY {order_by} DESC
             """
         ).collect()
@@ -2086,11 +2129,11 @@ class ProjectService:
             f"""
             SELECT *
             FROM {self._sttm_table}
-            WHERE COALESCE(STATUS, 'DRAFT') NOT IN ('SUPERSEDED', 'IMPORTING', 'IMPORT_FAILED')
+            WHERE COALESCE(STATUS, 'DRAFT') NOT IN ('SUPERSEDED', 'IMPORTING', 'IMPORT_FAILED', 'ARCHIVED', 'DELETED')
               AND TO_VARCHAR(PROJECT_ID) IN (
                   SELECT TO_VARCHAR(PROJECT_ID)
                   FROM {self._projects_table}
-                  WHERE COALESCE(STATUS, 'ACTIVE') <> 'ARCHIVED'
+                  WHERE COALESCE(STATUS, 'ACTIVE') NOT IN ('ARCHIVED', 'DELETED')
               )
             ORDER BY {order_by} DESC
             """
@@ -2108,8 +2151,9 @@ class ProjectService:
             f"SELECT s.* FROM {self._sttm_table} s "
             f"JOIN {self._projects_table} p ON TO_VARCHAR(p.PROJECT_ID) = TO_VARCHAR(s.PROJECT_ID) "
             f"WHERE s.STTM_ID = {self._quote_literal(sttm_id)} "
-            "AND COALESCE(s.STATUS, 'DRAFT') NOT IN ('SUPERSEDED', 'IMPORTING', 'IMPORT_FAILED') "
-            "AND COALESCE(p.STATUS, 'ACTIVE') <> 'ARCHIVED'"
+            "AND COALESCE(s.RUNTIME_SUPPRESSED, FALSE) = FALSE "
+            "AND COALESCE(s.STATUS, 'DRAFT') NOT IN ('SUPERSEDED', 'IMPORTING', 'IMPORT_FAILED', 'ARCHIVED', 'DELETED') "
+            "AND COALESCE(p.STATUS, 'ACTIVE') NOT IN ('ARCHIVED', 'DELETED')"
         ).collect()
         if not rows:
             return None
@@ -2691,6 +2735,22 @@ class ProjectService:
             snapshot["_publication_validation"] = validated
         except ValueError as exc:
             raise AppValidationError(message=str(exc)) from exc
+        except Exception as exc:
+            from snowflake.snowpark.exceptions import SnowparkSQLException
+            from snowflake.connector.errors import ProgrammingError
+            if not isinstance(exc, (SnowparkSQLException, ProgrammingError)):
+                raise
+            from app.core.sql_failure import sql_failure_details
+            details = sql_failure_details(exc)
+            query_id = details.get('query_id')
+            code = details.get('sql_error_code')
+            message = 'Snowflake could not compile the publication SQL. Check its sources, target columns and current firm values.'
+            if code:
+                message += f' SQL error: {code}.'
+            if query_id:
+                message += f' Query ID: {query_id}.'
+            logger.warning('Publication SQL validation failed metadata=%s', details)
+            raise AppValidationError(message=message, details=[{'field': 'mapping_sql', 'message': message}]) from None
 
     def publish_sttm(
         self,
@@ -2779,12 +2839,13 @@ class ProjectService:
             claimed = self._session.sql(
                 f"UPDATE {self._sttm_table} SET CURRENT_VERSION = ? "
                 "WHERE TO_VARCHAR(STTM_ID) = ? AND COALESCE(CURRENT_VERSION, 0) = ? "
-                "AND LAST_SNAPSHOT_ID = ?",
+                "AND LAST_SNAPSHOT_ID = ? AND COALESCE(RUNTIME_SUPPRESSED, FALSE) = FALSE "
+                "AND COALESCE(STATUS, 'DRAFT') NOT IN ('ARCHIVED', 'DELETED')",
                 params=[next_version, sttm_id, next_version - 1, snapshot_id],
             ).collect()
             changed = claimed[0].as_dict() if claimed and hasattr(claimed[0], "as_dict") else dict(claimed[0]) if claimed else {}
             if sum(int(value) for value in changed.values() if isinstance(value, (int, float))) != 1:
-                raise SnowflakeQueryError("The draft or published version changed during publication. Reload before publishing.")
+                raise ConflictError("The draft or published version changed during publication. Reload before publishing.")
             version_id, learning_job_id, learning_status = self._capture_publication(
                 sttm=sttm, payload=payload, user_id=user_id, snapshot_payload=snapshot_payload,
                 snapshot_id=snapshot_id, next_version=next_version,
@@ -3018,6 +3079,8 @@ class ProjectService:
                     "version_number": next_version,
                 },
             )
+        from app.core.learning_retrieval import invalidate_learning_context_cache
+        invalidate_learning_context_cache()
         return learning_count, 1
 
     def _project_counts(self) -> dict[str, dict[str, Any]]:
@@ -3046,8 +3109,9 @@ class ProjectService:
                     FROM {self._projects_table} p
                     LEFT JOIN {self._sttm_table} s
                       ON TO_VARCHAR(p.PROJECT_ID) = TO_VARCHAR(s.PROJECT_ID)
-                     AND COALESCE(s.STATUS, 'DRAFT') NOT IN ('SUPERSEDED', 'IMPORTING', 'IMPORT_FAILED')
-                    WHERE COALESCE(p.STATUS, 'ACTIVE') <> 'ARCHIVED'
+                     AND COALESCE(s.RUNTIME_SUPPRESSED, FALSE) = FALSE
+                 AND COALESCE(s.STATUS, 'DRAFT') NOT IN ('SUPERSEDED', 'IMPORTING', 'IMPORT_FAILED', 'ARCHIVED', 'DELETED')
+                    WHERE COALESCE(p.STATUS, 'ACTIVE') NOT IN ('ARCHIVED', 'DELETED')
                     GROUP BY p.PROJECT_ID
                     """
                 ).collect()
@@ -3114,16 +3178,21 @@ class ProjectService:
                     COUNT({attribute_id_expr}) AS TOTAL_MAPPINGS,
                     COUNT(IFF(
                         NULLIF(TRIM(COALESCE({source_column_expr}, '')), '') IS NOT NULL
-                        OR NULLIF(TRIM(COALESCE({transformation_expr}, '')), '') IS NOT NULL,
+                        OR (NULLIF(TRIM(COALESCE({transformation_expr}, '')), '') IS NOT NULL
+                            AND UPPER(TRIM({transformation_expr})) NOT IN
+                            ('SELECT...', 'DIRECT', 'IDENTITY', 'VALUE', 'CUSTOM', 'CAST',
+                             'COALESCE', 'CONCATENATE', 'UPPER', 'LOWER', 'TRIM', 'DATE_FORMAT',
+                             'SUBSTRING', 'REPLACE', 'NULLIF')),
                         {attribute_id_expr},
                         NULL
                     )) AS MAPPED_COUNT
                 FROM {self._projects_table} p
                 LEFT JOIN {self._sttm_table} s
                   ON TO_VARCHAR(p.PROJECT_ID) = TO_VARCHAR(s.PROJECT_ID)
-                 AND COALESCE(s.STATUS, 'DRAFT') NOT IN ('SUPERSEDED', 'IMPORTING', 'IMPORT_FAILED')
+                 AND COALESCE(s.RUNTIME_SUPPRESSED, FALSE) = FALSE
+                 AND COALESCE(s.STATUS, 'DRAFT') NOT IN ('SUPERSEDED', 'IMPORTING', 'IMPORT_FAILED', 'ARCHIVED', 'DELETED')
                 LEFT JOIN CURRENT_ATTRIBUTES a ON TO_VARCHAR(s.STTM_ID) = TO_VARCHAR(a.STTM_ID)
-                WHERE COALESCE(p.STATUS, 'ACTIVE') <> 'ARCHIVED'
+                WHERE COALESCE(p.STATUS, 'ACTIVE') NOT IN ('ARCHIVED', 'DELETED')
                 GROUP BY p.PROJECT_ID
                 """
             ).collect()
@@ -3182,7 +3251,11 @@ class ProjectService:
                     COUNT(*) AS MAPPING_COUNT,
                     COUNT(IFF(
                         NULLIF(TRIM(COALESCE({source_column_expr}, '')), '') IS NOT NULL
-                        OR NULLIF(TRIM(COALESCE({transformation_expr}, '')), '') IS NOT NULL,
+                        OR (NULLIF(TRIM(COALESCE({transformation_expr}, '')), '') IS NOT NULL
+                            AND UPPER(TRIM({transformation_expr})) NOT IN
+                            ('SELECT...', 'DIRECT', 'IDENTITY', 'VALUE', 'CUSTOM', 'CAST',
+                             'COALESCE', 'CONCATENATE', 'UPPER', 'LOWER', 'TRIM', 'DATE_FORMAT',
+                             'SUBSTRING', 'REPLACE', 'NULLIF')),
                         {attribute_id_expr},
                         NULL
                     )) AS MAPPED_COUNT
@@ -3560,19 +3633,8 @@ class ProjectService:
             )
             constant_value = item.get("constant_value")
             attribute_name = item.get("attribute_name")
-            transformation_logic = (
-                item.get("expression")
-                or item.get("transformation_expr")
-                or item.get("natural_language_rule")
-                or item.get("rule")
-                or item.get("preprocessing_rule")
-                or (
-                    f"CONSTANT({json.dumps(constant_value)})"
-                    if mapping_mode in {"constant", "attribute"}
-                    else ""
-                )
-                or ""
-            )
+            from app.core.mapping_contracts import mapping_transformation_text
+            transformation_logic = mapping_transformation_text(item)
             self._insert_existing_columns(
                 self._attributes_table,
                 {
@@ -3661,19 +3723,8 @@ class ProjectService:
             mapping_mode_raw = str(item.get("mapping_mode") or "source").lower()
             mapping_mode = mapping_mode_raw if mapping_mode_raw in {"constant", "attribute"} else "source"
             constant_value = item.get("constant_value")
-            transformation_logic = (
-                item.get("expression")
-                or item.get("transformation_expr")
-                or item.get("natural_language_rule")
-                or item.get("rule")
-                or item.get("preprocessing_rule")
-                or (
-                    f"CONSTANT({json.dumps(constant_value)})"
-                    if mapping_mode in {"constant", "attribute"}
-                    else ""
-                )
-                or ""
-            )
+            from app.core.mapping_contracts import mapping_transformation_text
+            transformation_logic = mapping_transformation_text(item)
             normalized.append(
                 {
                     "sttm_id": sttm_id,
@@ -4074,7 +4125,7 @@ class ProjectService:
                         raise
                 continue
 
-            if is_accepted and confidence >= 0.7:
+            if is_accepted:
                 source_columns = self._extract_source_columns(row)
                 preprocessing_rule = str(
                     row.get("preprocessing_rule")

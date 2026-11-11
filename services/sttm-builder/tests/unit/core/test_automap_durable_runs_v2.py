@@ -480,6 +480,365 @@ def test_checked_caller_boundary_preserves_native_snowpark_contention_without_er
     assert 'PRIVATE' not in str(caught.value) and caught.value.__cause__ is None
 
 
+def _worker_http(monkeypatch, responses):
+    """Keep real HTTP serialization, proxy parsing and response validation."""
+    import socket
+    client_type = httpx.Client
+    wire = [item.model_dump_json().encode() for item in responses]
+    calls = []
+
+    def respond(request):
+        calls.append(request)
+        assert request.url.host == 'worker.invalid'
+        assert request.url.path == '/api/v1/auto-mapping/invoke'
+        assert json.loads(request.content)['meta']['auto_map_fast_path'] == 'v1'
+        assert len(calls) <= len(wire), 'Unexpected worker retry'
+        return httpx.Response(200, content=wire[len(calls) - 1],
+                              headers={'content-type': 'application/json'})
+
+    monkeypatch.setattr(socket.socket, 'connect', lambda *args: pytest.fail('Network access'))
+    monkeypatch.setattr(socket, 'getaddrinfo', lambda *args, **kwargs: pytest.fail('DNS access'))
+    monkeypatch.setattr('app.core.auto_mapping_proxy.httpx.Client',
+        lambda **kwargs: client_type(transport=httpx.MockTransport(respond), **kwargs))
+    monkeypatch.setattr('app.core.auto_mapping_proxy.time.sleep', lambda *args: None)
+    return calls
+
+
+def _durable_proxy(**settings):
+    from app.core.auto_mapping_proxy import AutoMappingProxyClient
+    from app.core.config import Settings
+    return AutoMappingProxyClient(Settings(_env_file=None).model_copy(update={
+        'auto_mapping_service_url': 'http://worker.invalid',
+        'automap_context_retrieval_v1': True, 'automap_durable_runs_v2': True,
+        'automap_run_retry_attempts': 2, 'automap_fast_path_v1': True,
+        'automap_fast_project_ids': ['allowed'], **settings}))
+
+
+def _fast_worker_response(*, malformed_model=False, count=1):
+    from app.schema.sttm_builder import STTMBuilderResponse, STTMStatus, STTMArtifactType, SubAgent
+    from tests.unit.core.test_automap_fast_batch import FinalAgent, answer_for, fast_payload, invoke
+    answer = json.loads(answer_for(['NAME0']))
+    answer['warnings'] = ['Keep this model review warning']
+    agent = FinalAgent(['x' * 2371, 'x' * 2371] if malformed_model else [json.dumps(answer)])
+    builder, req, (raw, thread, payload) = invoke(fast_payload(count), agent=agent)
+    parsed = builder._parse_envelope(raw)
+    result = parsed[1]
+    warnings = builder._auto_map_response_warnings(parsed[3], payload.get('warnings', []))
+    unresolved = sum(item.transformation_classification == 'unresolved' for item in result.mappings.values())
+    # Same envelope construction as STTMBuilderService.invoke's retrieval branch:
+    # from_invocation echoes the selector, while worker diagnostics stay nested.
+    response = STTMBuilderResponse.from_invocation(req, thread_id=thread, parent_message_id=None,
+        agent=SubAgent.SOURCE_MAPPING_AGENT, result=result, message='Offline worker result',
+        status=STTMStatus.NEEDS_INPUT if unresolved else STTMStatus.COMPLETED,
+        artifact_type=STTMArtifactType.SOURCE_MAPPING, warnings=warnings,
+        meta={'auto_map_retrieval': payload['auto_map_retrieval']})
+    assert response.meta['auto_map_fast_path'] == 'v1'
+    assert len(agent.calls) == (2 if malformed_model else 1)
+    return req, response
+
+
+@pytest.mark.parametrize('malformed_model', [False, True])
+@pytest.mark.parametrize('durable', [False, True])
+def test_real_fast_worker_http_response_preserves_success_or_malformed_model_review(monkeypatch, malformed_model, durable):
+    from app.schema.sttm_builder import STTMStatus
+    req, worker = _fast_worker_response(malformed_model=malformed_model)
+    calls = _worker_http(monkeypatch, [worker])
+    response = _durable_proxy(automap_durable_runs_v2=durable)._invoke_complete_batch(
+        req, headers={}, batch_index=0, planned_model_payload={})
+    assert len(calls) == 1
+    assert response.meta['auto_map_fast_path'] == 'v1'
+    assert response.meta['auto_map_retrieval'] == worker.meta['auto_map_retrieval']
+    assert response.data.status == (STTMStatus.NEEDS_INPUT if malformed_model else STTMStatus.COMPLETED)
+    assert response.warnings == worker.warnings
+    if not malformed_model:
+        assert any(w.message == 'Keep this model review warning' for w in response.warnings)
+    assert (response.result.mappings['NAME0'].transformation_classification == 'unresolved') == malformed_model
+    assert 'durable_transport_retries' not in response.meta
+
+
+@pytest.mark.parametrize('attempt', ['initial', 'replacement'])
+@pytest.mark.parametrize('path, invalid', [
+    (path, invalid)
+    for path in (
+        ('auto_map_retrieval',),
+        ('auto_map_retrieval', 'auto_map_fast_path'),
+        ('auto_map_retrieval', 'auto_map_fast_path', 'fast_diagnostics'),
+        ('auto_map_retrieval', 'auto_map_fast_path', 'fast_diagnostics', 'failure_kind'),
+        ('auto_map_retrieval', 'auto_map_fast_path', 'fast_diagnostics', 'stop_reason'),
+    )
+    for invalid in ('', 'PRIVATE malformed metadata', [], ['transport'], False, 0, 1, {})
+    if (not isinstance(invalid, str) if path[-1] in {'failure_kind', 'stop_reason'}
+        else not isinstance(invalid, dict))
+])
+def test_invalid_fast_diagnostics_reject_explicitly_without_hiding_failures(monkeypatch, attempt, path, invalid):
+    from app.core.exceptions import SnowflakeAgentError
+    from tests.unit.core.test_auto_mapping_proxy import _request, _response
+    req = _request(1)
+    req.meta['auto_map_fast_path'] = 'v1'
+    prior = _response(req)
+    prior.meta['auto_map_retrieval'] = {'auto_map_fast_path': {'fast_diagnostics': {'failure_kind': 'transport'}}}
+    invalid_response = _response(req)
+    branch = invalid_response.meta
+    for key in path[:-1]:
+        branch = branch.setdefault(key, {})
+    branch[path[-1]] = invalid
+    before = invalid_response.model_dump_json()
+    calls = _worker_http(monkeypatch, [prior, invalid_response] if attempt == 'replacement' else [invalid_response])
+    client = _durable_proxy()
+    monkeypatch.setattr(client, '_merge_batch_responses', lambda *args: pytest.fail('Merged invalid diagnostics'))
+    with pytest.raises(SnowflakeAgentError, match='AUTO_MAPPING_INVALID_FAST_DIAGNOSTICS') as caught:
+        client._invoke_complete_batch(req, headers={}, batch_index=0, planned_model_payload={})
+    assert 'meta.' + '.'.join(path) in str(caught.value)
+    assert 'PRIVATE' not in str(caught.value)
+    assert len(calls) == (2 if attempt == 'replacement' else 1)
+    assert invalid_response.model_dump_json() == before
+
+
+@pytest.mark.parametrize('path', [
+    ('auto_map_retrieval',),
+    ('auto_map_retrieval', 'auto_map_fast_path'),
+    ('auto_map_retrieval', 'auto_map_fast_path', 'fast_diagnostics'),
+    ('auto_map_retrieval', 'auto_map_fast_path', 'fast_diagnostics', 'failure_kind'),
+    ('auto_map_retrieval', 'auto_map_fast_path', 'fast_diagnostics', 'stop_reason'),
+])
+@pytest.mark.parametrize('missing', [False, True])
+@pytest.mark.parametrize('attempt', ['initial', 'replacement'])
+def test_optional_fast_diagnostics_missing_or_null_keep_warnings(monkeypatch, path, missing, attempt):
+    from app.core.sttm_builder import STTMBuilderService
+    from tests.unit.core.test_auto_mapping_proxy import _request, _response
+    req = _request(1)
+    req.meta['auto_map_fast_path'] = 'v1'
+    worker = _response(req)
+    branch = worker.meta
+    for key in path[:-1]:
+        branch = branch.setdefault(key, {})
+    if not missing:
+        branch[path[-1]] = None
+    worker.warnings = STTMBuilderService._auto_map_response_warnings(['Keep this worker review warning'])
+    prior = _response(req)
+    prior.meta['auto_map_retrieval'] = {'auto_map_fast_path': {'fast_diagnostics': {'failure_kind': 'transport'}}}
+    calls = _worker_http(monkeypatch, [prior, worker] if attempt == 'replacement' else [worker])
+    response = _durable_proxy()._invoke_complete_batch(req, headers={}, batch_index=0, planned_model_payload={})
+    assert len(calls) == (2 if attempt == 'replacement' else 1)
+    assert response.meta['auto_map_fast_path'] == 'v1'
+    assert any(w.message == 'Keep this worker review warning' for w in response.warnings)
+    diagnostics = _durable_proxy()._fast_response_diagnostics(worker)
+    assert isinstance(diagnostics, dict)
+    assert diagnostics.get('failure_kind') is None and diagnostics.get('stop_reason') is None
+    if 'auto_map_retrieval' in worker.meta:
+        assert response.meta['auto_map_retrieval'] == worker.meta['auto_map_retrieval']
+
+
+@pytest.mark.parametrize('diagnostics, expected_calls', [
+    ({'failure_kind': 'transport'}, 3),
+    ({'failure_kind': 'transport', 'stop_reason': 'canceled'}, 1),
+    ({'failure_kind': 'future_failure'}, 1),
+])
+def test_retry_uses_latest_nested_diagnostics_and_keeps_terminal_failure(monkeypatch, diagnostics, expected_calls):
+    from app.core.sttm_builder import STTMBuilderService
+    from tests.unit.core.test_auto_mapping_proxy import _request, _response
+    req = _request(1)
+    req.meta['auto_map_fast_path'] = 'v1'
+    workers = [_response(req) for _ in range(expected_calls)]
+    for worker in workers:
+        worker.meta['auto_map_retrieval'] = {'auto_map_fast_path': {'fast_diagnostics': diagnostics}}
+        worker.warnings = STTMBuilderService._auto_map_response_warnings(['Failure remains visible'])
+    calls = _worker_http(monkeypatch, workers)
+    response = _durable_proxy()._invoke_complete_batch(req, headers={}, batch_index=0, planned_model_payload={})
+    assert len(calls) == expected_calls
+    assert response.meta['auto_map_retrieval']['auto_map_fast_path']['fast_diagnostics'] == diagnostics
+    assert any(w.message == 'Failure remains visible' for w in response.warnings)
+    assert len(response.meta.get('durable_transport_history', [])) == expected_calls - 1
+
+
+@pytest.mark.parametrize('failure_kind', [
+    'transport', 'stopped', 'admission_unavailable', 'admission_claim_uncertain', 'admission_contended',
+])
+def test_real_fast_worker_success_after_retry_keeps_selector_and_history(monkeypatch, failure_kind):
+    req, worker = _fast_worker_response()
+    prior = worker.model_copy(deep=True)
+    prior.meta['auto_map_retrieval']['auto_map_fast_path']['fast_diagnostics'] = {'failure_kind': failure_kind}
+    calls = _worker_http(monkeypatch, [prior, worker])
+    response = _durable_proxy()._invoke_complete_batch(req, headers={}, batch_index=0, planned_model_payload={})
+    assert len(calls) == 2
+    assert response.meta['auto_map_fast_path'] == 'v1'
+    assert response.meta['auto_map_retrieval'] == worker.meta['auto_map_retrieval']
+    assert response.meta['durable_transport_history'] == [{'attempt': 0, 'failure_kind': failure_kind}]
+    assert response.data.status == worker.data.status
+    assert response.result.mappings['NAME0'].source_attributes == worker.result.mappings['NAME0'].source_attributes
+    assert any(w.message == 'Keep this model review warning' for w in response.warnings)
+
+
+@pytest.mark.parametrize('replacement_diagnostics', [
+    {'failure_kind': 'transport', 'stop_reason': 'canceled'},
+    {'failure_kind': 'future_failure'},
+    {'failure_kind': 'invalid_model_json'},
+])
+def test_replacement_failure_stops_retry_and_preserves_prior_failure_warning(monkeypatch, replacement_diagnostics):
+    from app.schema.contracts import ApiWarning
+    req, worker = _fast_worker_response()
+    prior = worker.model_copy(deep=True)
+    prior.meta['auto_map_retrieval']['auto_map_fast_path']['fast_diagnostics'] = {'failure_kind': 'transport'}
+    prior.warnings.append(ApiWarning(code='auto_map_fast_stage_failed', message='Prior transport failure'))
+    worker.meta['auto_map_retrieval']['auto_map_fast_path']['fast_diagnostics'] = replacement_diagnostics
+    calls = _worker_http(monkeypatch, [prior, worker])
+    response = _durable_proxy(automap_run_retry_attempts=3)._invoke_complete_batch(
+        req, headers={}, batch_index=0, planned_model_payload={})
+    assert len(calls) == 2
+    assert response.meta['auto_map_retrieval']['auto_map_fast_path']['fast_diagnostics'] == replacement_diagnostics
+    assert any(w.code == 'auto_map_fast_stage_failed' for w in response.warnings)
+    assert response.meta['durable_transport_history'] == [{'attempt': 0, 'failure_kind': 'transport'}]
+
+
+def test_invalid_diagnostics_rejected_even_when_durable_retry_budget_is_zero(monkeypatch):
+    from app.core.exceptions import SnowflakeAgentError
+    req, worker = _fast_worker_response()
+    worker.meta['auto_map_retrieval']['auto_map_fast_path']['fast_diagnostics'] = []
+    calls = _worker_http(monkeypatch, [worker])
+    with pytest.raises(SnowflakeAgentError, match='AUTO_MAPPING_INVALID_FAST_DIAGNOSTICS'):
+        _durable_proxy(automap_run_retry_attempts=0)._invoke_complete_batch(
+            req, headers={}, batch_index=0, planned_model_payload={})
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize('retry_count', [1, 2])
+@pytest.mark.parametrize('text', [False, True])
+@pytest.mark.parametrize('first_calls, replacement', [(1, 'zero'), (0, 'zero'), (1, 'invalid')])
+def test_retry_provenance_survives_parent_and_durable_partial_reload(monkeypatch, text, first_calls, replacement, retry_count):
+    from app.core.automap_row_candidates import validate_row_candidates
+    from app.schema.sttm_builder import AttributeMapping, STTMBuilderResponse, STTMStatus
+    from app.schema.contracts import ApiWarning
+    from tests.test_automap_durable_json import DurableSession, MARKER
+    from types import SimpleNamespace
+
+    req, first = _fast_worker_response(count=2)
+    first = validate_row_candidates(SimpleNamespace(_query_session=None), req, first)
+    target = 'NAME0'
+    proven = first.result.mappings[target].model_copy(deep=True)
+    assert proven.selected_candidate_id or proven.draft_candidate_id
+    assert any(c.validation_status == 'valid' for c in proven.candidates)
+    first.result.mappings['NAME1'] = AttributeMapping(source_attributes=[], confidence_score=0,
+        transformation_classification='unresolved', unmatched_reason='No completed candidate')
+    first.data.result = first.result
+    first.data.status = STTMStatus.NEEDS_INPUT
+    first.meta['auto_map_retrieval']['model_call_count'] = first_calls
+    first.meta['auto_map_retrieval']['auto_map_fast_path']['fast_diagnostics'] = {'failure_kind': 'transport'}
+    first.meta['auto_map_target_bindings'] = {target: {'attempt': 'original'}}
+    first.meta['agent_payload'] = {'attempt': 'original'}
+    first.meta['durable_model_provenance'] = {'attempt_model_call_counts': [99],
+        'model_call_count': 99, 'validated_results': {target: _durable_proxy()._resolution_digest(proven.model_dump(mode='json'))}}
+    latest = first.model_copy(deep=True)
+    latest.meta['auto_map_target_bindings'] = {'NAME1': {'attempt': 'latest'}}
+    latest.meta['agent_payload'] = {'attempt': 'latest'}
+    latest.meta['agent_payload_attempts'] = [{'attempt': 'latest'}]
+    latest.meta['auto_map_retrieval']['model_call_count'] = 0 if replacement == 'zero' else 1
+    latest.meta['auto_map_retrieval']['auto_map_fast_path']['fast_diagnostics'] = {
+        'failure_kind': 'stopped', 'stop_reason': 'canceled', 'preparation_stage': 'not_dispatched'}
+    latest.warnings = [ApiWarning(code='auto_map_fast_stage_failed', message='Latest preparation stopped')]
+    if replacement == 'zero':
+        latest.result.mappings[target] = AttributeMapping(source_attributes=[], confidence_score=0,
+            transformation_classification='unresolved', unmatched_reason='Preparation stopped')
+        # A valid-looking row on a zero-call response is not model provenance.
+        latest.result.mappings['NAME1'] = proven.model_copy(deep=True)
+    else:
+        invalid = proven.model_copy(deep=True)
+        for candidate in invalid.candidates:
+            candidate.validation_status = 'invalid'
+        invalid.source_attributes = ['a.MISSING']
+        latest.result.mappings[target] = invalid
+    latest.data.result = latest.result
+    intermediate = latest.model_copy(deep=True)
+    intermediate.meta['auto_map_retrieval']['auto_map_fast_path']['fast_diagnostics']['stop_reason'] = None
+    calls = _worker_http(monkeypatch, [first, *([intermediate] if retry_count == 2 else []), latest])
+    client = _durable_proxy(automap_run_retry_attempts=3)
+    merged = client._invoke_complete_batch(req, headers={}, batch_index=0, planned_model_payload={})
+    accepted = client._resolution_batch_response(req, merged, 0)
+    selected = accepted.result.mappings[target]
+    if first_calls:
+        assert selected.model_dump() == proven.model_dump()
+    else:
+        assert selected.transformation_classification == 'unresolved'
+        assert not selected.candidates
+    assert accepted.result.mappings['NAME1'].transformation_classification == 'unresolved'
+    assert len(calls) == retry_count + 1
+    assert accepted.meta['auto_map_retrieval'] == latest.meta['auto_map_retrieval']
+    assert accepted.meta['durable_model_provenance']['attempt_model_call_counts'] == [first_calls] + [0 if replacement == 'zero' else 1] * retry_count
+    assert accepted.meta['durable_model_provenance']['model_call_count'] == first_calls + retry_count * (replacement == 'invalid')
+    assert set(accepted.meta['durable_model_provenance']['validated_results']) == ({target} if first_calls else set())
+    assert client._fast_response_diagnostics(accepted) == client._fast_response_diagnostics(latest)
+    assert any(w.message == 'Latest preparation stopped' for w in accepted.warnings)
+    assert accepted.meta['agent_payload_attempts'] == [{'attempt': 'original'}] + [{'attempt': 'latest'}] * retry_count
+    assert accepted.meta['auto_map_target_bindings'][target] == {'attempt': 'original'}
+    record = {'job_id': 'retry-provenance', 'owner': 'ALICE', 'state_version': 1,
+        'request_envelope': req.model_dump(mode='json'),
+        'partial_responses': [{'batch_index': 0, 'response': client._compact_partial_response(accepted).model_dump(mode='json'),
+            'batch_identity': client._batch_identity(req, req.data.attributes)}]}
+    session = DurableSession(text=text)
+    client._persist_job(record, headers={}, session=session, required=True)
+    restarted = _durable_proxy()
+    loaded = restarted._load_persisted_job(record['job_id'], owner='ALICE', headers={}, session=session)
+    assert MARKER not in loaded
+    assert loaded['partial_responses'] == record['partial_responses']
+    restored = STTMBuilderResponse.model_validate(loaded['partial_responses'][0]['response'])
+    reaccepted = restarted._resolution_batch_response(req, restored, 0)
+    assert reaccepted.result == accepted.result
+    assert reaccepted.meta == accepted.meta
+    assert len(calls) == retry_count + 1  # Reload never calls a worker.
+    if first_calls and replacement == 'zero':
+        changed = restored.model_copy(deep=True)
+        changed.data.result.mappings[target].source_attributes = ['a.MISSING']
+        assert restarted._resolution_batch_response(req, changed, 0).result.mappings[target].transformation_classification == 'unresolved'
+
+
+@pytest.mark.parametrize('text', [False, True])
+def test_actual_preparation_stop_after_valid_worker_survives_durable_receipt(monkeypatch, text):
+    from types import SimpleNamespace
+    from app.core.automap_batch import invoke_batch
+    from app.core.automap_row_candidates import validate_row_candidates
+    from app.core.automap_scan import ScanStopped, ScanStatus
+    from app.schema.sttm_builder import STTMBuilderResponse, STTMStatus, SubAgent
+    from tests.unit.core.test_automap_fast_batch import service, FinalAgent
+    from tests.test_automap_durable_json import DurableSession
+
+    req, first = _fast_worker_response()
+    first = validate_row_candidates(SimpleNamespace(_query_session=None), req, first)
+    first.meta['auto_map_retrieval']['auto_map_fast_path']['fast_diagnostics'] = {'failure_kind': 'transport'}
+    builder = service(FinalAgent())
+    def stop_preparation(*args, **kwargs):
+        raise ScanStopped(ScanStatus.CANCELED, 'Preparation stopped before model dispatch')
+    builder._fast_model_runtime_factory = stop_preparation
+    raw, thread, payload = invoke_batch(builder, req, SimpleNamespace())
+    parsed = builder._parse_envelope(raw)
+    latest = STTMBuilderResponse.from_invocation(req, thread_id=thread, parent_message_id=None,
+        agent=SubAgent.SOURCE_MAPPING_AGENT, result=parsed[1], message='Preparation stopped',
+        status=STTMStatus.NEEDS_INPUT,
+        warnings=builder._auto_map_response_warnings(parsed[3], payload.get('warnings', [])),
+        meta={'auto_map_retrieval': payload['auto_map_retrieval']})
+    assert not builder._agent.calls
+    assert latest.meta['auto_map_retrieval']['model_call_count'] == 0
+    assert latest.result.mappings['NAME0'].transformation_classification == 'unresolved'
+    calls = _worker_http(monkeypatch, [first, latest])
+    client = _durable_proxy()
+    accepted = client._resolution_batch_response(req, client._invoke_complete_batch(
+        req, headers={}, batch_index=0, planned_model_payload={}), 0)
+    assert accepted.result == first.result
+    assert accepted.meta['auto_map_retrieval'] == latest.meta['auto_map_retrieval']
+    assert accepted.meta['durable_model_provenance']['attempt_model_call_counts'] == [1, 0]
+    assert accepted.meta['durable_model_provenance']['model_call_count'] == 1
+    assert set(w.code for w in latest.warnings) <= set(w.code for w in accepted.warnings)
+    record = {'job_id': 'actual-preparation-stop', 'owner': 'ALICE', 'state_version': 1,
+        'request_envelope': req.model_dump(mode='json'), 'partial_responses': [{'batch_index': 0,
+            'response': client._compact_partial_response(accepted).model_dump(mode='json'),
+            'batch_identity': client._batch_identity(req, req.data.attributes)}]}
+    session = DurableSession(text=text)
+    client._persist_job(record, headers={}, session=session, required=True)
+    restarted = _durable_proxy()
+    loaded = restarted._load_persisted_job(record['job_id'], owner='ALICE', headers={}, session=session)
+    restored = STTMBuilderResponse.model_validate(loaded['partial_responses'][0]['response'])
+    assert restarted._resolution_batch_response(req, restored, 0).result == first.result
+    assert len(calls) == 2
+
+
 @pytest.mark.parametrize('replacement_valid',[True,False])
 def test_retry_does_not_label_validated_recovered_batch_as_still_failed(monkeypatch,replacement_valid):
     from app.core.auto_mapping_proxy import AutoMappingProxyClient
@@ -488,23 +847,22 @@ def test_retry_does_not_label_validated_recovered_batch_as_still_failed(monkeypa
     from app.schema.contracts import ApiWarning
     from tests.unit.core.test_auto_mapping_proxy import _request,_response
     req=_request(1)
+    req.meta['auto_map_fast_path']='v1'
     client=AutoMappingProxyClient(Settings(_env_file=None).model_copy(update={
+        'auto_mapping_service_url':'http://worker.invalid',
         'automap_context_retrieval_v1':True,'automap_durable_runs_v2':True,'automap_run_retry_attempts':1}))
     old=_response(req);new=_response(req)
     target=req.data.attributes[0].target_attribute
     old.warnings=[ApiWarning(code='auto_map_fast_stage_failed',message='Prior transport failure',field='source_mapping_agent'),
                   ApiWarning(code='BUSINESS_REVIEW',message='Keep this real review requirement',field=target)]
-    old.meta={'auto_map_fast_path':{'fast_diagnostics':{'failure_kind':'admission_unavailable'}}}
+    old.meta['auto_map_retrieval']={'auto_map_fast_path':{'fast_diagnostics':{'failure_kind':'admission_unavailable'}}}
     old.data.status=STTMStatus.NEEDS_INPUT
-    new.meta={'auto_map_fast_path':{'fast_diagnostics':{}}}
+    new.meta['auto_map_retrieval']={'auto_map_fast_path':{'fast_diagnostics':{}}}
     mapping=new.data.result.mappings[target]
     candidate=MappingCandidate(**mapping.model_dump(exclude={'candidates','selected_candidate_id','draft_candidate_id','suggestions'}),
         candidate_id='verified',validation_status='valid' if replacement_valid else 'invalid')
     mapping.candidates=[candidate];mapping.selected_candidate_id='verified' if replacement_valid else None
-    calls=[]
-    def invoke(*a,**k):calls.append(1);return old if len(calls)==1 else new
-    monkeypatch.setattr(client,'_invoke_batch',invoke)
-    monkeypatch.setattr('app.core.auto_mapping_proxy.time.sleep',lambda *a:None)
+    calls=_worker_http(monkeypatch, [old, new])
     response=client._invoke_complete_batch(req,headers={},batch_index=0,planned_model_payload={})
     codes={w.code for w in response.warnings}
     assert len(calls)==2 and 'BUSINESS_REVIEW' in codes

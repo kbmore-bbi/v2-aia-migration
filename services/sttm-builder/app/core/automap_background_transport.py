@@ -154,13 +154,20 @@ class BackgroundRunTransport(SnowflakeScanTransport):
                 operation=DiagnosticOperation.THREAD_CREATE,**v))
             reference = ThreadReference(data['thread_id'],self._config.agent,request_digest(request))
             if request.runtime_trace is not None: request.runtime_trace.enter(RuntimePhase.THREAD_PERSIST)
+            if request.runtime_trace is not None: request.runtime_trace.failure_operation = 'thread_reconciliation'
             lifecycle.record_reconciliation(reference)
             # Persist exact recovery context and single-use intent BEFORE model POST.
+            if request.runtime_trace is not None: request.runtime_trace.failure_operation = 'request_record'
             pool.record_request(permit,request.request_archive_ref,self.run_seconds)
             body = _request_body(request,new_thread=True)
             body = body[:-1] + (f',"thread_id":{reference.thread_id},"parent_message_id":0,"background":true}}').encode()
-        except Exception:
-            raise RemoteCallNotDispatched('Auto-map preparation failed before model submission') from None
+        except Exception as exc:
+            from app.core.sql_failure import sql_failure_details
+            if request.runtime_trace is not None:
+                request.runtime_trace.sql_failure = sql_failure_details(exc)
+            failure = RemoteCallNotDispatched('Auto-map preparation failed before model submission')
+            failure.sql_failure = sql_failure_details(exc)
+            raise failure from None
         run_id = None
         try:
             lifecycle.check_dispatch()

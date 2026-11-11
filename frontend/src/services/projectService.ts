@@ -271,6 +271,38 @@ export function invalidateProjectSummaries() {
   }
 }
 
+export function removeResourceFromListings(kind: 'project' | 'mapping', id: string) {
+  summaryMutationRevision += 1;
+  summaryInFlight = null; projectsInFlight = null;
+  const cached = getCachedProjectsSummary();
+  if (cached) {
+    const removed = cached.sttms.filter(row => kind === 'project' ? row.project_id === id : row.sttm_id === id);
+    summaryCache = {expiresAt: Date.now() + PROJECT_METADATA_CACHE_TTL_MS, data: {
+      projects: cached.projects.filter(row => kind !== 'project' || row.project_id !== id).map(row => {
+        const children = removed.filter(mapping => mapping.project_id === row.project_id);
+        if (!children.length) return row;
+        const total = Math.max(0, row.total_mappings - children.reduce((sum, item) => sum + item.mapping_count, 0));
+        const mapped = Math.max(0, row.mapped_count - children.reduce((sum, item) => sum + item.mapped_count, 0));
+        return {...row, sttm_count: Math.max(0, row.sttm_count - children.length), total_mappings: total, mapped_count: mapped,
+          coverage_percent: total ? Math.round(mapped / total * 10000) / 100 : 0,
+          complete_count: Math.max(0, row.complete_count - children.filter(item => item.status === 'COMPLETE').length),
+          partial_count: Math.max(0, row.partial_count - children.filter(item => item.status === 'PARTIAL').length),
+          draft_count: Math.max(0, row.draft_count - children.filter(item => item.status === 'DRAFT').length)};
+      }),
+      sttms: cached.sttms.filter(row => !removed.includes(row)),
+    }};
+    writeSessionCache(PROJECT_SUMMARY_SESSION_CACHE_KEY, summaryCache);
+    removed.forEach(row => invalidateMappingDetail(row.sttm_id));
+    projectsCache = {expiresAt: summaryCache.expiresAt, data: summaryCache.data.projects};
+    writeSessionCache(PROJECTS_SESSION_CACHE_KEY, projectsCache);
+  }
+  if (projectsCache && kind === 'project') {
+    projectsCache = {...projectsCache, data: projectsCache.data.filter(row => row.project_id !== id)};
+    writeSessionCache(PROJECTS_SESSION_CACHE_KEY, projectsCache);
+  }
+  notifyProjectMetadata();
+}
+
 function invalidateMappingDetail(sttmId: string) {
   sttmDetailRevisions.set(sttmId,(sttmDetailRevisions.get(sttmId) ?? 0)+1);
   const pointer=sttmLatestPointers.get(sttmId);
@@ -652,6 +684,7 @@ export async function getAllProjectsSummary(refresh = false): Promise<ProjectsSu
   const mutationRevision = summaryMutationRevision;
   const detailVersions = new Map(sttmDetailRevisions);
   summaryInFlight = getApiData<ProjectsSummary>(API_ROUTES.projects.summary, {
+    headers: {'Cache-Control': 'no-cache'},
     skipGlobalError: true,
     timeout: 45000,
   })

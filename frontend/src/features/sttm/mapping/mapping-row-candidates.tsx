@@ -8,6 +8,7 @@ import { useSttmBuilderContext } from '../context/sttm-builder-context';
 import type { MappingState } from '../types/sttm.types';
 import type { AutoMapCandidate, AutoMapSuggestion } from '@/types/api-contract';
 import { MAPPING_TABLE_BODY_TEXT_SX } from './mapping-table-styles';
+import { joinOnPredicate } from '../source-target/join-predicate';
 import { candidateConfidence, candidatePolicyCompatible } from './sheet-candidates';
 import { recoverableAiUndo }  from '../shared/row-validation-state';
 import { alternativeCandidates, currentCandidate, previousMappingCandidate, relevantWarnings, guidanceForRow, businessReviewText, reviewCatalog, type ReviewCatalog } from './mapping-review-model';
@@ -24,6 +25,14 @@ function ReviewText({text,catalog}:{text:string;catalog:ReviewCatalog}) {
     ? <strong key={index}>{part}</strong> : /^`[^`]+`$|^\$[A-Za-z_][\w$]*$|^(?:"[^"]+"|[A-Z_][A-Z0-9_$]*)(?:\s+\([^)]*\))?(?:\.(?:"[^"]+"|[A-Z_][A-Z0-9_$]*))+$/.test(part)
       ? <AiaBox key={index} component="code" sx={{fontFamily:MONO}}>{part.replace(/^`|`$/g,'')}</AiaBox> : part)}</>;
 }
+function dependencyJoinText(join: Record<string, unknown>): string {
+  const relation = (value: unknown): string => typeof value === 'string' ? value : value && typeof value === 'object'
+    ? ['database','schema','table'].map(key=>String((value as Record<string, unknown>)[key]??'')).filter(Boolean).join('.') : '';
+  const left=relation(join.left_table??join.left_relation_id),right=relation(join.right_table??join.right_relation_id);
+  const predicate=join.sql_predicate??join.predicate??join.condition??join.additional_predicate;
+  const conditions=Array.isArray(join.conditions)?joinOnPredicate(join.conditions.map(value=>{const row=value as Record<string, unknown>;return {sql:`${row.left_column??''} ${row.operator??'='} ${row.right_column??''}`,connector:row.connector};}), ' '):'';
+  return `${left?left+' ':''}${String(join.join_type??'').trim()} JOIN ${right||'required relation'} ON ${typeof predicate==='string'?predicate:conditions||'Review the stored relationship condition'}`;
+}
 function Bullets({items,catalog}:{items:string[];catalog:ReviewCatalog}) {
   const unique=Array.from(new Set(items.map(item=>item.trim()).filter(Boolean)));
   if(!unique.length)return null;
@@ -37,7 +46,7 @@ function Details({option,catalog,selected=false}:{option:AutoMapCandidate;catalo
       {option.mapping_mode==='attribute'?<Exact text={`$${option.attribute_name||''}`} catalog={catalog}/>:option.mapping_mode==='constant'?<AiaBox component="code" sx={{fontFamily:MONO}}>{option.constant_value??'Unavailable'}</AiaBox>
         :option.source_attributes.map((ref,index)=><span key={index}>{index?', ':''}<Exact text={ref} catalog={catalog}/></span>)}</AiaText>
     <AiaText sx={textSx}><strong>Mapping:</strong> {option.origin==='manual'?'Manual mapping · ':''}{option.mapping_mode==='attribute'?'Firm Value':option.mapping_mode==='constant'?'Constant':option.preprocessing_rule_type||'Direct'}</AiaText>
-    {!selected?<AiaText sx={textSx}><strong>Confidence: {candidateConfidence(option)==null?'not available':`${Math.round(candidateConfidence(option)!*100)}%`}</strong></AiaText>:null}
+    {!selected?<AiaText sx={textSx}><strong>Estimated mapping confidence: {candidateConfidence(option)==null?'not available':`${Math.round(candidateConfidence(option)!*100)}%`}</strong></AiaText>:null}
     {option.preprocessing_rule?<AiaText sx={textSx}><strong>Transformation:</strong>{' '}<Exact text={option.preprocessing_rule} catalog={catalog}/></AiaText>:null}
     <AiaText sx={textSx}><strong>Why suggested</strong></AiaText>
     {reasons.length?<Bullets items={reasons.slice(0,3)} catalog={catalog}/>:<AiaText sx={textSx}>{option.origin==='manual'?'Original manually authored definition; no AI explanation was recorded.':'No explanation was supplied.'}</AiaText>}
@@ -103,6 +112,17 @@ export function MappingRowCandidates({row}:{row:MappingState}) {
         <Bullets items={item.message.split(/\r?\n|(?<=[.!?])\s+(?=[A-Z])/).filter(Boolean).slice(0,3)} catalog={catalog}/>
         {item.message.length>400?<AiaBox component="details" sx={textSx}><summary>More context</summary><ReviewText text={item.message} catalog={catalog}/></AiaBox>:null}
         {item.source_references?.length?<AiaText sx={textSx}>Relevant sources:{' '}{item.source_references.map((ref,index)=><span key={index}>{index?', ':''}<Exact text={ref} catalog={catalog}/></span>)}</AiaText>:null}
+        {item.dependency_proposal?<AiaBox component="details" sx={{...textSx,minWidth:0}} onClick={event=>event.stopPropagation()}>
+          <summary>Review previous mapping recipe</summary>
+          <AiaText sx={textSx}>Evidence: {item.dependency_proposal.evidence_ids.join(', ')}{item.dependency_proposal.publication_version_id?` · Published version ${item.dependency_proposal.publication_version_id}`:''}</AiaText>
+          {item.dependency_proposal.ctes.map((cte,index)=><AiaBox key={index}>
+            <AiaText sx={textSx}><strong>{String(cte.name??cte.alias??'Required CTE')}</strong></AiaText>
+            <AiaBox component="pre" sx={{fontFamily:MONO,whiteSpace:'pre-wrap',overflowWrap:'anywhere',fontSize:'0.75rem'}}>{String(cte.sql_text??cte.cte_sql??cte.sql_body??cte.definition_sql??'The stored recipe has no complete CTE SQL.')}</AiaBox>
+          </AiaBox>)}
+          {item.dependency_proposal.joins.length?<AiaBox component="pre" sx={{fontFamily:MONO,whiteSpace:'pre-wrap',overflowWrap:'anywhere',fontSize:'0.75rem'}}>{item.dependency_proposal.joins.map(dependencyJoinText).join('\n')}</AiaBox>:null}
+          {item.dependency_proposal.transformation?<AiaBox component="pre" sx={{fontFamily:MONO,whiteSpace:'pre-wrap',overflowWrap:'anywhere',fontSize:'0.75rem'}}>{item.dependency_proposal.transformation}</AiaBox>:null}
+          <AiaText sx={textSx}>Review and add these dependencies in Source Selection, then rerun the affected targets.</AiaText>
+        </AiaBox>:null}
         {item.recommendation_status==='saved'?<AiaText sx={textSx}><strong>Join saved.</strong> The mapping includes this relationship.</AiaText>:null}
       </AiaBox>)}
     </AiaBox></AiaCollapse>

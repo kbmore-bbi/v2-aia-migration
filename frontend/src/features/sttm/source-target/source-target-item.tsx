@@ -1,6 +1,9 @@
 'use client';
 import { AiaText } from '@/components/ui/aia-text';
 import { useState } from 'react';
+import RefreshRoundedIcon from '@mui/icons-material/RefreshRounded';
+import {useAppDispatch, useAppSelector} from '@/store/hooks';
+import {fetchAttributes} from '@/features/sttm/store/sttm-builder-slice';
 import { AiaCard } from '@/components/ui';
 import { AiaBox } from '@/components/ui';
 
@@ -37,6 +40,8 @@ export default function SourceTargetItem({
   const { sourceInfo, targetInfo, drivingTableId, setDrivingTable,
     sourceAttributeGroups, targetAttributeGroup, errorState } = useSttmBuilderContext();
 
+  const dispatch = useAppDispatch();
+  const attributeError = useAppSelector(state => state.sttmBuilder.attributeErrors?.[item.qualifiedName]);
   const [anchorEl, setAnchorEl] = useState<null | HTMLElement>(null);
   const open = Boolean(anchorEl);
 
@@ -156,10 +161,11 @@ export default function SourceTargetItem({
             }}
           >
             {columnCount !== null ? `${columnCount} cols`
-              : errorState.attributes ? 'Columns unavailable' : 'Loading columns...'}
+              : attributeError ? 'Columns unavailable' : 'Loading columns...'}
           </AiaText>
         </AiaBox>
 
+        {attributeError && <AiaIconButton size="small" title={attributeError} aria-label={`Retry columns for ${item.tableName}`} onClick={event => {event.stopPropagation(); void dispatch(fetchAttributes({qualifiedNames: [item.qualifiedName], side: type}));}}><RefreshRoundedIcon fontSize="small"/></AiaIconButton>}
         {type === 'source' && (
           <AiaBox sx={{ ml: 0.5 }} onClick={(e) => e.stopPropagation()}>
             <AiaIconButton

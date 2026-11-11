@@ -49,7 +49,8 @@ def proposal(option):
         option.mapping_mode == "attribute" and bool((option.attribute_name or "").strip()))
     # Labels, error prose and source shortlists are not executable proposals.
     sql_shaped = bool(re.fullmatch(r"\s*(?:NULL|TRUE|FALSE|CURRENT_DATE|CURRENT_TIMESTAMP)\s*", expression, re.I)) or bool(re.match(r'''\s*(?:\$[A-Za-z_]|[('"0-9+-]|(?:CASE|SELECT|WITH)\b|(?:[A-Za-z_][\w$]*|"[^"]+")\s*[.(])''', expression, re.I))
-    if not concrete_option(option) or not (has_binding or has_value or sql_shaped):
+    pending_value_rule = bool(option.value_binding_ids and option.rule_intent)
+    if not (concrete_option(option) or pending_value_rule) or not (has_binding or has_value or sql_shaped or pending_value_rule):
         return None
     body = option.model_dump(include=set(MappingCandidate.model_fields))
     if "original_confidence_score" not in option.model_fields_set:
@@ -184,12 +185,30 @@ def capture_raw_proposals(row, target=None):
     return captured[:4]
 
 
-def score_candidate(option, issues):
+def score_candidate(option, issues, *, req=None, store=None, target=None):
     unique = { (issue.category, issue.code, issue.message): issue for issue in issues }
     issues = list(unique.values())
     cap = min([1.0, *(.49 if issue.category in {"source", "sql", "value"} and issue.severity == "error"
         else .69 if issue.category == "validation" or issue.severity == "error" else .79 for issue in issues)])
     original = option.original_confidence_score
+    if req is not None and req.meta.get('automap_rules_policy') == 'rules-v2':
+        from app.core.automap_confidence import confidence_estimate
+        estimate, provenance = confidence_estimate(option, req, store, target)
+        model_scores = [value for value in (original, option.transformation_confidence_score)
+                        if value is not None and value > 0]
+        model_base = min(model_scores) if model_scores else None
+        use_model = model_base is not None and estimate > 0
+        adjusted = round(min(model_base if use_model else estimate, cap), 4)
+        return option.model_copy(update={'adjusted_confidence_score': adjusted, 'confidence_score': adjusted,
+            'confidence_policy_version': 'evidence-v1',
+            'confidence_reason': option.confidence_reason or (
+                f"Estimated from {provenance.get('resolved_sources', 0)} verified source bindings, "
+                f"{provenance.get('resolved_values', 0)} resolved Firm Values, definition readiness and retrieved history."),
+            'confidence_provenance': {**provenance, 'cap': cap,
+                'score_source': 'model_with_backend_caps' if use_model else 'backend_evidence_fallback',
+                'evidence_estimate': estimate, 'model_score': model_base, 'source_model_score': original,
+                'transformation_model_score': option.transformation_confidence_score},
+            'scoring_issues': issues, 'scoring_policy_version': SCORING_POLICY_VERSION})
     adjusted = min(original, cap) if original is not None else None
     return option.model_copy(update={"adjusted_confidence_score": adjusted,
         "confidence_score": adjusted if adjusted is not None else 0.0,
@@ -221,7 +240,14 @@ def validate_row_candidates(service, req, response):
                 candidate_identity(item) == candidate_identity(primary) for item in originals):
             originals.insert(0, primary)
         empty_options = not any(concrete_option(option) for option in originals)
+        # Discard model-provided dependency bodies; only the retrieved FIR store
+        # can authorize a structured SQL/relationship recommendation.
+        mapping.suggestions = [item.model_copy(update={'dependency_proposal': None}) for item in mapping.suggestions]
         guidance = row_suggestions(req, target, mapping, empty_options)
+        from app.core.automap_dependency_suggestions import dependency_suggestions
+        execution = response._auto_map_execution
+        store = execution[1] if execution is not None else None
+        guidance.extend(dependency_suggestions(target, store))
         for raw_option in originals:
             option = proposal(raw_option)
             if option is None:
@@ -366,7 +392,8 @@ def validate_row_candidates(service, req, response):
             incomplete = incomplete or any(item.severity == "error" for item in issues)
             validated.append(score_candidate(option.model_copy(update={
                 "validation_status": "invalid" if errors else "unvalidated" if incomplete else "valid",
-                "validation_errors": list(dict.fromkeys(errors)), "warnings": list(dict.fromkeys(warnings))}), issues))
+                "validation_errors": list(dict.fromkeys(errors)), "warnings": list(dict.fromkeys(warnings))}), issues,
+                    req=req, store=store, target=target))
         # Apply the strongest cap before ranking; unknown scores rank last.
         validated.sort(key=lambda option: -(option.adjusted_confidence_score if option.adjusted_confidence_score is not None else -1))
         # Compiler prerequisites can supply actionable guidance without inventing
@@ -389,6 +416,16 @@ def validate_row_candidates(service, req, response):
         if selected:
             replacement = AttributeMapping.model_validate(selected.model_dump(exclude={
                 "candidate_id", "validation_status", "validation_errors", "warnings"}))
+            if req.meta.get('automap_rules_policy') == 'rules-v2':
+                from app.core.automap_rule_handoff import definition_hash
+                if definition_hash(mapping, req.context) == definition_hash(selected, req.context) and mapping.rule_stage:
+                    for field in ('rule_stage', 'rule_stage_reason', 'rule_candidate_id', 'rule_definition_hash'):
+                        setattr(replacement, field, getattr(mapping, field))
+                        setattr(selected, field, getattr(mapping, field))
+                else:
+                    from app.core.automap_rule_handoff import rule_route
+                    replacement.rule_stage, replacement.rule_stage_reason = rule_route(replacement, req.context)
+                    selected.rule_stage, selected.rule_stage_reason = replacement.rule_stage, replacement.rule_stage_reason
             replacement.candidates = roster
             replacement.suggestions = guidance
             replacement.selected_candidate_id = selected.candidate_id
@@ -396,6 +433,13 @@ def validate_row_candidates(service, req, response):
             replacement = mapping.model_copy(update={"candidates": roster, "selected_candidate_id": None, "suggestions": guidance,
                 "transformation_classification": "unresolved",
                 "unmatched_reason": mapping.unmatched_reason or "No candidate passed source, Value and rule validation."})
+        if not roster and req.meta.get('automap_rules_policy') == 'rules-v2':
+            replacement = replacement.model_copy(update={'confidence_score': 0.0, 'confidence_policy_version': 'evidence-v1',
+                'confidence_provenance': {'reason': 'No supported definition', 'components': {}},
+                'confidence_reason': replacement.confidence_reason or 'No supported mapping proposal was produced.'})
+        elif roster and not selected and req.meta.get('automap_rules_policy') == 'rules-v2':
+            replacement = replacement.model_copy(update={key: getattr(roster[0], key) for key in
+                ('confidence_score', 'confidence_policy_version', 'confidence_provenance')})
         replacement.draft_candidate_id = roster[0].candidate_id if roster else None
         result.mappings[target] = replacement
     response.result = result

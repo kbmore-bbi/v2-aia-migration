@@ -119,7 +119,7 @@ def transformation_packet(payload: dict[str, Any], *, factor: bool = True) -> di
         # All graph identities and connecting edges stay present, but unrelated
         # outputs/descriptions are not part of the transformation task.
         projected = {key: deepcopy(value) for key, value in node.items()
-                     if key not in {"output_columns"} and (key not in {"sql_text", "column_semantics"} or columns)}
+                     if key not in {"output_columns", "definition_sql", "query_scope"} and (key not in {"sql_text", "column_semantics"} or columns)}
         projected["output_columns"] = [deepcopy(column) for column in node.get("output_columns") or []
                                        if column.get("name") in columns]
         nodes.append(projected)

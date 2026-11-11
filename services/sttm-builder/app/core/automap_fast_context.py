@@ -38,6 +38,12 @@ def hydrate_authored_cte_graph(req):
     return hydrate(req)
 
 
+class DerivedContractProofs(dict):
+    def __init__(self):
+        super().__init__()
+        self.failures = {}
+
+
 def validate_derived_output_contracts(req, session) -> dict[str, str]:
     """Prove the current exposed CTE outputs with the production SQL compiler.
 
@@ -49,9 +55,18 @@ def validate_derived_output_contracts(req, session) -> dict[str, str]:
     graph = req.context.relation_graph
     if graph is None:
         return {}
-    verified = hydrate_authored_cte_graph(req)
-    if verified.context.relation_graph.model_dump() != graph.model_dump():
-        raise ValueError("Uploaded CTE graph requires preparation for the current authored SQL")
+    draft_generation = req.meta.get('automap_generation_policy') == 'draft-v3'
+    proof = DerivedContractProofs()
+    try:
+        verified = hydrate_authored_cte_graph(req)
+        if verified.context.relation_graph.model_dump() != graph.model_dump():
+            raise ValueError("Uploaded CTE graph requires preparation for the current authored SQL")
+    except Exception as exc:
+        if not draft_generation:
+            raise
+        proof.failures = {node.relation_id: type(exc).__name__ for node in graph.nodes
+                          if node.kind.value in {'DERIVED_SOURCE', 'CTE'}}
+        return proof
     from app.core.mapping_sql import MappingSqlService
     from app.schema.mapping_sql import MappingSqlCompileRequest, MappingSqlMappingItem
 
@@ -59,28 +74,32 @@ def validate_derived_output_contracts(req, session) -> dict[str, str]:
                 if req.context.workspace_context else None)
                or (req.context.driving_table.qualified_name if req.context.driving_table else None)
                or (graph.nodes[0].relation_id if graph.nodes else None))
-    proof = {}
     graph_hash = digest(graph.model_dump(mode="json", exclude_none=True))
     for node in graph.nodes:
         if node.kind.value not in {"DERIVED_SOURCE", "CTE"}:
             continue
-        names = [str(item.get("name") or "").strip() for item in node.output_columns]
-        if not names or any(not name for name in names) or len(set(names)) != len(names):
-            raise ValueError("Derived output contract is absent or ambiguous")
-        if not node.sql_text and not node.physical_view_name:
-            raise ValueError("Derived output contract has no executable SQL or view")
-        from app.core.automap_output_identifiers import output_sql_columns
-        spellings = output_sql_columns(node.model_dump(mode="json"))
-        items = [MappingSqlMappingItem(target_column=f"AUTO_CONTRACT_{index}",
-                 source_columns=[f"{node.alias}.{spellings[name]}"], rule="Direct")
-                 for index, name in enumerate(names)]
-        compiled = MappingSqlService(session=session, analyst_client=None).compile(MappingSqlCompileRequest(
-            relation_graph=graph, driving_relation_id=driving, mappings=items,
-            validate_with_explain=session is not None, allow_unresolved_placeholders=False))
-        if not compiled.ready or not compiled.valid:
-            raise ValueError("Derived output contract is not executable in the current graph")
-        proof[node.relation_id] = digest({"graph_hash": graph_hash, "node_id": node.relation_id,
-                                          "outputs": names, "compiled": compiled.input_hash})
+        try:
+            names = [str(item.get("name") or "").strip() for item in node.output_columns]
+            if not names or any(not name for name in names) or len(set(names)) != len(names):
+                raise ValueError("Derived output contract is absent or ambiguous")
+            if not node.sql_text and not node.physical_view_name:
+                raise ValueError("Derived output contract has no executable SQL or view")
+            from app.core.automap_output_identifiers import output_sql_columns
+            spellings = output_sql_columns(node.model_dump(mode="json"))
+            items = [MappingSqlMappingItem(target_column=f"AUTO_CONTRACT_{index}",
+                     source_columns=[f"{node.alias}.{spellings[name]}"], rule="Direct")
+                     for index, name in enumerate(names)]
+            compiled = MappingSqlService(session=session, analyst_client=None).compile(MappingSqlCompileRequest(
+                relation_graph=graph, driving_relation_id=driving, mappings=items,
+                validate_with_explain=session is not None, allow_unresolved_placeholders=False))
+            if not compiled.ready or not compiled.valid:
+                raise ValueError("Derived output contract is not executable in the current graph")
+            proof[node.relation_id] = digest({"graph_hash": graph_hash, "node_id": node.relation_id,
+                                              "outputs": names, "compiled": compiled.input_hash})
+        except Exception as exc:
+            if not draft_generation:
+                raise
+            proof.failures[node.relation_id] = type(exc).__name__
     return proof
 
 
@@ -308,6 +327,7 @@ class FastContextPlan(AdmissionContext):
                         max_chars=self.max_chars, max_bytes=self.max_bytes)
         self.state_hash = self._state_hash()
         self.validated_derived = dict(validated_derived or {})
+        self.derived_failures = dict(getattr(validated_derived, 'failures', {}))
         # The scan envelope is NOT the final packet. Use a generous local-only
         # grouping budget, then enforce the real, fully escaped final messages.
         grouping_size = max(1_000_000, len(encoded(store.original)) * 16)
@@ -385,8 +405,10 @@ class FastContextPlan(AdmissionContext):
         unproved = {record.body["binding"]["relation_id"] for record in eligible
                     if self.store.nodes.get(record.body["binding"]["relation_id"], {}).get("kind") == "DERIVED_SOURCE"
                     and record.body["binding"]["relation_id"] not in self.validated_derived}
-        if unproved:
+        self.unproved_derived = unproved
+        if unproved and meta.get('automap_generation_policy') != 'draft-v3':
             raise ValueError("Derived source outputs require current server validation before selection")
+        eligible = [record for record in eligible if record.body['binding']['relation_id'] not in unproved]
         # The complete inventory is indexed locally. Ranking determines which
         # pages to show first; it never converts an unread column to no-match.
         self.inventory_ids = tuple(sorted(record.record_id for record in eligible))
@@ -490,7 +512,10 @@ class FastContextPlan(AdmissionContext):
         shortlisted = False
         # Exhaust the deterministic inline shortlist ladder before creating any
         # review obligations. Each trial starts at the same projection threshold.
-        for allow_blocks in (False, True):
+        # New draft runs use complete inline evidence. Oversized targets are
+        # split by parent preflight rather than requiring model quote certification.
+        draft_generation = meta.get('automap_generation_policy') == 'draft-v3'
+        for allow_blocks in ((False,) if draft_generation else (False, True)):
             self.restore_admission(before)
             self.mandatory_oversized = not self._preview_fits(allow_blocks=allow_blocks)
             if self.mandatory_oversized and allow_blocks:
@@ -531,7 +556,9 @@ class FastContextPlan(AdmissionContext):
         self.omitted_target_groups = tuple(group for group in self.omitted
             if self.group_relation.get(group) == self.store.target_table)
         self.omitted_source_groups = tuple(group for group in self.omitted if group not in self.omitted_target_groups)
-        self.warnings = []
+        self.warnings = [{'code': 'auto_map_derived_contract_unavailable', 'field': relation,
+            'message': 'This CTE could not be validated; mappings using other ready sources continue.'}
+            for relation in self.derived_failures]
         for group in self.omitted:
             target_metadata = group in self.omitted_target_groups
             oversized = group in self.oversized_optional_groups
@@ -616,7 +643,12 @@ class FastContextPlan(AdmissionContext):
             # A grounded binding is allowed to await the separate specialist.
             # The worker marks it unresolved if that stage cannot compile.
             if not candidate.source_attributes:
-                raise CandidateAdmissionError("missing_selected_sources")
+                graph = self.store.original.get('context', {}).get('relation_graph') or {}
+                approved = [binding for binding in graph.get('value_bindings') or []
+                    if binding.get('resolved_value') is not None
+                    and {binding.get('binding_id'), binding.get('value')} & set(candidate.value_binding_ids)]
+                if self.store.original.get('meta', {}).get('automap_generation_policy') != 'draft-v3' or not approved:
+                    raise CandidateAdmissionError("missing_selected_sources")
         if expression and rule_type not in {"DIRECT", "IDENTITY", "VALUE"}:
             try:
                 statements = parse(expression, read="snowflake")

@@ -23,7 +23,15 @@ def select_learning_pack(records, *, project_id, linked_projects=(), crm=None, s
         recipe = pattern.get('mapping_recipe') or {}
         sources = recipe.get('source_dependencies') or recipe.get('source_columns') or []
         matches = [column for column in sources if column_identity(str(column)) in current]
-        applicable = tier < 4 and len(matches) == len(sources)
+        # Project tier ranks relevant knowledge; current bindings decide draft reuse.
+        project_literal = recipe.get('has_project_specific_literal') and owner != str(project_id)
+        applicable = not pattern.get('legacy_guidance') and not project_literal and len(matches) == len(sources)
+        if project_literal:
+            # Retain the recipe's intent/kind without offering another firm's
+            # identifier as executable SQL or a constant for this project.
+            recipe = {**recipe, 'expression': None, 'constant_value': None,
+                      'requires_current_project_value': True}
+            pattern['mapping_recipe'] = recipe
         provenance = pattern.get('provenance') or {}
         mandatory = negative_evidence(pattern) or (owner == str(project_id) and provenance.get('evidence_class') == 'explicit_user_correction')
         pattern.update(tier=f'T{tier}', applicable=applicable, matching_columns=matches,
@@ -32,8 +40,10 @@ def select_learning_pack(records, *, project_id, linked_projects=(), crm=None, s
                        required_ctes=deepcopy(pattern.get('derived_dependencies') or []))
         from app.core.mapping_sql import MappingSqlService
         pattern['placeholders'] = sorted(MappingSqlService._placeholders_in_sql(recipe.get('expression') or ''))
-        expression = recipe.get('expression') or json.dumps(recipe, sort_keys=True)
-        pattern['expression_hash'] = hashlib.sha256(expression.encode()).hexdigest()
+        identity = {'recipe': recipe, 'joins': pattern.get('relationship_dependencies'),
+                    'ctes': pattern.get('derived_dependencies'), 'population': pattern.get('query_shaping_dependencies'),
+                    'project': owner if recipe.get('has_project_specific_literal') else None}
+        pattern['expression_hash'] = hashlib.sha256(json.dumps(identity, sort_keys=True, default=str).encode()).hexdigest()
         pattern['record_id'] = 'fir:' + str(pattern.get('pattern_id'))
         ranked.append(pattern)
     def rank(item):
@@ -58,13 +68,18 @@ def select_learning_pack(records, *, project_id, linked_projects=(), crm=None, s
 class AutoMapLearningPack:
     def __init__(self, session, settings):
         self.session, self.settings = session, settings
+        self.counts = {}
 
     def retrieve(self, *, targets, target_table, logical_target_key=None, project_id=None,
-                 linked_projects=(), crm=None, source_columns=()):
+                 linked_projects=(), crm=None, source_columns=(), excluded_pattern_ids=()):
         if not targets:
             return {}
         q = self.settings.qualify_table_name
         patterns = self.settings.qualify_metadata_object_name('TBL_FIR_TARGET_MAPPING_PATTERNS')
+        excluded = sorted({str(value).removeprefix('fir:') for value in excluded_pattern_ids if value})
+        exclusion_sql = ("AND (p.PATTERN_ID NOT IN (" + ','.join('?' for _ in excluded) + ") OR "
+            "p.PATTERN_PAYLOAD:provenance:evidence_class::STRING = 'explicit_user_correction' AND TO_VARCHAR(p.PROJECT_ID) = ?)"
+            if excluded else '')
         # Bound values only. Latest published ledger rows, never mutable drafts.
         rows = self.session.sql(f'''
             SELECT p.PATTERN_PAYLOAD, p.SUPPORT_COUNT, v.PUBLISHED_DATETIME AS PUBLISHED_AT,
@@ -92,12 +107,14 @@ class AutoMapLearningPack:
               AND (UPPER(p.TARGET_TABLE) = UPPER(?)
                    OR UPPER(p.PATTERN_PAYLOAD:target_contract:logical_target_key::STRING) = UPPER(NULLIF(?, '')))
               AND UPPER(p.TARGET_COLUMN) IN ({','.join('?' for _ in targets)})
+              {exclusion_sql}
             QUALIFY ROW_NUMBER() OVER (
                 PARTITION BY p.STTM_ID, p.TARGET_TABLE, p.TARGET_COLUMN,
                     COALESCE(p.PATTERN_PAYLOAD:provenance:evidence_class::STRING, '') = 'explicit_user_correction'
                 ORDER BY v.PUBLISHED_DATETIME DESC NULLS LAST, p.UPDATED_AT DESC, p.PATTERN_ID) = 1
             ORDER BY PUBLISHED_AT DESC NULLS LAST, p.PATTERN_ID
-        ''', params=[str(project_id or ''), target_table, logical_target_key or '', *[str(t).upper() for t in targets]]).collect()
+        ''', params=[str(project_id or ''), target_table, logical_target_key or '', *[str(t).upper() for t in targets],
+                     *excluded, *([str(project_id or '')] if excluded else [])]).collect()
         grouped = {str(target).upper(): [] for target in targets}
         for row in rows:
             row = row.as_dict() if hasattr(row, 'as_dict') else dict(row)
@@ -107,5 +124,6 @@ class AutoMapLearningPack:
                            project_name=row.get('PROJECT_NAME'), publication_version=row.get('VERSION_NUMBER'),
                            source_system_key=row.get('SOURCE_SYSTEM_KEY') or (pattern.get('source_system_profile') or {}).get('vendor_family'))
             grouped.setdefault(str(row['TARGET_COLUMN']).upper(), []).append(pattern)
+        self.counts = {target: len(records) for target, records in grouped.items()}
         return {target: select_learning_pack(records, project_id=project_id, linked_projects=linked_projects,
                                             crm=crm, source_columns=source_columns) for target, records in grouped.items()}

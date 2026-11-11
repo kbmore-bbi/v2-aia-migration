@@ -151,6 +151,8 @@ def resume_job(settings, row):
     record = row['JOB_STATE']
     if isinstance(record, str):
         record = json.loads(record)
+    if isinstance(record, dict) and '_automap_exact_json' in record:
+        record = AutoMappingProxyClient._load_job_state(record)
     owner = row['OWNER_ID']
     if (not isinstance(record, dict) or record.get('owner') != owner
             or record.get('job_id') != row['JOB_ID'] or record.get('execution_protocol') != 'background_v2'

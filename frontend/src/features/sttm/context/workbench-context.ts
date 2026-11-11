@@ -1,3 +1,4 @@
+import { semanticGrainForTable } from '../mapping/mapping-utils';
 import { rowMappingStatus } from '../shared/row-validation-state';
 import { sqlTableReference } from '@/features/sttm/shared/sql-identifiers';
 import type {
@@ -189,6 +190,7 @@ function relationGraph(
   derivedSources: DerivedSource[],
   relationships: JoinConfig[],
   mappings: MappingState[],
+  semantics?: SemanticContextItem[] | null,
 ): RelationGraphContext {
   const derivedIdByUiId = new Map<string, string>();
   for (const source of derivedSources) {
@@ -203,6 +205,7 @@ function relationGraph(
       kind: "PHYSICAL_TABLE" as const,
       alias: relationAliasFor(table.tableId.startsWith("sql-instance:") ? table.tableId : table.qualifiedName),
       table: tableRefFromQualifiedName(table.qualifiedName),
+      grain: semanticGrainForTable(semantics, tableRefFromQualifiedName(table.qualifiedName)),
       output_columns: table.columnItems?.map((column) => ({
         name: column.name,
         data_type: column.type,
@@ -216,6 +219,8 @@ function relationGraph(
       derived_source_id: source.id,
       physical_view_name: source.physicalViewName ?? null,
       sql_text: source.sqlText ?? null,
+      definition_sql: source.definitionSql ?? null,
+      query_scope: source.queryScope ?? null,
       original_cte_name: source.id.startsWith('sql-cte:') ? String(source.queryScope?.name_sql ?? source.queryScope?.name ?? source.sourceName) : null,
       output_columns: source.outputColumns ?? [],
       column_semantics: source.columnSemantics ?? [],
@@ -290,6 +295,7 @@ export function buildWorkbenchContextSnapshot(
     selectedDerived,
     input.relationships ?? [],
     input.mappings ?? [],
+    input.semanticContextItems,
   );
   unifiedRelationGraph.query_modifiers = input.sourceQueryModifiers ?? {};
 

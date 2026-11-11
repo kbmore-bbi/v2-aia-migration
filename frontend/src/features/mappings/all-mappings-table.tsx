@@ -21,6 +21,7 @@ import {
   GridOnRoundedIcon,
 } from '@/utils/icons';
 
+import AdminResourceActions from '@/features/administration/resources/AdminResourceActions';
 import type { AllMappingListItem } from "./all-mappings-data";
 import MappingStatusBadge from "./mapping-status-badge";
 import { TOUR_TARGETS } from "@/features/tour/constants/tour-targets";
@@ -193,6 +194,7 @@ export default function AllMappingsTable({ rows, onOpen, onUploadSql, onUploadEx
               </AiaTableCellPrimitive>
 
               <AiaTableCellPrimitive align="right" sx={{ minWidth: 250 }}>
+                <AdminResourceActions kind="mapping" id={item.id} name={item.name}/>
                 <AiaButton
                   variant="text"
                   size="small"

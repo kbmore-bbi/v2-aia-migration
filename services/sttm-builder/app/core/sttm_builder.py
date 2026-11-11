@@ -1041,6 +1041,20 @@ class STTMBuilderService:
                         "mandatory_negative_evidence": categories.get("mandatory_negative_evidence", []),
                     }),
                 })})
+            if req.meta.get('automap_rules_policy') == 'rules-v2' and response._auto_map_execution:
+                store = response._auto_map_execution[1]
+                if store is not None:
+                    from app.schema.sttm_builder import LearningContext
+                    learning = req.context.learning_context or LearningContext()
+                    records = {}
+                    for target in store.targets:
+                        for groups in (store.evidence.get(target, {}), store.available_evidence.get(target, {})):
+                            for category, entries in groups.items():
+                                if 'target_mapping_patterns' in category:
+                                    for record in entries:
+                                        records[json.dumps(record, sort_keys=True, default=str)] = record
+                    req = req.model_copy(update={'context': req.context.model_copy(update={
+                        'learning_context': learning.model_copy(update={'target_mapping_patterns': list(records.values())})})})
             started = time.perf_counter()
             response = await self._apply_complex_transformation_stage(
                 req, response, governance_decision=governance_decision)
@@ -1136,13 +1150,17 @@ class STTMBuilderService:
         source_tables = [table.qualified_name for table in req.context.source_tables or []]
         target_table = req.context.target_table.qualified_name
         settings = self._settings
+        draft_generation = (getattr(req, 'meta', None) or {}).get('automap_generation_policy') == 'draft-v3'
+        retrieval_failures = []
         learning = req.context.learning_context
         linked_projects = list(learning.linked_project_ids) if learning else []
         linked_mappings = list(learning.linked_mapping_ids) if learning else []
         if linked_mappings:
             loaded = {item.precedent_sttm_id for item in learning.mapping_precedents}
             if set(linked_mappings) - loaded:
-                raise ContextPrecedentUnavailableError("Selected precedent is unavailable; Search cannot replace it")
+                if not draft_generation:
+                    raise ContextPrecedentUnavailableError("Selected precedent is unavailable; Search cannot replace it")
+                retrieval_failures.append({'service': 'selected_precedent', 'error_type': 'ContextPrecedentUnavailableError'})
             covered = {str(row.get("target_column") or "").upper()
                        for item in learning.mapping_precedents
                        if str(item.compatibility or "").lower() not in {"incompatible", "rejected", "different_target"}
@@ -1158,46 +1176,68 @@ class STTMBuilderService:
             result = {}
         columns, profiles, relationships, derived = self._learning_retrieval_inputs(req, target_table)
         from app.core.automap_learning_pack import AutoMapLearningPack
-        learning_packs = AutoMapLearningPack(self._session, settings).retrieve(
-            targets=targets, target_table=target_table,
-            logical_target_key=(req.context.mapping_intent or {}).get("logical_target_key"),
-            project_id=req.context.project_id, linked_projects=linked_projects,
-            crm=(req.context.mapping_intent or {}).get("source_system_key"), source_columns=columns)
+        learning_pack_service = AutoMapLearningPack(self._session, settings)
+        try:
+            learning_packs = learning_pack_service.retrieve(
+                targets=targets, target_table=target_table,
+                logical_target_key=(req.context.mapping_intent or {}).get("logical_target_key"),
+                project_id=req.context.project_id, linked_projects=linked_projects,
+                crm=(req.context.mapping_intent or {}).get("source_system_key"), source_columns=columns,
+                excluded_pattern_ids=(excluded_ids or ()) if followup else ())
+        except Exception as exc:
+            if not draft_generation:
+                raise
+            learning_packs = {}
+            retrieval_failures.append({'service': 'fir_learning_pack', 'error_type': type(exc).__name__})
+            logger.warning('Auto-map FIR pack unavailable request_id=%s error_type=%s', req.request_id, type(exc).__name__)
         fallback_targets = [target for target in targets if not any(
-            item["tier"] in {"T1", "T2", "T3"} for item in learning_packs.get(target.upper(), []))]
+            item.get("applicable") for item in learning_packs.get(target.upper(), []))]
         discovery = {"evidence": [], "source_candidates": {},
                      "diagnostics": {"status": "available", "canonical_read_count": 1, "route": "deterministic_sql"}}
         if fallback_targets:
             from app.core.automap_search_fallback import discover_fallback
-            discovery = discover_fallback(self,
-                project_id=str(req.context.project_id or ""), sttm_id=req.context.sttm_id,
-                target_table=target_table, target_columns=fallback_targets, source_tables=source_tables,
-                linked_project_ids=linked_projects,
-                target_profiles={item.target_attribute: " ".join(filter(None, [item.target_description, item.target_data_type,
-                    (req.context.mapping_intent or {}).get("source_system_key")])) for item in req.data.attributes or []},
-                query_refinement=query_refinement, excluded_ids=excluded_ids)
+            try:
+                discovery = discover_fallback(self,
+                    project_id=str(req.context.project_id or ""), sttm_id=req.context.sttm_id,
+                    target_table=target_table, target_columns=fallback_targets, source_tables=source_tables,
+                    linked_project_ids=linked_projects,
+                    target_profiles={item.target_attribute: " ".join(filter(None, [item.target_description, item.target_data_type,
+                        (req.context.mapping_intent or {}).get("source_system_key")])) for item in req.data.attributes or []},
+                    query_refinement=query_refinement, excluded_ids=excluded_ids)
+            except Exception as exc:
+                if not draft_generation:
+                    raise
+                retrieval_failures.append({'service': 'fir_search', 'error_type': type(exc).__name__})
+                logger.warning('Auto-map fallback search unavailable request_id=%s error_type=%s', req.request_id, type(exc).__name__)
         # Exact hydration uses the existing lifecycle and source/type/grain checks.
         # Do not turn on the unrelated global hybrid projection flag.
         trusted_settings = settings.model_copy(update={"automap_hybrid_context_v1": True})
         admission_diagnostics = {}
-        patterns = TargetMappingPatternService(self._session, trusted_settings).retrieve_candidates(
-            target_table=target_table, target_columns=targets, source_tables=source_tables,
-            source_columns=columns, source_column_profiles=profiles,
-            relationship_paths=[json.dumps(item.model_dump(mode="json") if hasattr(item, "model_dump") else item,
-                                          sort_keys=True, default=str) for item in relationships],
-            derived_outputs=[str(item.name) for item in derived if getattr(item, "name", None)],
-            workspace_context_id=req.context.sttm_id, project_id=req.context.project_id,
-            linked_project_ids=req.context.learning_context.linked_project_ids if req.context.learning_context else [],
-            crm_family=(req.context.mapping_intent or {}).get("source_system_key"),
-            logical_target_key=(req.context.mapping_intent or {}).get("logical_target_key"),
-            additional_pattern_ids=[item["pattern_id"] for item in discovery["evidence"] if item.get("pattern_id")],
-            limit=4 * len(targets), per_column_limit=4,
-            discovered_only=False,
-            eligible_pattern_ids=list({item["pattern_id"] for pack in learning_packs.values() for item in pack}
-                | {item["pattern_id"] for item in discovery["evidence"] if item.get("pattern_id")}),
-            hard_positive_limit=True,
-            diagnostics=admission_diagnostics,
-        )
+        try:
+            patterns = TargetMappingPatternService(self._session, trusted_settings).retrieve_candidates(
+                target_table=target_table, target_columns=targets, source_tables=source_tables,
+                source_columns=columns, source_column_profiles=profiles,
+                relationship_paths=[json.dumps(item.model_dump(mode="json") if hasattr(item, "model_dump") else item,
+                                              sort_keys=True, default=str) for item in relationships],
+                derived_outputs=[str(item.name) for item in derived if getattr(item, "name", None)],
+                workspace_context_id=req.context.sttm_id, project_id=req.context.project_id,
+                linked_project_ids=req.context.learning_context.linked_project_ids if req.context.learning_context else [],
+                crm_family=(req.context.mapping_intent or {}).get("source_system_key"),
+                logical_target_key=(req.context.mapping_intent or {}).get("logical_target_key"),
+                additional_pattern_ids=[item["pattern_id"] for item in discovery["evidence"] if item.get("pattern_id")],
+                limit=4 * len(targets), per_column_limit=4,
+                discovered_only=False,
+                eligible_pattern_ids=list({item["pattern_id"] for pack in learning_packs.values() for item in pack}
+                    | {item["pattern_id"] for item in discovery["evidence"] if item.get("pattern_id")}),
+                hard_positive_limit=True, allow_incomplete_metadata=draft_generation,
+                diagnostics=admission_diagnostics,
+            )
+        except Exception as exc:
+            if not draft_generation:
+                raise
+            patterns = []
+            retrieval_failures.append({'service': 'fir_candidate_hydration', 'error_type': type(exc).__name__})
+            logger.warning('Auto-map FIR hydration unavailable request_id=%s error_type=%s', req.request_id, type(exc).__name__)
         latest_ids = {item["pattern_id"] for pack in learning_packs.values() for item in pack}
         fallback_ids = {item["pattern_id"] for item in discovery["evidence"] if item.get("pattern_id")}
         patterns = [item for item in patterns if item.pattern.pattern_id in latest_ids | fallback_ids
@@ -1207,19 +1247,22 @@ class STTMBuilderService:
         for target in targets:
             evidence = {}
             relevant = [item.model_dump(mode="json") for item in patterns
-                        if target.upper() in _targets(item.model_dump(mode="json")) and item.decision != "unresolved"]
+                        if target.upper() in _targets(item.model_dump(mode="json"))]
             pack = {item["pattern_id"]: item for item in learning_packs.get(target.upper(), [])}
             for item in relevant:
                 pattern = item.get("pattern") or item
                 metadata = pack.get(pattern.get("pattern_id"))
                 if metadata:
-                    item.update({key: metadata[key] for key in ("tier", "applicable", "matching_columns", "guidance_only", "published_at", "mandatory")})
+                    item.update({key: metadata[key] for key in ("tier", "matching_columns", "published_at", "mandatory")})
+                    item['applicable'] = (item.get('decision') != 'unresolved' and not metadata.get('legacy_guidance')
+                        and not (metadata.get('mapping_recipe') or {}).get('requires_current_project_value'))
+                    item['guidance_only'] = not item['applicable']
                 else:
                     item.update(tier="T4", applicable=False, guidance_only=True)
             present = {(item.get("pattern") or item).get("pattern_id") for item in relevant}
             # Shape-only recipes remain useful without offering historical source names.
             for identifier, metadata in pack.items():
-                if identifier not in present and metadata.get("guidance_only"):
+                if identifier not in present:
                     relevant.append({"pattern": metadata, "tier": metadata["tier"],
                         "applicable": False, "guidance_only": True, "decision": "unresolved"})
             if relevant:
@@ -1235,6 +1278,15 @@ class STTMBuilderService:
                           "uncovered_or_incompatible_precedent_target" if linked_mappings else
                           "selected_project_has_no_applicable_published_mapping" if linked_projects else
                           "no_selected_mapping_precedent"}
+            if retrieval_failures:
+                diagnostics.update(status='degraded', errors=retrieval_failures,
+                    warning='Historical retrieval is incomplete; review drafts against business rules.')
+            diagnostics['retrieved_recipe_count'] = learning_pack_service.counts.get(target.upper(), len(pack))
+            diagnostics['initial_recipe_count'] = len(pack)
+            diagnostics['deferred_recipe_count'] = max(0, diagnostics['retrieved_recipe_count'] - len(pack))
+            diagnostics['available_evidence_count'] = sum(len(records) for records in evidence.values())
+            diagnostics['admitted_evidence_count'] = sum(len(records) for records in selected.values())
+            diagnostics['deferred_evidence_count'] = max(0, diagnostics['available_evidence_count'] - diagnostics['admitted_evidence_count'])
             diagnostics["inapplicable_pattern_count"] = sum(item.decision == "unresolved" for item in patterns
                 if target.upper() in _targets(item.model_dump(mode="json")))
             diagnostics["recipe_admission"] = {"exclusions": [item for item in admission_diagnostics.get("exclusions", [])
@@ -1321,6 +1373,8 @@ class STTMBuilderService:
                 missing.append(scope_error)
                 return sorted(set(missing))
             try:
+                selected_value = next((binding.value for binding in graph.value_bindings
+                    if binding.resolved_value is not None and {binding.binding_id, binding.value} & set(candidate.value_binding_ids)), None)
                 compiled = MappingSqlService(session=None, analyst_client=None).compile(MappingSqlCompileRequest(
                     relation_graph=graph, driving_relation_id=driving,
                     validate_with_explain=False, allow_unresolved_placeholders=True,
@@ -1332,6 +1386,7 @@ class STTMBuilderService:
                         # Validate the selected namespace/connectivity now; the
                         # specialist must still supply and compile the final rule.
                         expression=(candidate.source_attributes[0] if awaiting_expression and candidate.source_attributes else
+                                    selected_value if awaiting_expression and req.meta.get('automap_generation_policy') == 'draft-v3' else
                                     expression if rule_type not in {"DIRECT", "IDENTITY", "VALUE"} else None),
                         rule="Direct" if awaiting_expression else rule_type,
                     )],
@@ -1573,9 +1628,14 @@ class STTMBuilderService:
         admitted_ids = {identity(str(item.get("target", ""))): set(item.get("evidence_ids") or [])
                         for item in (response.meta.get("auto_map_retrieval") or {}).get("targets", []) if item.get("target")}
 
+        draft_rules = req.meta.get('automap_rules_policy') == 'rules-v2'
+        from app.core.automap_rule_handoff import rule_route, custom_rule, definition_hash
+        routes = {}
+
         def apply_rule(selected, rule):
-            return selected.model_copy(update={
+            updated = selected.model_copy(update={
                 "preprocessing_rule": rule.rule, "preprocessing_rule_type": "Custom",
+                "transformation_confidence_score": getattr(rule, 'confidence_score', None),
                 "preprocessing_nl_rule": rule.description, "transformation_classification": "complex",
                 "source_dependencies": sorted(set(rule.source_dependencies)),
                 "source_attributes": sorted(set(rule.source_dependencies)),
@@ -1585,6 +1645,11 @@ class STTMBuilderService:
                 "used_recommendation_ids": sorted({*selected.used_recommendation_ids, *rule.used_recommendation_ids}),
                 "override_evidence": sorted({*selected.override_evidence, *rule.override_evidence}),
             })
+            if draft_rules:
+                updated = updated.model_copy(update={'mapping_mode': 'source', 'constant_value': None,
+                    'attribute_name': None, 'rule_stage': selected.rule_stage,
+                    'rule_stage_reason': 'Custom expression completed by AGT_TRANSFORMATION_RULE.'})
+            return updated
 
         from app.core.automap_row_candidates import retain_proposals, record_proposal
         retained_rules = {}
@@ -1602,6 +1667,8 @@ class STTMBuilderService:
             if selected is None:
                 return False
             if specialist:
+                if draft_rules and rule.rule_candidate_id != selected.rule_candidate_id:
+                    return reject('candidate_identity_mismatch', 'rule_identity')
                 allowed = (evidence_store.evidence_ids(target_name(rule.target_attribute)) if evidence_store else
                            admitted_ids.get(key, set()) | set(selected.used_learning_ids)
                            | set(selected.used_inference_ids) | set(selected.used_recommendation_ids)
@@ -1659,15 +1726,82 @@ class STTMBuilderService:
             except Exception as error:
                 rule_feedback[key] = getattr(error, "feedback", None) or compiler_feedback(error, stage="rule_compile")
                 return False
+        # Candidate retention must not strand a source selection before its SQL stage.
+        # Promote only a real current binding awaiting an expression, never a shortlist.
+        for target, mapping in list(result.mappings.items()):
+            if (mapping.source_attributes or mapping.mapping_mode in {'constant', 'attribute'}
+                    or valid_attribute_expression(mapping.preprocessing_rule)):
+                continue
+            candidates = list(mapping.candidates)
+            pending = next((candidate for candidate in candidates
+                if (candidate.source_attributes or (draft_rules and candidate.value_binding_ids))
+                and (custom_rule(candidate) if draft_rules else (candidate.transformation_classification in {'complex', 'simple_multi_source'}
+                     or str(candidate.preprocessing_rule_type or '').upper() not in {'', 'DIRECT', 'IDENTITY', 'VALUE'}))
+                and not self._outer_source_binding_error(req.context.relation_graph, driving_id,
+                    [*candidate.source_attributes, *candidate.source_dependencies])
+                ), None) if req.context.relation_graph else None
+            if pending is not None and pending is not mapping:
+                from app.schema.sttm_builder import MappingOption
+                selected = mapping.model_copy(update={key: getattr(pending, key) for key in MappingOption.model_fields})
+                result.mappings[target] = selected
+                mappings_by_leaf[identity(target)] = selected
+        handoff_errors = {}
+        if draft_rules and evidence_store is not None:
+            from app.core.automap_retrieval import scoped_record
+            for target, mapping in result.mappings.items():
+                if not custom_rule(mapping):
+                    continue
+                leaf = target_name(target)
+                try:
+                    existing = evidence_store.evidence[leaf].get('canonical_target_mapping_patterns', [])
+                    available = evidence_store.available_evidence.get(leaf, {}).get('canonical_target_mapping_patterns', [])
+                    records = {json.dumps(record, sort_keys=True, default=str): record for record in [*existing, *available]}
+                    evidence_store.evidence[leaf]['canonical_target_mapping_patterns'] = list(records.values())
+                    # Read exact stored bodies, using the same frozen registry. No
+                    # second Search, guessed bindings or model quote certification.
+                    for operation in evidence_store.required_operations(leaf, mapping.model_dump(mode='json')):
+                        query = {'tool': 'AUTO_MAP_CONTEXT', 'snapshot_hash': evidence_store.snapshot_hash, **operation}
+                        while True:
+                            page = evidence_store.read(query, max_bytes=32768)
+                            if not page.get('next_cursor'):
+                                break
+                            query = {**query, 'cursor': page['next_cursor']}
+                except Exception as exc:
+                    handoff_errors[target] = 'Exact historical evidence could not be prepared (' + type(exc).__name__ + '); other targets continue.'
         attributes_by_target = {identity(attribute.target_attribute): attribute for attribute in req.data.attributes or []}
         complex_targets: list[str] = []
         for target, mapping in result.mappings.items():
+            if draft_rules:
+                from app.core.automap_row_candidates import candidate_identity
+                route, reason = rule_route(mapping, req.context)
+                mapping.rule_stage, mapping.rule_stage_reason = route, reason
+                mapping.rule_candidate_id = definition_hash(mapping, req.context)
+                if target in handoff_errors:
+                    mapping.rule_stage, mapping.rule_stage_reason = 'missing_dependency', handoff_errors[target]
+                elif route == 'rule_pending':
+                    scope_error = self._outer_source_binding_error(req.context.relation_graph, driving_id,
+                        [*mapping.source_attributes, *mapping.source_dependencies]) if req.context.relation_graph else 'Source graph unavailable'
+                    from app.core.mapping_sql import MappingSqlService
+                    needed_values = {value.upper() for text in (mapping.preprocessing_rule, mapping.constant_value)
+                        for value in MappingSqlService._placeholders_in_sql(text or '')}
+                    resolved_values = {binding.value.upper() for binding in req.context.relation_graph.value_bindings
+                        if binding.resolved_value is not None} if req.context.relation_graph else set()
+                    approved_ids = {identifier for binding in req.context.relation_graph.value_bindings
+                        if binding.resolved_value is not None for identifier in (binding.binding_id, binding.value)} if req.context.relation_graph else set()
+                    if scope_error or needed_values - resolved_values or set(mapping.value_binding_ids) - approved_ids:
+                        mapping.rule_stage = 'missing_dependency'
+                        mapping.rule_stage_reason = scope_error or 'Required current-project Firm Value is unavailable.'
+                    else:
+                        complex_targets.append(target)
+                routes[target] = {'status': mapping.rule_stage, 'reason': mapping.rule_stage_reason,
+                    'candidate_id': mapping.rule_candidate_id}
+                continue
             classification = mapping.transformation_classification
             rule_type = str(mapping.preprocessing_rule_type or "").upper()
             needs_expression = (classification in {"complex", "simple_multi_source"}
                                 or rule_type not in {"", "DIRECT", "IDENTITY", "VALUE"}
                                 or len(mapping.source_attributes) > 1)
-            if needs_expression and mapping.source_attributes:
+            if needs_expression and (mapping.source_attributes or mapping.preprocessing_rule or mapping.mapping_mode in {'constant', 'attribute'}):
                 from types import SimpleNamespace
                 supplied = SimpleNamespace(rule=mapping.preprocessing_rule,
                     target_attribute=target, source_dependencies=mapping.source_dependencies,
@@ -1675,6 +1809,9 @@ class STTMBuilderService:
                 if not usable_rule(supplied):
                     complex_targets.append(target)
         if not complex_targets:
+            if draft_rules:
+                response.meta = {**response.meta, 'transformation_stage': {'target_count': 0,
+                    'planned_rule_targets': 0, 'target_outcomes': routes}}
             return response
 
         transform_attributes = []
@@ -1720,7 +1857,9 @@ class STTMBuilderService:
                             "data.attributes.selected_mapping contains exact selected sources, intent, "
                             "source/value dependencies and evidence. Preserve those selections and "
                             "prepared CTEs, joins, grain and current-project placeholders. "
-                            "Return SQL, never labels such as CAST or Concatenate."
+                            "Return SQL, never labels such as CAST or Concatenate. "
+                            "Copy selected_mapping.rule_candidate_id into each returned rule.rule_candidate_id. "
+                            "Use the supplied target-specific FIR, current bindings and approved Firm Value placeholders."
                         ),
                     }
                 ),
@@ -1744,6 +1883,12 @@ class STTMBuilderService:
 
         async def invoke_rules(request):
             check_deadline()
+            if fast and draft_rules and runtime is not None:
+                from app.core.automap_fast_transport import STAGE_CALL_LIMITS
+                from app.core.automap_rule_handoff import RuleStageBudgetExhausted
+                if (runtime.next_call_index > getattr(runtime, '_max_calls', 8)
+                        or getattr(runtime, '_stage_calls', {}).get('transformation_rule', 0) >= STAGE_CALL_LIMITS['transformation_rule']):
+                    raise RuleStageBudgetExhausted('Existing transformation call allowance exhausted before dispatch')
             if fast:
                 from app.core.automap_specialist import invoke_specialist
                 answer = await asyncio.to_thread(invoke_specialist, self, request, runtime)
@@ -1789,21 +1934,39 @@ class STTMBuilderService:
                 if valid:
                     valid_rules[key] = rule
 
+        oversized_targets = set()
+
+        async def invoke_group(request):
+            try:
+                answer = await invoke_rules(request)
+            except AgentPayloadBudgetError:
+                if req.meta.get('automap_generation_policy') != 'draft-v3':
+                    raise
+                attributes = request.data.attributes or []
+                # This exception occurs before dispatch. Split exact packets without
+                # replaying transport failures or raising the shared call allowance.
+                if len(attributes) <= 1:
+                    oversized_targets.update(identity(item.target_attribute) for item in attributes)
+                    return
+                middle = len(attributes) // 2
+                for group in (attributes[:middle], attributes[middle:]):
+                    await invoke_group(request.model_copy(update={'data': request.data.model_copy(update={'attributes': group})}))
+                return
+            stage_warnings.extend(answer.warnings)
+            keep_valid(answer, {identity(item.target_attribute) for item in request.data.attributes or []})
+
         try:
-            initial = await invoke_rules(transform_req)
-            stage_warnings.extend(initial.warnings)
-            keep_valid(initial, {identity(item.target_attribute) for item in transform_attributes})
+            await invoke_group(transform_req)
             missing = [item for item in transform_attributes
-                       if identity(item.target_attribute) not in valid_rules]
+                       if identity(item.target_attribute) not in valid_rules
+                       and identity(item.target_attribute) not in oversized_targets]
             if missing:
                 repair_req = transform_req.model_copy(update={"data": transform_req.data.model_copy(update={
                     "attributes": missing,
                     "message": (transform_req.data.message or "") + " Repair these missing or invalid expressions only. Compiler feedback: "
                         + json.dumps({item.target_attribute: rule_feedback.get(identity(item.target_attribute), {}) for item in missing}, separators=(",", ":")),
                 })})
-                repaired = await invoke_rules(repair_req)
-                stage_warnings.extend(repaired.warnings)
-                keep_valid(repaired, {identity(item.target_attribute) for item in missing})
+                await invoke_group(repair_req)
         except Exception as exc:
             failure = type(exc).__name__
             from app.core.automap_evidence_blocks import EvidenceBlockError
@@ -1825,17 +1988,24 @@ class STTMBuilderService:
             rule = rule_by_target.get(identity(target))
             if rule is None:
                 feedback = rule_feedback.get(identity(target))
-                detail = failure_detail or ("Compiler feedback: " + json.dumps(feedback, separators=(",", ":")) if feedback else
+                detail = ("Exact transformation evidence exceeds the per-call allowance; narrow this target's context and retry."
+                          if identity(target) in oversized_targets else failure_detail) or ("Compiler feedback: " + json.dumps(feedback, separators=(",", ":")) if feedback else
                     "The specialist did not supply a valid expression after bounded repair.")
                 target_outcomes[target] = "evidence_block_incomplete" if failure else "invalid_expression"
                 merged[target] = merged[target].model_copy(update={
                     "transformation_classification": "unresolved",
                     "unmatched_reason": "A valid transformation expression is still required for this target. " + detail,
+                    **({'rule_stage': 'budget_deferred' if identity(target) in oversized_targets or failure == 'RuleStageBudgetExhausted' else 'execution_failed' if failure else 'rule_pending',
+                        'rule_stage_reason': detail} if draft_rules else {}),
                 })
                 merged[target] = retain_proposals(merged[target], retained_rules.get(identity(target), result.mappings[target]))
                 continue
             current = merged[target]
-            merged[target] = record_proposal(apply_rule(current, rule),
+            completed = apply_rule(current, rule)
+            if draft_rules:
+                completed.rule_stage = 'rule_complete'
+                completed.rule_definition_hash = definition_hash(completed, req.context)
+            merged[target] = record_proposal(completed,
                 retain_proposals(current, retained_rules.get(identity(target), current)))
         merged_result = SourceMappingResult(mappings=merged)
         unresolved = any(mapping.transformation_classification == "unresolved" for mapping in merged.values())
@@ -1851,6 +2021,13 @@ class STTMBuilderService:
                                   evidence_review_call_count=stage_calls.get("evidence_review", 0),
                                   transformation_model_call_count=stage_calls.get("transformation_rule", 0),
                                   model_call_count=runtime.next_call_index - 1)
+        rule_submissions = None
+        if runtime is not None:
+            scheduled_rules = getattr(runtime, '_stage_calls', {}).get('transformation_rule', 0)
+            rule_requests = [request for index, request in getattr(runtime, '_requests', {}).items()
+                if getattr(runtime, '_request_stages', {}).get(index) == 'transformation_rule']
+            traces = [request.runtime_trace for request in rule_requests if getattr(request, 'runtime_trace', None) is not None]
+            rule_submissions = sum(trace.model_post_attempts for trace in traces) if traces else (0 if scheduled_rules == 0 else None)
         return response.model_copy(
             update={
                 "data": merged_data,
@@ -1867,7 +2044,12 @@ class STTMBuilderService:
                         "failure_type": failure,
                         "compiler_feedback": {target: rule_feedback[identity(target)] for target in complex_targets if identity(target) in rule_feedback},
                         "specialist_evidence_reviews": specialist_reviews,
-                        "target_outcomes": target_outcomes,
+                        "target_outcomes": ({target: {'status': mapping.rule_stage,
+                            'reason': mapping.rule_stage_reason, 'candidate_id': mapping.rule_candidate_id}
+                            for target, mapping in merged.items()} if draft_rules else target_outcomes),
+                        "planned_rule_targets": len(transform_attributes),
+                        "scheduled_rule_calls": getattr(runtime, '_stage_calls', {}).get('transformation_rule', 0) if runtime else 0,
+                        "actual_rule_model_submissions": rule_submissions,
                         "total_model_calls": runtime.next_call_index - 1 if fast and runtime is not None else None,
                         **({"fast_diagnostics": diagnostics} if diagnostics else {}),
                     },
@@ -1886,53 +2068,79 @@ class STTMBuilderService:
         req = self._with_intent_route(req)
         if req.data.intent != Interface.AUTO_MAP:
             return req
-        sanitized = self._sanitize_request_semantic_context(req)
-        from app.core.automap_fast_context import hydrate_authored_cte_graph
-        sanitized = hydrate_authored_cte_graph(sanitized)
+        draft_generation = req.meta.get('automap_generation_policy') == 'draft-v3'
         semantic_started = time.perf_counter()
-        selected_relationships = list(sanitized.context.relationships or [])
         try:
-            prepared, semantic_refresh = self._with_semantic_context(sanitized)
-        except SemanticRelationshipInvalidError as exc:
-            # Cortex Analyst requires a provably unique right-hand relationship,
-            # while source mapping can still reason over an explicit selected join.
-            # Build the table/column semantic context without publishing the join,
-            # then restore the join for AGT_SOURCE_MAPPING and FIR evidence.
-            semantic_only = sanitized.model_copy(
-                update={
-                    "context": sanitized.context.model_copy(
-                        update={"relationships": []}
-                    )
-                }
-            )
-            prepared, semantic_refresh = self._with_semantic_context(semantic_only)
-            prepared = prepared.model_copy(
-                update={
-                    "context": prepared.context.model_copy(
-                        update={"relationships": selected_relationships}
-                    ),
-                    "warnings": [
-                        *prepared.warnings,
-                        ApiWarning(
-                            code="AUTO_MAP_RELATIONSHIP_NOT_PUBLISHED",
-                            message=(
-                                "Selected joins were passed directly to source mapping, "
-                                "but were omitted from the Cortex Analyst semantic view "
-                                f"because uniqueness could not be proven: {exc}"
-                            ),
-                            field="context.relationships",
+            sanitized = self._sanitize_request_semantic_context(req)
+            from app.core.automap_fast_context import hydrate_authored_cte_graph
+            sanitized = hydrate_authored_cte_graph(sanitized)
+        except Exception as exc:
+            if not draft_generation:
+                raise
+            sanitized = req.model_copy(update={'context': req.context.model_copy(update={
+                'semantic_bundle_id': None, 'semantic_bundle_hash': None,
+                'semantic_view_name': None, 'semantic_context': None})})
+            sanitized.warnings = [*sanitized.warnings, ApiWarning(code='AUTO_MAP_SEMANTIC_PREPARATION_UNAVAILABLE',
+                message='Semantic preparation is unavailable; draft generation will use the current source inventory.')]
+            logger.warning('Auto-map semantic preparation unavailable request_id=%s error_type=%s', req.request_id, type(exc).__name__)
+
+        def resolve_semantics():
+            selected_relationships = list(sanitized.context.relationships or [])
+            try:
+                prepared, semantic_refresh = self._with_semantic_context(sanitized)
+            except SemanticRelationshipInvalidError as exc:
+                # Cortex Analyst requires a provably unique right-hand relationship,
+                # while source mapping can still reason over an explicit selected join.
+                # Build the table/column semantic context without publishing the join,
+                # then restore the join for AGT_SOURCE_MAPPING and FIR evidence.
+                semantic_only = sanitized.model_copy(
+                    update={
+                        "context": sanitized.context.model_copy(
+                            update={"relationships": []}
+                        )
+                    }
+                )
+                prepared, semantic_refresh = self._with_semantic_context(semantic_only)
+                prepared = prepared.model_copy(
+                    update={
+                        "context": prepared.context.model_copy(
+                            update={"relationships": selected_relationships}
                         ),
-                    ],
-                    "meta": {
-                        **prepared.meta,
-                        "auto_map_relationship_mode": "direct_selected_relationships",
-                    },
-                }
-            )
-        if semantic_refresh is None and not self._should_bypass_semantic_refresh(prepared):
-            raise SemanticAssetNotFoundError(
-                "Auto-map requires selected source/target tables with published semantic assets."
-            )
+                        "warnings": [
+                            *prepared.warnings,
+                            ApiWarning(
+                                code="AUTO_MAP_RELATIONSHIP_NOT_PUBLISHED",
+                                message=(
+                                    "Selected joins were passed directly to source mapping, "
+                                    "but were omitted from the Cortex Analyst semantic view "
+                                    f"because uniqueness could not be proven: {exc}"
+                                ),
+                                field="context.relationships",
+                            ),
+                        ],
+                        "meta": {
+                            **prepared.meta,
+                            "auto_map_relationship_mode": "direct_selected_relationships",
+                        },
+                    }
+                )
+            if semantic_refresh is None and not self._should_bypass_semantic_refresh(prepared):
+                raise SemanticAssetNotFoundError(
+                    "Auto-map requires selected source/target tables with published semantic assets."
+                )
+            return prepared, semantic_refresh
+
+        try:
+            prepared, semantic_refresh = resolve_semantics()
+        except Exception as exc:
+            if not draft_generation:
+                raise
+            prepared, semantic_refresh = sanitized, None
+            prepared = prepared.model_copy(update={'warnings': [*prepared.warnings,
+                ApiWarning(code='AUTO_MAP_SEMANTICS_UNAVAILABLE',
+                    message='Stored semantics could not be loaded. Drafts use current source definitions and require business review.')],
+                'meta': {**prepared.meta, 'automap_semantics_unavailable': True}})
+            logger.warning('Auto-map semantics unavailable request_id=%s error_type=%s', req.request_id, type(exc).__name__)
 
         semantic_ms = (time.perf_counter() - semantic_started) * 1000
         prepared = attach_agent_execution_context(prepared, self._conversation_memory)
@@ -1991,11 +2199,24 @@ class STTMBuilderService:
                     and req.context.prepared_context_hash == preparation_hash(req.context)):
                 return req
             if learning is None or learning.automap_policy_version != POLICY_VERSION:
-                learning = self._learning_service.get_auto_map_context(
-                    project_id=str(req.context.project_id or ""), sttm_id=req.context.sttm_id,
-                    target_columns=[item.target_attribute for item in req.data.attributes or []],
-                    target_table=req.context.target_table.qualified_name if req.context.target_table else "",
-                )
+                try:
+                    learning = self._learning_service.get_auto_map_context(
+                        project_id=str(req.context.project_id or ""), sttm_id=req.context.sttm_id,
+                        target_columns=[item.target_attribute for item in req.data.attributes or []],
+                        target_table=req.context.target_table.qualified_name if req.context.target_table else "",
+                    )
+                except Exception as exc:
+                    if req.meta.get('automap_generation_policy') != 'draft-v3':
+                        raise
+                    from app.schema.sttm_builder import LearningContext
+                    learning = (learning or LearningContext()).model_copy(update={
+                        'automap_policy_version': POLICY_VERSION,
+                        'search_diagnostics': {'status': 'degraded', 'error_type': type(exc).__name__}})
+                    req = req.model_copy(update={'warnings': [*req.warnings,
+                        ApiWarning(code='AUTO_MAP_FIR_CONTEXT_UNAVAILABLE',
+                            message='Some FIR context could not be loaded; review drafts against prior business decisions.')],
+                        'meta': {**req.meta, 'automap_fir_context_unavailable': True}})
+                    logger.warning('Auto-map FIR preparation unavailable request_id=%s error_type=%s', req.request_id, type(exc).__name__)
             graph = self._with_project_firm_values(req.context.relation_graph, str(req.context.project_id or ""))
             context = req.context.model_copy(update={
                 "learning_context": learning, "relation_graph": graph,
@@ -6830,6 +7051,11 @@ def _normalize_source_mapping_rows(raw_result: dict[str, Any]) -> dict[str, Attr
         classification = classification_aliases.get(raw_classification)
 
         mappings[target] = AttributeMapping(
+            original_confidence_score=item.get('original_confidence_score', item.get('confidence_score')),
+            decision_basis=item.get('decision_basis') or {},
+            rule_intent=item.get('rule_intent'),
+            admitted_source_attributes=[],  # Backend admission is never a model-authored field.
+            precedent_reason=item.get('precedent_reason'),
             source_attributes=source_attributes,
             mapping_mode=mapping_mode,
             constant_value=item.get("constant_value", item.get("value")),
@@ -6875,6 +7101,9 @@ def _normalize_transformation_result(raw_result: dict[str, Any]) -> Transformati
             continue
         rules.append(
             TransformationRule(
+                confidence_score=item.get('confidence_score') if type(item.get('confidence_score')) in (int, float) and 0 <= item['confidence_score'] <= 1 else None,
+                confidence_reason=item.get('confidence_reason'),
+                rule_candidate_id=item.get('rule_candidate_id'),
                 target_attribute=str(item.get("target_attribute") or item.get("target_id") or ""),
                 rule=str(item.get("rule") or item.get("transformation_rule") or ""),
                 description=item.get("description"),

@@ -221,6 +221,8 @@ class RuntimeCallTrace:
     terminal_responses: int = 0
     archived_responses: int = 0
     capacity_wait_seconds: float = 0.0
+    failure_operation: str | None = None
+    sql_failure: dict[str, str] = field(default_factory=dict)
 
     def enter(self, phase: RuntimePhase) -> None:
         if type(phase) is not RuntimePhase:
@@ -233,7 +235,8 @@ class RuntimeCallTrace:
         now = time.monotonic()
         timings = dict(self.phase_seconds)
         timings[self.phase.value] = timings.get(self.phase.value, 0.0) + max(0.0, now - self.phase_started)
-        return {"runtime_phase": (self.failure_phase or self.phase).value, "runtime_attempts": 1,
+        return {**({'failure_operation': self.failure_operation, 'sql_failure': self.sql_failure} if self.sql_failure else {}),
+                "runtime_phase": (self.failure_phase or self.phase).value, "runtime_attempts": 1,
                 "runtime_seconds": round(max(0.0, now - self.started), 6),
                 "phase_seconds": {key: round(value, 6) for key, value in timings.items()},
                 "thread_post_attempts": self.thread_post_attempts,

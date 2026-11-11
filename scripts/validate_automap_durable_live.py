@@ -23,6 +23,9 @@ def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--credential-env',type=Path,required=True)
     parser.add_argument('--output',type=Path,required=True)
+    parser.add_argument('--warehouse', help='Existing test warehouse; does not modify the credential file')
+    parser.add_argument('--generation-policy', choices=['legacy', 'draft-v3'], default='legacy')
+    parser.add_argument('--mixed-rules', action='store_true', help='Exercise custom rules, Firm Values and persisted validated FIR in isolated fixtures')
     parser.add_argument('--full-mapping',action='store_true',help='Map every physical column of the larger existing semantic fixture, using normal batches')
     args=parser.parse_args();logging.basicConfig(level=logging.ERROR)
     from dotenv import dotenv_values
@@ -60,7 +63,7 @@ def main():
             raise
     SnowflakeReductionArchive._collect_sql=observed_collect
     config=dict(account=c['SNOWFLAKE_ACCOUNT'],user=c['SNOWFLAKE_USER'],authenticator='PROGRAMMATIC_ACCESS_TOKEN',
-        token=c['SNOWFLAKE_PASSWORD'],role=c['SNOWFLAKE_ROLE'],warehouse=c['SNOWFLAKE_WAREHOUSE'],
+        token=c['SNOWFLAKE_PASSWORD'],role=c['SNOWFLAKE_ROLE'],warehouse=args.warehouse or c['SNOWFLAKE_WAREHOUSE'],
         database=db,schema='SCH_STTM_METADATA',login_timeout=20,network_timeout=60)
     session=Session.builder.configs(config).create()
     @contextmanager
@@ -73,8 +76,10 @@ def main():
         assert identity['O']=='A0581299278961' and identity['A']=='BBINSIGHT_PARTNER'
         report['verified_account']=identity['O']+'.'+identity['A'];report['verified_user']=identity['U']
         values={k:v for k,v in c.items() if v is not None}
+        values['SNOWFLAKE_WAREHOUSE'] = config['warehouse']
         values.update(APP_ENV='local',LOCAL_DEV_AUTH_ENABLED=True,SNOWFLAKE_AUTHENTICATOR='programmatic_access_token',
             SNOWFLAKE_DATABASE=db,SNOWFLAKE_SCHEMA=schema,
+            SNOWFLAKE_SEMANTIC_MODEL_TABLE=db+'.SCH_STTM_METADATA.TBL_SEMANTIC_MODELS',
             SNOWFLAKE_SEMANTIC_VIEWS_DATABASE='FOCUS_DB_2',SNOWFLAKE_SEMANTIC_VIEWS_SCHEMA='STTM_MCP',
             SNOWFLAKE_SEMANTIC_NATIVE_VIEWS_TABLE='SEM_NATIVE_VIEWS',
             AUTOMAP_FAST_PATH_V1=True,AUTOMAP_FAST_PROJECT_IDS='*',AUTOMAP_FAST_BATCH_SECONDS=300,
@@ -90,7 +95,7 @@ def main():
             SNOWFLAKE_TRANSFORMATION_AGENT=namespace+'.AGT_TRANSFORMATION_RULE')
         settings=Settings(_env_file=None,**values)
         refs=[TableRef(database='BBI_STTM_TEST_DB',schema='DW_OPS',table=n) for n in ['PORTAL_USER_HISTORY','LOAN_INCOME_AMOUNT_CALCULATION']]
-        records=SemanticModelService(settings).get_table_records(session,refs)
+        records=SemanticModelService(settings.model_copy(update={'snowflake_schema': 'SCH_STTM_METADATA'})).get_table_records(session,refs)
         if not records:raise ValueError('Existing semantic fixture unavailable')
         record=max(records,key=lambda r:len(build_catalog([r],bundle_hash='live-existing-semantics'))) if args.full_mapping else records[0]
         fqn='.'.join(record[k] for k in ['database','schema_name','table_name'])
@@ -109,6 +114,40 @@ def main():
         source=dict(zip(['database','schema','table'],fqn.split('.')))
         target={'database':db,'schema':schema,'table':'LOGICAL_IDENTITY_TARGET'}
         session.sql('CREATE TRANSIENT SCHEMA '+namespace).collect();created=True
+        mixed_evidence = {}
+        if args.mixed_rules:
+            from app.core.target_mapping_patterns import TargetMappingPatternService
+            source = {'database': db, 'schema': schema, 'table': 'MIXED_SOURCE'}
+            fqn = namespace + '.MIXED_SOURCE'
+            session.sql(f'CREATE TRANSIENT TABLE {fqn} (ID NUMBER, NAME VARCHAR, ACTIVE BOOLEAN)').collect()
+            session.sql(f"INSERT INTO {fqn} VALUES (1,' Alice ',TRUE),(2,'Bob',FALSE),(3,NULL,TRUE)").collect()
+            catalog = [{'column': 'ID', 'data_type': 'NUMBER', 'description': 'Stable row identifier'},
+                {'column': 'NAME', 'data_type': 'VARCHAR', 'description': 'Contact name'},
+                {'column': 'ACTIVE', 'data_type': 'BOOLEAN', 'description': 'Whether the contact is active'}]
+            chosen = [{'column': 'ID', 'data_type': 'NUMBER', 'description': 'Direct copy of source ID; no custom transformation'},
+                {'column': 'DISPLAY_NAME', 'data_type': 'VARCHAR', 'description': "Custom rule: prepend approved $FirmPrefix to TRIM(NAME), with NULL name replaced by 'Unknown'. Follow the retrieved validated FIR recipe."},
+                {'column': 'FIRM_VALUE', 'data_type': 'VARCHAR', 'description': 'Direct assignment: mapping_mode attribute, attribute_name FirmPrefix, constant_value $FirmPrefix, binding firm-prefix. Do not use FIRM_VALUE as the attribute name. No custom transformation.'},
+                {'column': 'VALUE_CASE', 'data_type': 'VARCHAR', 'description': "Custom rule using only Firm Values: CASE WHEN $FirmPrefix = 'TEST-' THEN 'Test firm' ELSE 'Other firm' END"},
+                {'column': 'OWNERNAME', 'data_type': 'VARCHAR', 'description': 'Intentional SQL NULL constant; no source or concatenation'}]
+            record = {'database': db, 'schema_name': schema, 'table_name': 'MIXED_SOURCE',
+                'semantic_model': {'description': 'Sanitized mixed rule acceptance fixture', 'attributes': [
+                    {'name': item['column'], 'data_type': item['data_type'], 'description': item['description']} for item in catalog]}}
+            session.sql(f'CREATE TRANSIENT TABLE {namespace}.TBL_FIR_TARGET_MAPPING_PATTERNS LIKE {db}.SCH_STTM_METADATA.TBL_FIR_TARGET_MAPPING_PATTERNS').collect()
+            patterns = TargetMappingPatternService(session, settings)
+            extracted = patterns.extract_document_patterns(asset_id='isolated-mixed-fixture', project_id='1',
+                evidence_class='validated_mapping', base_confidence=.9, parsed_document={
+                    'target_table': namespace + '.LOGICAL_IDENTITY_TARGET', 'source_tables': [fqn],
+                    'column_mappings': [{'target_alias': 'DISPLAY_NAME', 'source_columns': ['src.NAME'],
+                        'transformation': "$FirmPrefix || COALESCE(TRIM(src.NAME), 'Unknown')"}]})
+            session.sql(f"EXPLAIN USING TEXT SELECT 'TEST-' || COALESCE(TRIM(NAME), 'Unknown') AS DISPLAY_NAME FROM {fqn}").collect()
+            extracted = [item.model_copy(update={'validation_status': 'validated'}) for item in extracted]
+            patterns.upsert_patterns(extracted)
+            stored = session.sql(f'SELECT PATTERN_PAYLOAD FROM {namespace}.TBL_FIR_TARGET_MAPPING_PATTERNS').collect()
+            for row in stored:
+                pattern = json.loads(row['PATTERN_PAYLOAD']) if isinstance(row['PATTERN_PAYLOAD'], str) else row['PATTERN_PAYLOAD']
+                mixed_evidence['DISPLAY_NAME'] = {'canonical_target_mapping_patterns': [{'pattern': pattern,
+                    'decision': 'adapt_pattern', 'applicable': True, 'guidance_only': False, 'tier': 'T1'}]}
+            report.update(mixed_rules=True, fir_fixture_records=len(stored), fir_fixture_trust='validated_mapping')
         journal=Path('/tmp/automap-durable-fixtures.jsonl')
         with journal.open('a') as entry:entry.write(json.dumps({'schema':schema,'created_at':datetime.now(UTC).isoformat()})+'\n')
         legacy=namespace+'.LEGACY_PERMITS'
@@ -141,11 +180,18 @@ def main():
         spec.pop('tools',None);spec.pop('tool_resources',None);spec['orchestration']['budget']['seconds']=180
         literal=json.dumps(spec).replace(chr(92),chr(92)*2).replace("'","''")
         session.sql(f"CREATE AGENT {namespace}.AGT_SOURCE_MAPPING FROM SPECIFICATION '{literal}'").collect()
+        if args.mixed_rules:
+            rule_spec = yaml.safe_load((ROOT/'infra/snowflake/agents/agent_spec_transformation_rule.yaml').read_text())
+            rule_spec.pop('tools', None); rule_spec.pop('tool_resources', None)
+            rule_literal = json.dumps(rule_spec).replace(chr(92), chr(92)*2).replace("'", "''")
+            session.sql(f"CREATE AGENT {namespace}.AGT_TRANSFORMATION_RULE FROM SPECIFICATION '{rule_literal}'").collect()
         conn=session.connection
         agent=SnowflakeAgentClient(token=conn._rest._token,host=settings.rest_snowflake_host,auth_mode='snowflake_token',role=identity['R'],request_timeout=300)
         service=STTMBuilderService.__new__(STTMBuilderService)
         service._settings=settings;service._session=session;service._query_session=session;service._agent=agent
-        service._source_mapping_agent_name=namespace+'.AGT_SOURCE_MAPPING';service._transformation_agent_name=None
+        service._source_mapping_agent_name=namespace+'.AGT_SOURCE_MAPPING';service._transformation_agent_name=namespace+'.AGT_TRANSFORMATION_RULE' if args.mixed_rules else None
+        from types import SimpleNamespace
+        service._postflight_guard=SimpleNamespace(finalize_sttm_response=lambda response, decision: response)
         service._parallel_caller=RuntimeCaller(identity['U'],identity['U'],identity['R'],account)
         service._parallel_session_factory=independent
         from app.core.automap_runtime import build_fast_model_runtime, RuntimeConfigurationError
@@ -170,12 +216,26 @@ def main():
                 'relation_graph':{'nodes':[{'relation_id':'src','alias':'src','kind':'PHYSICAL_TABLE','table':source,
                     'output_columns':[{'name':v['column'],'data_type':v['data_type']} for v in (chosen if args.full_mapping else catalog)]}],'edges':[]}},
             'meta':{'auto_map_fast_path':'v1','auto_map_deadline_at':until.isoformat(),'_automap_deadline':until.timestamp()}}
+        if args.generation_policy == 'draft-v3':
+            payload['meta']['automap_generation_policy'] = 'draft-v3'
+        report['generation_policy'] = args.generation_policy
+        if args.mixed_rules:
+            payload['meta']['automap_rules_policy'] = 'rules-v2'
+            payload['data']['message'] = ('Generate a reviewable draft for all five target contracts. ID is direct; '
+                'DISPLAY_NAME must follow the validated FIR expression using NAME and $FirmPrefix; '
+                'FIRM_VALUE is the approved FirmPrefix Value; VALUE_CASE needs the transformation agent to generate '
+                "CASE WHEN $FirmPrefix = 'TEST-' THEN 'Test firm' ELSE 'Other firm' END using only the approved Value; "
+                'OWNERNAME is intentionally SQL NULL. Do not look for owner source columns or invent an owner name. '
+                'Follow each target description. Return rule_intent and required Value binding IDs for custom targets. Do not publish.')
+            payload['context']['relation_graph']['value_bindings'] = [{'binding_id': 'firm-prefix', 'value': '$FirmPrefix',
+                'data_type': 'VARCHAR', 'resolved_value': 'TEST-', 'attribute_name': 'FirmPrefix',
+                'is_placeholder': True, 'allow_project_specific_value': True}]
         req=STTMBuilderEnvelopeRequest.model_validate(payload)
         req.context.execution_context=AgentExecutionContextV2(context_key='local-durable-acceptance')
         req.context.prepared_context_hash=preparation_hash(req.context)
         req.meta.update(auto_map_parent_resolution_version=FAST_INTEGRATION_VERSION,auto_map_prepared_readonly=True)
         req=canonical_model_wire_request(STTMBuilderService._with_intent_route(req))
-        req.context.prepared_context_hash=preparation_hash(req.context);req.meta['_automap_fast_handoff']=freeze_fast_handoff(req,discovery={v['column']:{'evidence':{},'diagnostics':{'status':'no_match','fixture':True}} for v in chosen})
+        req.context.prepared_context_hash=preparation_hash(req.context);req.meta['_automap_fast_handoff']=freeze_fast_handoff(req,discovery={v['column']:{'evidence':mixed_evidence.get(v['column'],{}),'diagnostics':{'status':'available' if mixed_evidence.get(v['column']) else 'no_match','fixture':True}} for v in chosen})
         decision=GovernanceDecision(trace_id='durable-local-acceptance',request_id=req.request_id,operation=req.operation.value)
         from app.core.auto_mapping_proxy import AutoMappingProxyClient
         from app.schema.sttm_builder import STTMBuilderResponse,SourceMappingResult,SubAgent,STTMStatus
@@ -195,6 +255,11 @@ def main():
                 response=STTMBuilderResponse.from_invocation(batch_request,thread_id=thread,parent_message_id=None,
                     agent=SubAgent.SOURCE_MAPPING_AGENT,result=SourceMappingResult.model_validate(envelope['data']['result']),
                     message=None,status=STTMStatus.COMPLETED,meta={**envelope.get('meta',{}),**dict(metadata)})
+                if args.mixed_rules:
+                    import asyncio
+                    response._auto_map_execution = getattr(metadata, 'execution', None)
+                    response = asyncio.run(worker._apply_complex_transformation_stage(batch_request, response, governance_decision=decision))
+                    report['rule_stage'] = response.meta.get('transformation_stage')
                 # Same final row-level validation used by the public worker path.
                 response=validate_row_candidates(worker,batch_request,response)
                 print(json.dumps({'stage':'batch_returned','batch_index':kwargs.get('batch_index'),
@@ -243,6 +308,33 @@ def main():
             and report['identity_sources_correct']
             and all(v=='valid' for v in report['validation_status'].values())
             and not (report.get('batch_dispatch') or {}).get('failed_batches')) else 'failed'
+        if args.mixed_rules:
+            from app.core.mapping_sql import MappingSqlService
+            from app.schema.mapping_sql import MappingSqlCompileRequest, MappingSqlMappingItem
+            compiled = MappingSqlService(session=session, analyst_client=None).compile(MappingSqlCompileRequest(
+                relation_graph=req.context.relation_graph, driving_relation_id='src', validate_with_explain=True,
+                mappings=[MappingSqlMappingItem(target_column=key, source_columns=value.source_attributes,
+                    source_dependencies=value.source_dependencies, mapping_mode=value.mapping_mode,
+                    constant_value=value.constant_value, attribute_name=value.attribute_name,
+                    value_binding_ids=value.value_binding_ids, expression=value.preprocessing_rule,
+                    rule=value.preprocessing_rule_type or 'Direct') for key, value in response.result.mappings.items()]))
+            actual = [row.as_dict() for row in session.sql(compiled.preview_sql).collect()]
+            expected = [{'ID': 1, 'DISPLAY_NAME': 'TEST-Alice', 'FIRM_VALUE': 'TEST-', 'VALUE_CASE': 'Test firm', 'OWNERNAME': None},
+                {'ID': 2, 'DISPLAY_NAME': 'TEST-Bob', 'FIRM_VALUE': 'TEST-', 'VALUE_CASE': 'Test firm', 'OWNERNAME': None},
+                {'ID': 3, 'DISPLAY_NAME': 'TEST-Unknown', 'FIRM_VALUE': 'TEST-', 'VALUE_CASE': 'Test firm', 'OWNERNAME': None}]
+            fixture_ids = {(item.get('pattern') or item)['pattern_id'] for item in mixed_evidence['DISPLAY_NAME']['canonical_target_mapping_patterns']}
+            report['fir_recipe_used'] = bool(fixture_ids & set(response.result.mappings['DISPLAY_NAME'].used_learning_ids))
+            report['output_matches_expected'] = sorted(actual, key=lambda row: row['ID']) == expected
+            report['confidence_scores'] = {key: value.confidence_score for key, value in response.result.mappings.items()}
+            report['mixed_mapping_definitions'] = {key: value.model_dump(mode='json') for key, value in response.result.mappings.items()}
+            report['rule_stages'] = {key: value.rule_stage for key, value in response.result.mappings.items()}
+            report['actual_rule_model_posts'] = sum(item._stage_calls.get('transformation_rule', 0)
+                for item in [getattr(meta, 'execution', (None,))[0]] if item is not None)
+            report['status'] = 'passed' if (report['output_matches_expected'] and report['fir_recipe_used'] and report['actual_rule_model_posts'] > 0
+                and report['rule_stages'].get('DISPLAY_NAME') == 'rule_complete'
+                and report['rule_stages'].get('VALUE_CASE') == 'rule_complete'
+                and all(value > 0 for value in report['confidence_scores'].values())
+                and report['execution_occupied_after'] == 0 and report['old_quarantines_unchanged']) else 'failed'
         report['provider_run_ids']=[r['MODEL_RUN_ID'] for r in rows if r['MODEL_RUN_ID']]
     except Exception as exc:
         report.update(status='failed',error_type=type(exc).__name__,error_code=getattr(exc,'errno',None))

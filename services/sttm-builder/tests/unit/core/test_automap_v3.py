@@ -177,7 +177,8 @@ def test_learning_pack_tiers_recency_applicability_and_deduplication():
             precedent('other', project='4', crm='SALESFORCE', expression='LOWER(a.ID)', support=99)]
     pack = select_learning_pack(rows, project_id='1', linked_projects=['2'], crm='HUBSPOT', source_columns=['a.ID'])
     assert [item['pattern_id'] for item in pack[:2]] == ['new', 'linked']
-    assert next(item for item in pack if item['pattern_id'] == 'other')['guidance_only']
+    # Cross-project scope ranks knowledge; verified current dependencies allow a draft.
+    assert not next(item for item in pack if item['pattern_id'] == 'other')['guidance_only']
     assert next(item for item in pack if item['pattern_id'] == 'other')['matching_columns'] == ['a.ID']
     assert all(item['applicable'] for item in pack if item['tier'] != 'T4')
     assert not select_learning_pack([precedent('x')], project_id='1', source_columns=[])[0]['applicable']

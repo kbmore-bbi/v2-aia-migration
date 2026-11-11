@@ -6,6 +6,8 @@ before archive I/O and consumer validation. Uncertain exchanges remain occupied.
 """
 from __future__ import annotations
 
+import time
+
 from copy import deepcopy
 from dataclasses import asdict, replace
 from enum import Enum
@@ -89,6 +91,8 @@ class FastModelRuntime:
     def __init__(self, *, bundle, service, req, decision, store, deadline, specialist_backend=None, failure_archive=None):
         self.bundle = bundle
         self._service, self._decision = service, decision
+        self._req = req
+        self._request_stages = {}
         self._deadline = deadline
         self._failure_archive = failure_archive
         self._operation = req.operation.value
@@ -220,6 +224,14 @@ class FastModelRuntime:
         result. Never manufacture a thread ID from the legacy extractor's UUID
         fallback or parse one from model-authored text.
         """
+        if (getattr(self._req, 'meta', None) or {}).get('automap_rules_policy') == 'rules-v2' and stage != 'transformation_rule':
+            cutoff = getattr(self, '_source_schedule_deadline', None)
+            if cutoff is None:
+                now = time.monotonic()
+                self._source_schedule_deadline = now + max(0, self._deadline - now) * .6
+            reserve = 2 if self._max_calls >= 4 else 1 if self._max_calls >= 2 else 0
+            if time.monotonic() >= self._source_schedule_deadline or call_index > self._max_calls - reserve:
+                raise TimeoutError('Source scheduling budget reserved for transformation and finalization')
         if not self._lock.acquire(blocking=False):
             raise ValueError("Fast runtime permits only one operation at a time per batch")
         request, request_ref, diagnostics = None, None, ()
@@ -257,6 +269,7 @@ class FastModelRuntime:
             _request_body(request, new_thread=True)  # Reject history/tools before admission or archive I/O.
             self._requests[call_index] = request
             self._stage_calls[stage] += 1
+            self._request_stages[call_index] = stage
             self._backends[call_index] = backend
             request_text = self._archive_text({
                 "protocol": "automap_fast_model_request_v1",
@@ -341,6 +354,8 @@ class FastSessionModelRuntime(FastModelRuntime):
         from threading import BoundedSemaphore
         import time
         self._service, self._decision = service, decision
+        self._req = req
+        self._request_stages = {}
         self._operation = req.operation.value
         self._deadline = deadline
         self._stop, self._cancel = Event(), Event()
@@ -369,6 +384,14 @@ class FastSessionModelRuntime(FastModelRuntime):
 
     def run(self, messages, call_index, *, stage='source_mapping'):
         import time
+        if (getattr(self._req, 'meta', None) or {}).get('automap_rules_policy') == 'rules-v2' and stage != 'transformation_rule':
+            cutoff = getattr(self, '_source_schedule_deadline', None)
+            if cutoff is None:
+                now = time.monotonic()
+                self._source_schedule_deadline = now + max(0, self._deadline - now) * .6
+            reserve = 2 if self._max_calls >= 4 else 1 if self._max_calls >= 2 else 0
+            if time.monotonic() >= self._source_schedule_deadline or call_index > self._max_calls - reserve:
+                raise TimeoutError('Source scheduling budget reserved for transformation and finalization')
         if not self._lock.acquire(blocking=False):
             raise ValueError('Concurrent calls within one Auto-map batch are forbidden')
         acquired = False
@@ -392,6 +415,7 @@ class FastSessionModelRuntime(FastModelRuntime):
             self.check_active()
             self._requests[call_index] = _hash(wire)
             self._stage_calls[stage] += 1
+            self._request_stages[call_index] = stage
             run_options = {"agent": self._agents[stage]}
             if getattr(self._service._settings, "automap_local_request_specs", False):
                 from app.core.automap_local_session import local_run_spec

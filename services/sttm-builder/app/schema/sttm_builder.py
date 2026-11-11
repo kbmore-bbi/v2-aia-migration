@@ -165,6 +165,8 @@ class RelationNode(BaseModel):
     physical_view_name: str | None = None
     sql_text: str | None = None
     original_cte_name: str | None = None
+    definition_sql: str | None = None
+    query_scope: dict[str, Any] | None = None
     output_columns: list[dict[str, Any]] = Field(default_factory=list)
     column_semantics: list[dict[str, Any]] = Field(default_factory=list)
     grain: str | None = None
@@ -986,6 +988,13 @@ class STTMBuilderEnvelopeRequest(BaseModel):
 class MappingOption(BaseModel):
     # Keep provenance on the primary as well as alternatives across normalization.
     original_confidence_score: float | None = Field(default=None, ge=0.0, le=1.0)
+    transformation_confidence_score: float | None = Field(default=None, ge=0.0, le=1.0)
+    confidence_policy_version: str | None = None
+    confidence_provenance: dict[str, Any] = Field(default_factory=dict)
+    rule_candidate_id: str | None = None
+    rule_stage: str | None = None
+    rule_stage_reason: str | None = None
+    rule_definition_hash: str | None = None
     source_attributes: list[str] = Field(
         description="Source attributes that map to this target attribute."
     )
@@ -1113,12 +1122,23 @@ class JoinRecommendation(BaseModel):
     conditions: list[dict[str, str]] = Field(default_factory=list)
 
 
+class MappingDependencyProposal(BaseModel):
+    target_columns: list[str] = Field(default_factory=list)
+    evidence_ids: list[str] = Field(default_factory=list)
+    publication_version_id: str | None = None
+    ctes: list[dict[str, Any]] = Field(default_factory=list)
+    joins: list[dict[str, Any]] = Field(default_factory=list)
+    transformation: str | None = None
+    population: Any = None
+
+
 class MappingSuggestion(BaseModel):
     suggestion_id: str = ""
-    kind: Literal["relationship", "value", "business_rule", "source_data", "outside_selection", "evidence"] = "evidence"
+    kind: Literal["relationship", "value", "business_rule", "source_data", "outside_selection", "evidence", "cte", "transformation"] = "evidence"
     message: str
     source_references: list[str] = Field(default_factory=list)
     join_recommendation: JoinRecommendation | None = None
+    dependency_proposal: MappingDependencyProposal | None = None
 
 
 class CandidateScoringIssue(BaseModel):
@@ -1155,6 +1175,9 @@ class SourceMappingResult(BaseModel):
 
 
 class TransformationRule(BaseModel):
+    confidence_score: float | None = Field(default=None, ge=0.0, le=1.0)
+    confidence_reason: str | None = None
+    rule_candidate_id: str | None = None
     target_attribute: str = Field(description="Target column this rule applies to.")
     rule: str = Field(description="Transformation expression or SQL fragment.")
     description: str | None = Field(

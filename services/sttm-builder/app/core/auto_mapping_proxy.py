@@ -140,7 +140,7 @@ class AutoMappingProxyClient:
             _RESOLUTION_PLAN_KEY, "_automap_deadline", "auto_map_deadline_at", "automap_preserved_targets",
             "auto_mapping_review", "automap_baseline_preservation", "automap_resolution",
             "auto_map_parent_resolution_version", "auto_map_fast_path", "_automap_acceptance",
-            "_automap_fast_handoff", "auto_map_prepared_readonly",
+            "_automap_fast_handoff", "auto_map_prepared_readonly", "automap_generation_policy", "automap_rules_policy",
         }}
 
     def _accept_resolution(self, req):
@@ -166,6 +166,9 @@ class AutoMappingProxyClient:
                     budget_seconds=self._settings.automap_fast_job_seconds,
                     deadline_at=accepted_at + self._settings.automap_fast_job_seconds)
             meta.update(auto_map_fast_path="v1", _automap_acceptance=acceptance)
+            # New fast runs use the draft policy; legacy/frozen protocols stay intact.
+            meta['automap_generation_policy'] = 'draft-v3'
+            meta['automap_rules_policy'] = 'rules-v2'
         return req.model_copy(update={"meta": meta})
 
     @staticmethod
@@ -504,12 +507,18 @@ class AutoMappingProxyClient:
         result = response.data.result if response.data else response.result
         retrieval = response.meta.get("auto_map_retrieval") or {}
         no_worker_result = (retrieval.get("parallel_preparation") or retrieval.get("auto_map_fast_path")) and retrieval.get("model_call_count") == 0
+        provenance = response.meta.get("durable_model_provenance") or {}
+        proven_results = provenance.get("validated_results") or {}
         mappings = {}
         warnings = list(response.warnings)
         for attribute in req.data.attributes or []:
             target = attribute.target_attribute
             mapping = result.mappings.get(target) or result.mappings.get(f"{attribute.target_table.qualified_name}.{target}")
-            if no_worker_result:
+            proven = (no_worker_result and mapping is not None and self._validated_retry_candidate(mapping)
+                and proven_results.get(target) == self._resolution_digest(mapping.model_dump(mode="json"))
+                and any(type(count) is int and count > 0
+                        for count in provenance.get("attempt_model_call_counts", [])))
+            if no_worker_result and not proven:
                 mapping = AttributeMapping(source_attributes=[], confidence_score=0.0,
                     transformation_classification="unresolved", unmatched_reason="Preparation did not reach source mapping; no mapping was accepted.")
             if mapping is None:
@@ -1130,7 +1139,10 @@ class AutoMappingProxyClient:
             try:
                 project_attributes = loader._load_project_firm_values(str(req.context.project_id))
             except Exception as exc:
-                raise ContextPrecedentUnavailableError("Authoritative project Values could not be loaded") from exc
+                if req.meta.get('automap_generation_policy') != 'draft-v3':
+                    raise ContextPrecedentUnavailableError("Authoritative project Values could not be loaded") from exc
+                logger.warning('Auto-map project Values unavailable request_id=%s error_type=%s', req.request_id, type(exc).__name__)
+                req = req.model_copy(update={'meta': {**req.meta, 'automap_values_unavailable': True}})
         req = self._freeze_resolution(req, project_attributes=project_attributes)
         plan = self._trusted_resolution_plan(req)
         if plan and not any(entry["status"] == "pending" for entry in plan["targets"]):
@@ -1703,7 +1715,16 @@ class AutoMappingProxyClient:
                 own_client = self._open_job_client(headers)
                 active_session = own_client.session
             table = self._settings.qualify_metadata_object_name("TBL_AUTO_MAP_JOBS")
-            payload = json.dumps(record, separators=(",", ":"), default=str)
+            # Keep SQL-visible projections, but protect hash-bearing sections from
+            # VARIANT numeric normalization (12.0 -> 12). Rebuild on every write;
+            # never shadow mutable status, ownership, recovery or lease metadata.
+            exact = {key: record[key] for key in
+                     ("request_envelope", "partial_responses", "response") if key in record}
+            stored = {**record, "_automap_exact_json": {
+                "encoding": "automap-exact-json-v1",
+                "json": json.dumps(exact, separators=(",", ":"), default=str, allow_nan=False),
+            }}
+            payload = json.dumps(stored, separators=(",", ":"), default=str)
             sql = f"""
                 MERGE INTO {table} target
                 USING (
@@ -1787,6 +1808,65 @@ class AutoMappingProxyClient:
             if own_client is not None:
                 own_client.close()
 
+    @staticmethod
+    def _load_job_state(state: Any) -> dict[str, Any] | None:
+        """Decode durable sections before model validation or public/cache access."""
+        if isinstance(state, str):
+            state = json.loads(state)
+        if not isinstance(state, dict):
+            return None
+        state = dict(state)
+        if "_automap_exact_json" not in state:
+            return state  # Legacy records retain all existing hash checks.
+        wrapper = state.pop("_automap_exact_json")
+        if (not isinstance(wrapper, dict) or set(wrapper) != {"encoding", "json"}
+                or wrapper["encoding"] != "automap-exact-json-v1"
+                or not isinstance(wrapper["json"], str)):
+            raise ValueError("Invalid Auto-map exact JSON encoding")
+
+        def unique_object(pairs):
+            result = {}
+            for key, value in pairs:
+                if key in result:
+                    raise ValueError("Duplicate Auto-map exact JSON key")
+                result[key] = value
+            return result
+
+        def invalid_constant(value):
+            raise ValueError("Non-finite Auto-map exact JSON value")
+
+        def finite_float(value):
+            number = float(value)
+            if not math.isfinite(number):
+                raise ValueError("Non-finite Auto-map exact JSON number")
+            return number
+
+        def same_projection(projected, exact):
+            if isinstance(exact, dict):
+                return (isinstance(projected, dict) and set(projected) == set(exact)
+                        and all(same_projection(projected[key], value) for key, value in exact.items()))
+            if isinstance(exact, list):
+                return (isinstance(projected, list) and len(projected) == len(exact)
+                        and all(same_projection(left, right) for left, right in zip(projected, exact)))
+            if type(exact) in (int, float):
+                return type(projected) in (int, float) and projected == exact
+            return type(projected) is type(exact) and projected == exact
+
+        exact = json.loads(wrapper["json"], object_pairs_hook=unique_object,
+                           parse_constant=invalid_constant, parse_float=finite_float)
+        sections = {"request_envelope": dict, "partial_responses": list, "response": dict}
+        if not isinstance(exact, dict) or set(exact) != set(state).intersection(sections):
+            raise ValueError("Invalid Auto-map exact JSON sections")
+        for key, value in exact.items():
+            if value is not None and not isinstance(value, sections[key]):
+                raise ValueError("Invalid Auto-map exact JSON section")
+            # Numeric equality allows VARIANT's integral-float coercion; this is
+            # only a stale-projection guard, not a replacement for hash proofs.
+            if not same_projection(state[key], value):
+                raise ValueError("Auto-map exact JSON projection changed")
+        state.update(exact)
+        return state
+
     def _load_persisted_job(
         self,
         job_id: str,
@@ -1816,10 +1896,7 @@ class AutoMappingProxyClient:
             if not rows:
                 return None
             row = rows[0].as_dict() if hasattr(rows[0], "as_dict") else dict(rows[0])
-            state = row.get("JOB_STATE")
-            if isinstance(state, str):
-                state = json.loads(state)
-            return dict(state) if isinstance(state, dict) else None
+            return self._load_job_state(row.get("JOB_STATE"))
         except Exception as exc:
             logger.exception("Could not load durable Auto-map job %s", job_id)
             raise HTTPException(
@@ -2394,6 +2471,38 @@ class AutoMappingProxyClient:
             }
         )
 
+    @staticmethod
+    def _fast_response_diagnostics(response: STTMBuilderResponse) -> dict[str, Any]:
+        """Read worker diagnostics, not the echoed root fast-path selector.
+
+        Missing/null optional objects mean no diagnostics. Malformed objects or
+        retry controls are contract failures, never evidence of a successful run.
+        """
+        diagnostics = response.meta
+        path = "meta"
+        for key in ("auto_map_retrieval", "auto_map_fast_path", "fast_diagnostics"):
+            path += "." + key
+            diagnostics = diagnostics.get(key)
+            if diagnostics is None:
+                return {}
+            if not isinstance(diagnostics, dict):
+                raise SnowflakeAgentError(
+                    f"AUTO_MAPPING_INVALID_FAST_DIAGNOSTICS: {path} must be an object or null."
+                )
+        for key in ("failure_kind", "stop_reason"):
+            value = diagnostics.get(key)
+            if value is not None and not isinstance(value, str):
+                raise SnowflakeAgentError(
+                    f"AUTO_MAPPING_INVALID_FAST_DIAGNOSTICS: {path}.{key} must be a string or null."
+                )
+        return diagnostics
+
+    @staticmethod
+    def _validated_retry_candidate(mapping: AttributeMapping) -> bool:
+        chosen = mapping.selected_candidate_id or mapping.draft_candidate_id
+        return any(candidate.candidate_id == chosen and candidate.validation_status == 'valid'
+                   for candidate in mapping.candidates)
+
     def _invoke_complete_batch(
         self,
         req: STTMBuilderEnvelopeRequest,
@@ -2411,31 +2520,64 @@ class AutoMappingProxyClient:
             response = self._invoke_batch(req, headers=headers, batch_index=batch_index)
             if getattr(self._settings,'automap_durable_runs_v2',False):
                 retained = response
+                diag = self._fast_response_diagnostics(response)
+                # Worker call counts are evidence, not the number of proxy POSTs.
+                # Never trust echoed/request-provided aggregate provenance.
+                retained.meta.pop('durable_model_provenance', None)
+                counts = []
+
+                def record_attempt(worker):
+                    count = (worker.meta.get('auto_map_retrieval') or {}).get('model_call_count')
+                    count = count if type(count) is int and count >= 0 else None
+                    counts.append(count)
+                    result = worker.data.result if worker.data else worker.result
+                    return {target: self._resolution_digest(mapping.model_dump(mode='json'))
+                            for target, mapping in result.mappings.items()
+                            if count and self._validated_retry_candidate(mapping)} if isinstance(result, SourceMappingResult) else {}
+
+                proven_results = record_attempt(response)
                 for attempt in range(self._settings.automap_run_retry_attempts):
-                    diag=(response.meta.get('auto_map_fast_path') or {}).get('fast_diagnostics') or {}
-                    if not diag:
-                        diag=((response.meta.get('auto_map_retrieval') or {}).get('auto_map_fast_path') or {}).get('fast_diagnostics') or {}
                     if diag.get('stop_reason')=='canceled':break
                     if diag.get('failure_kind') not in {'transport','stopped','admission_unavailable','admission_claim_uncertain','admission_contended'}:
                         break
                     self._remaining_worker_timeout(req)
                     time.sleep(min(4,2**attempt))
                     response=self._invoke_batch(req,headers=headers,batch_index=batch_index)
+                    latest = self._fast_response_diagnostics(response)
+                    latest_proven_results = record_attempt(response)
                     merged=self._merge_batch_responses(retained,response)
                     previous=retained.data.result if retained.data else retained.result
                     current=merged.data.result if merged.data else merged.result
+                    retained_targets = []
                     if isinstance(previous,SourceMappingResult) and isinstance(current,SourceMappingResult):
                         for target,mapping in previous.mappings.items():
-                            chosen=mapping.selected_candidate_id or mapping.draft_candidate_id
-                            if any(c.candidate_id==chosen and c.validation_status=='valid' for c in mapping.candidates):
+                            if (self._validated_retry_candidate(mapping)
+                                    and proven_results.get(target) == self._resolution_digest(mapping.model_dump(mode='json'))):
                                 current.mappings[target]=mapping
-                    merged.meta={**merged.meta,**response.meta,'durable_transport_retries':attempt+1}
+                                retained_targets.append(target)
+                    latest_proven_results.update({target: proven_results[target]
+                        for target in retained_targets if target in proven_results})
+                    proven_results = latest_proven_results
+                    # Use the established one-level dictionary merge for bindings,
+                    # but preserve the latest diagnostic object verbatim for control.
+                    payload_attempts = merged.meta.get('agent_payload_attempts', [])
+                    merged.meta = STTMBuilderService._merge_agent_meta(merged.meta, response.meta)
+                    merged.meta.update(agent_payload_attempts=payload_attempts,
+                        auto_map_retrieval=response.meta.get('auto_map_retrieval'),
+                        durable_transport_retries=attempt+1,
+                        durable_model_provenance={'attempt_model_call_counts': list(counts),
+                            'model_call_count': sum(counts) if all(count is not None for count in counts) else None,
+                            'validated_results': dict(proven_results)})
+                    bindings = dict(merged.meta.get('auto_map_target_bindings') or {})
+                    prior_bindings = retained.meta.get('auto_map_target_bindings') or {}
+                    for target in retained_targets:
+                        if target in prior_bindings:
+                            bindings[target] = prior_bindings[target]
+                    if bindings:
+                        merged.meta['auto_map_target_bindings'] = bindings
                     history=list(retained.meta.get('durable_transport_history') or [])
                     history.append({'attempt':attempt,'failure_kind':diag.get('failure_kind')})
                     merged.meta['durable_transport_history']=history
-                    latest=(response.meta.get('auto_map_fast_path') or {}).get('fast_diagnostics') or {}
-                    if not latest:
-                        latest=((response.meta.get('auto_map_retrieval') or {}).get('auto_map_fast_path') or {}).get('fast_diagnostics') or {}
                     complete=isinstance(current,SourceMappingResult) and all(
                         name in current.mappings and any(
                             candidate.candidate_id==(current.mappings[name].selected_candidate_id or current.mappings[name].draft_candidate_id)
@@ -2453,6 +2595,7 @@ class AutoMappingProxyClient:
                         if merged.data is not None and response.data is not None:
                             merged.data=merged.data.model_copy(update={'status':response.data.status,'message':response.data.message})
                     retained=merged
+                    diag = latest
                 response=retained
             response = response.model_copy(update={"warnings": self._response_warnings(response)})
             response.meta = {**response.meta, "batch_identity": self._batch_identity(req, list(req.data.attributes or [])),

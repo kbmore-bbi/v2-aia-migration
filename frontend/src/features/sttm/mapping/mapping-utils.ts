@@ -120,6 +120,8 @@ export function buildCompilerRelationGraph(params: {
       derived_source_id: source.id,
       physical_view_name: source.physicalViewName ?? null,
       sql_text: source.sqlText ?? null,
+      definition_sql: source.definitionSql ?? null,
+      query_scope: source.queryScope ?? null,
       original_cte_name: source.id.startsWith('sql-cte:') ? String(source.queryScope?.name_sql ?? source.queryScope?.name ?? source.sourceName) : null,
       output_columns: (source.outputColumns ?? source.previewColumns?.map((column) => ({
         name: column.name,
@@ -1138,7 +1140,8 @@ export function buildWorkingMappingSql(params: Parameters<typeof buildMappingSel
   const rows = params.mappings.filter(hasMappingDefinition);
   if (!rows.length) return '-- Map a target column to see SQL here.';
   const comment = (value: string) => value.replace(/[\r\n]/g, ' ');
-  const definitions = rows.map(row => {
+  const pending: string[] = [];
+  const definitions = rows.flatMap(row => {
     const sources = row.sourceColumns?.filter(source => source.trim()) ?? parseSourceColumns(row.sourceColumn);
     let expression = row.expression?.trim() || storedRuleExpression(row);
     if (row.mappingMode === 'attribute') expression = row.attributeName?.trim() ? `$${row.attributeName.replace(/^\$/, '')}` : null;
@@ -1146,12 +1149,19 @@ export function buildWorkingMappingSql(params: Parameters<typeof buildMappingSel
     else if (!expression && sources.length === 1 && ['DIRECT', 'IDENTITY', 'SELECT...', ''].includes((row.rule ?? '').toUpperCase())) expression = sources[0];
     else if (!expression && sources.length === 1 && ['UPPER', 'LOWER', 'TRIM'].includes((row.rule ?? '').toUpperCase())) expression = `${row.rule}(${sources[0]})`;
     const target = row.targetSqlName || (/^[A-Z_][A-Z0-9_$]*$/.test(row.targetColumn) ? row.targetColumn : `"${row.targetColumn.replaceAll('"', '""')}"`);
-    return expression ? `  ${expression} AS ${target}`
-      : `  <missing expression> AS ${target} /* ${comment(row.nlRule || 'Provide the custom expression').replaceAll('*/', '* /')} */`;
+    // Registry IDs belong to the evidence contract, never the executable SQL.
+    // Mask literals and comments so authored values such as 'src:customer' survive.
+    const executable = expression?.replace(/'(?:''|\\.|[^'])*'|"(?:""|[^"])*"|--[^\r\n]*|\/\*[\s\S]*?\*\//g, ' ');
+    if (!expression || /\bsrc:/i.test(executable ?? '')) {
+      pending.push(`-- Pending ${comment(target)}: ${comment(!expression ? row.nlRule || 'Provide the custom expression' : 'Resolve the source evidence ID to a selected column.')}`);
+      return [];
+    }
+    return [`  ${expression} AS ${target}`];
   });
   const {withBlock, fromTail} = splitBaseQuerySql(params.sourceQuerySql);
-  if (!fromTail) return ['-- Working definitions - source SQL is not available; not executable.', ...definitions.map(comment).map(line => `-- ${line}`)].join('\n');
-  return ['-- Working SQL - not validated; execution requires current checks.', withBlock,
+  if (!fromTail || !definitions.length) return ['-- Working definitions - SQL requires source bindings and expressions.', ...pending, ...definitions.map(comment).map(line => `-- ${line}`)].join('\n');
+  return ['-- Working SQL - not validated; execution requires current checks.',
+    ...(pending.length ? ['-- Partial projection: pending targets remain in the mapping for review.', ...pending] : []), withBlock,
     'SELECT', definitions.join(',\n'), fromTail,
     params.sourceFilterSql ? `WHERE ${params.sourceFilterSql}` : '',
     params.sourceGroupBySql ? `GROUP BY ${params.sourceGroupBySql}` : '',

@@ -97,6 +97,8 @@ class MappingSqlPreviewRequest(MappingSqlReviewRequest):
 class MappingSqlPreviewColumn(BaseModel):
     name: str
     data_type: str
+    key: str | None = None
+    sql_name: str | None = None
 
 
 class MappingSqlPreviewRow(BaseModel):
