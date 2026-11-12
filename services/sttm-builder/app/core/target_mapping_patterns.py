@@ -1902,6 +1902,7 @@ class TargetMappingPatternService:
         hard_positive_limit: bool = False,
         allow_incomplete_metadata: bool = False,
         diagnostics: dict[str, Any] | None = None,
+        canonical_target_scope: bool = False,
     ) -> list[TargetMappingPatternCandidate]:
         def excluded(pattern_id, target_column, stage, reason, **details):
             if diagnostics is not None:
@@ -1929,7 +1930,7 @@ class TargetMappingPatternService:
                     eligible_pattern_ids=eligible_pattern_ids,
                     hard_positive_limit=hard_positive_limit,
                     allow_incomplete_metadata=allow_incomplete_metadata,
-                    diagnostics=diagnostics,
+                    diagnostics=diagnostics, canonical_target_scope=canonical_target_scope,
                 ):
                     candidates.setdefault(candidate.pattern.pattern_id, candidate)
             return list(candidates.values())
@@ -1939,6 +1940,12 @@ class TargetMappingPatternService:
             f"UPPER(TARGET_TABLE) = UPPER({self._quote(target_table)})",
             f"UPPER(SPLIT_PART(TARGET_TABLE, '.', -1)) = UPPER({self._quote(target_leaf)})",
         ]
+        from app.core.learning_scope import target_role, canonical_column
+        role = target_role(target_table) if canonical_target_scope else None
+        if role:
+            target_predicates = [target_predicates[0],
+                f"PATTERN_PAYLOAD:target_contract:target_role::STRING = {self._quote(role)}"]
+
         if logical_target_key:
             target_predicates.append(
                 "UPPER(PATTERN_PAYLOAD:target_contract:logical_target_key::STRING) = "
@@ -1969,7 +1976,10 @@ class TargetMappingPatternService:
             values = ", ".join(
                 self._quote(str(item).upper()) for item in target_columns
             )
-            predicates.append(f"UPPER(TARGET_COLUMN) IN ({values})")
+            if role:
+                predicates.append(f"REGEXP_REPLACE(UPPER(TARGET_COLUMN), '^XX', '') IN ({values})")
+            else:
+                predicates.append(f"UPPER(TARGET_COLUMN) IN ({values})")
         linked = [str(value) for value in linked_project_ids or [] if value and str(value) != str(project_id)]
         if project_id:
             # Reusable client recipes cross projects; project overrides do not.
@@ -2082,6 +2092,13 @@ class TargetMappingPatternService:
             identifier = identifier or str(payload.get("pattern_id") or "")
             target_contract = payload.get("target_contract")
             target_column = target_contract.get("target_column") if isinstance(target_contract, dict) else data.get("TARGET_COLUMN")
+            if role and isinstance(target_contract, dict):
+                requested_column = canonical_column(str(target_column or ""), target_columns)
+                if requested_column and requested_column != target_column:
+                    payload["target_contract"] = {**target_contract, "target_column": requested_column,
+                        "learned_target_column": target_column}
+                    target_column = requested_column
+
             # Rows arrive best-first, so a repeated reuse key is a weaker duplicate.
             if hard_positive_limit:
                 from app.core.fir_canonical import canonical_key

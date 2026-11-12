@@ -60,7 +60,9 @@ class SnowflakeAgentClient:
         request_timeout: float | None = None,
         role: str | None = None,
         warehouse: str | None = None,
+        before_request=None,
     ) -> None:
+        self._before_request = before_request or (lambda operation, retry: None)
         self._token = token
         self.model = model or os.getenv("SNOWFLAKE_AGENT_ORCHESTRATION_MODEL", self._DEFAULT_MODEL)
         self._timeout = request_timeout or float(os.getenv("SNOWFLAKE_AGENT_TIMEOUT_SECONDS", "240"))
@@ -141,6 +143,7 @@ class SnowflakeAgentClient:
         emitted_event = False
         last_error: Exception | None = None
         for attempt in range(1, self._retry_attempts + 1):
+            self._before_request("cortex_agent", attempt > 1)
             try:
                 with client.stream(
                     "POST",
@@ -232,6 +235,7 @@ class SnowflakeAgentClient:
         client = _shared_http_client(self._base_url)
         attempts = self._retry_attempts if allow_retries else 1
         for attempt in range(1, attempts + 1):
+            self._before_request("cortex_agent", attempt > 1)
             try:
                 response = client.post(
                     f"{self._base_url}{endpoint}",

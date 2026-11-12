@@ -18,6 +18,9 @@ from app.schema.sttm_builder import Interface, STTMBuilderEnvelopeRequest, STTMB
 from app.routers import (
     agents,
     agent_gateway,
+    agent_runs,
+    migration_knowledge,
+    assistant_conversations,
     artifacts,
     bundle_curation,
     conversation,
@@ -46,6 +49,9 @@ router.include_router(derived_source.router)
 router.include_router(diagnostics.router)
 router.include_router(sttm_builder.router)
 router.include_router(agent_gateway.router)
+router.include_router(agent_runs.router)
+router.include_router(migration_knowledge.router)
+router.include_router(assistant_conversations.router)
 router.include_router(artifacts.router)
 router.include_router(conversation.router)
 router.include_router(coco.router)

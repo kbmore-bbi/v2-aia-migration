@@ -26,11 +26,14 @@ import {
 import {
     createChatSessionId,
     deriveSessionTitle,
+    loadAllStoredChatSessions,
     loadStoredChatSessions,
     persistChatSessions,
     type StoredChatSession,
 } from '@/features/ai-agent/ai-chat-session-utils';
+import { cacheRevision } from '@/services/session-cache-scope';
 import { useSttmBuilderContext } from '@/features/sttm/context/sttm-builder-context';
+import { deleteAssistantConversation, fetchAssistantConversation, fetchAssistantConversationHistory, importLegacyQuickHistory, updateAssistantConversation } from '@/services/migrationAgentService';
 
 type PanelView = 'chat' | 'history' | 'notifications';
 
@@ -50,6 +53,7 @@ type AiChatLayoutContextValue = {
     isMobile: boolean;
     isTablet: boolean;
     layoutHeight: number;
+    newChatVersion: number;
     agentPageProjectId: string | null;
     setLayoutMetrics: (width: number, height: number) => void;
     setHistorySearch: (value: string) => void;
@@ -68,6 +72,8 @@ type AiChatLayoutContextValue = {
     handleSelectSession: (session: StoredChatSession) => void;
     renameSession: (sessionId: string, title: string) => void;
     deleteSession: (sessionId: string) => void;
+    handleDeleteSession: (session: StoredChatSession) => Promise<void>;
+    handleUpdateSession: (session: StoredChatSession, changes: { title?: string; projectId?: string | null; pinned?: boolean }) => Promise<void>;
     beginRailDrag: (event: React.MouseEvent<HTMLDivElement>) => void;
     beginRailTouchDrag: (event: React.TouchEvent<HTMLDivElement>) => void;
     beginSidebarResize: (event: React.MouseEvent<HTMLDivElement>) => void;
@@ -96,6 +102,7 @@ export function AiChatLayoutProvider({ children }: { children: ReactNode }) {
     const [layoutWidth, setLayoutWidth] = useState(1200);
     const [layoutHeight, setLayoutHeight] = useState(600);
     const [hydrated, setHydrated] = useState(false);
+    const [newChatVersion, setNewChatVersion] = useState(0);
     const [agentPageProjectId, setAgentPageProjectIdState] = useState<string | null>(null);
     const isDraggingRailRef = useRef(false);
 
@@ -142,21 +149,102 @@ export function AiChatLayoutProvider({ children }: { children: ReactNode }) {
     }, []);
 
     useEffect(() => {
-        setSessions(loadStoredChatSessions(chatScope));
+        const stored = agentPageProjectId != null
+            ? loadAllStoredChatSessions(String(session?.user_id ?? 'anonymous'))
+            : loadStoredChatSessions(chatScope);
+        // Session history is hydrated from browser storage when the scope changes.
+        // eslint-disable-next-line react-hooks/set-state-in-effect
+        setSessions(stored);
         setActiveSessionId(null);
         setSelectedRecommendationId(null);
         setResolvedRecommendationIds(new Set());
         setSidebarWidth(loadSidebarWidth());
         setHydrated(true);
-    }, [chatScope]);
+        if (agentPageProjectId == null || !session?.user_id) return;
+        const requestRevision = cacheRevision();
+        const migrationMarker = `aia:server-history-migrated::${chatScope}`;
+        if (stored.length && !window.localStorage.getItem(migrationMarker)) {
+            const browserMigrationId = `browser:${chatScope}`;
+            void importLegacyQuickHistory(browserMigrationId, stored)
+                .then((confirmed) => {
+                    if (confirmed) window.localStorage.setItem(migrationMarker, new Date().toISOString());
+                })
+                .catch(() => {
+                    // Retain local history and retry on a later authenticated visit.
+                });
+        }
+        void fetchAssistantConversationHistory()
+            .then((serverSessions) => {
+                if (cacheRevision() !== requestRevision) return;
+                setSessions((current) => {
+                    const localByBackendId = new Map(current.filter((item) => item.backendConversationId).map((item) => [item.backendConversationId, item]));
+                    const serverRows: StoredChatSession[] = serverSessions
+                        .map((item) => {
+                            const local = localByBackendId.get(item.conversation_id);
+                            return ({
+                            id: local?.id ?? item.conversation_id,
+                            title: item.title,
+                            messages: local?.messages ?? [],
+                            updatedAt: new Date(item.updated_at).getTime(),
+                            mode: item.mode,
+                            backendConversationId: item.conversation_id,
+                            projectId: item.project_id ?? null,
+                            sttmId: item.sttm_id ?? null,
+                            storageScope: local?.storageScope,
+                            pinned: item.pinned ?? local?.pinned ?? false,
+                        });
+                        });
+                    const serverIds = new Set(serverSessions.map((item) => item.conversation_id));
+                    return [...current.filter((item) => !item.backendConversationId || !serverIds.has(item.backendConversationId)), ...serverRows].sort((a, b) => b.updatedAt - a.updatedAt);
+                });
+            })
+            .catch(() => {
+                // Local history remains available while server history is unavailable.
+            });
+    }, [agentPageProjectId, chatScope, session?.user_id]);
 
     useEffect(() => {
         if (!hydrated || layoutHeight <= 0) return;
+        // Restore the persisted position after the container has a measured height.
+        // eslint-disable-next-line react-hooks/set-state-in-effect
         setRailTop((current) => {
             if (current > 0) return clampRailTop(current, layoutHeight);
             return loadRailTop(layoutHeight);
         });
     }, [hydrated, layoutHeight]);
+
+    useEffect(() => {
+        const refresh = () => {
+            if (agentPageProjectId == null || !session?.user_id) return;
+            const requestRevision = cacheRevision();
+            void fetchAssistantConversationHistory().then((serverSessions) => {
+                if (cacheRevision() !== requestRevision) return;
+                setSessions((current) => {
+                    const byBackendId = new Map(current.filter((item) => item.backendConversationId)
+                        .map((item) => [item.backendConversationId as string, item]));
+                    for (const item of serverSessions) {
+                        const existing = byBackendId.get(item.conversation_id);
+                        byBackendId.set(item.conversation_id, {
+                            id: existing?.id ?? item.conversation_id,
+                            title: item.title,
+                            messages: existing?.messages ?? [],
+                            updatedAt: new Date(item.updated_at).getTime(),
+                            mode: item.mode,
+                            backendConversationId: item.conversation_id,
+                            projectId: item.project_id ?? null,
+                            sttmId: item.sttm_id ?? null,
+                            storageScope: existing?.storageScope,
+                            pinned: item.pinned ?? false,
+                        });
+                    }
+                    return [...current.filter((item) => !item.backendConversationId), ...byBackendId.values()]
+                        .sort((left, right) => right.updatedAt - left.updatedAt);
+                });
+            }).catch(() => undefined);
+        };
+        window.addEventListener('aia:refresh-assistant-history', refresh);
+        return () => window.removeEventListener('aia:refresh-assistant-history', refresh);
+    }, [agentPageProjectId, session?.user_id]);
 
     useEffect(() => {
         if (!hydrated) return;
@@ -185,16 +273,27 @@ export function AiChatLayoutProvider({ children }: { children: ReactNode }) {
             title: deriveSessionTitle(chatMessages),
             messages: chatMessages.map((message) => ({ ...message })),
             updatedAt: Date.now(),
+            mode: 'quick',
+            backendConversationId: [...chatMessages].reverse().find((message) => message.conversationId)?.conversationId ?? null,
+            projectId: agentPageProjectId != null ? (agentPageProjectId === 'general' ? null : agentPageProjectId) : activeProjectId,
+            sttmId: agentPageProjectId != null ? null : activeSttmId,
+            storageScope: chatScope,
         };
 
         setSessions((previous) => {
+            const existing = previous.find((item) => item.id === sessionId);
+            if (existing) {
+                nextSession.title = existing.title === 'New chat' ? nextSession.title : existing.title;
+                nextSession.pinned = existing.pinned;
+            }
             const filtered = previous.filter((session) => session.id !== sessionId);
-            const next = [nextSession, ...filtered].slice(0, 30);
-            persistChatSessions(chatScope, next);
+            const next = [nextSession, ...filtered];
+            const local = loadStoredChatSessions(chatScope).filter((session) => session.id !== sessionId);
+            persistChatSessions(chatScope, [nextSession, ...local]);
             return next;
         });
         setActiveSessionId(sessionId);
-    }, [activeSessionId, chatMessages, chatScope]);
+    }, [activeSessionId, agentPageProjectId, activeProjectId, activeSttmId, chatMessages, chatScope]);
 
     useEffect(() => {
         if (!hasUserMessages(chatMessages)) return;
@@ -241,6 +340,7 @@ export function AiChatLayoutProvider({ children }: { children: ReactNode }) {
         upsertCurrentSession();
         setActiveSessionId(null);
         resetChatSession();
+        setNewChatVersion((current) => current + 1);
         setPanelView('chat');
         setHistorySearch('');
     }, [resetChatSession, upsertCurrentSession]);
@@ -248,7 +348,42 @@ export function AiChatLayoutProvider({ children }: { children: ReactNode }) {
     const handleShowHistory = useCallback(() => {
         upsertCurrentSession();
         setPanelView('history');
-    }, [upsertCurrentSession]);
+        // A Deep turn is persisted outside the legacy Quick message store, so
+        // refresh on every visit instead of waiting for a workspace remount.
+        if (agentPageProjectId == null || !session?.user_id) return;
+        const requestRevision = cacheRevision();
+        void fetchAssistantConversationHistory()
+            .then((serverSessions) => {
+                if (cacheRevision() !== requestRevision) return;
+                setSessions((current) => {
+                    const byBackendId = new Map(
+                        current
+                            .filter((item) => item.backendConversationId)
+                            .map((item) => [item.backendConversationId as string, item]),
+                    );
+                    for (const item of serverSessions) {
+                        const existing = byBackendId.get(item.conversation_id);
+                        byBackendId.set(item.conversation_id, {
+                            id: existing?.id ?? item.conversation_id,
+                            title: item.title,
+                            messages: existing?.messages ?? [],
+                            updatedAt: new Date(item.updated_at).getTime(),
+                            mode: item.mode,
+                            backendConversationId: item.conversation_id,
+                            projectId: item.project_id ?? existing?.projectId ?? null,
+                            sttmId: item.sttm_id ?? existing?.sttmId ?? null,
+                            pinned: item.pinned ?? existing?.pinned ?? false,
+                        });
+                    }
+                    const localOnly = current.filter((item) => !item.backendConversationId);
+                    return [...localOnly, ...byBackendId.values()]
+                        .sort((left, right) => right.updatedAt - left.updatedAt);
+                });
+            })
+            .catch(() => {
+                // Keep the last durable/local snapshot if history is offline.
+            });
+    }, [upsertCurrentSession, agentPageProjectId, session?.user_id]);
 
     const handleShowNotifications = useCallback(() => {
         setPanelView('notifications');
@@ -280,16 +415,89 @@ export function AiChatLayoutProvider({ children }: { children: ReactNode }) {
     const handleSelectSession = useCallback(
         (session: StoredChatSession) => {
             setActiveSessionId(session.id);
-            restoreChatSession({ messages: session.messages });
+            if (session.mode === 'deep' && session.backendConversationId) {
+                setPanelView('chat');
+                window.dispatchEvent(new CustomEvent('aia:restore-assistant-conversation', {
+                    detail: { conversationId: session.backendConversationId, mode: session.mode },
+                }));
+                return;
+            }
+            window.dispatchEvent(new CustomEvent('aia:select-assistant-mode', {
+                detail: { mode: 'quick' },
+            }));
+            if (session.mode === 'quick' && session.backendConversationId && session.messages.length === 0) {
+                void fetchAssistantConversation(session.backendConversationId).then((detail) => {
+                    restoreChatSession({
+                        messages: detail.turns
+                            .filter((turn) => turn.role === 'user' || turn.role === 'assistant')
+                            .map((turn) => ({
+                                id: turn.turn_id,
+                                role: turn.role as 'user' | 'assistant',
+                                content: turn.message,
+
+                            })),
+
+                    });
+                });
+                setPanelView('chat');
+                return;
+            }
+            restoreChatSession({
+                messages: session.messages,
+
+            });
             setPanelView('chat');
         },
         [restoreChatSession],
     );
 
+    const handleDeleteSession = useCallback(async (session: StoredChatSession) => {
+        if (session.backendConversationId) {
+            await deleteAssistantConversation(session.backendConversationId);
+        }
+        setSessions((previous) => {
+            const next = previous.filter((item) => item.id !== session.id);
+            if (session.storageScope) {
+                persistChatSessions(session.storageScope, loadStoredChatSessions(session.storageScope).filter((item) => item.id !== session.id));
+            }
+            return next;
+        });
+        if (activeSessionId === session.id) {
+            resetChatSession();
+            setActiveSessionId(null);
+            setNewChatVersion((value) => value + 1);
+        }
+    }, [activeSessionId, resetChatSession]);
+
+    const handleUpdateSession = useCallback(async (session: StoredChatSession, changes: { title?: string; projectId?: string | null; pinned?: boolean }) => {
+        const updated = session.backendConversationId
+            ? await updateAssistantConversation(session.backendConversationId, {
+                ...(changes.title !== undefined ? { title: changes.title } : {}),
+                ...(changes.projectId !== undefined ? { project_id: changes.projectId } : {}),
+                ...(changes.pinned !== undefined ? { pinned: changes.pinned } : {}),
+            })
+            : null;
+        const patch = {
+            title: updated?.title ?? changes.title ?? session.title,
+            projectId: updated ? updated.project_id ?? null : changes.projectId !== undefined ? changes.projectId : session.projectId,
+            sttmId: updated ? updated.sttm_id ?? null : changes.projectId !== undefined ? null : session.sttmId,
+            pinned: updated?.pinned ?? changes.pinned ?? session.pinned ?? false,
+        };
+        setSessions((current) => current.map((item) => item.id === session.id ? { ...item, ...patch } : item));
+        if (session.storageScope) {
+            persistChatSessions(session.storageScope, loadStoredChatSessions(session.storageScope).map((item) => item.id === session.id ? { ...item, ...patch } : item));
+        }
+    }, []);
+
     const renameSession = useCallback(
         (sessionId: string, title: string) => {
             const nextTitle = title.trim();
             if (!nextTitle) return;
+            const existing = sessions.find(item => item.id === sessionId);
+            if (existing?.backendConversationId) {
+                void handleUpdateSession(existing, { title: nextTitle }).catch(error => console.warn('Could not rename conversation', error));
+                return;
+            }
             setSessions((previous) => {
                 const next = previous.map((item) =>
                     item.id === sessionId
@@ -300,11 +508,16 @@ export function AiChatLayoutProvider({ children }: { children: ReactNode }) {
                 return next;
             });
         },
-        [chatScope],
+        [chatScope, sessions, handleUpdateSession],
     );
 
     const deleteSession = useCallback(
         (sessionId: string) => {
+            const existing = sessions.find(item => item.id === sessionId);
+            if (existing?.backendConversationId) {
+                void handleDeleteSession(existing).catch(error => console.warn('Could not delete conversation', error));
+                return;
+            }
             setSessions((previous) => {
                 const next = previous.filter((item) => item.id !== sessionId);
                 persistChatSessions(chatScope, next);
@@ -316,9 +529,8 @@ export function AiChatLayoutProvider({ children }: { children: ReactNode }) {
                 setPanelView('chat');
             }
         },
-        [activeSessionId, chatScope, resetChatSession],
+        [activeSessionId, chatScope, resetChatSession, sessions, handleDeleteSession],
     );
-
     const beginRailDrag = useCallback(
         (event: React.MouseEvent<HTMLDivElement>) => {
             event.preventDefault();
@@ -427,6 +639,7 @@ export function AiChatLayoutProvider({ children }: { children: ReactNode }) {
             isMobile,
             isTablet,
             layoutHeight,
+            newChatVersion,
             agentPageProjectId,
             setLayoutMetrics,
             setHistorySearch,
@@ -445,6 +658,8 @@ export function AiChatLayoutProvider({ children }: { children: ReactNode }) {
             handleSelectSession,
             renameSession,
             deleteSession,
+            handleDeleteSession,
+            handleUpdateSession,
             beginRailDrag,
             beginRailTouchDrag,
             beginSidebarResize,
@@ -468,6 +683,9 @@ export function AiChatLayoutProvider({ children }: { children: ReactNode }) {
             setLayoutMetrics,
             setHistorySearch,
             setPanelView,
+            newChatVersion,
+            agentPageProjectId,
+            setLayoutMetrics,
             setAgentPageProjectId,
             openChat,
             closeChat,
@@ -482,6 +700,8 @@ export function AiChatLayoutProvider({ children }: { children: ReactNode }) {
             handleSelectSession,
             renameSession,
             deleteSession,
+            handleDeleteSession,
+            handleUpdateSession,
             beginRailDrag,
             beginRailTouchDrag,
             beginSidebarResize,

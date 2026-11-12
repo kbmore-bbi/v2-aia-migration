@@ -45,6 +45,7 @@ class MappingSqlCompileRequest(BaseModel):
     input_hash: str | None = None
     # Project whose firm values (project attributes) resolve $placeholders.
     project_id: str | None = None
+    accepted_precedent_sql_hash: str | None = None
 
 
 class MappingSqlCompileResponse(BaseModel):
@@ -63,6 +64,34 @@ class MappingSqlCompileResponse(BaseModel):
     unresolved_placeholders: list[str] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
     input_hash: str | None = None
+
+
+class MappingSqlGraphRepairRequest(BaseModel):
+    compile_request: MappingSqlCompileRequest
+    compiler_error: str = Field(min_length=1)
+
+
+class MappingSqlGraphRepairChange(BaseModel):
+    target_column: str
+    previous_expression: str | None = None
+    proposed_expression: str
+    source_dependencies: list[str] = Field(default_factory=list)
+    reason: str
+
+
+class MappingSqlGraphRepairCteChange(BaseModel):
+    relation_id: str
+    previous_sql: str
+    proposed_sql: str
+    reason: str
+
+
+class MappingSqlGraphRepairResponse(BaseModel):
+    repaired: bool
+    summary: str
+    changes: list[MappingSqlGraphRepairChange] = Field(default_factory=list)
+    cte_changes: list[MappingSqlGraphRepairCteChange] = Field(default_factory=list)
+    compiled: MappingSqlCompileResponse | None = None
 
 
 class MappingSqlReviewRequest(BaseModel):
@@ -141,6 +170,7 @@ class MappingSqlReviewResponse(BaseModel):
 
 
 class MappingSqlPreviewResponse(BaseModel):
+    validation_receipt: dict[str, Any] = Field(default_factory=dict)
     valid: bool
     variant_used: Literal["original", "optimized"]
     executed_preview_sql: str
