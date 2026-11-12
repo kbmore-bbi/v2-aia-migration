@@ -311,7 +311,11 @@ def canonical_model_wire_request(req, *, allow_sample_rows=None, wire=True):
     from app.core.agent_payload_budget import _remove_echoed_artifacts
     _remove_echoed_artifacts(payload)
     projected = STTMBuilderEnvelopeRequest.model_validate(payload)
-    return STTMBuilderEnvelopeRequest.model_validate(projected.to_worker_payload()) if wire else projected
+    result = STTMBuilderEnvelopeRequest.model_validate(projected.to_worker_payload()) if wire else projected
+    # Private provenance is never deserialized from a caller or a worker body.
+    # Keep it only within this server-owned pure projection.
+    result.context._prepared_automap = req.context._prepared_automap
+    return result
 
 
 def fast_handoff_context_hash(req):
@@ -435,6 +439,10 @@ def invoke_batch(service, req, decision=None):
     eligibility_repair_attempted = False
     format_repair_attempted = False
     repair_targets = None
+    pending_budget_groups = []
+    budget_deferred_targets = set()
+    queried_targets = set()
+    budget_subdivision = False
     from app.core.automap_row_candidates import record_proposal, requested_target
     retained_proposals = {}
     last_unresolved = {}
@@ -496,7 +504,28 @@ def invoke_batch(service, req, decision=None):
             # The complete serialized model message is the governing budget.
             # A separate aggregate FIR ceiling can fail an otherwise small,
             # relevant target batch as the archive grows.
-            return fast_plan.messages(results, missing=deficits, issues=model_issues, targets=repair_targets)
+            nonlocal repair_targets, budget_subdivision
+            from app.core.automap_fast_context import FastContextBudgetError
+            while True:
+                try:
+                    return fast_plan.messages(results, missing=deficits, issues=model_issues, targets=repair_targets)
+                except FastContextBudgetError:
+                    targets = sorted(set(repair_targets or attributes) - set(completed) - budget_deferred_targets)
+                    if len(targets) > 1:
+                        budget_subdivision = True
+                        middle = len(targets) // 2
+                        pending_budget_groups.insert(0, set(targets[middle:]))
+                        repair_targets = set(targets[:middle])
+                        continue
+                    if targets:
+                        target = targets[0]
+                        budget_deferred_targets.add(target)
+                        reasons[target] = 'Essential current contracts cannot fit this target; supported sibling drafts are retained. Narrow its source or rule scope.'
+                        outcome_codes[target] = 'required_evidence_budget_exceeded'
+                    if pending_budget_groups:
+                        repair_targets = pending_budget_groups.pop(0)
+                        continue
+                    raise
         packet = (batch_packet(store, results, missing=deficits, registry_projection=projection)
                   if projection is not None else batch_packet(store, results, missing=deficits))
         packet["source_preparation_issues"] = preparation_issues
@@ -664,6 +693,7 @@ def invoke_batch(service, req, decision=None):
                 if fast_plan.blocks.active & fast_plan.blocks.reviews.keys():
                     review_only_targets.update(repair_targets or attributes)
             response_targets = repair_targets
+            queried_targets.update(response_targets or attributes)
             logger.info("Auto-map evidence ready request_id=%s at=%.6f", req.request_id, time.time())
             stage = "source_mapping_agent"
             peak_bytes = max(peak_bytes, len(encoded(messages).encode("utf-8")))
@@ -1046,6 +1076,9 @@ def invoke_batch(service, req, decision=None):
                         recovery_requests[target] = ("requested_evidence", refs, candidates.get(target)
                             or AttributeMapping(source_attributes=[], confidence_score=0, transformation_classification="unresolved"))
             timings["validation"] += time.monotonic() - validation_started
+            if pending_budget_groups:
+                repair_targets = pending_budget_groups.pop(0)
+                continue
             if len(completed) == len(attributes):
                 break
             if fast_enabled:
@@ -1157,7 +1190,7 @@ def invoke_batch(service, req, decision=None):
         if parallel_enabled:
             parallel_warnings.append(ApiWarning(code="parallel_message_budget_exceeded", message=reason))
         if fast_enabled:
-            fast_warnings.append(ApiWarning(code="auto_map_fast_message_budget_exceeded", message=reason))
+            fast_warnings.append(ApiWarning(code="auto_map_context_deferred", message=reason))
     except _BatchReadBudgetError as exc:
         if parallel_enabled or fast_enabled:
             reason = ("Insufficient exact evidence: batch retrieval budget exhausted; "
@@ -1190,6 +1223,11 @@ def invoke_batch(service, req, decision=None):
                 code="auto_map_fast_stage_failed" if fast_enabled else "parallel_stage_failed", message=reason, field=stage))
         else:
             reason = f"Batch evidence/reasoning failed ({type(exc).__name__}): {exc}"
+    if fast_enabled and budget_subdivision:
+        for target in set(attributes) - queried_targets - set(completed):
+            budget_deferred_targets.add(target)
+            reasons[target] = 'The shared source-call or time allowance ended after context subdivision; this target was not examined. Completed drafts are retained.'
+            outcome_codes[target] = 'required_evidence_budget_exceeded'
     mappings = {}
     audits = []
     for target, attribute in attributes.items():
@@ -1242,9 +1280,20 @@ def invoke_batch(service, req, decision=None):
             fast_warnings.extend(ApiWarning(code="auto_map_fast_table_unscanned", field=group.removeprefix("table:"),
                 message="Whole table was not dispatched because fast preparation did not complete; no absence was established.")
                 for group in sorted(fast_plan.selected) if group.startswith("table:") and fast_plan.group_relation.get(group) != store.target_table)
+        if fast_plan is not None and any(event.get('stage') == 'final_message_repack' for event in fast_plan.admission_events):
+            fast_warnings.append(ApiWarning(code='auto_map_context_reduced', message=
+                'Auto-map used the highest-priority evidence that fits. Additional source evidence remains unexamined; review the draft and its confidence.'))
         warnings = list({encoded(warning.model_dump(mode="json")): warning.model_dump(mode="json")
                          for warning in [*agent_warnings, *fast_warnings]}.values())
+        from app.schema.sttm_builder import AutoMapContextBudget
         fast_meta = {"version": "v1", "warnings": warnings, "exhaustive": False,
+            "context_budget": AutoMapContextBudget.model_validate({"policy_version": "final-message-v1", "exhaustive": False,
+                "final_chars": peak_chars, "final_bytes": peak_bytes,
+                "max_chars": min(180000, settings.agent_outbound_message_max_chars),
+                "max_bytes": min(180000, settings.agent_outbound_message_max_bytes),
+                "included_evidence_ids": sorted(fast_plan.rendered_record_ids) if fast_plan else [],
+                "deferred_group_ids": list(fast_plan.omitted) if fast_plan else [],
+                "budget_deferred_targets": sorted(budget_deferred_targets)}).model_dump(mode='json'),
             "scan_model_calls": 0, "reducer_model_calls": 0, "global_admission": global_admission,
             "admission": "durable_global_pool" if global_admission else "process_semaphore" if fast_runtime and not getattr(fast_runtime, "is_test_runtime", False) else "test_runtime" if fast_runtime else "not_started",
             "deadline_at": req.meta.get("auto_map_deadline_at"), "validation_reserve_seconds": 20,

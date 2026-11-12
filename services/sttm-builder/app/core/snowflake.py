@@ -4,7 +4,7 @@ import math
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass
-from threading import BoundedSemaphore, Lock
+from threading import BoundedSemaphore, Lock, Condition
 from typing import Any, Optional
 
 import snowflake.connector
@@ -703,6 +703,58 @@ def _lease_remaining(deadline):
     return min(5.0, remaining)
 
 
+class _FairLeaseCapacity:
+    """FIFO capacity without changing the number of reusable sessions.
+
+    Keep a caller's queue position across polling intervals. A busy worker must
+    not repeatedly reacquire ahead of an already queued preparation/heartbeat.
+    """
+    def __init__(self, maximum):
+        self._maximum = self._available = maximum
+        self._condition = Condition()
+        self._waiters = []
+
+    def acquire_until(self, deadline):
+        cutoff = time.monotonic() + 5 if deadline is None else deadline
+        ticket = object()
+        with self._condition:
+            self._waiters.append(ticket)
+            try:
+                while True:
+                    remaining = cutoff - time.monotonic()
+                    if remaining <= 0:
+                        if deadline is not None:
+                            raise SnowflakeLeaseDeadlineExpired("Caller lease deadline expired")
+                        return False
+                    if self._available and self._waiters[0] is ticket:
+                        self._available -= 1
+                        return True
+                    self._condition.wait(min(5, remaining))
+            finally:
+                self._waiters.remove(ticket)
+                self._condition.notify_all()
+
+    def release(self):
+        with self._condition:
+            if self._available >= self._maximum:
+                raise ValueError("Lease capacity released too many times")
+            self._available += 1
+            self._condition.notify_all()
+
+
+def _acquire_lease_capacity(semaphore, deadline):
+    """Five-second waits are polling intervals, not a shorter request deadline."""
+    if isinstance(semaphore, _FairLeaseCapacity):
+        _lease_remaining(deadline)
+        return semaphore.acquire_until(deadline)
+    while True:
+        if semaphore.acquire(timeout=_lease_remaining(deadline)):
+            return True
+        if deadline is None:
+            return False
+        _lease_remaining(deadline)  # Raises on expiry; never renews the deadline.
+
+
 @contextmanager
 def caller_write_lease(settings: Settings, user_token: str, role: str | None,
                        workload: WarehouseWorkload = WarehouseWorkload.CONTROL,
@@ -732,7 +784,7 @@ def caller_write_lease(settings: Settings, user_token: str, role: str | None,
         finally:
             client.close()
         return
-    if not capacity.acquire(timeout=_lease_remaining(deadline)):
+    if not _acquire_lease_capacity(capacity, deadline):
         _lease_remaining(deadline)
         raise SnowflakeConnectionError("Write connection capacity is exhausted; retry later")
     try:
@@ -752,21 +804,31 @@ def caller_write_lease(settings: Settings, user_token: str, role: str | None,
         key = f"{key}:{maximum}" + (":automap-recovery" if purpose == "automap-recovery" else "")
         now = time.monotonic()
         with _WRITE_POOLS_LOCK:
-            expired = [key for key, (_, created) in _WRITE_POOLS.items() if now - created >= 120]
+            expired = [key for key, (pool, created) in _WRITE_POOLS.items()
+                       if now - created >= 120 and pool.is_idle]
             for old_key in expired:
                 old_pool, _ = _WRITE_POOLS.pop(old_key)
                 old_pool.close()
             if key not in _WRITE_POOLS:
                 if len(_WRITE_POOLS) >= 16:
-                    oldest = min(_WRITE_POOLS, key=lambda item: _WRITE_POOLS[item][1])
+                    idle = [item for item, (pool, _) in _WRITE_POOLS.items() if pool.is_idle]
+                    if not idle:
+                        raise SnowflakeConnectionError("Caller session pools are busy; no active pool was retired")
+                    oldest = min(idle, key=lambda item: _WRITE_POOLS[item][1])
                     old_pool, _ = _WRITE_POOLS.pop(oldest)
                     old_pool.close()
                 _WRITE_POOLS[key] = (SnowflakeSessionLeasePool(
                     settings=settings, user_token=user_token, role=role,
                     workload=workload, maximum=maximum), now)
             pool = _WRITE_POOLS[key][0]
-        with pool.lease(deadline=deadline) as client:
-            yield client
+            # Pin while still holding the cache lock: an acquired or queued
+            # lease must not race with age/size eviction of this pool.
+            pool.reserve()
+        try:
+            with pool.lease(deadline=deadline, reserved=True) as client:
+                yield client
+        finally:
+            pool.release_reservation()
     finally:
         capacity.release()
 
@@ -787,10 +849,12 @@ class SnowflakeSessionLeasePool:
         self._user_token = user_token
         self._role = role
         self._workload = workload
-        self._limit = BoundedSemaphore(max(1, maximum))
+        self._limit = _FairLeaseCapacity(max(1, maximum))
         self._idle: list[tuple[SnowflakeClient, float, float, tuple]] = []
         self._lock = Lock()
         self._closed = False
+        self._users = 0
+        self._retire_when_idle = False
 
     @staticmethod
     def _context(client, *, deadline=None):
@@ -808,10 +872,39 @@ class SnowflakeSessionLeasePool:
         _lease_remaining(deadline)
         return tuple(row)
 
+    @property
+    def is_idle(self):
+        with self._lock:
+            return self._users == 0
+
+    def reserve(self):
+        with self._lock:
+            if self._closed:
+                raise SnowflakeConnectionError("Session pool has been retired")
+            self._users += 1
+
+    def release_reservation(self):
+        with self._lock:
+            self._users -= 1
+            retire = self._users == 0 and self._retire_when_idle
+        if retire:
+            self.close()
+
     @contextmanager
-    def lease(self, *, deadline: float | None = None):
+    def lease(self, *, deadline: float | None = None, reserved: bool = False):
+        if not reserved:
+            self.reserve()
+        try:
+            with self._lease_inner(deadline=deadline) as client:
+                yield client
+        finally:
+            if not reserved:
+                self.release_reservation()
+
+    @contextmanager
+    def _lease_inner(self, *, deadline: float | None = None):
         started = time.monotonic()
-        acquired = self._limit.acquire(timeout=_lease_remaining(deadline))
+        acquired = _acquire_lease_capacity(self._limit, deadline)
         if not acquired:
             _lease_remaining(deadline)
             logger.warning("Session lease saturated workload=%s wait_ms=%.1f", self._workload, (time.monotonic() - started) * 1000)
@@ -884,6 +977,9 @@ class SnowflakeSessionLeasePool:
 
     def close(self) -> None:
         with self._lock:
+            if self._users:
+                self._retire_when_idle = True
+                return
             self._closed = True
             clients, self._idle = self._idle, []
         # Active leases close themselves on return; never interrupt their work.

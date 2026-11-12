@@ -180,12 +180,16 @@ def _factor_small_exact_records(packet):
 
 
 def factor_fast_packet(packet, *, max_chars=None, max_bytes=None):
-    """Choose lossless encoding by the complete escaped message, not bare JSON."""
-    candidates = [packet]
+    """Factor evidence losslessly; keep the decision request directly readable."""
+    data = deepcopy(packet.get("data"))
+    evidence = {key: deepcopy(value) for key, value in packet.items() if key != "data"}
+    candidates = [deepcopy(packet)]
     for factor in (factor_exact_records, _factor_small_exact_records):
-        candidate = factor(deepcopy(packet))
+        candidate = factor(deepcopy(evidence))
         _factor_repeated_context_values(candidate)
         candidate = factor_exact_object_shapes(factor_exact_text_lines(candidate))
+        if data is not None:
+            candidate["data"] = deepcopy(data)
         candidates.append(candidate)
     measured = []
     for candidate in candidates:
@@ -694,6 +698,27 @@ class FastContextPlan(AdmissionContext):
         if self._state_hash() != self.state_hash:
             raise ValueError("Canonical fast context changed during the batch")
         messages = self._render(results, missing=missing, issues=issues, targets=targets)
+        # Preview receipts can be smaller than the hydrated exact evidence.
+        # Replan only optional admission, using the actual final receipts.
+        if not self._fits(messages) and self.store.original.get('meta', {}).get('automap_generation_policy') == 'draft-v3':
+            before = self.admission_state()
+            protected = set(self.required_pins) | set(self.requested_pins)
+            protected.update(identity for values in self.forced_candidates.values() for identity in values)
+            for count in (10, 6, 3, 1, 0):
+                self.restore_admission(before)
+                ids = protected | {identity for ranked in self.column_rankings.values() for identity in ranked[:count]}
+                self._replace_optional(ids, targets=targets, missing=missing, issues=issues, allow_blocks=False)
+                messages = self._render(results, missing=missing, issues=issues, targets=targets)
+                text = wire_text(messages)
+                fits = len(text) <= int(self.max_chars * .98) and len(text.encode('utf-8')) <= int(self.max_bytes * .98)
+                if fits:
+                    self.admission_events.append({'stage': 'final_message_repack', 'candidate_cap': count,
+                        'chars': len(text), 'bytes': len(text.encode('utf-8')), 'accepted': True,
+                        'policy': 'final-message-v1', 'exhaustive': False})
+                    break
+            else:
+                self.restore_admission(before)
+                messages = self._render(results, missing=missing, issues=issues, targets=targets)
         if not self._fits(messages):
             raise FastContextBudgetError(self, messages, mandatory=self.mandatory_oversized)
         return budget_messages(messages, max_chars=self.max_chars, max_bytes=self.max_bytes)
@@ -933,6 +958,11 @@ class FastContextPlan(AdmissionContext):
             # Keep completed trimming stages; admission alone owns source removal.
             packet = budget_error.packet or packet
         self.context_manifest = packet.get("context_manifest")
-        messages = wire_messages(batch_messages(factor_fast_packet(packet, max_chars=self.max_chars, max_bytes=self.max_bytes)))
+        packet["instructions"] += (" data.attributes contains the current explicit target requirements. "
+            "An explicit source assignment there is supplied business input; do not report it missing "
+            "solely because other columns exist or a target suffix differs. Current explicit requirements "
+            "take precedence over historical naming patterns; current binding checks still apply.")
+        messages = wire_messages(batch_messages(factor_fast_packet(packet,
+            max_chars=self.max_chars, max_bytes=self.max_bytes)))
         self._check_deadline()
         return messages

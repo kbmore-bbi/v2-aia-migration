@@ -1577,8 +1577,8 @@ const SourceTargetAttributeMapping = () => {
                     }}
                     width={columnWidths.sourceColumn}
                     minWidth={MAPPING_COLUMN_MIN_WIDTH.sourceColumn}
-                    confidenceReason={reviewNames.display(row.confidenceReason ?? '')}
-                    businessMeaning={reviewNames.display(row.description ?? row.nlRule ?? '')}
+                    confidenceReason={reviewNames.diagnostic(row.confidenceReason ?? '')}
+                    businessMeaning={reviewNames.diagnostic(row.description ?? row.nlRule ?? '')}
                     candidateSourceColumns={row.candidateSourceColumns}
                     sx={scrollableBodyCellSx}
                     displayText={row.mappingMode === 'constant' || row.mappingMode === 'attribute' ? undefined : reviewNames.display}
@@ -1590,8 +1590,8 @@ const SourceTargetAttributeMapping = () => {
                     <MappingConfidenceCell
                       confidenceScore={row.confidenceScore}
                       status={row.status}
-                      reason={reviewNames.display(row.confidenceReason ?? '')}
-                      businessMeaning={reviewNames.display(row.description ?? row.nlRule ?? '')}
+                      reason={reviewNames.diagnostic(row.confidenceReason ?? '')}
+                      businessMeaning={reviewNames.diagnostic(row.description ?? row.nlRule ?? '')}
                       manuallyEditedAfterAutoMap={Boolean(row.manuallyEditedAfterAutoMap)}
                       manuallySaved={Boolean(row.manuallySaved && !row.aiCandidates?.length)}
                       width={columnWidths.confidence}

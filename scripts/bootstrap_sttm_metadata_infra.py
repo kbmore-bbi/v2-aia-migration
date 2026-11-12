@@ -28,6 +28,7 @@ BASE_SQL_FILES = [
     ROOT_DIR / "infra/snowflake/fir_system/tables/tbl_fir_agent_recommendations.sql",
     ROOT_DIR / "infra/snowflake/create-table-ddl.sql",
     ROOT_DIR / "infra/snowflake/project-bootstrap-lock.sql",
+    ROOT_DIR / "infra/snowflake/automap-evidence-tool.sql",
     ROOT_DIR / "infra/snowflake/sql_upload_recovery_v1.sql",
     ROOT_DIR
     / "infra/snowflake/migrations/20260723_warehouse_routing_conversation_artifacts.sql",
@@ -597,6 +598,25 @@ def validate_project_bootstrap_lock(connection, namespace: str) -> None:
         raise RuntimeError("Invalid project bootstrap lock inventory; expected one project-bootstrap row with a nonnegative integer fence. No automatic repair was performed.")
 
 
+def validate_automap_evidence_tool(connection, namespace: str) -> None:
+    """Validate existing operational inventory without resetting usage or owners."""
+    with connection.cursor() as cursor:
+        cursor.execute(f"SELECT COUNT(*) FROM {namespace}.TBL_AUTOMAP_TOOL_CONTEXT WHERE "
+            "CONTEXT_HANDLE IS NULL OR OWNER_USER IS NULL OR OWNER_ROLE IS NULL OR ACCOUNT_NAMESPACE IS NULL "
+            "OR ACCESS_SCOPE IS NULL OR JOB_ID IS NULL OR BATCH_ID IS NULL OR CONTEXT_BODY IS NULL "
+            "OR EXPIRES_AT IS NULL OR STAGE NOT IN ('source_mapping','transformation_rule') "
+            "OR CALL_COUNT NOT BETWEEN 0 AND 2 OR MAX_CHARS NOT BETWEEN 0 AND 32000 "
+            "OR MAX_BYTES NOT BETWEEN 0 AND 32000 OR RETURNED_CHARS NOT BETWEEN 0 AND MAX_CHARS "
+            "OR RETURNED_BYTES NOT BETWEEN 0 AND MAX_BYTES OR RETURNED_IDS IS NULL")
+        rows = cursor.fetchall()
+        if len(rows) != 1 or rows[0][0] != 0:
+            raise RuntimeError("Invalid Auto-map evidence tool inventory; no automatic reset was performed")
+        cursor.execute(f"SELECT CONTEXT_HANDLE FROM {namespace}.TBL_AUTOMAP_TOOL_CONTEXT "
+            "GROUP BY CONTEXT_HANDLE HAVING COUNT(*) <> 1 LIMIT 1")
+        if cursor.fetchall():
+            raise RuntimeError("Duplicate Auto-map evidence context; no automatic repair was performed")
+
+
 def apply_sql_files(
     connection,
     paths: list[Path],
@@ -625,6 +645,8 @@ def apply_sql_files(
         execute_multi_statement(connection, sql_text, str(path.relative_to(ROOT_DIR)))
         if path.name == "project-bootstrap-lock.sql":
             validate_project_bootstrap_lock(connection, namespace)
+        if path.name == "automap-evidence-tool.sql":
+            validate_automap_evidence_tool(connection, namespace)
 
 
 def activate_session(connection, args: argparse.Namespace) -> None:

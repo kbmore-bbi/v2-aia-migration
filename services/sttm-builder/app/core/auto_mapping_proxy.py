@@ -299,6 +299,10 @@ class AutoMappingProxyClient:
         plan = _BackendResolutionPlan(version=_RESOLUTION_VERSION, scoring_policy_version=SCORING_POLICY_VERSION, mode=mode, targets=entries,
             baseline_hash=self._resolution_digest(baseline), input_hash=self._resolution_digest(inputs),
             partition_hash=self._resolution_digest(entries), deadline_at=deadline_at)
+        from app.core.automap_prepared_evidence import trusted
+        artifact = trusted(req)
+        if artifact is not None:
+            plan["prepared_automap"] = deepcopy(artifact)
         return req.model_copy(update={"meta": {**meta, _RESOLUTION_PLAN_KEY: plan}})
 
     def _restore_resolution(self, req):
@@ -340,6 +344,9 @@ class AutoMappingProxyClient:
         if not plan:
             return req
         pending = {entry["target_attribute"] for entry in plan["targets"] if entry["status"] == "pending"}
+        if plan.get("prepared_automap"):
+            from app.core.automap_prepared_evidence import TrustedPreparedAutoMap
+            req.context._prepared_automap = TrustedPreparedAutoMap(plan["prepared_automap"])
         meta = self._without_resolution_meta(req.meta)
         meta.pop("auto_map_resolution_mode", None)
         meta.pop("auto_map_reevaluate_targets", None)
@@ -876,6 +883,7 @@ class AutoMappingProxyClient:
             "pipeline_version": "v2" if self._settings.auto_map_pipeline_v2 else "legacy_adapter",
             "batch_strategy": self._batch_identity(req, list(req.data.attributes or []))
                 if (self._settings.automap_context_retrieval_v1 or self._trusted_resolution_plan(req)) and not prepare else None,
+            "prepared_automap": deepcopy(getattr(req.context._prepared_automap, 'body', None)),
             "request_envelope": (
                 req.model_dump(mode="json")
                 if self._settings.auto_map_pipeline_v2
@@ -915,6 +923,9 @@ class AutoMappingProxyClient:
         expected_protocol='background_v2' if getattr(self._settings,'automap_durable_runs_v2',False) else 'legacy_sync_v1'
         if record.get('execution_protocol','legacy_sync_v1')!=expected_protocol:
             return False  # cutover/rollback cannot reinterpret an old dispatch attempt
+        if isinstance(record.get("prepared_automap"), dict):
+            from app.core.automap_prepared_evidence import TrustedPreparedAutoMap
+            req.context._prepared_automap = TrustedPreparedAutoMap(record["prepared_automap"])
         with _AUTO_MAP_JOBS_LOCK:
             if job_id in _AUTO_MAP_ACTIVE_RUNNERS:
                 return False
@@ -1152,6 +1163,9 @@ class AutoMappingProxyClient:
                 req = req.model_copy(update={'meta': {**req.meta, 'automap_values_unavailable': True}})
         req = self._freeze_resolution(req, project_attributes=project_attributes)
         plan = self._trusted_resolution_plan(req)
+        if plan and plan.get("prepared_automap"):
+            from app.core.automap_prepared_evidence import TrustedPreparedAutoMap
+            req.context._prepared_automap = TrustedPreparedAutoMap(plan["prepared_automap"])
         if plan and not any(entry["status"] == "pending" for entry in plan["targets"]):
             return req
         if plan and time.time() >= plan["deadline_at"] - 20:

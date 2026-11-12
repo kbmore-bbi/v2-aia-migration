@@ -569,25 +569,34 @@ def test_baseexception_still_stops_and_quarantines_without_retry(harness):
 def test_all_archive_boundaries_report_safe_failure_phase(harness, phase, protocol, readback, posts):
     model = build(harness)
     archive = model.bundle.archive
-    original_put, original_get = archive._put, archive._read_many
+    original_put, original_get = archive._put_many, archive._read_many
+    original_single = archive._put
     failing = set()
 
-    def put(session, reference, text):
-        if json.loads(text)["value"]["protocol"] == protocol:
-            failing.add(reference)
-            if not readback:
-                raise RuntimeError("PRIVATE archive failure")
-        return original_put(session, reference, text)
+    def put(session, items):
+        for reference, text in items.items():
+            if json.loads(text)["value"]["protocol"] == protocol:
+                failing.add(reference)
+                if not readback:
+                    raise RuntimeError("PRIVATE archive failure")
+        return original_put(session, items)
 
     def get(session, references):
         result = original_get(session, references)
         return {key: None if readback and key in failing else value for key,value in result.items()}
 
-    archive._put, archive._read_many = put, get
+    def single(session, reference, text):
+        if json.loads(text)["value"]["protocol"] == protocol:
+            failing.add(reference)
+            if not readback:
+                raise RuntimeError("PRIVATE archive failure")
+        return original_single(session, reference, text)
+
+    archive._put_many, archive._read_many, archive._put = put, get, single
     with pytest.raises((RuntimeError, ValueError)):
         model.run(MESSAGES, 1)
     metadata = model.failure_diagnostics
-    assert metadata["runtime_phase"] == phase
+    assert metadata["runtime_phase"] == (phase if phase.startswith("response") else "request_readback" if readback else "snapshot_write")
     assert metadata["thread_post_attempts"] == metadata["model_post_attempts"] == posts
     assert metadata["terminal_responses"] == posts
     assert metadata["archived_responses"] == 0
@@ -672,19 +681,19 @@ def test_stop_diagnostics_distinguish_cancellation_deadline_and_internal_stop(ha
 def test_expired_failure_finalization_skips_archive_acquisition(harness):
     model = build(harness)
     archive = model.bundle.archive
-    original = archive.put_verified
+    original = archive.put_many_verified
     writes = []
 
-    def put(reference, text, **kwargs):
-        writes.append(json.loads(text)["value"]["protocol"])
+    def put(items, **kwargs):
+        writes.extend(json.loads(text)["value"]["protocol"] for text in items.values())
         archive._deadline = time.monotonic() - 1
-        original(reference, text, **kwargs)
+        original(items, **kwargs)
 
-    archive.put_verified = put
+    archive.put_many_verified = put
     archive._factory = Mock(side_effect=AssertionError("expired archive must not acquire a session"))
     with pytest.raises(runtime.ArchiveDeadlineExpired):
         model.run(MESSAGES, 1)
-    assert writes == ["automap_exact_snapshot_v1"]
+    assert writes == ["automap_exact_snapshot_v1", "automap_fast_model_request_v1"]
     assert model.failure_diagnostics["failure_kind"] == "archive_deadline"
     assert model.failure_diagnostics["failure_archive_status"] == "unavailable"
     archive._factory.assert_not_called()

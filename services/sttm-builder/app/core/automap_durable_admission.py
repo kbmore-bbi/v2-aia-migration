@@ -167,19 +167,25 @@ class DurableRunAdmission(RuntimeCallAdmission):
                 raise StalePermit('Original dispatcher reservation changed')
 
     def complete(self, permit, completion, *, reconciliation_ref=None):
+        with self._transaction() as session:
+            self.complete_on_session(session, permit, completion, reconciliation_ref=reconciliation_ref)
+
+    def complete_on_session(self, session, permit, completion, *, reconciliation_ref=None):
+        """Use only inside the caller's acknowledged terminal-result transaction."""
         from app.core.automap_admission import Completion, _identity
         if type(completion) is not Completion:
             raise ValueError('Explicit terminal evidence required')
-        if reconciliation_ref is not None: _identity(reconciliation_ref,'reconciliation_ref')
-        params=self._permit_params(permit)
-        with self._transaction() as session:
-            self._event(session,permit,'TERMINAL_RELEASE',{'completion':completion.value,'evidence_ref':reconciliation_ref})
-            n=_affected(self._sql(session,f"UPDATE {self._table} SET STATE='FREE', OWNER_TOKEN=NULL, "
-                "FENCE=FENCE+1, LEASE_EXPIRES_AT=NULL, COMPLETION=?, RECONCILIATION_REF=?, UPDATED_AT=CURRENT_TIMESTAMP() "
-                "WHERE ACCOUNT_NAMESPACE=? AND POOL_EPOCH=? AND SLOT_ID=? AND OWNER_TOKEN=? AND FENCE=? "
-                "AND JOB_ID=? AND CALLER_ID=? AND GENERATION=? AND SHARD_ID=? AND STATE IN ('HELD','QUARANTINED')",
-                [completion.value,reconciliation_ref]+params))
-            if n!=1:raise StalePermit('Terminal release ownership changed')
+        if reconciliation_ref is not None:
+            _identity(reconciliation_ref, 'reconciliation_ref')
+        params = self._permit_params(permit)
+        self._event(session, permit, 'TERMINAL_RELEASE', {'completion':completion.value, 'evidence_ref':reconciliation_ref})
+        n = _affected(self._sql(session, f"UPDATE {self._table} SET STATE='FREE', OWNER_TOKEN=NULL, "
+            "FENCE=FENCE+1, LEASE_EXPIRES_AT=NULL, COMPLETION=?, RECONCILIATION_REF=?, UPDATED_AT=CURRENT_TIMESTAMP() "
+            "WHERE ACCOUNT_NAMESPACE=? AND POOL_EPOCH=? AND SLOT_ID=? AND OWNER_TOKEN=? AND FENCE=? "
+            "AND JOB_ID=? AND CALLER_ID=? AND GENERATION=? AND SHARD_ID=? AND STATE IN ('HELD','QUARANTINED')",
+            [completion.value,reconciliation_ref]+params))
+        if n != 1:
+            raise StalePermit('Terminal release ownership changed')
 
     def operation(self, slot, fence, identity):
         with self._transaction() as session:

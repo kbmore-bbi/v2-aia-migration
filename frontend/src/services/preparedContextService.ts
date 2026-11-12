@@ -25,6 +25,7 @@ export type PreparedWorkspaceContext = {
   cache_status: string;
   cache_source?: "memory" | "durable" | "fresh" | "coalesced" | string;
   readiness?: Record<string, boolean>;
+  automap_readiness?: { version: string; status: string; revision?: string | null; target_count: number; coverage: Record<string, string>; stage_timings_ms: Record<string, number> };
   stage_timings_ms?: Record<string, number>;
   warnings?: string[];
   created_at?: string | null;

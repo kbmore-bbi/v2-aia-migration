@@ -24,8 +24,13 @@ def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--credential-env',type=Path,required=True)
     parser.add_argument('--output',type=Path,required=True)
+    parser.add_argument('--retain-successful-fixture', action='store_true', help='Keep only a successful isolated fixture for local review; never publish')
+    parser.add_argument('--review-output', type=Path, help='Save sanitized fixture workspace and returned definitions after success')
     parser.add_argument('--warehouse', help='Existing test warehouse; does not modify the credential file')
     parser.add_argument('--generation-policy', choices=['legacy', 'draft-v3'], default='legacy')
+    parser.add_argument('--large-fixture', action='store_true', help='Sanitized 40-target representative-source fixture; requires --mixed-rules')
+    parser.add_argument('--fixture-source-count', type=int, default=12, choices=range(2,288), metavar='2..287')
+    parser.add_argument('--require-evidence-tool', action='store_true', help='Verify source and rule native retrieval against the retained DISPLAY_NAME FIR fixture')
     parser.add_argument('--mixed-rules', action='store_true', help='Exercise custom rules, Firm Values and persisted validated FIR in isolated fixtures')
     parser.add_argument('--semantic-coverage', choices=['full','partial','none'], default='full', help='Exercise actual partial bundle resolution plus builder chat; no existing semantic assets are changed')
     parser.add_argument('--session-strategy', choices=['cold','pooled'], default='pooled', help='Use the production reusable caller lease pool by default')
@@ -73,10 +78,15 @@ def main():
         if kwargs.get('model_post'):
             body=kwargs.get('body',b'').decode('utf-8')
             report.setdefault('model_inputs',[]).append({'agent':self._config.agent.split('.')[-1],
+                'final_chars':len(request.message),'final_bytes':len(request.message.encode('utf-8')),
+                'target_count':len(request.target_ids),
                 'shard_id':request.shard_id,'at':datetime.now(UTC).isoformat(),
                 'semantic_markers':[value for value in ('Contact name','Stable row identifier','Whether the contact is active') if value in body],
                 'fir_ids_in_request':[value for value in report.get('persisted_fir_recipe_ids',[]) if value in body],
                 'firm_value_binding_present':'FirmPrefix' in body})
+            print(json.dumps({'stage':'model_post','agent':self._config.agent.split('.')[-1],
+                'target_count':len(request.target_ids),'final_chars':len(request.message),
+                'final_bytes':len(request.message.encode('utf-8'))}),flush=True)
         return original_exchange(self,method,url,request,**kwargs)
     SnowflakeCallAdmission._sql=observed_admission_sql
     BackgroundRunTransport._json_exchange=observed_exchange
@@ -117,6 +127,8 @@ def main():
             AUTOMAP_PARALLEL_TEST_AGENT=namespace+'.AGT_SOURCE_MAPPING',SNOWFLAKE_WRITE_LEASE_POOL_V1=True,
             AUTOMAP_FAST_MAX_IN_FLIGHT=12,AUTOMAP_CONTEXT_RETRIEVAL_V1=True,
             AGENT_OUTBOUND_MESSAGE_MAX_CHARS=180000,AGENT_OUTBOUND_MESSAGE_MAX_BYTES=180000,
+            AGENT_SPEC_SOURCE_MAPPING_SHA256=hashlib.sha256((ROOT/'infra/snowflake/agents/agent_spec_source_mapping.yaml').read_bytes()).hexdigest(),
+            AGENT_SPEC_TRANSFORMATION_RULE_SHA256=hashlib.sha256((ROOT/'infra/snowflake/agents/agent_spec_transformation_rule.yaml').read_bytes()).hexdigest(),
             SNOWFLAKE_REST_HOST='a0581299278961-bbinsight-partner.snowflakecomputing.com',
             SNOWFLAKE_SOURCE_MAPPING_AGENT=namespace+'.AGT_SOURCE_MAPPING',
             SNOWFLAKE_TRANSFORMATION_AGENT=namespace+'.AGT_TRANSFORMATION_RULE')
@@ -176,6 +188,23 @@ def main():
                     'decision': 'adapt_pattern', 'applicable': True, 'guidance_only': False, 'tier': 'T1'}]}
             report.update(mixed_rules=True, fir_fixture_records=len(stored), fir_fixture_trust='validated_mapping')
             report['persisted_fir_recipe_ids'] = [(item.get('pattern') or item)['pattern_id'] for item in mixed_evidence['DISPLAY_NAME']['canonical_target_mapping_patterns']]
+        large_sources=[]
+        if args.large_fixture:
+            if not args.mixed_rules or args.scenario != 'new' or args.semantic_coverage != 'full':
+                raise ValueError('Large fixture requires mixed rules, new mapping and full fixture semantic coverage')
+            # Real views make every declared physical source resolvable. They all
+            # expose the same sanitized three-row data with a proven unique ID.
+            statements=[]
+            for index in range(1,args.fixture_source_count):
+                extra={'database':db,'schema':schema,'table':f'SOURCE_{index:03d}'}
+                large_sources.append(extra)
+                statements.append(f"CREATE VIEW {namespace}.{extra['table']} AS SELECT ID,NAME,ACTIVE FROM {fqn};")
+            session.sql('BEGIN ' + ' '.join(statements) + ' END').collect()
+            chosen.extend({'column':f'ID_COPY_{index:02d}','data_type':'NUMBER',
+                'description':'Direct copy of the current src.ID stable identifier; no transformation or historical defaults.'}
+                for index in range(1,36))
+            report['large_fixture']={'targets':len(chosen),'sources':1+len(large_sources),
+                'physical_sources_created':True,'data':'sanitized_three_rows_unique_id'}
         journal=Path('/tmp/automap-durable-fixtures.jsonl')
         with journal.open('a') as entry:entry.write(json.dumps({'schema':schema,'created_at':datetime.now(UTC).isoformat()})+'\n')
         legacy=namespace+'.LEGACY_PERMITS'
@@ -204,15 +233,24 @@ def main():
         for statement in split_sql_statements(migration_sql): session.sql(statement).collect()
         for statement in split_sql_statements(validation_sql): session.sql(statement).collect()
         report['migration_repeat_and_readonly_validation']='passed'
+        from snowflake.connector.util_text import split_statements
+        import io
+        tool_sql=(ROOT/'infra/snowflake/automap-evidence-tool.sql').read_text().replace('__STTM_METADATA_NAMESPACE__',namespace)
+        for statement,_ in split_statements(io.StringIO(tool_sql)):
+            if statement.strip():session.sql(statement).collect()
+        report['native_evidence_tool_installed']=True
         spec=yaml.safe_load((ROOT/'infra/snowflake/agents/agent_spec_source_mapping.yaml').read_text())
         report['deployed_agent_specs']={'AGT_SOURCE_MAPPING':{'template_sha256':hashlib.sha256((ROOT/'infra/snowflake/agents/agent_spec_source_mapping.yaml').read_bytes()).hexdigest()}}
-        spec.pop('tools',None);spec.pop('tool_resources',None);spec['orchestration']['budget']['seconds']=180
+        spec['tool_resources']['ReadAutoMapEvidence']['identifier']=namespace+'.SP_AUTOMAP_READ_EVIDENCE'
+        spec['tool_resources']['ReadAutoMapEvidence']['execution_environment']['warehouse']=config['warehouse']
+        spec['orchestration']['budget']['seconds']=180
         report['deployed_agent_specs']['AGT_SOURCE_MAPPING']['fixture_spec_sha256']=hashlib.sha256(json.dumps(spec,sort_keys=True).encode()).hexdigest()
         literal=json.dumps(spec).replace(chr(92),chr(92)*2).replace("'","''")
         session.sql(f"CREATE AGENT {namespace}.AGT_SOURCE_MAPPING FROM SPECIFICATION '{literal}'").collect()
         if args.mixed_rules:
             rule_spec = yaml.safe_load((ROOT/'infra/snowflake/agents/agent_spec_transformation_rule.yaml').read_text())
-            rule_spec.pop('tools', None); rule_spec.pop('tool_resources', None)
+            rule_spec['tool_resources']['ReadAutoMapEvidence']['identifier']=namespace+'.SP_AUTOMAP_READ_EVIDENCE'
+            rule_spec['tool_resources']['ReadAutoMapEvidence']['execution_environment']['warehouse']=config['warehouse']
             report['deployed_agent_specs']['AGT_TRANSFORMATION_RULE']={'template_sha256':hashlib.sha256((ROOT/'infra/snowflake/agents/agent_spec_transformation_rule.yaml').read_bytes()).hexdigest(),'fixture_spec_sha256':hashlib.sha256(json.dumps(rule_spec,sort_keys=True).encode()).hexdigest()}
             rule_literal = json.dumps(rule_spec).replace(chr(92), chr(92)*2).replace("'", "''")
             session.sql(f"CREATE AGENT {namespace}.AGT_TRANSFORMATION_RULE FROM SPECIFICATION '{rule_literal}'").collect()
@@ -247,6 +285,19 @@ def main():
         def diagnostic_factory(service,req,decision,store,deadline):
             try:
                 runtime=build_fast_model_runtime(service,req,decision,store,deadline,finalization_deadline=deadline+20)
+                if args.require_evidence_tool:
+                    original_tool_run = runtime.run
+                    def require_tool(messages, *call_args, **call_kwargs):
+                        import copy
+                        outgoing = copy.deepcopy(messages)
+                        if 'DISPLAY_NAME' in runtime._target_ids:
+                            ids = report.get('persisted_fir_recipe_ids', [])
+                            outgoing[0]['content'].append({'type':'text','text':
+                                'Isolated tool-contract acceptance: before deciding DISPLAY_NAME, call ReadAutoMapEvidence once '
+                                'using the supplied context handle and REQUEST_JSON with targets ["DISPLAY_NAME"] and record_ids '
+                                + json.dumps(['fir:'+value for value in ids]) + '. Confirm the retained recipe, then return normal JSON.'})
+                        return original_tool_run(outgoing, *call_args, **call_kwargs)
+                    runtime.run = require_tool
                 if args.semantic_coverage != 'full':
                     original_run=runtime.run
                     def record_fixture_envelope(*call_args, **call_kwargs):
@@ -260,6 +311,7 @@ def main():
                 return runtime
             except RuntimeConfigurationError as exc:
                 report['runtime_configuration_error']=str(exc)
+                report['runtime_configuration_diagnostic']={key:getattr(exc,key,None) for key in ('lease_stage','lease_error_type','lease_error_code','sql_failure')}
                 raise
         service._fast_model_runtime_factory=diagnostic_factory
         guard_config=load_config(settings=settings);service._model_guard=ModelBoundaryGuard(guard_config)
@@ -352,6 +404,18 @@ def main():
                 'parsed_error':bool(parsed[4]),'model_message_before_backend_notice':parsed[2]}
             assert parsed[2] and not parsed[4] and 'NAME' in parsed[2].upper()
             assert not report['builder_chat_with_semantic_gaps']['analyst_tools']
+        if args.large_fixture:
+            payload['context']['source_tables'] += large_sources
+            for index, extra in enumerate(large_sources,1):
+                alias=f'source_{index:03d}'
+                payload['context']['semantic_context'].append({'table':extra,'semantic_model':{
+                    'description':'Auxiliary sanitized contact identity reference; primary current driver src retains population.',
+                    'attributes':record['semantic_model']['attributes']}})
+                payload['context']['relation_graph']['nodes'].append({'relation_id':alias,'alias':alias,
+                    'kind':'PHYSICAL_TABLE','table':extra,
+                    'output_columns':[{'name':v['column'],'data_type':v['data_type']} for v in catalog]})
+                payload['context']['relation_graph']['edges'].append({'edge_id':alias,'left_relation_id':'src',
+                    'right_relation_id':alias,'join_type':'LEFT','conditions':[{'left_column':'ID','right_column':'ID','operator':'='}]})
         baseline_row = None
         driving_id = 'src'
         if args.scenario in {'sql-upload','cte'}:
@@ -469,6 +533,8 @@ def main():
             for item in invocations for runtime in [getattr(item,'execution',(None,))[0]] if runtime is not None
             for index,request in getattr(runtime,'_requests',{}).items() if getattr(request,'runtime_trace',None)]
         report['returned_mapping_definitions']=mappings
+        usage=session.sql(f'SELECT STAGE,SUM(CALL_COUNT) CALLS,SUM(RETURNED_BYTES) BYTES,SUM(ARRAY_SIZE(RETURNED_IDS)) RECORDS FROM {namespace}.TBL_AUTOMAP_TOOL_CONTEXT GROUP BY STAGE').collect()
+        report['native_evidence_tool_usage']=[row.as_dict() for row in usage]
         report['fir_attribution']={key:{'supported_recipe_ids':value.get('used_learning_ids',[]), 'backend_inferred_recipe_ids':(value.get('decision_basis') or {}).get('backend_inferred_recipe_ids',[])} for key,value in mappings.items()}
         report['mapping_evidence']={key:{field:value.get(field) for field in ('used_learning_ids','used_inference_ids','used_recommendation_ids','confidence_score','confidence_provenance')} for key,value in mappings.items()}
         report['actual_model_post_attempts']=sum(t.model_post_attempts for t in traces)
@@ -518,6 +584,9 @@ def main():
             expected = [{'ID': 1, 'DISPLAY_NAME': 'TEST-Alice', 'FIRM_VALUE': 'TEST-', 'VALUE_CASE': 'Test firm', 'OWNERNAME': None},
                 {'ID': 2, 'DISPLAY_NAME': 'TEST-Bob', 'FIRM_VALUE': 'TEST-', 'VALUE_CASE': 'Test firm', 'OWNERNAME': None},
                 {'ID': 3, 'DISPLAY_NAME': 'TEST-Unknown', 'FIRM_VALUE': 'TEST-', 'VALUE_CASE': 'Test firm', 'OWNERNAME': None}]
+            if args.large_fixture:
+                for row in expected:
+                    row.update({f'ID_COPY_{index:02d}':row['ID'] for index in range(1,36)})
             fixture_ids = {(item.get('pattern') or item)['pattern_id'] for item in mixed_evidence['DISPLAY_NAME']['canonical_target_mapping_patterns']}
             report['fir_recipe_used'] = bool(fixture_ids & set(response.result.mappings['DISPLAY_NAME'].used_learning_ids))
             if args.scenario=='cte':expected=[row for row in expected if row['ID'] != 2]
@@ -534,7 +603,22 @@ def main():
                 and all(value > 0 for value in report['confidence_scores'].values())
                 and report['execution_occupied_after'] == 0 and report['old_quarantines_unchanged']
                 and report['evidence_review_model_posts'] == 0 and (not baseline_row or report.get('baseline_preserved'))) else 'failed'
+        if args.require_evidence_tool:
+            report['required_native_tool_verified']=all(any(row['STAGE']==stage and row['CALLS']>0 and row['RECORDS']>0
+                for row in report['native_evidence_tool_usage']) for stage in ('source_mapping','transformation_rule'))
+            if not report['required_native_tool_verified']:report['status']='failed'
         report['provider_run_ids']=[r['MODEL_RUN_ID'] for r in rows if r['MODEL_RUN_ID']]
+        if report['status']=='passed' and args.review_output:
+            # This runner constructs only sanitized fixtures; no connection config,
+            # authorization headers or agent-client state enters this artifact.
+            args.review_output.parent.mkdir(parents=True,exist_ok=True)
+            args.review_output.write_text(json.dumps({'fixture_schema':namespace,
+                'relation_graph':req.context.relation_graph.model_dump(mode='json'),
+                'workspace_context':req.context.workspace_context.model_dump(mode='json') if req.context.workspace_context else None,
+                'target_table':target,'definitions':mappings,
+                'expected_output':expected if args.mixed_rules else None},indent=2,default=str))
+            report['review_artifact']=str(args.review_output)
+
     except Exception as exc:
         report.update(status='failed',error_type=type(exc).__name__,error_code=getattr(exc,'errno',None))
         raise
@@ -552,7 +636,9 @@ def main():
                 occupied=session.sql(f"SELECT COUNT(*) C FROM {table} WHERE STATE<>'FREE' AND NOT "
                     "(CALLER_ID='LEGACY_TEST_CALLER' AND JOB_ID='old-test' AND OWNER_TOKEN='legacy-fixture' "
                     "AND RECONCILIATION_REF IS NULL AND MODEL_RUN_ID IS NULL)").collect()[0]['C']
-                if not occupied:
+                if not occupied and args.retain_successful_fixture and report['status']=='passed':
+                    report.update(scratch_cleanup='retained_for_local_review',scratch_schema=namespace)
+                elif not occupied:
                     session.sql('DROP SCHEMA '+namespace+' CASCADE').collect();report['scratch_cleanup']='completed'
                 else:report['scratch_cleanup']='retained_for_recovery';report['scratch_schema']=namespace
             except Exception as exc:

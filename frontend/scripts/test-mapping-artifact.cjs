@@ -619,3 +619,23 @@ requestedEditorModule.exports(1,value=>requestedEditing=value);assert.equal(requ
 console.log('Optimized selection opens the existing editable SQL and Sync controls.');
 console.log('Auto-compile OFF never sends a request; ON compiles the latest edits once.');
 console.log('Automatic compile synchronizes saved manual edits and settled Auto-map inputs, avoids loops, and waits for hydration/firm Values.');
+const {formatDiagnosticDisplayText} = aliasModule.exports;
+assert.equal(formatDiagnosticDisplayText(`invalid identifier '${alias}.CITY'`, labels),
+  "invalid identifier 'addresses_one_per_contacts.CITY'");
+assert.equal(formatDiagnosticDisplayText(`invalid identifier "${alias}.CITY"`, labels),
+  'invalid identifier addresses_one_per_contacts.CITY');
+assert.equal(formatDiagnosticDisplayText('invalid identifier ACTUAL_USER_COLUMN', labels),
+  'invalid identifier ACTUAL_USER_COLUMN');
+
+const {buildRelationDiagnosticAliases} = aliasModule.exports;
+const importedDiagnostics = buildRelationDiagnosticAliases([
+  {identity:'sql-instance:outer:0', alias:'accounts_80ydxi', displaySeed:'ACCOUNTS'},
+]);
+assert.equal(formatDiagnosticDisplayText("SQL compilation error: invalid identifier 'ACCOUNTS_80YDXI.ADDRESS1_LINE1'", importedDiagnostics),
+  "SQL compilation error: invalid identifier 'ACCOUNTS.ADDRESS1_LINE1'");
+const twoAccounts=buildRelationDiagnosticAliases([
+  {identity:'first',alias:'first_hash',displaySeed:'ACCOUNTS'},
+  {identity:'second',alias:'second_hash',displaySeed:'ACCOUNTS'},
+]);
+assert.equal(twoAccounts.get('FIRST_HASH'),'ACCOUNTS (1)');
+assert.equal(twoAccounts.get('SECOND_HASH'),'ACCOUNTS (2)');

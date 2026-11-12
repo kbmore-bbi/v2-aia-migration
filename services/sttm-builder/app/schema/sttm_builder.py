@@ -11,6 +11,18 @@ from app.schema.semantic_context import SemanticLevel, SemanticRefreshStatus, Se
 from app.schema.workspace_context import WorkbenchContextSnapshotV1
 
 
+class AutoMapContextBudget(BaseModel):
+    policy_version: str = "final-message-v1"
+    exhaustive: bool = False
+    final_chars: int = Field(default=0, ge=0)
+    final_bytes: int = Field(default=0, ge=0)
+    max_chars: int = Field(gt=0)
+    max_bytes: int = Field(gt=0)
+    included_evidence_ids: list[str] = Field(default_factory=list)
+    deferred_group_ids: list[str] = Field(default_factory=list)
+    budget_deferred_targets: list[str] = Field(default_factory=list)
+
+
 class Interface(str, Enum):
     AUTO_MAP = "AUTO_MAP"
     CHAT = "CHAT"
@@ -668,6 +680,7 @@ class TestLearningContext(BaseModel):
 
 
 class STTMBuilderContext(OperationContext):
+    _prepared_automap: Any = PrivateAttr(default=None)
     source_tables: list[TableRef] | None = Field(default=None, min_length=1)
     driving_table: TableRef | None = None
     relationships: list[RelationshipContextItem] | None = None

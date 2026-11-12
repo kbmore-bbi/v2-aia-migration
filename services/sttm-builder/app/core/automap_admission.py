@@ -62,6 +62,7 @@ from uuid import UUID, uuid4
 
 _CONTROL_TRACE = ContextVar("automap_control_trace", default=None)
 _CONTROL_DEADLINE = ContextVar("automap_control_deadline", default=None)
+_CONTROL_QUEUE_WINDOW = ContextVar("automap_control_queue_window", default=None)
 
 
 def _control_failure(error, source, outcome):
@@ -76,6 +77,8 @@ def retry_control_operation(request, operation, callback, *, renewal=False):
     deadline = time.monotonic() + 10
     if not renewal:
         deadline = min(deadline, request.effective_deadline)
+    window = {"deadline": deadline, "queue_deadline": getattr(request, "effective_deadline", deadline), "started": False}
+    window_token = _CONTROL_QUEUE_WINDOW.set(window)
     trace_token = _CONTROL_TRACE.set(getattr(request, "runtime_trace", None))
     token = _CONTROL_DEADLINE.set(deadline)
     last_contention = None
@@ -83,6 +86,7 @@ def retry_control_operation(request, operation, callback, *, renewal=False):
         for attempt in range(3):
             if not renewal:
                 request.check_active()
+            deadline = window["deadline"]
             if time.monotonic() >= deadline:
                 if last_contention is not None:raise last_contention
                 raise AdmissionUnavailable('Control operation retry window exhausted')
@@ -97,12 +101,14 @@ def retry_control_operation(request, operation, callback, *, renewal=False):
                 if attempt == 2:
                     raise
                 delay = (.15, .45)[attempt] * random.uniform(.8, 1.2)
+                deadline = window["deadline"]
                 remaining = deadline - time.monotonic()
                 if remaining <= delay:
                     raise
                 time.sleep(delay)
     finally:
         _CONTROL_DEADLINE.reset(token)
+        _CONTROL_QUEUE_WINDOW.reset(window_token)
         _CONTROL_TRACE.reset(trace_token)
 
 
@@ -347,7 +353,17 @@ class SnowflakeCallAdmission:
             deadline = _CONTROL_DEADLINE.get()
             session_started = time.monotonic()
             bounded = getattr(self._factory, 'with_deadline', None)
-            with (bounded(deadline) if deadline is not None and bounded is not None else self._factory()) as session:
+            window = _CONTROL_QUEUE_WINDOW.get()
+            acquire_deadline = window["queue_deadline"] if window is not None and not window["started"] else deadline
+            with (bounded(acquire_deadline) if acquire_deadline is not None and bounded is not None else self._factory()) as session:
+                # Initial session queueing uses the existing request deadline.
+                # The shared ten-second database retry window starts only after
+                # acquiring a checked exclusive session. Later attempts retain
+                # that same deadline and always acquire a fresh lease.
+                if window is not None and not window["started"]:
+                    window["started"] = True
+                    window["deadline"] = min(time.monotonic() + 10, window["queue_deadline"])
+                    _CONTROL_DEADLINE.set(window["deadline"])
                 trace = _CONTROL_TRACE.get()
                 if trace is not None:trace.control_session_wait_seconds += time.monotonic()-session_started
                 context = self._sql(session,
@@ -591,6 +607,7 @@ class _CallState:
     renewal_failed: Event
     invoked: bool = False
     completion: Completion | None = None
+    terminal_commit_acknowledged: bool = False
     lifecycle_bound: bool = False
     reference: ThreadReference | None = None
     diagnostics: list[ScanTransportDiagnostic] = field(default_factory=list)
@@ -608,6 +625,21 @@ class ScanCallLifecycle:
 
     _gate: ScanCallAdmission = field(repr=False)
     _state: _CallState = field(repr=False)
+
+    def commit_terminal_result(self, archive, reference, body):
+        """Persist exact result and fenced release together; never set before ACK."""
+        state, gate = self._state, self._gate
+        if (gate._current.get() is not state or not state.active or not state.invoked
+                or state.completion is not None or state.reference is None
+                or archive._scope != state.request.scope
+                or archive._caller.native_user != state.permit.identity.caller_id):
+            raise AdmissionError('Terminal commit requires its original paired lifecycle')
+        with archive.checkpoint() as checkpoint:
+            checkpoint.put(reference, body)
+            if checkpoint.get(reference) != body:
+                raise AdmissionError('Terminal result readback differs from exact content')
+            gate.store.complete_on_session(checkpoint.session, state.permit, Completion.SUCCEEDED)
+        state.terminal_commit_acknowledged = True
 
     def record_reconciliation(self, reference: ThreadReference) -> None:
         if type(reference) is not ThreadReference:
@@ -695,12 +727,22 @@ class ScanCallAdmission:
         while True:
             credit_wait()
             request.check_active()
+            queue_deadline = request.effective_deadline
+            if getattr(self.store, "separate_wait_budget", False):
+                queue_deadline = min(queue_deadline, wait_started + request.capacity_wait_limit_seconds)
+            control_token = _CONTROL_DEADLINE.set(queue_deadline)
+            trace_token = _CONTROL_TRACE.set(getattr(request, 'runtime_trace', None))
             try:
-                permit = self.store.try_claim(identity)
-            except AdmissionContended:
-                # Transient lock/statement failures are contention, not a shard
-                # refusal. The same deadline bounds all retries.
-                permit = None
+                try:
+                    permit = self.store.try_claim(identity)
+                except AdmissionContended:
+                    # Acknowledged rollback contention remains retryable; SQL
+                    # statement timeouts are unchanged. Pool waiting is bounded
+                    # by the existing execution-capacity/request deadline.
+                    permit = None
+            finally:
+                _CONTROL_DEADLINE.reset(control_token)
+                _CONTROL_TRACE.reset(trace_token)
             credit_wait()
             if permit is not None:
                 break
@@ -757,13 +799,20 @@ class ScanCallAdmission:
             state.active = False
             self._current.reset(token)
             completion = Completion.NOT_DISPATCHED if not entered else state.completion
+            cleanup_deadline = _CONTROL_DEADLINE.set(request.effective_deadline if request.remaining_seconds() > 0 else None)
+            cleanup_trace = _CONTROL_TRACE.set(getattr(request, "runtime_trace", None))
             try:
-                if completion is not None:
+                if state.terminal_commit_acknowledged:
+                    pass  # Exact result and fenced release already committed together.
+                elif completion is not None:
                     self.store.complete(permit, completion)
                 else:
                     self.store.quarantine(permit)
             except BaseException as exc:
                 cleanup_error = exc
+            finally:
+                _CONTROL_DEADLINE.reset(cleanup_deadline)
+                _CONTROL_TRACE.reset(cleanup_trace)
             if cleanup_error is not None:
                 error = primary_error if primary_error is not None else cleanup_error
                 try:

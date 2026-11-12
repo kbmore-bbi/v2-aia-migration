@@ -1450,7 +1450,7 @@ def test_no_agent_preparation_cannot_claim_new_mappings(monkeypatch):
 @pytest.mark.parametrize("outcome, posts, mapped", [
     ("success", 1, 1), ("repair", 2, 1), ("lost_ack", 1, 0),
     ("output_archive_failure", 1, 0), ("invalid_wire", 1, 0), ("http429", 1, 0),
-    ("success_many", 2, 5), ("profile_samples", 1, 1), ("mapping_artifacts", 1, 1),
+    ("success_many", 1, 5), ("profile_samples", 1, 1), ("mapping_artifacts", 1, 1),
     ("VIEWER", 1, 1), ("PUBLISHER", 1, 1)])
 def test_proxy_to_real_batch_durable_adapter_with_fake_boundaries(harness, monkeypatch, outcome, posts, mapped):
     import json
@@ -1523,7 +1523,7 @@ def test_proxy_to_real_batch_durable_adapter_with_fake_boundaries(harness, monke
     response = client._invoke_with_headers(root, headers={"Sf-Context-Current-User": "ALICE"},
         progress_callback=lambda index, targets, response: partials.append({"batch_index": index,
             "batch_identity": response.meta["batch_identity"], "response": response.model_dump(mode="json")}))
-    batch_count = 2 if pending > 1 else 1
+    batch_count = 1
     assert len(workers) == batch_count
     assert worker_failures == []
     assert len(harness.state.models) == posts
@@ -2104,8 +2104,8 @@ def test_real_parent_prepare_restore_proxy_wire_and_governed_worker_reuse_37_tar
     monkeypatch.setattr(httpx.Client, "send", send)
     response = client._invoke_with_headers(restored, headers=headers)
     assert events == ["parent_discovery"]
-    assert sorted(item.meta["auto_map_retrieval"]["target_count"] for item in responses) == [3] * 3 + [4] * 7
-    assert len(worker._agent.calls) == 10
+    assert sorted(item.meta["auto_map_retrieval"]["target_count"] for item in responses) == [7] * 3 + [8] * 2
+    assert len(worker._agent.calls) == 5
     assert response.meta["auto_mapping_dispatch"]["failed_batches"] == []
     assert len(response.result.mappings) == 37
     for result in responses:

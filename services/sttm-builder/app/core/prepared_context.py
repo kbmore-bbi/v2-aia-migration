@@ -119,9 +119,7 @@ class PreparedWorkspaceContextService:
     ) -> dict[str, Any]:
         workspace = request.workspace
         mapping_sql = (
-            workspace.compiled_mapping_sql
-            or workspace.raw_mapping_sql
-            or workspace.mapping_sql
+            workspace.raw_mapping_sql
             or ""
         )
         return {
@@ -148,7 +146,7 @@ class PreparedWorkspaceContextService:
             ),
             "mapping_intent": workspace.mapping_intent or {},
             "mapping_rows": [
-                row.model_dump(mode="json")
+                {"target_column": row.target_column, "target_type": row.target_type}
                 for row in workspace.mapping_rows
             ],
             "filters": workspace.filters.model_dump(mode="json"),
@@ -307,6 +305,7 @@ class PreparedWorkspaceContextService:
             workspace_payload["assistant_memory"] = None
             workspace_payload["auto_map_outcome"] = None
             workspace_payload["_prepared_semantic_context"] = result._semantic_context
+            workspace_payload["_prepared_automap_context"] = result._automap_context
             result.cache_persisted = self._persist(
                 result,
                 workspace=workspace_payload,
@@ -464,6 +463,22 @@ class PreparedWorkspaceContextService:
         observe("prepared_context.build.total", timings["total"])
         increment("prepared_context.build")
 
+        automap = {}
+        automap_state = "not_applicable"
+        if getattr(self._settings, "automap_fast_path_v1", False) and workspace.target_table and target_columns:
+            try:
+                from app.core.automap_prepared_evidence import build
+                automap = build(workspace=workspace,
+                    semantic_context=[item.model_dump(mode="json") if hasattr(item, "model_dump") else item
+                        for item in (getattr(semantic, "semantic_context", None) or [])],
+                    target_columns=target_columns, session=self._session,
+                    settings=self._settings, learning_service=self._learning_service)
+                automap_state = "ready"
+            except Exception as exc:
+                automap_state = "partial"
+                warnings.append("Auto-map evidence preparation unavailable: " + type(exc).__name__)
+            timings["automap"] = automap.get("preparation_ms", 0)
+
         readiness = {
             "semantic": semantic is not None,
             "learning": learning is not None or not bool(workspace.project_id),
@@ -500,11 +515,17 @@ class PreparedWorkspaceContextService:
             cache_source="fresh",
             dependency_fingerprint=workspace_context_hash,
             readiness=readiness,
+            automap_readiness={"version":"prepared-automap-v1", "status":automap_state,
+                "revision":automap.get("input_revision"), "target_count":len(target_columns),
+                "coverage":{target:(item.get("diagnostics") or {}).get("status", "available")
+                    for target,item in automap.get("discovery", {}).items()},
+                "stage_timings_ms":{"automap":timings.get("automap",0)}},
             stage_timings_ms=timings,
             warnings=warnings,
             created_at=now,
             updated_at=now,
         )
+        response._automap_context = automap
         response._semantic_context = [
             item.model_dump(mode="json") if hasattr(item, "model_dump") else item
             for item in (getattr(semantic, "semantic_context", None) or [])

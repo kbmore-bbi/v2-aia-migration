@@ -96,3 +96,52 @@ def test_dot_inside_quoted_column_is_not_mistaken_for_qualifier():
     result = normalize_source_objects(envelope({"NAME0": mapping([
         {"source_column": '"X.47"', "sql_qualifier": "a"}])}), plan)
     assert result["data"]["result"]["mappings"]["NAME0"]["source_attributes"] == ['a."X.47"']
+
+
+def test_generated_unquoted_citation_resolves_selected_dependencies_and_intent():
+    from app.core.automap_citations import source_record_id
+    _, plan = plan_for(fast_payload())
+    row = mapping([source_record_id('a."X47"')])
+    row['source_dependencies'] = ['src:a.X47']
+    row['rule_intent'] = {'description':'Trim current field', 'required_columns':['src:a.X47']}
+    before = deepcopy(row)
+    result = normalize_source_objects(envelope({'NAME0':row}), plan)['data']['result']['mappings']['NAME0']
+    assert result['source_attributes'] == ['a."X47"']
+    assert result['source_dependencies'] == ['a."X47"']
+    assert result['rule_intent']['required_columns'] == ['a."X47"']
+    assert row == before
+
+
+def test_unknown_citation_is_not_blindly_stripped():
+    _, plan = plan_for(fast_payload())
+    row = mapping(['src:unknown.X47'])
+    result = normalize_source_objects(envelope({'NAME0':row}), plan)['data']['result']['mappings']['NAME0']
+    assert result['source_attributes'] == ['src:unknown.X47']
+
+
+@pytest.mark.parametrize('target,columns',[
+    ('WAA_CONSENT__C',['FP_CONSENTAPPROACH_FORMATTEDVALUE']),
+    ('BILLINGSTREET',['ADDRESS1_LINE1','ADDRESS1_LINE2','ADDRESS1_LINE3']),
+])
+def test_incident_citation_spelling_reaches_transformation_packet(target,columns):
+    from types import SimpleNamespace
+    from app.core.automap_transform import transformation_packet
+    alias='accounts_80ydxi'
+    source_table={'database':'D','schema':'S','table':'ACCOUNTS'}
+    target_table={'database':'D','schema':'T','table':'CONTACT'}
+    records=[SimpleNamespace(record_id='column:'+column,body={'column':'"'+column+'"','name':column,
+        'binding':{'sql_qualifier':alias,'relation_id':'acct'}}) for column in columns]
+    plan=SimpleNamespace(admitted_sources=lambda:records,store=SimpleNamespace(original={},nodes={'acct':{'table':source_table}}))
+    raw=mapping(['src:'+alias+'.'+column for column in columns])
+    raw['source_dependencies']=list(raw['source_attributes'])
+    raw['rule_intent']={'description':'Use the current supplied contract','required_columns':list(raw['source_attributes'])}
+    selected=normalize_source_objects(envelope({target:raw}),plan)['data']['result']['mappings'][target]
+    expected=[alias+'."'+column+'"' for column in columns]
+    assert selected['source_attributes']==selected['source_dependencies']==selected['rule_intent']['required_columns']==expected
+    payload={'context':{'source_tables':[source_table],'target_table':target_table,
+        'semantic_context':[{'table':source_table,'semantic_model':{'attributes':[{'name':column,'data_type':'VARCHAR'} for column in columns]}}],
+        'relation_graph':{'nodes':[{'relation_id':'acct','alias':alias,'kind':'PHYSICAL_TABLE','table':source_table,
+            'output_columns':[{'name':column,'data_type':'VARCHAR'} for column in columns]}],'edges':[]}},
+        'data':{'attributes':[{'target_attribute':target,'target_table':target_table,'selected_mapping':selected}]}}
+    packet=transformation_packet(payload,factor=False)
+    assert packet['data']['attributes'][0]['selected_mapping']['source_dependencies']==expected

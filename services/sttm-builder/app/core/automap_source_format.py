@@ -19,12 +19,39 @@ def normalize_source_objects(envelope, plan):
     for record in admitted:
         body = record.body
         reference = f'{body["binding"]["sql_qualifier"]}.{body["column"]}'
-        for identifier in (record.record_id, 'src:' + reference):
+        from app.core.automap_citations import source_record_id
+        for identifier in (record.record_id, 'src:' + reference, source_record_id(reference)):
             identities.setdefault(identifier, set()).add(reference)
 
     def reference(value):
         matches = identities.get(value, ()) if isinstance(value, str) else ()
-        return next(iter(matches)) if len(matches) == 1 else value
+        if len(matches) == 1:
+            return next(iter(matches))
+        if not isinstance(value, str):
+            return value
+        # Convert only one SQL column, never expressions or prose. Preserve
+        # exact quoted case and reject ambiguous self-join/unqualified names.
+        from sqlglot import parse, exp
+        try:
+            trees = parse(value, read='snowflake')
+            if len(trees) != 1 or not isinstance(trees[0], exp.Column):
+                return value
+            parts = trees[0].parts
+            if not all(isinstance(part, exp.Identifier) for part in parts):
+                return value
+            key = tuple(part.name if part.args.get('quoted') else part.name.upper() for part in parts)
+            direct = {f'{card["binding"]["sql_qualifier"]}.{card["column"]}' for card in cards
+                      if _reference_key(f'{card["binding"]["sql_qualifier"]}.{card["column"]}') == key}
+            if len(direct) == 1:
+                return value
+            if len(parts) == 1:
+                found = {f'{card["binding"]["sql_qualifier"]}.{card["column"]}' for card in cards
+                         if _reference_key(f'{card["binding"]["sql_qualifier"]}.{card["column"]}')[-1:] == key}
+                return next(iter(found)) if len(found) == 1 else value
+            return resolve({'source_table': '.'.join(part.sql(dialect='snowflake') for part in parts[:-1]),
+                            'source_column': parts[-1].sql(dialect='snowflake')})
+        except (ValueError, TypeError, ParseError, TokenError):
+            return value
 
     def resolve(item):
         if (type(item) is not dict or set(item) - {"source_column", "source_table", "sql_qualifier"}
@@ -92,6 +119,9 @@ def normalize_source_objects(envelope, plan):
             row['original_confidence_score'] = score if type(score) in (int, float) and 0 <= score <= 1 else None
             if row['original_confidence_score'] is None:
                 row['confidence_score'] = 0.0
+        intent = row.get('rule_intent')
+        if isinstance(intent, dict) and isinstance(intent.get('required_columns'), list):
+            intent['required_columns'] = [reference(item) for item in intent['required_columns']]
         for field in ("source_attributes", "candidate_source_attributes", "source_dependencies", "sources"):
             items = row.get(field)
             if not isinstance(items, list):

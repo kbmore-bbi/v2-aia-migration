@@ -28,6 +28,8 @@ class PreparedWorkspaceContextRequest(BaseModel):
 
 class PreparedWorkspaceContextResponse(BaseModel):
     _semantic_context: list[dict[str, Any]] = PrivateAttr(default_factory=list)
+    _automap_context: dict[str, Any] = PrivateAttr(default_factory=dict)
+    automap_readiness: dict[str, Any] = Field(default_factory=dict)
     workspace_context_id: str
     workspace_context_hash: str
     workspace_version: str

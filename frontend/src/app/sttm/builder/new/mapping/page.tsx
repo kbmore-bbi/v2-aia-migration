@@ -26,7 +26,7 @@ import { SttmLineageWorkspacePanel } from '@/features/sttm/lineage/sttm-lineage-
 import { useSttmBuilderContext } from '@/features/sttm/context/sttm-builder-context';
 import { joinConnectorPayload } from '@/features/sttm/source-target/join-predicate';
 import { useProjectAttributes } from '@/features/sttm/mapping/use-project-attributes';
-import { buildRelationDisplayAliases, formatRelationDisplayText, splitSourceDisplayLabel } from '@/features/sttm/mapping/relation-alias';
+import { buildRelationDiagnosticAliases, formatRelationDisplayText, formatDiagnosticDisplayText, splitSourceDisplayLabel } from '@/features/sttm/mapping/relation-alias';
 import { useStore } from 'react-redux';
 import type { RootState } from '@/store/store';
 import { useAppDispatch } from '@/store/hooks';
@@ -1650,11 +1650,11 @@ function MappingPageContent() {
   }, [compilerContextHash, reviewResult, isMappingSqlValidated, editableSql, currentSqlArtifact.scriptSql,
     store, dispatch, setCompiledMappingResult, setMappingPreviewSql, setMappingSql, setMappingSqlVariant]);
 
-  const previewRelationLabels = useMemo(() => buildRelationDisplayAliases(
+  const previewRelationLabels = useMemo(() => buildRelationDiagnosticAliases(
     compilerRelationGraph.nodes.map((node) => ({
       identity: node.relation_id,
       alias: node.alias,
-      displaySeed: selectedDerivedSourceRecords.find((source) => source.id === node.relation_id)?.sourceName,
+      displaySeed: node.table?.table ?? selectedDerivedSourceRecords.find((source) => source.id === node.relation_id)?.sourceName,
     })),
   ), [compilerRelationGraph.nodes, selectedDerivedSourceRecords]);
 
@@ -1697,7 +1697,7 @@ function MappingPageContent() {
 
       return effectiveSources.map((sourceColumn, index) => {
         const alias = validatedPreviewData.source_sample_aliases?.[sourceColumn];
-        const sourceLabel = splitSourceDisplayLabel(formatRelationDisplayText(sourceColumn, previewRelationLabels));
+        const sourceLabel = splitSourceDisplayLabel(formatDiagnosticDisplayText(sourceColumn, previewRelationLabels));
         const sourceValue =
           sourceColumn === '—'
             ? '—'
@@ -1711,10 +1711,10 @@ function MappingPageContent() {
           sourceRelationDisplay: sourceLabel.relation,
           sourceValue,
           transformedValue,
-          description: formatRelationDisplayText(description, previewRelationLabels),
+          description: formatDiagnosticDisplayText(description, previewRelationLabels),
           expressionLabel: expressionLabel ? formatRelationDisplayText(expressionLabel, previewRelationLabels) : null,
           confidenceScore: mapping.confidenceScore ?? null,
-          confidenceReason: mapping.confidenceReason ? formatRelationDisplayText(mapping.confidenceReason, previewRelationLabels) : null,
+          confidenceReason: mapping.confidenceReason ? formatDiagnosticDisplayText(mapping.confidenceReason, previewRelationLabels) : null,
           candidateSourceColumns: (mapping.candidateSourceColumns ?? []).map((source) => formatRelationDisplayText(source, previewRelationLabels)),
           rowCount: effectiveSources.length,
           rowIndex: index,
@@ -2233,7 +2233,7 @@ function MappingPageContent() {
                         SQL graph needs attention
                       </AiaText>
                       <AiaText sx={{ mt: 0.35, fontSize: '0.76rem', lineHeight: 1.5, overflowWrap: 'anywhere' }}>
-                        {compilerError}
+                        {compilerError ? formatDiagnosticDisplayText(compilerError, previewRelationLabels) : null}
                       </AiaText>
                       <AiaText sx={{ mt: 0.35, fontSize: '0.73rem', lineHeight: 1.45 }}>
                         Resolve the compiler error and compile again. Any draft shown is not validated.
@@ -2293,7 +2293,7 @@ function MappingPageContent() {
               ) : previewError ? (
                 <AiaBox sx={{ p: 2.5 }}>
                   <AiaText sx={{ fontSize: '0.82rem', color: '#b91c1c' }}>
-                    {previewError}
+                    {previewError ? formatDiagnosticDisplayText(previewError, previewRelationLabels) : null}
                   </AiaText>
                 </AiaBox>
               ) : !validatedPreviewData ? (

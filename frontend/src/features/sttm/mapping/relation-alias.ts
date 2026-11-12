@@ -200,3 +200,35 @@ export function rewriteLegacyAliasReference(
       ? rewrites.get(qualifier.toUpperCase()) ?? match : match,
   );
 }
+
+
+/** Format diagnostics only: quoted error identifiers are not SQL literals here. */
+export function formatDiagnosticDisplayText(text: string, aliases: Map<string, string>): string {
+  return text.replace(/"(?:""|[^"])*"|\b[A-Za-z_][A-Za-z0-9_$]*/g, token => {
+    const name = token.startsWith('"') ? token.slice(1, -1).replace(/""/g, '"') : token;
+    const label = aliases.get(name.toUpperCase());
+    if (label) return label;
+    const dot = name.indexOf('.');
+    const qualifier = dot >= 0 ? aliases.get(name.slice(0, dot).toUpperCase()) : undefined;
+    return qualifier ? `${qualifier}${name.slice(dot)}` : token;
+  });
+}
+
+
+/** All current bindings may have friendly diagnostic labels, including imported SQL aliases. */
+export function buildRelationDiagnosticAliases(
+  nodes: Array<{ identity: string; alias: string; displaySeed?: string | null }>,
+): Map<string, string> {
+  const labels = nodes.map(node => node.displaySeed || 'Selected source');
+  const counts = new Map<string, number>();
+  labels.forEach(label => counts.set(label, (counts.get(label) ?? 0) + 1));
+  const seen = new Map<string, number>();
+  const result = new Map<string, string>();
+  nodes.forEach((node, index) => {
+    const name = labels[index];
+    const ordinal = (seen.get(name) ?? 0) + 1;
+    seen.set(name, ordinal);
+    result.set(node.alias.toUpperCase(), counts.get(name) === 1 ? name : `${name} (${ordinal})`);
+  });
+  return result;
+}

@@ -336,3 +336,61 @@ def test_backend_recipe_match_is_exact_authorized_and_keeps_attribution_separate
     row.preprocessing_rule=pattern['mapping_recipe']['expression']
     match_retrieved_recipe(row,store,'DISPLAY_NAME',context)
     assert row.used_learning_ids==[]
+
+
+
+def test_fast_subdivision_shares_call_allowance_and_preserves_siblings(transport_harness, monkeypatch):
+    from app.core.automap_fast_context import FastContextPlan, FastContextBudgetError
+    from tests.unit.core.test_automap_fast_context import unpack
+    builder, models, req, source = setup(transport_harness, 4)
+    req = draft_request(req)
+    original = FastContextPlan.messages
+    calls = []
+    def only_single(plan, results, **kwargs):
+        if len(kwargs.get('targets') or plan.store.targets) > 1:
+            raise FastContextBudgetError(plan, [{'role':'user','content':[{'type':'text','text':'x'*190000}]}], mandatory=False)
+        return original(plan, results, **kwargs)
+    monkeypatch.setattr(FastContextPlan, 'messages', only_single)
+    def hook(outgoing):
+        packet=unpack(json.loads(outgoing.content)['messages'])
+        names=[item['target_attribute'] for item in packet['data']['attributes']]
+        calls.append(names)
+        transport_harness.state.answer=json.dumps({'agent':'AGT_SOURCE_MAPPING','data':{'result':{'mappings':{
+            name:{'source_attributes':['a.X47'],'source_dependencies':['a.X47'],'confidence_score':.8,
+                'transformation_classification':'direct','preprocessing_rule_type':'Direct'} for name in names}}}})
+    transport_harness.state.hook=hook
+    final=asyncio.run(builder.invoke_auto_map_parallel(req))
+    assert len(calls) == 3 and all(len(group)==1 for group in calls)
+    assert len({name for group in calls for name in group})==3
+    assert len(final.result.mappings)==4
+    assert sum(bool(row.source_attributes) for row in final.result.mappings.values())==3
+    untouched=[row for row in final.result.mappings.values() if not row.source_attributes]
+    assert 'allowance' in untouched[0].unmatched_reason
+    assert final.error is None
+
+
+def test_preparation_error_isolates_target_without_replaying_model(transport_harness, monkeypatch):
+    from tests.unit.core.test_automap_fast_context import unpack
+    builder, models, req, source = setup(transport_harness, 2)
+    req = draft_request(req)
+    original = builder.project_agent_payload
+    def project(request, settings, **kwargs):
+        if request.data.intent.value == 'TRANSFORM' and any(item.target_attribute=='NAME0' for item in request.data.attributes):
+            raise ValueError('Expected one exact column reference')
+        return original(request, settings, **kwargs)
+    monkeypatch.setattr(builder, 'project_agent_payload', project)
+    def hook(outgoing):
+        if 'AGT_SOURCE_MAPPING' in outgoing.url.path:
+            transport_harness.state.answer = source
+        else:
+            packet=unpack(json.loads(outgoing.content)['messages'])
+            answer=json.loads(rules('NAME1'))
+            answer['data']['result']['rules'][0]['rule_candidate_id']=packet['data']['attributes'][0]['selected_mapping']['rule_candidate_id']
+            transport_harness.state.answer=json.dumps(answer)
+    transport_harness.state.hook=hook
+    final=asyncio.run(builder.invoke_auto_map_parallel(req))
+    assert final.result.mappings['NAME1'].rule_stage=='rule_complete', {'stage':final.meta.get('transformation_stage'),'failures':final.meta.get('transformation_preparation_failures'),'reason':final.result.mappings['NAME1'].rule_stage_reason}
+    assert final.result.mappings['NAME0'].rule_stage!='rule_complete'
+    assert 'preparation failed' in final.result.mappings['NAME0'].rule_stage_reason
+    assert models[0]._stage_calls['transformation_rule']==1
+    assert final.meta['transformation_preparation_failures'][0]['targets']==['NAME0']

@@ -506,6 +506,18 @@ export type STTMBuilderEnvelopeRequest = ApiEnvelope<
   operation: STTMOperation;
 };
 
+export type AutoMapContextBudget = {
+  policy_version: string;
+  exhaustive: boolean;
+  final_chars: number;
+  final_bytes: number;
+  max_chars: number;
+  max_bytes: number;
+  included_evidence_ids?: string[];
+  deferred_group_ids?: string[];
+  budget_deferred_targets?: string[];
+};
+
 export type STTMBuilderEnvelopeResponse = ApiEnvelope<
   STTMBuilderContext,
   STTMBuilderResponseData
@@ -513,6 +525,12 @@ export type STTMBuilderEnvelopeResponse = ApiEnvelope<
   operation: STTMOperation;
   thread_id: string | null;
   parent_message_id?: number | null;
+  meta: Record<string, unknown> & {
+    auto_map_retrieval?: Record<string, unknown> & {
+      auto_map_fast_path?: Record<string, unknown> & {context_budget?: AutoMapContextBudget};
+    };
+    transformation_preparation_failures?: Array<{code: string; error_type: string; message?: string; targets: string[]}>;
+  };
   agent: STTMAgent | null;
   result: SourceMappingResult | TransformationResult | null;
   message?: string | null;

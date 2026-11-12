@@ -125,14 +125,19 @@ class BackgroundRunTransport(SnowflakeScanTransport):
             raise ScanTransportError('Invalid durable model output budget')
         return text
 
-    def save_result(self, request, text):
+    def save_result(self, request, text, *, lifecycle=None, provider_run_id=None):
         body=json.dumps({'scope':{'owner_id':request.scope.owner_id,'snapshot_id':request.scope.snapshot_id},
             'generation':request.generation,'value':{'protocol':'automap_background_result_v2',
-                'request_digest':request_digest(request),'status':'completed','text':text}},
+                'request_digest':request_digest(request),'status':'completed','text':text,
+                **({'provider_run_id':provider_run_id} if provider_run_id else {})}},
             sort_keys=True,separators=(',',':'),ensure_ascii=False)
         ref=hashlib.sha256(body.encode()).hexdigest()
         archive=self.result_archive.with_deadline(request.effective_deadline)
         from app.core.automap_runtime import SnowflakeReductionArchive
+        if (isinstance(archive, SnowflakeReductionArchive) and lifecycle is not None
+                and callable(getattr(self._admission.store, 'complete_on_session', None))):
+            lifecycle.commit_terminal_result(archive, ref, body)
+            return text
         if isinstance(archive, SnowflakeReductionArchive):
             archive.put_verified(ref,body)
             return text
@@ -140,12 +145,19 @@ class BackgroundRunTransport(SnowflakeScanTransport):
         if archive.get(ref)!=body: raise ScanTransportError('Model result receipt not acknowledged')
         return text
 
-    def _result(self, terminal, messages, request, emit):
+    def _result(self, terminal, messages, request, emit, *, lifecycle=None):
         if terminal.status.value != 'completed':
             raise TerminalCallFailure('Original background model run terminated without success')
         assistant = next(m for m in messages if m.get('message_id')==terminal.assistant_message_id)
         payload = _load_json(assistant['message_payload'])
-        return self.save_result(request,self._extract(json.dumps({'status':'completed','message':payload}).encode(),request,emit))
+        if any(isinstance(block,dict) and block.get('type') in {'tool_use','tool_result'} for block in payload.get('content',[])):
+            from app.core.automap_evidence_tool import verify_context, final_content
+            handle = verify_context(self.result_archive.with_deadline(request.effective_deadline), request, self._admission.job_id)
+            if handle is None:
+                raise ScanTransportError('Native tool context could not be verified')
+            payload = final_content(payload, handle)
+        return self.save_result(request,self._extract(json.dumps({'status':'completed','message':payload}).encode(),request,emit),
+            lifecycle=lifecycle, provider_run_id=terminal.run_id)
 
     def _exchange(self, request, emit, lifecycle=None):
         if lifecycle is None:
@@ -185,9 +197,10 @@ class BackgroundRunTransport(SnowflakeScanTransport):
             if run_id is not None:
                 if not re.fullmatch(str(reference.thread_id) + '-[1-9][0-9]{0,18}',str(run_id)):
                     raise ScanTransportError('Invalid provider run identity')
-                pool.record_run(permit,run_id)
+                from app.core.automap_admission import retry_control_operation
+                retry_control_operation(request, "run_acknowledgement", lambda: pool.record_run(permit,run_id))
             elif result.get('status')=='completed':
-                return self.save_result(request,self._extract(json.dumps(result).encode(),request,emit))
+                return self.save_result(request,self._extract(json.dumps(result).encode(),request,emit),lifecycle=lifecycle)
             else:
                 raise ScanTransportError('Missing model run acknowledgement')
             run_deadline=time.monotonic()+self.run_seconds
@@ -198,7 +211,7 @@ class BackgroundRunTransport(SnowflakeScanTransport):
                 inspection=replace(request,deadline=min(request.effective_deadline,run_deadline),runtime_trace=None)
                 terminal, observed_run, messages = self.inspect_run(inspection,reference,run_id)
                 if terminal is not None:
-                    return self._result(terminal,messages,request,emit)
+                    return self._result(terminal,messages,request,emit,lifecycle=lifecycle)
                 if request._cancel.wait(min(.5,request.remaining_seconds())):
                     request.check_active()
         except Exception as original_error:
@@ -209,7 +222,7 @@ class BackgroundRunTransport(SnowflakeScanTransport):
                 terminal, discovered, messages = self.inspect_run(control,reference,run_id)
                 if terminal is not None:
                     if terminal.status.value=='completed':
-                        return self._result(terminal,messages,control,emit)
+                        return self._result(terminal,messages,control,emit,lifecycle=lifecycle)
                     raise TerminalCallFailure('Original run is terminal')
                 run_id = run_id or discovered
                 if run_id is not None:
@@ -217,7 +230,7 @@ class BackgroundRunTransport(SnowflakeScanTransport):
                     terminal,_,messages = self.inspect_run(control,reference,run_id)
                     if terminal is not None:
                         if terminal.status.value=='completed':
-                            return self._result(terminal,messages,control,emit)
+                            return self._result(terminal,messages,control,emit,lifecycle=lifecycle)
                         raise TerminalCallFailure('Original run cancellation confirmed')
             except TerminalCallFailure:
                 raise

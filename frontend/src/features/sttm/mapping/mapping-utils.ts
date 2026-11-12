@@ -468,22 +468,21 @@ export function buildSourceColumnOptions(
     const instances = sourceRelations.filter(table => table.isSelected && table.tableId.startsWith('sql-instance:')
       && table.qualifiedName === group.qualifiedName);
     const owners = instances.length ? instances.map(table => relationAliasFor(table.tableId)) : [group.qualifiedName];
-    for (const owner of owners) for (const column of group.columns) {
+    for (const [ownerIndex, owner] of owners.entries()) for (const column of group.columns) {
       if (!column.name) continue;
       options.push({
-        label: `${instances.length ? owner : group.table}.${column.name}`,
+        label: `${group.table}${instances.length > 1 ? ` (${ownerIndex + 1})` : ''}.${column.name}`,
         value: `${owner}.${column.name}`,
         dataType: column.type || 'VARCHAR',
-        group: instances.length ? owner : group.table,
+        group: `${group.table}${instances.length > 1 ? ` (${ownerIndex + 1})` : ''}`,
       });
     }
   }
 
   for (const source of derivedSources.filter((item) => item.isSelected)) {
-    const alias = relationAliasFor(source.id, source.sourceName);
     for (const column of getDerivedDisplayColumns(source)) {
       options.push({
-        label: `${alias}.${column.name}`,
+        label: `${source.sourceName}.${column.name}`,
         value: derivedColumnReference(source, column.name),
         dataType: column.type,
         group: source.sourceName,

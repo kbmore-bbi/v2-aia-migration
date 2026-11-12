@@ -1,4 +1,5 @@
 import asyncio
+from copy import deepcopy
 import hashlib
 import json
 import logging
@@ -1144,6 +1145,10 @@ class STTMBuilderService:
         return self._discover_auto_map_batch_evidence(req, [target])[target]
 
     def _discover_auto_map_batch_evidence(self, req, targets, *, query_refinement="", excluded_ids=None, followup=False):
+        from app.core.automap_prepared_evidence import trusted
+        artifact = trusted(req)
+        if artifact is not None and not followup:
+            return {target: deepcopy(artifact["discovery"][target]) for target in targets}
         from app.core.mapping_search import MappingSearchService
         from app.core.target_mapping_patterns import TargetMappingPatternService
         from app.core.mapping_context import _targets
@@ -1467,7 +1472,7 @@ class STTMBuilderService:
         from sqlglot import exp, parse_one
         nodes = {node.relation_id: node for node in graph.nodes}
         driver = next((key for key in nodes if key.upper() == str(driving_id).upper()), None)
-        if driver is None or str(nodes[driver].kind) not in {'DERIVED_SOURCE', 'RelationNodeKind.DERIVED_SOURCE'}:
+        if driver is None:
             return None
         connected, _ = MappingSqlService._connected_join_plan(driver, set(nodes), graph.edges)
         aliases = {key: node.alias for key, node in nodes.items()}
@@ -1943,14 +1948,22 @@ class STTMBuilderService:
                     valid_rules[key] = rule
 
         oversized_targets = set()
+        preparation_failed_targets = set()
+        preparation_failures = []
 
+        from app.core.automap_specialist_context import TransformationPreparationError
         async def invoke_group(request):
             try:
                 answer = await invoke_rules(request)
-            except AgentPayloadBudgetError:
+            except (AgentPayloadBudgetError, TransformationPreparationError) as error:
                 if req.meta.get('automap_generation_policy') != 'draft-v3':
                     raise
                 attributes = request.data.attributes or []
+                preparation_error = not isinstance(error, AgentPayloadBudgetError)
+                if preparation_error and len(attributes) <= 1:
+                    preparation_failed_targets.update(identity(item.target_attribute) for item in attributes)
+                    preparation_failures.append({**error.diagnostic, 'targets': [item.target_attribute for item in attributes]})
+                    return
                 # This exception occurs before dispatch. Split exact packets without
                 # replaying transport failures or raising the shared call allowance.
                 if len(attributes) <= 1:
@@ -1967,7 +1980,8 @@ class STTMBuilderService:
             await invoke_group(transform_req)
             missing = [item for item in transform_attributes
                        if identity(item.target_attribute) not in valid_rules
-                       and identity(item.target_attribute) not in oversized_targets]
+                       and identity(item.target_attribute) not in oversized_targets
+                       and identity(item.target_attribute) not in preparation_failed_targets]
             if missing:
                 repair_req = transform_req.model_copy(update={"data": transform_req.data.model_copy(update={
                     "attributes": missing,
@@ -1984,10 +1998,21 @@ class STTMBuilderService:
                 failure_detail = "Transformation context framing exceeded the configured message allowance."
             else:
                 failure_detail = "Transformation execution stopped (" + failure + "); no uncertain model call was replayed."
-            logger.warning("Complex transformation stage failed request_id=%s targets=%s error_type=%s",
-                           req.request_id, len(transform_attributes), failure)
+            import traceback
+            preparation_diagnostic = {
+                'code': 'transformation_preparation_failed' if not valid_rules else 'transformation_incomplete',
+                'error_type': failure,
+                'locations': [{'file': frame.filename.rsplit('/', 1)[-1], 'function': frame.name, 'line': frame.lineno}
+                              for frame in traceback.extract_tb(exc.__traceback__)[-8:]],
+                'targets': [item.target_attribute for item in transform_attributes],
+            }
+            logger.warning("Complex transformation stage failed request_id=%s diagnostic=%s",
+                           req.request_id, json.dumps(preparation_diagnostic, separators=(',', ':')))
+            response.meta = {**(response.meta or {}), 'transformation_preparation_diagnostic': preparation_diagnostic}
             stage_warnings.append(ApiWarning(code="AUTO_MAP_TRANSFORMATION_STAGE_SKIPPED",
                 message="Some transformation expressions could not be completed; validated results were retained."))
+        if preparation_failures:
+            response.meta = {**(response.meta or {}), 'transformation_preparation_failures': preparation_failures}
         # Each initial rule was validated before any repair. A failed or late
         # repair cannot erase it or promote a late response into this collection.
         rule_by_target = valid_rules
@@ -1997,13 +2022,15 @@ class STTMBuilderService:
             if rule is None:
                 feedback = rule_feedback.get(identity(target))
                 detail = ("Exact transformation evidence exceeds the per-call allowance; narrow this target's context and retry."
-                          if identity(target) in oversized_targets else failure_detail) or ("Compiler feedback: " + json.dumps(feedback, separators=(",", ":")) if feedback else
+                          if identity(target) in oversized_targets else
+                          'Transformation preparation failed for this target; verify its current source and Value bindings. No model request was submitted.'
+                          if identity(target) in preparation_failed_targets else failure_detail) or ("Compiler feedback: " + json.dumps(feedback, separators=(",", ":")) if feedback else
                     "The specialist did not supply a valid expression after bounded repair.")
-                target_outcomes[target] = "evidence_block_incomplete" if failure else "invalid_expression"
+                target_outcomes[target] = "transformation_preparation_failed" if identity(target) in preparation_failed_targets else "evidence_block_incomplete" if failure else "invalid_expression"
                 merged[target] = merged[target].model_copy(update={
                     "transformation_classification": "unresolved",
                     "unmatched_reason": "A valid transformation expression is still required for this target. " + detail,
-                    **({'rule_stage': 'budget_deferred' if identity(target) in oversized_targets or failure == 'RuleStageBudgetExhausted' else 'execution_failed' if failure else 'rule_pending',
+                    **({'rule_stage': 'budget_deferred' if identity(target) in oversized_targets or failure == 'RuleStageBudgetExhausted' else 'execution_failed' if failure or identity(target) in preparation_failed_targets else 'rule_pending',
                         'rule_stage_reason': detail} if draft_rules else {}),
                 })
                 merged[target] = retain_proposals(merged[target], retained_rules.get(identity(target), result.mappings[target]))
@@ -2088,6 +2115,10 @@ class STTMBuilderService:
         req = self._with_intent_route(req)
         if req.data.intent != Interface.AUTO_MAP:
             return req
+        from app.core.automap_prepared_evidence import reuse
+        reused = reuse(req)
+        if reused is not None:
+            return reused
         draft_generation = req.meta.get('automap_generation_policy') == 'draft-v3'
         semantic_started = time.perf_counter()
         try:
@@ -5789,15 +5820,37 @@ class STTMBuilderService:
                     if cutoff is not None and time.monotonic() >= cutoff:
                         raise FastContextDeadlineError("Auto-map deadline reached during complete input preflight") from None
                     raise AgentPayloadBudgetError("Required exact-read preparation exceeds the operation budget") from exc
-                messages = plan.messages(results, issues=source_preparation_issues(raw.get("context") or {}))
+                from app.core.automap_fast_context import FastContextBudgetError
+                preflight_groups = [set(store.targets)]
+                subdivision_required = False
+                while preflight_groups:
+                    group = preflight_groups.pop(0)
+                    try:
+                        messages = plan.messages(results, targets=group,
+                            issues=source_preparation_issues(raw.get("context") or {}))
+                        break
+                    except FastContextBudgetError:
+                        subdivision_required = True
+                        ordered = sorted(group)
+                        if len(ordered) > 1:
+                            middle = len(ordered) // 2
+                            preflight_groups[:0] = [set(ordered[:middle]), set(ordered[middle:])]
+                else:
+                    # Host sizing only, never a model prompt. The real worker
+                    # returns per-target input outcomes without a provider POST.
+                    result = budget_agent_payload({'preflight_only': True,
+                        'context_budget': {'essential_contract_overflow': True}},
+                        max_chars=plan.max_chars, max_bytes=plan.max_bytes, enabled=False)
+                    result.diagnostics['fast_preflight'] = {'requires_target_subdivision': True,
+                        'essential_contract_overflow': True, 'input_sizing_ready': False, 'runtime_ready': False}
+                    return result
                 block_manifest = plan.evidence_read_manifest()
                 if not block_manifest['evidence_review_feasible']:
                     from app.core.automap_evidence_blocks import EvidenceReviewBudgetError
                     raise EvidenceReviewBudgetError(block_manifest)
-                messages = plan.messages(results, issues=source_preparation_issues(raw.get("context") or {}))
                 result = budget_agent_payload(json.loads(messages[0]["content"][0]["text"]),
                     max_chars=plan.max_chars, max_bytes=plan.max_bytes, enabled=False)
-                result.diagnostics["fast_preflight"] = {"baseline_only": not discovered, "runtime_ready": False, "input_sizing_ready": True,
+                result.diagnostics["fast_preflight"] = {"requires_target_subdivision": subdivision_required, "baseline_only": not discovered, "runtime_ready": False, "input_sizing_ready": True,
                     "exact_reads_included": True, "discovery_complete": discovered, "exact_read_count": len(results),
                     "model_calls": 0, "complete_message_chars": len(encoded(messages)),
                     "complete_message_bytes": len(encoded(messages).encode("utf-8")), "complete_message_digest": digest(messages),

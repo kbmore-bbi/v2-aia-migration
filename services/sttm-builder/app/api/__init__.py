@@ -4,16 +4,18 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 
 from app.api.deps import (
     get_auto_mapping_proxy_client,
+    get_prepared_workspace_context_service,
     get_automap_snowflake_client,
     get_snowflake_client,
     get_sttm_builder_service,
 )
 from app.auth.dependencies import get_current_principal
 from app.core.auto_mapping_proxy import AutoMappingProxyClient
+from app.core.prepared_context import PreparedWorkspaceContextService
 from app.core.sttm_builder import STTMBuilderService
 from app.core.snowflake import SnowflakeClient
 from app.schema.contracts import ApiResponseEnvelope, build_response_envelope
-from app.schema.sttm_builder import Interface, STTMBuilderEnvelopeRequest, STTMBuilderRequest
+from app.schema.sttm_builder import Interface, STTMBuilderEnvelopeRequest, STTMBuilderRequest, normalize_sttm_builder_invoke_body
 
 from app.routers import (
     agents,
@@ -82,8 +84,12 @@ def start_auto_map_job(
     body: STTMBuilderEnvelopeRequest | STTMBuilderRequest,
     proxy: Annotated[AutoMappingProxyClient, Depends(get_auto_mapping_proxy_client)],
     client: Annotated[SnowflakeClient, Depends(get_snowflake_client)],
+    prepared_service: Annotated[PreparedWorkspaceContextService, Depends(get_prepared_workspace_context_service)] = None,
 ) -> ApiResponseEnvelope[dict]:
-    normalized, _decision = sttm_builder._apply_sttm_preflight(request, body)
+    normalized_body = normalize_sttm_builder_invoke_body(body)
+    if prepared_service is not None:
+        normalized_body = sttm_builder._hydrate_prepared_workspace(normalized_body, prepared_service)
+    normalized, _decision = sttm_builder._apply_sttm_preflight(request, normalized_body)
     if normalized.data.intent != Interface.AUTO_MAP:
         raise HTTPException(status_code=400, detail="The request is not an Auto-map operation")
     if not proxy.enabled:

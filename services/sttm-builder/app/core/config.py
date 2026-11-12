@@ -787,7 +787,7 @@ class Settings(BaseSettings):
 
     automap_local_request_specs: bool = Field(default=False, alias="AUTOMAP_LOCAL_REQUEST_SPECS")
     automap_local_sso_enabled: bool = Field(default=False, alias="AUTOMAP_LOCAL_SSO_ENABLED")
-    automap_fast_batch_targets: int = Field(default=4, ge=1, le=8, alias="AUTOMAP_FAST_BATCH_TARGETS")
+    automap_fast_batch_targets: int = Field(default=8, ge=1, le=8, alias="AUTOMAP_FAST_BATCH_TARGETS")
     automap_fast_max_in_flight: int = Field(default=8, ge=1, le=32, alias="AUTOMAP_FAST_MAX_IN_FLIGHT")
     automap_fast_batch_seconds: int = Field(default=60, ge=10, le=600, alias="AUTOMAP_FAST_BATCH_SECONDS")
     automap_fast_job_seconds: int = Field(default=180, ge=60, le=600, alias="AUTOMAP_FAST_JOB_SECONDS")

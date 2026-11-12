@@ -1998,10 +1998,7 @@ export function preparedWorkspaceSnapshot(
   // Empty compiled SQL is meaningful but cannot mask authored SQL. Each
   // representation has a separate dependency in prepared-context reuse.
   const sqlRepresentations = {
-    compiled: preparedWorkspace.compiled_mapping_sql ?? null,
     authored: preparedWorkspace.raw_mapping_sql ?? null,
-    mapping: preparedWorkspace.mapping_sql ?? null,
-    preview: preparedWorkspace.mapping_preview_sql ?? null,
   };
   const dependency = {
     project_id: preparedWorkspace.project_id ?? null,
@@ -2017,7 +2014,8 @@ export function preparedWorkspaceSnapshot(
     relationships: preparedWorkspace.relationships ?? [],
     relation_graph: preparedWorkspace.relation_graph ?? null,
     mapping_intent: preparedWorkspace.mapping_intent ?? null,
-    mapping_rows: preparedWorkspace.mapping_rows ?? [],
+    mapping_rows: ((preparedWorkspace.mapping_rows ?? []) as Array<Record<string, unknown>>)
+      .map(row => ({target_column: row.target_column, target_type: row.target_type ?? null})),
     filters: {
       filter_sql: filters.filter_sql ?? null,
       base_query_sql: filters.base_query_sql ?? null,
@@ -3512,7 +3510,10 @@ export const runAutoMap = createAsyncThunk(
       };
       const selectedDerivedSourceIds = getSelectedDerivedSourceIds(state.derivedSources);
       const semanticSignature = autoMapSourceInputs(state);
-      if (!semanticBundleId || !semanticContextItems?.length || state.semanticDependencySignature !== semanticSignature) {
+      const reusablePreparedContext = Boolean(state.workspaceContextId && state.workspaceContextHash
+        && (state.workspaceContextStatus === "ready" || state.workspaceContextStatus === "partial")
+        && state.semanticDependencySignature === semanticSignature);
+      if (!reusablePreparedContext && (!semanticBundleId || !semanticContextItems?.length || state.semanticDependencySignature !== semanticSignature)) {
         dispatch(
           autoMapStreamStatus({
             text: "Resolving semantic context for the current selection...",
@@ -3589,6 +3590,10 @@ export const runAutoMap = createAsyncThunk(
         .filter((value): value is string => Boolean(value));
       const autoMapRequest = {
         interface: "AUTO_MAP" as const,
+        workspace_context_id: state.workspaceContextId,
+        workspace_context_hash: state.workspaceContextHash,
+        learning_context_id: state.learningContextId,
+        learning_context_hash: state.learningContextHash,
         meta: {
           auto_map_sheet_review_v1: true,
           auto_map_resolution_mode: scope.mode,

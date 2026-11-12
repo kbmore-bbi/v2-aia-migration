@@ -186,6 +186,14 @@ def _checked_sessions(provider, caller, forbidden, *, deadline_provider=None):
         except Exception as exc:
             _deadline_params(deadline)
             failure = RuntimeConfigurationError("Exclusive caller session unavailable")
+            from app.core.sql_failure import sql_failure_details
+            failure.sql_failure = sql_failure_details(exc)
+            failure.lease_stage = 'operation' if exc is operation_failure else 'provider_exit' if entered else 'acquire_or_identity'
+            failure.lease_error_type = type(exc).__name__
+            known = {'Session pool has been retired': 'pool_retired',
+                     'Snowflake session lease capacity is exhausted': 'pool_saturated',
+                     'Write connection capacity is exhausted; retry later': 'write_capacity_saturated'}
+            failure.lease_error_code = known.get(str(exc), 'lease_unavailable')
             # Only allowlisted operation metadata may cross this secrecy boundary.
             # Acquisition, identity checks and provider exit are never contention.
             if exc is operation_failure:
@@ -559,6 +567,29 @@ class SnowflakeReductionArchive:
                 return
             except ArchiveStorageFailure:
                 if attempt == self._storage_retry_attempts:raise
+                self.check_active()
+
+    def put_many_verified(self, items, *, on_read=None):
+        """One bounded transaction and one exact readback for related artifacts."""
+        self.check_active()
+        if not self.can_put_many(items):
+            raise RuntimeConfigurationError("Archive write batch exceeds request budget")
+        items = dict(items)
+        for reference, text in items.items():
+            self._params(reference)
+            self._validate(reference, text)
+        for attempt in range(self._storage_retry_attempts + 1):
+            try:
+                with self.checkpoint() as checkpoint:
+                    checkpoint.put_many(items)
+                    if on_read is not None:
+                        on_read()
+                    if checkpoint.get_many(tuple(items)) != items:
+                        raise RuntimeConfigurationError("Archive readback differs from exact content")
+                return
+            except ArchiveStorageFailure:
+                if attempt == self._storage_retry_attempts:
+                    raise
                 self.check_active()
 
     def put(self, reference, text):

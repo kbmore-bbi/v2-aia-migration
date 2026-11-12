@@ -92,6 +92,7 @@ class FastModelRuntime:
     def __init__(self, *, bundle, service, req, decision, store, deadline, specialist_backend=None, failure_archive=None):
         self.bundle = bundle
         self._service, self._decision = service, decision
+        self._store = store
         self._req = req
         self._request_stages = {}
         self._deadline = deadline
@@ -262,14 +263,33 @@ class FastModelRuntime:
                 operation=operation, target="agent", decision=self._decision)
             if type(messages) is not list or any(type(message) is not dict for message in messages):
                 raise ValueError("Fast model requires normalized user messages")
-            message = _json(SnowflakeAgentClient._normalize_messages(deepcopy(messages)))
+            from app.core.automap_evidence_tool import enabled, EvidenceToolContext, tool_hint, requested_targets
+            normalized = SnowflakeAgentClient._normalize_messages(deepcopy(messages))
+            operation_targets = requested_targets(normalized, self._target_ids)
+            tool = None
+            if enabled(self._service._settings, stage) and stage in {'source_mapping','transformation_rule'}:
+                tool = EvidenceToolContext(runtime=self, store=self._store, request=None, stage=stage,
+                    message_chars=0, message_bytes=0)
+                tool.body['targets'] = list(operation_targets)
+                tool.body['records'] = [record for record in tool.body['records'] if set(record['targets']).intersection(operation_targets)]
+                with_hint = deepcopy(normalized)
+                with_hint[0]['content'].append(tool_hint(tool.handle, operation_targets))
+                candidate_message = _json(with_hint)
+                if len(candidate_message) <= self._budget.max_chars and len(candidate_message.encode()) <= self._budget.max_bytes:
+                    normalized = with_hint
+                else:
+                    tool = None
+            message = _json(normalized)
+            if tool is not None:
+                tool.max_chars = max(0, min(32000, self._budget.max_chars-len(message)))
+                tool.max_bytes = max(0, min(32000, self._budget.max_bytes-len(message.encode())))
             if len(message) > self._budget.max_chars or len(message.encode("utf-8")) > self._budget.max_bytes:
                 raise AgentPayloadBudgetError("Complete normalized fast model messages exceed the budget")
             # The namespace includes the trusted factory job, not a request's job
             # or agent override. A second parse attempt gets a different identity.
             shard_id = _hash(_json([self.bundle.admission.job_id, operation, call_index]))
             request = ScanRequest(scope=self.bundle.scope, generation=self.bundle.scope.snapshot_id,
-                shard_id=shard_id, target_ids=self._target_ids, record_ids=(),
+                shard_id=shard_id, target_ids=operation_targets, record_ids=(),
                 message=message, output_budget=self._output_budget, deadline=self._deadline + self.admission_wait_seconds,
                 _cancel=self._cancel, _stop=self._stop, runtime_trace=RuntimeCallTrace(),
                 capacity_wait_limit_seconds=max(0,getattr(self._service._settings,'automap_queue_seconds',900)-self.admission_wait_seconds))
@@ -295,13 +315,32 @@ class FastModelRuntime:
             request = replace(request, request_archive_ref=request_ref)
             self._requests[call_index] = request
             trace = request.runtime_trace
-            if not self._snapshot_committed:
-                self._save_text(self._snapshot_text, trace=trace, read_phase=RuntimePhase.SNAPSHOT_READBACK)
+            from app.core.automap_runtime import SnowflakeReductionArchive
+            archive = self.bundle.archive
+            if self.admission_wait_seconds and hasattr(archive, 'with_deadline'):
+                archive = archive.with_deadline(archive._deadline + self.admission_wait_seconds)
+            initial = {self.snapshot_archive_ref: self._snapshot_text, request_ref: request_text}
+            if (not self._snapshot_committed and isinstance(archive, SnowflakeReductionArchive)
+                    and archive.can_put_many(initial)):
+                archive.put_many_verified(initial,
+                    on_read=lambda: trace.enter(RuntimePhase.REQUEST_READBACK))
                 self._snapshot_committed = True
+            else:
+                if not self._snapshot_committed:
+                    self._save_text(self._snapshot_text, trace=trace, read_phase=RuntimePhase.SNAPSHOT_READBACK)
+                    self._snapshot_committed = True
+                request.check_active()
+                trace.enter(RuntimePhase.REQUEST_WRITE)
+                self._save_text(request_text, trace=trace, read_phase=RuntimePhase.REQUEST_READBACK)
             request.check_active()
-            trace.enter(RuntimePhase.REQUEST_WRITE)
-            self._save_text(request_text, trace=trace, read_phase=RuntimePhase.REQUEST_READBACK)
-            request.check_active()
+            if tool is not None:
+                tool.request = request
+                try:
+                    tool.register(archive)
+                except Exception as exc:
+                    # Optional evidence availability never invalidates the complete
+                    # supplied packet. Never include native SQL/error text here.
+                    logger.warning('Auto-map optional evidence registration unavailable error_type=%s', type(exc).__name__)
             cached = backend.find_result(request) if hasattr(backend,'find_result') else None
             if cached is not None:
                 return cached, None, {'fast_diagnostics':{**self._metadata(request,call_index,request_ref,()),

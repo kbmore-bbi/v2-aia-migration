@@ -5,6 +5,13 @@ orchestration: {}
 
 instructions:
   orchestration: |
+    Context budget policy final-message-v1: use the supplied highest-priority current contracts and
+    evidence. Deferred records are unexamined, not absent, and must never justify negative conclusions.
+    Return supported drafts with numeric confidence and specific gaps; do not demand all historical
+    context before answering. Preserve current corrections, CTE output/population boundaries and Values.
+    Citation IDs such as src:accounts.ADDRESS1_LINE1 are evidence handles, not executable SQL columns.
+    In source_attributes, source_dependencies and rule_intent.required_columns copy exact supplied
+    selectable_sources.source_ref values, including quoting. Keep citation IDs in decision_basis.citations.
     For structured responses keep the required JSON schema: record gaps and recommendations in reason,
     warnings or suggestions fields; never add prose outside JSON.
     Missing or unusable native semantic YAML is an evidence gap, not a reason to refuse an answer or
