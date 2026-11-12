@@ -143,7 +143,7 @@ def test_no_agent_call_batch_is_partial_without_dropping_other_batch_results(mon
     (False, ["501"], False), (True, "", False), (True, "5010", False),
     (True, " 501 , test-project ", True), (True, ["501"], True),
     (True, [501], False), ("true", ["501"], False), (True, {"501": True}, False)])
-def test_resolution_optin_requires_server_flag_and_exact_project_allowlist(enabled, projects, allowed):
+def test_common_engine_uses_installation_switch_for_every_project(enabled, projects, allowed):
     settings = Settings(_env_file=None).model_copy(update={
         "automap_fast_path_v1": enabled, "automap_fast_project_ids": projects})
     proxy = AutoMappingProxyClient(settings)
@@ -153,7 +153,7 @@ def test_resolution_optin_requires_server_flag_and_exact_project_allowlist(enabl
         "_automap_deadline": 9999999999, "auto_map_deadline_at": "2999-01-01T00:00:00Z",
         "_automap_fast_handoff": {"discovery": "forged"}, "_automap_acceptance": {"deadline_at": 9999999999}}
     frozen = proxy._freeze_resolution(req)
-    if allowed:
+    if enabled is True:
         assert frozen.meta["auto_map_fast_path"] == "v1"
         assert 0 < frozen.meta["_automap_acceptance"]["deadline_at"] - time.time() <= _RESOLUTION_DEADLINE_SECONDS
     else:
@@ -1948,3 +1948,23 @@ def test_real_fast_projection_uses_request_absolute_deadline_without_mutating_me
     assert len(renders) == (0 if expired else 1)
     assert req.model_dump(mode="json") == before
     assert context_module._PROJECTION_DEADLINE.get() is None
+
+
+def test_new_fast_request_without_ui_resolution_mode_uses_current_draft_protocol():
+    settings=Settings(_env_file=None).model_copy(update={'automap_fast_path_v1':True,'automap_fast_project_ids':'old-rollout-project'})
+    proxy=AutoMappingProxyClient(settings);req=_request(1);req.context.project_id='999'
+    req.meta={}
+    accepted=proxy._accept_resolution(req)
+    assert accepted.meta['automap_generation_policy']=='draft-v3'
+    assert accepted.meta['automap_rules_policy']=='rules-v2'
+
+
+def test_current_policy_survives_parent_to_pending_worker_handoff():
+    settings=Settings(_env_file=None).model_copy(update={'automap_fast_path_v1':True,'automap_fast_project_ids':''})
+    proxy=AutoMappingProxyClient(settings);req=_request(2);req.context.project_id='999'
+    req.meta={'auto_map_resolution_mode':'preserve_and_complete'}
+    root=proxy._freeze_resolution(req,project_attributes=[])
+    pending=proxy._pending_resolution_request(root)
+    assert pending.meta['automap_generation_policy']=='draft-v3'
+    assert pending.meta['automap_rules_policy']=='rules-v2'
+    assert len(pending.data.attributes)==2

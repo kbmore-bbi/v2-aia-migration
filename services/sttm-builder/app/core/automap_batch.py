@@ -139,6 +139,27 @@ def _fast_failure_diagnostics(runtime, call_index):
         safe = {"call_index": call_index, "job_id": hash_value(metadata["job_id"], 32)}
         for key in ("generation", "shard_id", "request_digest", "snapshot_archive_ref", "request_archive_ref"):
             safe[key] = hash_value(metadata[key])
+        for key,expected in (('generation_policy','draft-v3'),('rules_policy','rules-v2')):
+            if metadata.get(key) == expected:safe[key]=expected
+        outcome = metadata.get('control_outcome')
+        if outcome in {'rolled_back', 'commit_uncertain', 'rollback_uncertain', 'unavailable'}:
+            safe['control_outcome'] = outcome
+        if metadata.get('pre_submission_failure') is True:
+            safe['pre_submission_failure'] = True
+        if type(metadata.get('sql_failure')) is dict:
+            from app.core.sql_failure import sql_failure_details
+            safe['sql_failure'] = sql_failure_details(type('Diagnostic', (), {'sql_failure': metadata['sql_failure']})())
+        if metadata.get('failure_operation') in {'thread_reconciliation', 'request_record', 'dispatch_preparation'}:
+            safe['failure_operation'] = metadata['failure_operation']
+        retries = metadata.get('control_retries')
+        if type(retries) is dict:
+            safe['control_retries'] = {key: value for key, value in retries.items()
+                if key in {'dispatch_preparation', 'permit_renewal'} and type(value) is int and 0 <= value <= 3}
+        timestamps = metadata.get('phase_started_at')
+        if type(timestamps) is dict:
+            import math
+            safe['phase_started_at'] = {key: value for key, value in timestamps.items()
+                if key in {phase.value for phase in RuntimePhase} and type(value) in (int,float) and math.isfinite(value) and 0 <= value <= 4102444800}
         safe["failure_code"] = enum_value(metadata["failure_code"], ScanTransportReason, DiagnosticReason).value
         for key, kind in (("runtime_phase", RuntimePhase), ("stop_reason", ScanStopReason), ("failure_kind", RuntimeFailureKind)):
             if key in metadata:
@@ -161,6 +182,8 @@ def _fast_failure_diagnostics(runtime, call_index):
             return value
         if "runtime_seconds" in metadata:
             safe["runtime_seconds"] = duration(metadata["runtime_seconds"])
+        if "control_session_wait_seconds" in metadata:
+            safe["control_session_wait_seconds"] = duration(metadata["control_session_wait_seconds"])
         if "phase_seconds" in metadata:
             phases = metadata["phase_seconds"]
             if type(phases) is not dict or len(phases) > len(RuntimePhase):
@@ -256,18 +279,17 @@ class _FastAutoMapContext(AutoMapContext):
 
 
 def fast_project_enabled(settings, project_id):
-    """Allow an explicit global scope or exact project membership; missing flags fail closed."""
-    if getattr(settings, "automap_fast_path_v1", False) is not True:
+    """One configured Auto-map engine for all projects; authorization is upstream.
+
+    The former project rollout list is retained as a compatibility setting, not
+    a selector for different mapping algorithms. The installation switch remains.
+    """
+    if getattr(settings, "automap_fast_path_v1", False) is not True or type(project_id) is not str:
         return False
-    projects = getattr(settings, "automap_fast_project_ids", "")
-    if projects == "*":
-        return isinstance(project_id, str) and re.fullmatch(r"[1-9][0-9]{0,37}", project_id) is not None
-    if isinstance(projects, str):
-        projects = projects.split(",")
-    if not isinstance(projects, (list, tuple)) or any(
-            not isinstance(item, str) or "*" in item for item in projects):
-        return False
-    return bool(project_id) and str(project_id) in {item.strip() for item in projects if item.strip()}
+    if re.fullmatch(r"[1-9][0-9]{0,37}", project_id):
+        return True
+    legacy_scopes = getattr(settings, 'automap_fast_project_ids', ())
+    return isinstance(legacy_scopes, (list,tuple)) and project_id in legacy_scopes and bool(project_id.strip())
 
 
 def canonical_model_wire_request(req, *, allow_sample_rows=None, wire=True):
@@ -516,6 +538,7 @@ def invoke_batch(service, req, decision=None):
 
     reason = "Batch did not return a grounded mapping"
     stage = "discovery"
+    logger.info("Auto-map evidence preparation request_id=%s at=%.6f", req.request_id, time.time())
     try:
         if fast_enabled:
             from app.core.automap_fast_context import FastContextPlan, request_deadline, validate_derived_output_contracts
@@ -641,6 +664,7 @@ def invoke_batch(service, req, decision=None):
                 if fast_plan.blocks.active & fast_plan.blocks.reviews.keys():
                     review_only_targets.update(repair_targets or attributes)
             response_targets = repair_targets
+            logger.info("Auto-map evidence ready request_id=%s at=%.6f", req.request_id, time.time())
             stage = "source_mapping_agent"
             peak_bytes = max(peak_bytes, len(encoded(messages).encode("utf-8")))
             peak_chars = max(peak_chars, len(encoded(messages)))
@@ -1258,6 +1282,13 @@ def invoke_batch(service, req, decision=None):
         envelope["warnings"] = warnings
         envelope["meta"] = {"parallel_preparation": parallel_meta}
         final_payload = {**(final_payload or {}), "warnings": warnings, "parallel_preparation": parallel_meta}
+    actual_posts = None
+    completed_responses = None
+    from app.core.automap_fast_transport import FastModelRuntime, FastSessionModelRuntime
+    if issubclass(type(fast_runtime), FastModelRuntime) and not issubclass(type(fast_runtime), FastSessionModelRuntime):
+        traces = [request.runtime_trace for request in fast_runtime._requests.values() if getattr(request, 'runtime_trace', None) is not None]
+        actual_posts = sum(trace.model_post_attempts for trace in traces)
+        completed_responses = sum(trace.terminal_responses for trace in traces)
     payload = BatchPayload({
         **(final_payload or {}),
         "auto_map_admitted_evidence": {target: {category: store.evidence[target][category]
@@ -1266,7 +1297,10 @@ def invoke_batch(service, req, decision=None):
         "auto_map_retrieval": {
             **({"auto_map_fast_path": fast_meta, "warnings": fast_meta["warnings"]} if fast_enabled else {}),
             **({"parallel_preparation": parallel_meta, "warnings": parallel_meta["warnings"]} if parallel_enabled else {}),
-            "strategy": STRATEGY_VERSION, "target_count": len(mappings), "model_call_count": model_calls + block_review_calls,
+            "strategy": STRATEGY_VERSION, "target_count": len(mappings),
+            "planned_model_call_count": model_calls + block_review_calls,
+            "actual_model_post_count": actual_posts, "completed_model_response_count": completed_responses,
+            "model_call_count": actual_posts if actual_posts is not None else model_calls + block_review_calls,
             "operation_count": operation_count, "peak_message_bytes": peak_bytes, "targets": audits,
             "source_preparation_issues": preparation_issues,
             "search_work": store.search_work, "additional_search_rounds": store.search_rounds,

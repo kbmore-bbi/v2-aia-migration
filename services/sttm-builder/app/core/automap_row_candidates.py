@@ -186,6 +186,9 @@ def capture_raw_proposals(row, target=None):
 
 
 def score_candidate(option, issues, *, req=None, store=None, target=None):
+    if (option.decision_basis or {}).get('history_review_required'):
+        issues = [*issues, CandidateScoringIssue(code='history_review_required', category='evidence', severity='warning',
+            message='Historical reuse is unverified; review the draft against the supplied evidence.')]
     unique = { (issue.category, issue.code, issue.message): issue for issue in issues }
     issues = list(unique.values())
     cap = min([1.0, *(.49 if issue.category in {"source", "sql", "value"} and issue.severity == "error"

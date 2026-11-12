@@ -494,10 +494,10 @@ def test_failure_archive_unavailable_preserves_original_error_and_deadline(harne
     harness.state.mode = "tool_block"
     model = build(harness)
     archive = model.bundle.archive
-    original_put, original_get = archive.put, archive.get
+    original_put, original_get = archive._put, archive._read_many
     refs = []
 
-    def put(reference, text):
+    def put(session, reference, text):
         if json.loads(text)["value"]["protocol"] == "automap_fast_model_failure_v1":
             refs.append(reference)
             assert archive is model.bundle.archive
@@ -505,14 +505,13 @@ def test_failure_archive_unavailable_preserves_original_error_and_deadline(harne
                 raise RuntimeError("PRIVATE archive credentials")
             if failure == "deadline":
                 archive._deadline = time.monotonic() - 1
-        original_put(reference, text)
+        original_put(session, reference, text)
 
-    def get(reference):
-        if failure == "ack" and reference in refs:
-            return None
-        return original_get(reference)
+    def get(session, references):
+        result = original_get(session, references)
+        return {key: None if failure == 'ack' and key in refs else value for key,value in result.items()}
 
-    archive.put, archive.get = put, get
+    archive._put, archive._read_many = put, get
     archive.with_deadline = Mock(side_effect=AssertionError("Must not extend archive deadline"))
     with pytest.raises(TerminalResponseError) as caught:
         model.run(MESSAGES, 1)
@@ -570,20 +569,21 @@ def test_baseexception_still_stops_and_quarantines_without_retry(harness):
 def test_all_archive_boundaries_report_safe_failure_phase(harness, phase, protocol, readback, posts):
     model = build(harness)
     archive = model.bundle.archive
-    original_put, original_get = archive.put, archive.get
+    original_put, original_get = archive._put, archive._read_many
     failing = set()
 
-    def put(reference, text):
+    def put(session, reference, text):
         if json.loads(text)["value"]["protocol"] == protocol:
             failing.add(reference)
             if not readback:
                 raise RuntimeError("PRIVATE archive failure")
-        return original_put(reference, text)
+        return original_put(session, reference, text)
 
-    def get(reference):
-        return None if readback and reference in failing else original_get(reference)
+    def get(session, references):
+        result = original_get(session, references)
+        return {key: None if readback and key in failing else value for key,value in result.items()}
 
-    archive.put, archive.get = put, get
+    archive._put, archive._read_many = put, get
     with pytest.raises((RuntimeError, ValueError)):
         model.run(MESSAGES, 1)
     metadata = model.failure_diagnostics
@@ -672,15 +672,15 @@ def test_stop_diagnostics_distinguish_cancellation_deadline_and_internal_stop(ha
 def test_expired_failure_finalization_skips_archive_acquisition(harness):
     model = build(harness)
     archive = model.bundle.archive
-    original = archive.put
+    original = archive.put_verified
     writes = []
 
-    def put(reference, text):
+    def put(reference, text, **kwargs):
         writes.append(json.loads(text)["value"]["protocol"])
         archive._deadline = time.monotonic() - 1
-        original(reference, text)
+        original(reference, text, **kwargs)
 
-    archive.put = put
+    archive.put_verified = put
     archive._factory = Mock(side_effect=AssertionError("expired archive must not acquire a session"))
     with pytest.raises(runtime.ArchiveDeadlineExpired):
         model.run(MESSAGES, 1)
@@ -789,3 +789,26 @@ def test_generic_terminal_reconciliation_requires_original_prompt_not_scan_schem
         assert any(slot["STATE"] == "QUARANTINED" for slot in harness.database.slots)
         if mutation == "wrong_backend":
             assert not any(outgoing.method == "GET" for outgoing in harness.wire)
+
+
+def test_verified_archive_readback_uses_one_exclusive_lease_and_acknowledged_commit(harness):
+    model=build(harness);archive=model.bundle.archive;original=archive._factory;leases=[]
+    @contextmanager
+    def factory():
+        with original() as session:
+            leases.append(session)
+            yield session
+    archive._factory=factory
+    archive.put_verified(model.snapshot_archive_ref,model._snapshot_text)
+    assert len(leases)==1
+    assert archive.get(model.snapshot_archive_ref)==model._snapshot_text
+    assert len(leases)==2
+
+
+def test_completed_trace_does_not_charge_later_work_to_final_check(monkeypatch):
+    from app.core.automap_scan import RuntimeCallTrace, RuntimePhase
+    trace=RuntimeCallTrace();trace.enter(RuntimePhase.FINAL_CHECK);trace.finish()
+    before=trace.snapshot()
+    clock=time.monotonic
+    monkeypatch.setattr(time,'monotonic',lambda:clock()+100)
+    assert trace.snapshot()==before

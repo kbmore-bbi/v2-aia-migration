@@ -484,7 +484,7 @@ class STTMBuilderService:
             response.warnings = self._auto_map_response_warnings(response.warnings)
             if parallel or req.meta.get("auto_map_fast_path") == "v1":
                 response.meta["assistant_context"] = self._auto_map_assistant_context(response.warnings)
-            finalized = self._postflight_guard.finalize_sttm_response(response, decision)
+            finalized = self._postflight_guard.finalize_sttm_response(self._with_semantic_gap_notice(req, response), decision)
             self._persist_response_artifact(req, finalized)
             finalized._auto_map_admitted_evidence = raw_payload.get("auto_map_admitted_evidence", {})
             finalized._auto_map_execution = getattr(raw_payload, "execution", None)
@@ -711,7 +711,7 @@ class STTMBuilderService:
                 semantic_refresh=semantic_refresh,
                 decision=decision,
             )
-            finalized = self._postflight_guard.finalize_sttm_response(response, decision)
+            finalized = self._postflight_guard.finalize_sttm_response(self._with_semantic_gap_notice(req, response), decision)
             final_visible_text = self._visible_response_text(finalized)
             artifact_id = self._persist_response_artifact(
                 req,
@@ -814,7 +814,7 @@ class STTMBuilderService:
                 artifact=artifact,
             ),
         )
-        finalized = self._postflight_guard.finalize_sttm_response(response, decision)
+        finalized = self._postflight_guard.finalize_sttm_response(self._with_semantic_gap_notice(req, response), decision)
         artifact_id = self._persist_response_artifact(
             req,
             finalized,
@@ -1306,6 +1306,9 @@ class STTMBuilderService:
     def _validate_auto_map_candidate(self, req, store, attribute, candidate):
         from app.core.automap_retrieval import target_name
         target = target_name(attribute.target_attribute)
+        if req.meta.get('automap_generation_policy') == 'draft-v3':
+            from app.core.automap_rule_handoff import review_optional_history_claims
+            review_optional_history_claims(candidate, recipe_ids=store.recipe_ids(target), precedent_ids=store.precedent_ids(target))
         missing = store.missing_reads(target, candidate.model_dump(mode="json"))
         supplied_ids = store.evidence_ids(target)
         used_ids = set(candidate.used_learning_ids + candidate.used_inference_ids
@@ -1649,6 +1652,11 @@ class STTMBuilderService:
                 updated = updated.model_copy(update={'mapping_mode': 'source', 'constant_value': None,
                     'attribute_name': None, 'rule_stage': selected.rule_stage,
                     'rule_stage_reason': 'Custom expression completed by AGT_TRANSFORMATION_RULE.'})
+            if draft_rules and evidence_store is not None:
+                from app.core.automap_rule_handoff import review_optional_history_claims, match_retrieved_recipe
+                match_retrieved_recipe(updated, evidence_store, target_name(rule.target_attribute), req.context)
+                review_optional_history_claims(updated, recipe_ids=evidence_store.recipe_ids(target_name(rule.target_attribute)),
+                    precedent_ids=evidence_store.precedent_ids(target_name(rule.target_attribute)))
             return updated
 
         from app.core.automap_row_candidates import retain_proposals, record_proposal
@@ -2017,10 +2025,22 @@ class STTMBuilderService:
             from app.core.automap_batch import _fast_failure_diagnostics
             diagnostics = _fast_failure_diagnostics(runtime, runtime.next_call_index - 1) if failure else None
             stage_calls = getattr(runtime, "_stage_calls", {})
-            retrieval_meta.update(source_model_call_count=stage_calls.get("source_mapping", retrieval_meta.get("model_call_count", 0)),
-                                  evidence_review_call_count=stage_calls.get("evidence_review", 0),
-                                  transformation_model_call_count=stage_calls.get("transformation_rule", 0),
-                                  model_call_count=runtime.next_call_index - 1)
+            requests = getattr(runtime, '_requests', {})
+            traces = [(getattr(runtime, '_request_stages', {}).get(index), request.runtime_trace)
+                for index, request in requests.items() if getattr(request, 'runtime_trace', None) is not None]
+            if traces:
+                actual_posts = sum(trace.model_post_attempts for _, trace in traces)
+                retrieval_meta.update(planned_model_call_count=runtime.next_call_index - 1,
+                    actual_model_post_count=actual_posts, model_call_count=actual_posts,
+                    completed_model_response_count=sum(trace.terminal_responses for _, trace in traces),
+                    **{key:sum(trace.model_post_attempts for kind,trace in traces if kind == stage)
+                       for key,stage in (('source_model_call_count','source_mapping'),
+                           ('evidence_review_call_count','evidence_review'),('transformation_model_call_count','transformation_rule'))})
+            else:
+                retrieval_meta.update(source_model_call_count=stage_calls.get("source_mapping", retrieval_meta.get("model_call_count", 0)),
+                                      evidence_review_call_count=stage_calls.get("evidence_review", 0),
+                                      transformation_model_call_count=stage_calls.get("transformation_rule", 0),
+                                      model_call_count=runtime.next_call_index - 1)
         rule_submissions = None
         if runtime is not None:
             scheduled_rules = getattr(runtime, '_stage_calls', {}).get('transformation_rule', 0)
@@ -3211,7 +3231,8 @@ class STTMBuilderService:
                 req_with_context,
                 response,
             )
-            if analyst_delegation is not None or analyst_fallback:
+            from app.core.semantic_evidence import missing_semantic_assets
+            if (analyst_delegation is not None or analyst_fallback) and not missing_semantic_assets(req_with_context.context, semantic_refresh):
                 yield emit(
                     out_event("status", "tool.started"),
                     self._status_event(
@@ -3240,7 +3261,7 @@ class STTMBuilderService:
                         ),
                     ),
                 )
-            response = self._postflight_guard.finalize_sttm_response(response, decision)
+            response = self._postflight_guard.finalize_sttm_response(self._with_semantic_gap_notice(req_with_context, response), decision)
             response.meta = self._merge_agent_meta(
                 response.meta,
                 {
@@ -3606,14 +3627,17 @@ class STTMBuilderService:
                     semantic_model_yaml = candidate_yaml
                 bundle_hash = str(bundle.get("bundle_hash") or bundle_hash or "")
                 bundle_label = str(bundle.get("bundle_label") or bundle_label or "")
+        from app.core.semantic_evidence import missing_semantic_assets
+        missing = missing_semantic_assets(req.context)
         return SimpleNamespace(
+            missing_assets=missing, analyst_ready=not missing,
             bundle_id=req.context.semantic_bundle_id,
             bundle_hash=bundle_hash,
             bundle_label=bundle_label,
             requested_level=requested_level,
             achieved_level=requested_level,
-            status=SemanticBundleStatus.READY,
-            semantic_view_name=req.context.semantic_view_name,
+            status=SemanticBundleStatus.PARTIAL if missing else SemanticBundleStatus.READY,
+            semantic_view_name=None if missing else req.context.semantic_view_name,
             semantic_model_yaml=semantic_model_yaml,
             lineage=[],
             datahub_context=req.context.datahub_context,
@@ -4826,7 +4850,31 @@ class STTMBuilderService:
             return True
         return bool(req.meta.get("allow_direct_analyst_bypass"))
 
+    @staticmethod
+    def _with_semantic_gap_notice(req, response):
+        from app.core.semantic_evidence import missing_semantic_assets
+        missing = missing_semantic_assets(req.context)
+        if not missing:
+            return response
+        response.meta = {**(response.meta or {}), "semantic_evidence_coverage": {
+            "status": "partial", "missing_assets": missing, "analyst_ready": False}}
+        visible = ", ".join(missing[:8]) + (f" and {len(missing) - 8} more selected assets" if len(missing) > 8 else "")
+        notice = "Semantic evidence gap: native YAML missing or unusable for " + visible + ". Generate or refresh these assets to improve recommendations; review assumptions against current bindings."
+        if not any(item.code == "SEMANTIC_EVIDENCE_GAP" for item in response.warnings):
+            response.warnings.append(ApiWarning(code="SEMANTIC_EVIDENCE_GAP", message=notice))
+        if req.data.intent == Interface.CHAT and response.data is not None:
+            message = response.data.message or ""
+            if notice not in message:
+                response.data.message = (message.rstrip() + "\n\n" + notice).lstrip()
+        return response
+
     def _request_scoped_analyst_config(self, req, semantic_refresh, decision):
+        from app.core.semantic_evidence import missing_semantic_assets
+        if req.data.intent == Interface.CHAT and missing_semantic_assets(req.context, semantic_refresh):
+            # Use the same caller's deployed builder instructions/tools, without
+            # binding an unrelated default Analyst view or materializing partial YAML.
+            return SnowflakeAgentClient.without_analyst(
+                self._agent.get_specification(self._resolved_agent_name(req)))
         if not self._settings.agent_request_scoped_analyst_v1 or req.data.intent != Interface.CHAT:
             return None
         self._model_guard.assert_model_target_allowed(
@@ -4953,6 +5001,9 @@ class STTMBuilderService:
         semantic_refresh: Any | None,
         decision: GovernanceDecision,
     ) -> STTMBuilderResponse:
+        from app.core.semantic_evidence import missing_semantic_assets
+        if missing_semantic_assets(req.context, semantic_refresh):
+            return self._with_semantic_gap_notice(req, response)
         if self._settings.agent_request_scoped_analyst_v1:
             # Native tool results have already returned through the orchestrator.
             # Never duplicate execution through the legacy backend fallback.
@@ -5048,6 +5099,9 @@ class STTMBuilderService:
         the already-prepared semantic bundle with Cortex Analyst instead of silently
         finishing without SQL or an Open-in-Builder action.
         """
+        from app.core.semantic_evidence import missing_semantic_assets
+        if missing_semantic_assets(req.context):
+            return False
         if not cls._is_derived_source_request(req):
             return False
         data = response.data

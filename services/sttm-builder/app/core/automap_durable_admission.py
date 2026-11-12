@@ -95,6 +95,16 @@ class DurableRunAdmission(RuntimeCallAdmission):
             if n!=1:raise StalePermit('No-dispatch proof changed')
             self._event(session,permit,'NOT_DISPATCHED_RELEASE',{'proof':'new_protocol_without_committed_thread'})
 
+    def record_preparation(self, permit, reference, archive_ref, seconds):
+        from app.core.automap_admission import ThreadReference
+        if type(reference) is not ThreadReference or not re.fullmatch('[0-9a-f]{64}', archive_ref or ''):
+            raise ValueError('Exact thread and archived request required')
+        if type(seconds) is not int or not 10 <= seconds <= 600:
+            raise ValueError('Bounded execution deadline required')
+        self._change(permit, "RECONCILIATION_REF = ?, REQUEST_ARCHIVE_REF = ?, RUN_DEADLINE = DATEADD('second', ?, CURRENT_TIMESTAMP()), LEASE_EXPIRES_AT = DATEADD('second', ?, CURRENT_TIMESTAMP())",
+            [reference.serialize(), archive_ref, seconds, self.lease_seconds],
+            "STATE = 'HELD' AND LEASE_EXPIRES_AT > CURRENT_TIMESTAMP() AND RECONCILIATION_REF IS NULL AND REQUEST_ARCHIVE_REF IS NULL AND MODEL_RUN_ID IS NULL")
+
     def record_request(self, permit, archive_ref, seconds):
         if not re.fullmatch('[0-9a-f]{64}', archive_ref or ''):
             raise ValueError('Exact content-addressed request required')

@@ -8,7 +8,7 @@ import time
 
 import httpx
 
-from app.core.automap_admission import ThreadReference, request_digest, RemoteCallNotDispatched
+from app.core.automap_admission import ThreadReference, request_digest, RemoteCallNotDispatched, AdmissionError
 from app.core.automap_scan_transport import (
     SnowflakeScanTransport, ScanTransportError, TerminalCallFailure, DiagnosticPhase,
     DiagnosticOperation, _request_body, _thread_terminal, _load_json, _http_error_reason,
@@ -16,6 +16,7 @@ from app.core.automap_scan_transport import (
 
 
 class BackgroundRunTransport(SnowflakeScanTransport):
+    atomic_dispatch_preparation = True
     def _thread_recovery_cap(self):
         # A persisted thread includes JSON-escaped original 180K input plus the
         # output. Its read allowance must be separate from the 120K model output.
@@ -131,6 +132,10 @@ class BackgroundRunTransport(SnowflakeScanTransport):
             sort_keys=True,separators=(',',':'),ensure_ascii=False)
         ref=hashlib.sha256(body.encode()).hexdigest()
         archive=self.result_archive.with_deadline(request.effective_deadline)
+        from app.core.automap_runtime import SnowflakeReductionArchive
+        if isinstance(archive, SnowflakeReductionArchive):
+            archive.put_verified(ref,body)
+            return text
         archive.put(ref,body)
         if archive.get(ref)!=body: raise ScanTransportError('Model result receipt not acknowledged')
         return text
@@ -154,11 +159,8 @@ class BackgroundRunTransport(SnowflakeScanTransport):
                 operation=DiagnosticOperation.THREAD_CREATE,**v))
             reference = ThreadReference(data['thread_id'],self._config.agent,request_digest(request))
             if request.runtime_trace is not None: request.runtime_trace.enter(RuntimePhase.THREAD_PERSIST)
-            if request.runtime_trace is not None: request.runtime_trace.failure_operation = 'thread_reconciliation'
-            lifecycle.record_reconciliation(reference)
-            # Persist exact recovery context and single-use intent BEFORE model POST.
-            if request.runtime_trace is not None: request.runtime_trace.failure_operation = 'request_record'
-            pool.record_request(permit,request.request_archive_ref,self.run_seconds)
+            if request.runtime_trace is not None: request.runtime_trace.failure_operation = 'dispatch_preparation'
+            lifecycle.record_preparation(reference, request.request_archive_ref, self.run_seconds)
             body = _request_body(request,new_thread=True)
             body = body[:-1] + (f',"thread_id":{reference.thread_id},"parent_message_id":0,"background":true}}').encode()
         except Exception as exc:
@@ -167,6 +169,8 @@ class BackgroundRunTransport(SnowflakeScanTransport):
                 request.runtime_trace.sql_failure = sql_failure_details(exc)
             failure = RemoteCallNotDispatched('Auto-map preparation failed before model submission')
             failure.sql_failure = sql_failure_details(exc)
+            failure.admission_cause = exc if isinstance(exc, AdmissionError) else None
+            failure.control_outcome = getattr(exc, 'control_outcome', None)
             raise failure from None
         run_id = None
         try:

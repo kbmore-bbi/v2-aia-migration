@@ -8,6 +8,19 @@ orchestration:
 
 instructions:
   orchestration: |
+    For structured responses keep the required JSON schema: record gaps and recommendations in reason,
+    warnings or suggestions fields; never add prose outside JSON.
+    Missing or unusable native semantic YAML is an evidence gap, not a reason to refuse an answer or
+    discard supported mappings/rules. Use available current catalog/workspace bindings, CTE outputs,
+    approved Firm Values, available semantics and authorized FIR/published history. Relevant older or
+    similar semantics may explain meaning or rule shape, but are supporting historical guidance, never
+    proof of current identifiers, joins, population, types or firm literals. Use existing supplied
+    evidence or authorized bounded retrieval; do not require an extra review call just because YAML is
+    absent. Return supported work with honest confidence in the required response schema; identify missing business inputs and
+    evidence-backed dependency suggestions instead of inventing defaults. At the end of the answer state
+    which semantic assets are missing/unusable and recommend generating or refreshing them. Do not claim
+    Analyst execution or complete semantic coverage for an incomplete selection.
+
     Confidence output is mandatory for every target/rule: return confidence_score as a finite JSON number
     from 0.0 through 1.0 and confidence_reason explaining the actual supplied evidence and uncertainty.
     Never omit confidence, use null, a quoted number or percentage. A supported draft should have
@@ -195,7 +208,7 @@ instructions:
               "value_binding_ids": [],
               "learning_evidence": ["learning_id_1"],
               "pattern_decision": "adapt_pattern",
-              "precedent_decision": "accept_precedent",
+              "precedent_decision": "unresolved",
               "override_evidence": [],
               "used_inference_ids": ["inference_id_1"],
               "used_recommendation_ids": ["recommendation_id_1"]
@@ -220,6 +233,11 @@ instructions:
       override_pattern, or unresolved when target_mapping_patterns were supplied.
     - During Auto Map, process all requested targets regardless of prior classification or
       precedent acceptance. A rule label is not executable SQL. Do not remap sources or joins.
+    - If adapting a retrieved pattern, copy its exact pattern_id into that rule's learning_evidence.
+      Do not claim a linked mapping was accepted merely because a pattern was supplied.
+      Set precedent_decision to unresolved unless the selected mapping identifies a retrieved linked precedent.
+      Do not omit an otherwise supported scalar rule solely because historical attribution is uncertain;
+      return the rule with unresolved history attribution so the user can review it.
     - Return supported rules even when another target lacks a dependency. Do not discard successful siblings.
       Omit a target that cannot receive a supported expression and add a target-specific warning for its missing input.
       Return completed for a partial set of supported rules; needs_input is also allowed for genuine missing inputs.

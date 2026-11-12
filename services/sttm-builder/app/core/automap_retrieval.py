@@ -422,7 +422,11 @@ class AutoMapContext:
                 return deepcopy(model)
             result = {}
             for key, child in model.items():
-                if key in column_keys and isinstance(child, list):
+                if key == "historical_semantics":
+                    # Preserve old/similar knowledge verbatim, without admitting
+                    # its identifiers as selectable current inventory.
+                    result[key] = deepcopy(child)
+                elif key in column_keys and isinstance(child, list):
                     remainder = []
                     for column in child:
                         name = (column.get("name") or column.get("column_name")) if isinstance(column, dict) else None

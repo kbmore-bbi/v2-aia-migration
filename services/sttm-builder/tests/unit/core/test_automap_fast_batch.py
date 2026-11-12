@@ -1132,7 +1132,8 @@ def test_native_failure_metadata_does_not_relabel_or_release_unknown_outcome(tra
     _, _, (raw, _, payload) = invoke(builder=builder)
     diagnostic = payload["auto_map_retrieval"]["auto_map_fast_path"]["fast_diagnostics"]
     assert diagnostic["failure_code"] == code
-    assert payload["auto_map_retrieval"]["model_call_count"] == 1
+    assert payload["auto_map_retrieval"]["model_call_count"] == posts
+    assert payload["auto_map_retrieval"]["planned_model_call_count"] == 1
     assert len(transport_harness.state.models) == posts
     assert any(slot["STATE"] in ("HELD", "QUARANTINED") for slot in transport_harness.database.slots)
     if mode == "release_lost_ack":

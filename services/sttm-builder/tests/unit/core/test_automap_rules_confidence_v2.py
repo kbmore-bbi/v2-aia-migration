@@ -239,7 +239,7 @@ def test_partial_specialist_response_keeps_valid_sibling_through_failed_repair(t
     assert len(posts[1]['data']['attributes']) == 1
 
 
-def test_rules_protocol_is_assigned_only_to_new_backend_accepted_resolution():
+def test_new_fast_requests_use_the_same_protocol_with_or_without_resolution_mode():
     from app.core.auto_mapping_proxy import AutoMappingProxyClient
     from app.core.config import Settings
     req = STTMBuilderEnvelopeRequest.model_validate(fast_payload())
@@ -252,4 +252,87 @@ def test_rules_protocol_is_assigned_only_to_new_backend_accepted_resolution():
     req.meta.pop('auto_map_resolution_mode')
     req.meta['automap_rules_policy'] = 'rules-v2'
     legacy = proxy._accept_resolution(req)
-    assert 'automap_rules_policy' not in legacy.meta
+    assert legacy.meta['automap_rules_policy'] == 'rules-v2'
+    assert legacy.meta['automap_generation_policy'] == 'draft-v3'
+
+
+def test_source_scheduling_excludes_already_budgeted_admission_queue_time(transport_harness):
+    from unittest.mock import Mock
+    import time
+    h=transport_harness
+    builder,models,req,source=setup(h,1);req=draft_request(req);h.state.answer=source
+    asyncio.run(builder.invoke_auto_map_parallel(req))
+    runtime=models[0]
+    runtime._source_schedule_deadline=time.monotonic()-1
+    next(iter(runtime._requests.values())).runtime_trace.capacity_wait_seconds=3
+    original=runtime._lock;runtime._lock=Mock();runtime._lock.acquire.return_value=False
+    try:
+        with pytest.raises(ValueError,match='one operation'):
+            runtime.run([],runtime.next_call_index,stage='source_mapping')
+    finally:runtime._lock=original
+    assert not runtime._stop.is_set()
+
+
+def test_optional_uncited_history_claim_does_not_block_executable_draft():
+    from app.core.automap_rule_handoff import review_optional_history_claims
+    mapping=AttributeMapping(confidence_score=.95,source_attributes=['src.NAME'],preprocessing_rule='TRIM(src.NAME)',
+        pattern_decision='adapt_pattern',precedent_decision='accept_precedent')
+    review_optional_history_claims(mapping,recipe_ids={'available-recipe'},precedent_ids=set())
+    assert mapping.preprocessing_rule=='TRIM(src.NAME)'
+    assert mapping.pattern_decision==mapping.precedent_decision=='unresolved'
+    assert mapping.used_learning_ids==[]  # no invented attribution
+    assert mapping.decision_basis['history_review_required']
+    option=MappingCandidate.model_validate({**mapping.model_dump(),'candidate_id':'draft','confidence_score':.95,'original_confidence_score':.95,'validation_status':'valid'})
+    scored=score_candidate(option,[])
+    assert 0 < scored.adjusted_confidence_score <= .79
+
+
+def test_valid_history_citations_and_required_override_decisions_are_preserved():
+    from app.core.automap_rule_handoff import review_optional_history_claims
+    mapping=AttributeMapping(confidence_score=.95,source_attributes=['src.NAME'],used_learning_ids=['recipe'],pattern_decision='adapt_pattern',
+        precedent_decision='accept_precedent',precedent_mapping_id='linked')
+    review_optional_history_claims(mapping,recipe_ids={'recipe'},precedent_ids={'linked'})
+    assert mapping.pattern_decision=='adapt_pattern' and mapping.precedent_decision=='accept_precedent'
+    mapping.pattern_decision='override_pattern';mapping.precedent_decision='override_precedent'
+    review_optional_history_claims(mapping,recipe_ids=set(),precedent_ids=set())
+    assert mapping.pattern_decision=='override_pattern' and mapping.precedent_decision=='override_precedent'
+
+
+def test_optional_history_attribution_does_not_trigger_an_extra_rule_repair(transport_harness):
+    h=transport_harness;builder,models,req,source=setup(h,1);req=draft_request(req)
+    source=json.loads(source)
+    mapping=source['data']['result']['mappings']['NAME0']
+    mapping.update(pattern_decision='adapt_pattern',precedent_decision='accept_precedent',used_learning_ids=[])
+    def hook(outgoing):
+        if 'AGT_SOURCE_MAPPING' in outgoing.url.path:h.state.answer=json.dumps(source)
+        else:
+            packet=unpack(json.loads(outgoing.content)['messages'])
+            answer=json.loads(rules('NAME0'))
+            answer['data']['result']['rules'][0]['rule_candidate_id']=packet['data']['attributes'][0]['selected_mapping']['rule_candidate_id']
+            h.state.answer=json.dumps(answer)
+    h.state.hook=hook
+    final=asyncio.run(builder.invoke_auto_map_parallel(req))
+    row=final.result.mappings['NAME0']
+    assert row.rule_stage=='rule_complete'
+    assert row.decision_basis['history_review_required']
+    assert models[0]._stage_calls['transformation_rule']==1
+
+
+def test_backend_recipe_match_is_exact_authorized_and_keeps_attribution_separate():
+    from app.core.automap_rule_handoff import match_retrieved_recipe
+    from app.schema.sttm_builder import STTMBuilderContext,RelationGraphContext,RelationNode,RelationNodeKind
+    context=STTMBuilderContext(relation_graph=RelationGraphContext(nodes=[RelationNode(relation_id='cte',kind=RelationNodeKind.DERIVED_SOURCE,
+        alias='cte_src',original_cte_name='src',output_columns=[{'name':'NAME','data_type':'VARCHAR'}])]))
+    pattern={'pattern_id':'recipe','validation_status':'validated','mapping_recipe':{'expression':"$FirmPrefix || COALESCE(TRIM(src.NAME), 'Unknown')"}}
+    store=SimpleNamespace(recipe_ids=lambda target:{'recipe'},evidence_ids=lambda target:{'recipe'},
+        evidence={'DISPLAY_NAME':{'canonical_target_mapping_patterns':[{'pattern':pattern,'applicable':True}]}})
+    row=AttributeMapping(confidence_score=.8,source_attributes=['cte_src.NAME'],preprocessing_rule="$FirmPrefix || COALESCE(TRIM(cte_src.\"NAME\"), 'Unknown')")
+    match_retrieved_recipe(row,store,'DISPLAY_NAME',context)
+    assert row.used_learning_ids==['recipe'] and row.decision_basis['backend_matched_recipe_ids']==['recipe']
+    row=row.model_copy(update={'used_learning_ids':[],'decision_basis':{},'preprocessing_rule':"$FirmPrefix || COALESCE(TRIM(cte_src.NAME), 'Different')"})
+    match_retrieved_recipe(row,store,'DISPLAY_NAME',context)
+    assert row.used_learning_ids==[]
+    store.evidence_ids=lambda target:set()
+    row.preprocessing_rule=pattern['mapping_recipe']['expression']
+    match_retrieved_recipe(row,store,'DISPLAY_NAME',context)
+    assert row.used_learning_ids==[]

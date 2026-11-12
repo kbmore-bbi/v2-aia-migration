@@ -309,6 +309,26 @@ class SnowflakeAgentClient:
         return deepcopy(spec)
 
     @staticmethod
+    def without_analyst(spec: dict[str, Any]) -> dict[str, Any]:
+        """Keep caller-authorized tools, excluding Analyst for incomplete coverage."""
+        from app.core.semantic_evidence import SEMANTIC_GAP_GUIDANCE
+        config = deepcopy({key: spec[key] for key in (
+            "models", "instructions", "orchestration", "tools", "tool_resources",
+        ) if key in spec})
+        config.setdefault("tools", [])
+        config.setdefault("tool_resources", {})
+        SnowflakeAgentClient._validated_run_config(config)
+        removed = {tool["tool_spec"]["name"] for tool in config["tools"]
+                   if tool.get("tool_spec", {}).get("type") == "cortex_analyst_text_to_sql"}
+        config["tools"] = [tool for tool in config["tools"]
+                           if tool.get("tool_spec", {}).get("name") not in removed]
+        for name in removed:
+            config["tool_resources"].pop(name, None)
+        instructions = config.setdefault("instructions", {})
+        instructions["orchestration"] = str(instructions.get("orchestration") or "") + "\n" + SEMANTIC_GAP_GUIDANCE
+        return config
+
+    @staticmethod
     def with_bundle_analyst(spec: dict[str, Any], *, semantic_view: str, warehouse: str) -> dict[str, Any]:
         """Build an isolated run config; the deployed spec remains untouched."""
         if not semantic_view or not warehouse:

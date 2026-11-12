@@ -169,6 +169,11 @@ class AutoMappingProxyClient:
             # New fast runs use the draft policy; legacy/frozen protocols stay intact.
             meta['automap_generation_policy'] = 'draft-v3'
             meta['automap_rules_policy'] = 'rules-v2'
+        # A new fast request need not carry a UI-specific resolution mode to
+        # receive the current draft protocol. Frozen jobs are never reaccepted.
+        if fast_project_enabled(self._settings, req.context.project_id):
+            meta['automap_generation_policy'] = 'draft-v3'
+            meta['automap_rules_policy'] = 'rules-v2'
         return req.model_copy(update={"meta": meta})
 
     @staticmethod
@@ -341,7 +346,7 @@ class AutoMappingProxyClient:
         pending_req = req.model_copy(update={
             "data": req.data.model_copy(update={"attributes": [item for item in req.data.attributes or [] if item.target_attribute in pending]}),
             "context": req.context.model_copy(update={"replay_exact_precedent": False}),
-            "meta": {**meta, "_automap_deadline": plan["deadline_at"],
+            "meta": {**meta, **{key: req.meta[key] for key in ("automap_generation_policy", "automap_rules_policy") if key in req.meta}, "_automap_deadline": plan["deadline_at"],
                      "auto_map_deadline_at": datetime.fromtimestamp(plan["deadline_at"], UTC).isoformat(),
                      "auto_map_parent_resolution_version": plan["version"], "auto_map_fast_path": "v1",
                      "auto_map_prepared_readonly": True, "_automap_fast_handoff": deepcopy(plan.get("handoff"))},
@@ -837,6 +842,8 @@ class AutoMappingProxyClient:
                 if getattr(headers,'session_id',None) else None,
             "recovery_role": headers.get('X-Workbench-OAuth-Role'),
             "scoring_policy_version": SCORING_POLICY_VERSION,
+            "generation_policy": req.meta.get("automap_generation_policy"),
+            "rules_policy": req.meta.get("automap_rules_policy"),
             "execution_protocol": 'background_v2' if getattr(self._settings,'automap_durable_runs_v2',False) else 'legacy_sync_v1',
             "acceptance_hash": acceptance_hash,
             "status": "queued",
@@ -1356,7 +1363,55 @@ class AutoMappingProxyClient:
                 raise HTTPException(status_code=404, detail="Auto-map job was not found")
             if record.get("owner") != owner:
                 raise HTTPException(status_code=403, detail="Auto-map job belongs to another user")
-            return self._public_job(record)
+            public = self._public_job(record)
+        return self._with_runtime_progress(public, record, session)
+
+    def _with_runtime_progress(self, public, record, session):
+        """Best-effort read-only telemetry after normal job-owner authorization.
+
+        No job GET acquires/reclaims capacity or authorizes model submission.
+        """
+        if session is None or public.get('status') != 'running' or not getattr(self._settings, 'automap_durable_runs_v2', False):
+            return public
+        table = getattr(self._settings, 'automap_parallel_permit_table_fqn', '')
+        archive = getattr(self._settings, 'automap_parallel_archive_table_fqn', '')
+        import re
+        if not all(type(name) is str and re.fullmatch(r'[A-Za-z_][A-Za-z0-9_$]*(\.[A-Za-z_][A-Za-z0-9_$]*){2}', name) for name in (table,archive)):
+            return public
+        try:
+            from app.core.automap_runtime import _session_identity
+            caller = _session_identity(session, deadline=time.monotonic()+2)
+            if caller.native_user != record.get('owner') or caller.role != record.get('recovery_role'):
+                return public
+            rows = session.sql(f"""SELECT CASE
+                WHEN P.STATE = 'QUARANTINED' THEN 'recovering'
+                WHEN P.STATE = 'FREE' THEN 'finalizing'
+                WHEN P.MODEL_RUN_ID IS NOT NULL THEN 'model_run'
+                WHEN P.SLOT_ID IS NOT NULL THEN 'thread_persist'
+                ELSE 'admission_wait' END AS PHASE, COUNT(DISTINCT A.CONTENT_HASH) AS N
+                FROM {archive} A LEFT JOIN {table} P
+                ON P.CALLER_ID = A.OWNER_ID AND P.GENERATION = A.SNAPSHOT_ID
+                AND P.JOB_ID = TRY_PARSE_JSON(A.BODY):value:job_id::VARCHAR
+                AND P.SHARD_ID = TRY_PARSE_JSON(A.BODY):value:request:shard_id::VARCHAR
+                WHERE A.OWNER_ID = ? AND A.ACCESS_SCOPE = ? AND A.CREATED_AT >= TO_TIMESTAMP_TZ(?)
+                AND TRY_PARSE_JSON(A.BODY):value:protocol::VARCHAR = 'automap_fast_model_request_v1'
+                AND TRY_PARSE_JSON(A.BODY):value:parent_request_id::VARCHAR = ?
+                AND NOT EXISTS (SELECT 1 FROM {archive} R WHERE R.OWNER_ID = A.OWNER_ID
+                    AND R.ACCESS_SCOPE = A.ACCESS_SCOPE AND R.SNAPSHOT_ID = A.SNAPSHOT_ID
+                    AND TRY_PARSE_JSON(R.BODY):value:protocol::VARCHAR IN ('automap_fast_model_response_v1','automap_fast_model_failure_v1')
+                    AND TRY_PARSE_JSON(R.BODY):value:request_archive_ref::VARCHAR = A.CONTENT_HASH)
+                GROUP BY PHASE""",params=[caller.native_user,caller.access_scope,record['created_at'],record['request_id']]).collect(
+                    statement_params={'STATEMENT_TIMEOUT_IN_SECONDS':'2','LOCK_TIMEOUT':'1'})
+            phases = {}
+            for row in rows:
+                data=row.as_dict() if hasattr(row,'as_dict') else dict(row)
+                if data.get('PHASE') in {'recovering','finalizing','model_run','thread_persist','admission_wait'} and type(data.get('N')) is int and 0 < data['N'] <= 64:
+                    phases[data['PHASE']]=data['N']
+            if phases:
+                public={**public,'phase_counts':phases,'stage':next(phase for phase in ('model_run','thread_persist','admission_wait','recovering','finalizing') if phase in phases)}
+        except Exception:
+            logger.debug('Auto-map runtime progress unavailable; retaining durable job stage')
+        return public
 
     def _public_job(self, record: dict[str, Any]) -> dict[str, Any]:
         private_fields = {"owner", "request_envelope", "acceptance_hash", "rejected_partial_receipts",
@@ -2053,6 +2108,7 @@ class AutoMappingProxyClient:
         if deadline and time.time() >= deadline:
             failures.update({index: SnowflakeAgentError("Auto-map request deadline exceeded") for index in pending_indices})
             pending_indices = []
+        logger.info("Auto-map batches queued request_id=%s batches=%s at=%.6f", req.request_id, pending_indices, time.time())
         executor = ThreadPoolExecutor(
             max_workers=min(self._max_in_flight, max(1, len(pending_indices)))
         )
@@ -2512,6 +2568,7 @@ class AutoMappingProxyClient:
         planned_model_payload: dict[str, Any] | None = None,
     ) -> STTMBuilderResponse:
         """Repair a successful-but-truncated agent batch before returning it."""
+        logger.info("Auto-map batch started request_id=%s batch=%s at=%.6f", req.request_id, batch_index, time.time())
         self._remaining_worker_timeout(req)
         from app.core.sttm_builder import STTMBuilderService
         if self._settings.automap_context_retrieval_v1 or req.meta.get("auto_map_parent_resolution_version"):
@@ -2537,7 +2594,7 @@ class AutoMappingProxyClient:
 
                 proven_results = record_attempt(response)
                 for attempt in range(self._settings.automap_run_retry_attempts):
-                    if diag.get('stop_reason')=='canceled':break
+                    if diag.get('stop_reason')=='canceled' or diag.get('pre_submission_failure') is True:break
                     if diag.get('failure_kind') not in {'transport','stopped','admission_unavailable','admission_claim_uncertain','admission_contended'}:
                         break
                     self._remaining_worker_timeout(req)

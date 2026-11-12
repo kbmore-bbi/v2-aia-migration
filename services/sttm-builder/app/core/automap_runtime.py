@@ -540,6 +540,27 @@ class SnowflakeReductionArchive:
         except Exception as exc:
             raise ArchiveStorageFailure("Scoped archive read failed", cause_type=type(exc).__name__) from None
 
+    def put_verified(self, reference, text, *, on_read=None):
+        """Exact readback on the writing lease; durable only after COMMIT ACK.
+
+        Unknown acknowledgements use the existing content-addressed retry policy:
+        the next transaction reads existing content before any insert.
+        """
+        self.check_active()
+        self._params(reference)
+        self._validate(reference, text)
+        for attempt in range(self._storage_retry_attempts + 1):
+            try:
+                with self.checkpoint() as checkpoint:
+                    checkpoint.put(reference, text)
+                    if on_read is not None:on_read()
+                    if checkpoint.get(reference) != text:
+                        raise RuntimeConfigurationError('Archive readback differs from exact content')
+                return
+            except ArchiveStorageFailure:
+                if attempt == self._storage_retry_attempts:raise
+                self.check_active()
+
     def put(self, reference, text):
         self.check_active()
         self._params(reference)

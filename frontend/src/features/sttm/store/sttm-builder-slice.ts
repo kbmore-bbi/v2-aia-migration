@@ -3712,7 +3712,7 @@ export const runAutoMap = createAsyncThunk(
             autoMapStreamStatus({
               text: allTargetsMapped
                 ? `Auto-map ${job.stage ?? "finalizing"}: responses received for ${job.attribute_count} targets across ${job.batch_count} adaptive batches. Validating mapping outcomes.`
-                : `Auto-map ${job.stage ?? job.status}: ${job.completed_attribute_count}/${job.attribute_count} targets processed (not mapped) across ${job.batch_count} adaptive batches.`,
+                : `Auto-map ${({preparing:'Preparing evidence', admission_wait:'Waiting for execution capacity', thread_persist:'Saving execution state', model_run:'Model running'} as Record<string,string>)[job.stage ?? ''] ?? job.stage ?? job.status}: ${job.completed_attribute_count}/${job.attribute_count} targets processed (not mapped) across ${job.batch_count} adaptive batches.`,
             }),
           );
           for (const partial of job.partial_responses ?? []) {

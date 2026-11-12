@@ -748,7 +748,7 @@ class Settings(BaseSettings):
     automap_fast_path_v1: bool = Field(default=False, alias="AUTOMAP_FAST_PATH_V1")
     automap_fast_project_ids: str = Field(
         default="", alias="AUTOMAP_FAST_PROJECT_IDS",
-        description="Standalone * enables every project; otherwise an exact CSV allowlist of at most 32 unique positive decimal IDs, each at most 38 digits.",
+        description="Deprecated project rollout list, retained for configuration compatibility. Enabled Auto-map uses one engine for all projects.",
     )
     automap_fast_canary_revision: str = Field(
         default="", alias="AUTOMAP_FAST_CANARY_REVISION",
@@ -784,12 +784,6 @@ class Settings(BaseSettings):
         if not isinstance(value, str) or (value and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", value)):
             raise ValueError("AUTOMAP_FAST_CANARY_REVISION must be an empty or bounded deployment label")
         return value
-
-    @model_validator(mode="after")
-    def validate_fast_canary(self):
-        if self.automap_fast_path_v1 and not self.automap_fast_project_ids:
-            raise ValueError("AUTOMAP_FAST_PATH_V1 requires explicit AUTOMAP_FAST_PROJECT_IDS")
-        return self
 
     automap_local_request_specs: bool = Field(default=False, alias="AUTOMAP_LOCAL_REQUEST_SPECS")
     automap_local_sso_enabled: bool = Field(default=False, alias="AUTOMAP_LOCAL_SSO_ENABLED")

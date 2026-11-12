@@ -909,6 +909,11 @@ class FastContextPlan(AdmissionContext):
             "source_dependencies": ["<copy an exact selectable source_ref>"], "value_binding_ids": [],
             "constant_value": None, "attribute_name": None,
         }]
+        packet["constant_definition_contract"] = {
+            "intentional_sql_null": {"mapping_mode": "constant", "constant_value": "NULL",
+                "source_attributes": [], "source_dependencies": [], "value_binding_ids": [],
+                "transformation_classification": "value"},
+            "policy": "Use this definition only for an intentional SQL NULL supported by the current target contract or applicable trusted history. JSON null or an omitted constant_value is no definition, not the SQL NULL keyword. Do not invent defaults for missing business inputs."}
         packet["instructions"] += (" source_attributes and candidate_source_attributes must be arrays of strings "
             "copied verbatim from selectable_sources[].source_ref. Never return source objects, table/column dictionaries, or record IDs.")
         if targets is not None:

@@ -5,6 +5,7 @@ from copy import deepcopy
 from datetime import datetime, UTC, timedelta
 from dataclasses import replace
 from threading import RLock, Event
+from types import SimpleNamespace
 import json
 import re
 import time
@@ -120,7 +121,9 @@ class MemorySQL:
                     r.update(RECOVERY_OWNER=None,RECOVERY_LEASE_AT=None,NEXT_RECOVERY_AT=datetime.now(UTC)+timedelta(seconds=60),LAST_RECOVERY_REASON=values[0])
                 elif 'SET REQUEST_ARCHIVE_REF' in q:r.update(REQUEST_ARCHIVE_REF=values[0],RUN_DEADLINE=datetime.now(UTC)+timedelta(seconds=values[1]))
                 elif 'SET MODEL_RUN_ID' in q:r['MODEL_RUN_ID']=values[0]
-                elif 'SET RECONCILIATION_REF' in q:r['RECONCILIATION_REF']=values[0]
+                elif 'SET RECONCILIATION_REF' in q:
+                    r['RECONCILIATION_REF']=values[0]
+                    if 'REQUEST_ARCHIVE_REF = ?' in q:r.update(REQUEST_ARCHIVE_REF=values[1],RUN_DEADLINE=datetime.now(UTC)+timedelta(seconds=values[2]),LEASE_EXPIRES_AT=datetime.now(UTC)+timedelta(seconds=values[3]))
                 elif 'SET LEASE_EXPIRES_AT' in q:
                     if r['STATE']!='HELD' or r['LEASE_EXPIRES_AT']<=datetime.now(UTC):return [{'number of rows updated':0}]
                     r['LEASE_EXPIRES_AT']=datetime.now(UTC)+timedelta(seconds=values[0])
@@ -869,3 +872,125 @@ def test_retry_does_not_label_validated_recovered_batch_as_still_failed(monkeypa
     assert ('auto_map_fast_stage_failed' not in codes)==replacement_valid
     if replacement_valid:assert response.data.status==STTMStatus.COMPLETED
     assert response.meta['durable_transport_history']==[{'attempt':0,'failure_kind':'admission_unavailable'}]
+
+
+def test_preparation_contention_reuses_exact_thread_and_posts_once(monkeypatch):
+    from app.core.automap_admission import AdmissionContended
+    original=DurableRunAdmission.record_preparation;seen=[]
+    def save(self,permit,reference,archive_ref,seconds):
+        seen.append((permit,reference,archive_ref))
+        if len(seen)<3:raise AdmissionContended('rolled back lock timeout')
+        return original(self,permit,reference,archive_ref,seconds)
+    monkeypatch.setattr(DurableRunAdmission,'record_preparation',save)
+    test_real_background_transport_reaches_model_and_confirms_terminal_before_release('success')
+    assert len(seen)==3 and seen[0]==seen[1]==seen[2]
+
+
+@pytest.mark.parametrize('failure,expected', [('contended','admission_contended'),('commit','admission_claim_uncertain'),('rollback','admission_claim_uncertain'),('stale','admission_invariant')])
+def test_preparation_failure_never_posts_or_recreates_thread(monkeypatch,failure,expected):
+    from app.core.automap_admission import AdmissionContended, AdmissionClaimUncertain, RemoteCallNotDispatched
+    from app.core.automap_fast_transport import _runtime_failure_kind
+    attempts=[];posts=[]
+    original=BackgroundRunTransport._json_exchange
+    def exchange(self,*args,**kwargs):
+        if kwargs.get('model_post'):posts.append(1)
+        return original(self,*args,**kwargs)
+    def save(self,permit,reference,archive_ref,seconds):
+        attempts.append((permit,reference,archive_ref))
+        error={'contended':AdmissionContended,'commit':AdmissionClaimUncertain,'rollback':AdmissionClaimUncertain,'stale':StalePermit}[failure]('synthetic')
+        error.sql_failure={'sql_error_code':'630','query_id':'query-123','sql_state':'57014'}
+        raise error
+    monkeypatch.setattr(DurableRunAdmission,'record_preparation',save)
+    monkeypatch.setattr(BackgroundRunTransport,'_json_exchange',exchange)
+    with pytest.raises(RemoteCallNotDispatched) as caught:
+        test_real_background_transport_reaches_model_and_confirms_terminal_before_release('success')
+    assert len(attempts)==(3 if failure=='contended' else 1) and not posts
+    assert all(item==attempts[0] for item in attempts)
+    assert _runtime_failure_kind(caught.value).value==expected
+    assert caught.value.sql_failure['query_id']=='query-123'
+
+
+def test_transient_heartbeat_contention_uses_same_owned_permit(monkeypatch):
+    from app.core.automap_admission import retry_control_operation, AdmissionContended
+    db=MemorySQL();store=pool(db);permit=store.try_claim(identity(1));seen=[];original=store.renew
+    request=SimpleNamespace(runtime_trace=RuntimeCallTrace())
+    def renew():
+        seen.append(permit)
+        if len(seen)==1:raise AdmissionContended('rolled back')
+        return original(permit)
+    retry_control_operation(request,'permit_renewal',renew,renewal=True)
+    assert seen==[permit,permit]
+    assert db.rows[permit.slot_id-1]['STATE']=='HELD'
+
+
+def test_preparation_retry_does_not_block_another_ready_batch(monkeypatch):
+    original=DurableRunAdmission.record_preparation
+    blocked=Event();release=Event();ready=Event();counter=iter(range(2));lock=RLock();first=[None]
+    def save(self,*args):
+        with lock:
+            if first[0] is None:first[0]=id(self)
+            is_first=id(self)==first[0]
+        if is_first:
+            blocked.set();assert release.wait(5)
+        else:ready.set()
+        return original(self,*args)
+    monkeypatch.setattr(DurableRunAdmission,'record_preparation',save)
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        a=executor.submit(test_real_background_transport_reaches_model_and_confirms_terminal_before_release,'success')
+        assert blocked.wait(5)
+        b=executor.submit(test_real_background_transport_reaches_model_and_confirms_terminal_before_release,'success')
+        try:
+            assert ready.wait(5)
+            b.result(timeout=5)  # sibling posts and finishes before blocked batch
+        finally:release.set()
+        a.result(timeout=5)
+
+
+def test_control_transaction_keeps_native_diagnostics_after_confirmed_rollback():
+    from app.core.automap_admission import AdmissionContended
+    calls=[]
+    class NativeTimeout(Exception):
+        sql_error_code=630;sqlstate='57014';sfqid='query-native-123'
+    @contextmanager
+    def factory():
+        def execute(q):
+            calls.append(q)
+            if q.startswith('SELECT CURRENT'):return [{'ACCOUNT_NAMESPACE':ACCOUNT,'TRANSACTION_ID':None}]
+            if q.startswith('UPDATE'):raise NativeTimeout('sensitive SQL and binds must not escape')
+            return []
+        yield SimpleNamespace(sql=lambda q,params=None:SimpleNamespace(collect=lambda **kwargs:execute(q)))
+    store=DurableRunAdmission(session_factory=factory,table=TABLE,account_namespace=ACCOUNT,pool_epoch=EPOCH,capacity=12)
+    with pytest.raises(AdmissionContended) as caught:
+        with store._transaction() as session:store._sql(session,'UPDATE synthetic')
+    assert calls[-1]=='ROLLBACK'
+    assert caught.value.control_outcome=='rolled_back'
+    assert caught.value.sql_failure=={'error_type':'NativeTimeout','sql_error_code':'630','sql_state':'57014','query_id':'query-native-123'}
+    assert 'sensitive' not in str(caught.value)
+
+
+def test_runtime_progress_is_scoped_read_only_and_never_changes_execution():
+    from app.core.auto_mapping_proxy import AutoMappingProxyClient
+    from app.core.automap_runtime import RuntimeCaller
+    settings=SimpleNamespace(automap_durable_runs_v2=True,automap_parallel_permit_table_fqn='D.S.P',automap_parallel_archive_table_fqn='D.S.A')
+    proxy=AutoMappingProxyClient.__new__(AutoMappingProxyClient);proxy._settings=settings
+    queries=[]
+    def execute(q,params):
+        queries.append((q,params))
+        if 'CURRENT_USER() AS NATIVE_USER' in q:return [{'NATIVE_USER':'ALICE','ROLE_NAME':'TEST_ROLE','ACCOUNT_NAMESPACE':ACCOUNT,'TRANSACTION_ID':None}]
+        return [{'PHASE':'model_run','N':1},{'PHASE':'thread_persist','N':1}]
+    session=SimpleNamespace(sql=lambda q,params=None:SimpleNamespace(collect=lambda **kwargs:execute(q,params)))
+    record={'owner':'ALICE','recovery_role':'TEST_ROLE','created_at':'2026-11-12T00:00:00Z','request_id':'original-parent'}
+    result=proxy._with_runtime_progress({'status':'running','stage':'preparing'},record,session)
+    assert result['phase_counts']=={'model_run':1,'thread_persist':1} and result['stage']=='model_run'
+    assert all(q.lstrip().startswith('SELECT') for q,_ in queries)
+    assert queries[-1][1]==['ALICE',RuntimeCaller('ALICE','ALICE','TEST_ROLE',ACCOUNT).access_scope,record['created_at'],'original-parent']
+    assert 'A.ACCESS_SCOPE = ?' in queries[-1][0]
+    queries.clear();record['owner']='BOB'
+    assert proxy._with_runtime_progress({'status':'running','stage':'preparing'},record,session)['stage']=='preparing'
+    assert len(queries)==1 # no archive read for another owner
+
+
+def test_background_preparation_does_not_add_a_redundant_renewal_transaction(monkeypatch):
+    def redundant(*args):pytest.fail('Background preparation must renew its lease in the atomic save')
+    monkeypatch.setattr(DurableRunAdmission,'renew',redundant)
+    test_real_background_transport_reaches_model_and_confirms_terminal_before_release('success')

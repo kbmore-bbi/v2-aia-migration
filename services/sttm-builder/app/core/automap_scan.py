@@ -223,19 +223,36 @@ class RuntimeCallTrace:
     capacity_wait_seconds: float = 0.0
     failure_operation: str | None = None
     sql_failure: dict[str, str] = field(default_factory=dict)
+    control_session_wait_seconds: float = 0.0
+    control_retries: dict[str, int] = field(default_factory=dict)
+    phase_started_at: dict[str, float] = field(default_factory=dict)
+    finished: float | None = None
+
+    def __post_init__(self):
+        self.phase_started_at.setdefault(self.phase.value, time.time())
 
     def enter(self, phase: RuntimePhase) -> None:
         if type(phase) is not RuntimePhase:
             raise ValueError("Invalid runtime phase")
         now = time.monotonic()
         self.phase_seconds[self.phase.value] = self.phase_seconds.get(self.phase.value, 0.0) + max(0.0, now - self.phase_started)
+        self.phase_started_at.setdefault(phase.value, time.time())
+        import logging
+        labels = {'admission_wait': 'Waiting for execution capacity', 'thread_persist': 'Saving execution state', 'model_run': 'Model running'}
+        logging.getLogger(__name__).info('Auto-map phase=%s state=%s at=%.6f', phase.value, labels.get(phase.value, 'Preparing evidence'), time.time())
         self.phase, self.phase_started = phase, now
 
+    def finish(self) -> None:
+        if self.finished is None:self.finished = time.monotonic()
+
     def snapshot(self) -> dict:
-        now = time.monotonic()
+        now = self.finished if self.finished is not None else time.monotonic()
         timings = dict(self.phase_seconds)
         timings[self.phase.value] = timings.get(self.phase.value, 0.0) + max(0.0, now - self.phase_started)
         return {**({'failure_operation': self.failure_operation, 'sql_failure': self.sql_failure} if self.sql_failure else {}),
+                **({"control_retries": dict(self.control_retries)} if self.control_retries else {}),
+                **({"phase_started_at": dict(self.phase_started_at)} if self.phase_started_at else {}),
+                **({"control_session_wait_seconds": round(self.control_session_wait_seconds,6)} if self.control_session_wait_seconds else {}),
                 "runtime_phase": (self.failure_phase or self.phase).value, "runtime_attempts": 1,
                 "runtime_seconds": round(max(0.0, now - self.started), 6),
                 "phase_seconds": {key: round(value, 6) for key, value in timings.items()},

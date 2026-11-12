@@ -128,11 +128,13 @@ def transformation_packet(payload: dict[str, Any], *, factor: bool = True) -> di
         if node["output_columns"] and node["relation_id"] in store.dependencies:
             dependencies[node["relation_id"]] = store._value({"operation": "dependency", "relation_id": node["relation_id"]})[1]
     result = {key: deepcopy(payload[key]) for key in ("request_id", "operation", "data") if key in payload}
+    from app.core.automap_context_packer import shared_capsule
     result["context"] = {
         **{key: deepcopy(focused_context[key]) for key in (
             "project_id", "sttm_id", "snapshot_id", "project_context", "project_context_status",
             "mapping_intent", "current_mapping_rows", "current_mapping_policy",
         ) if key in focused_context},
+        "semantic_evidence_coverage": shared_capsule(context)["semantic_evidence_coverage"],
         "semantic_bundle_id": context.get("semantic_bundle_id"),
         "relation_graph": {"nodes": nodes, "edges": deepcopy(graph.get("edges") or []),
                            "value_bindings": [{key: deepcopy(value) for key, value in binding.items() if key != "resolved_value"}

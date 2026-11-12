@@ -140,6 +140,7 @@ export type AutoMapJob = {
   request_id?: string | null;
   status: "queued" | "running" | "completed" | "partial_failure" | "failed";
   stage?: string | null;
+  phase_counts?: Record<string, number>;
   attribute_count: number;
   batch_count: number;
   completed_batch_count: number;

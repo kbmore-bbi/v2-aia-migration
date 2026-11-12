@@ -45,6 +45,7 @@ class RuntimeFailureKind(str, Enum):
 
 
 def _runtime_failure_kind(error):
+    error = getattr(error, "admission_cause", None) or error
     from app.core.automap_runtime import ArchiveDeadlineExpired, ArchiveStorageFailure, RuntimeConfigurationError
     from app.core.automap_admission import AdmissionCapacityBlocked, AdmissionClaimUncertain, AdmissionContended, AdmissionError, AdmissionUnavailable
     from app.core.automap_scan import ScanStopped
@@ -142,6 +143,10 @@ class FastModelRuntime:
         archive = self.bundle.archive if archive is None else archive
         if self.admission_wait_seconds and hasattr(archive,'with_deadline'):
             archive = archive.with_deadline(archive._deadline+self.admission_wait_seconds)
+        from app.core.automap_runtime import SnowflakeReductionArchive
+        if isinstance(archive, SnowflakeReductionArchive):
+            archive.put_verified(reference, text, on_read=(lambda: trace.enter(read_phase)) if trace is not None and read_phase is not None else None)
+            return reference
         archive.put(reference, text)
         if trace is not None and read_phase is not None:
             trace.enter(read_phase)
@@ -177,7 +182,8 @@ class FastModelRuntime:
         return deepcopy(self._failure_diagnostics)
 
     def _metadata(self, request, call_index, request_ref, diagnostics):
-        return {"call_index": call_index, "job_id": self.bundle.admission.job_id,
+        return {**{key: self._req.meta[meta_key] for key,meta_key in (("generation_policy","automap_generation_policy"),("rules_policy","automap_rules_policy")) if meta_key in self._req.meta},
+            "call_index": call_index, "job_id": self.bundle.admission.job_id,
             "generation": request.generation, "shard_id": request.shard_id,
             "request_digest": request_digest(request), "snapshot_archive_ref": self.snapshot_archive_ref,
             "request_archive_ref": request_ref, "transport": [asdict(item) for item in diagnostics],
@@ -186,7 +192,9 @@ class FastModelRuntime:
     def _record_failure(self, error, request, call_index, request_ref, diagnostics):
         metadata = {**self._metadata(request, call_index, request_ref, diagnostics),
                     "failure_code": _diagnostic_reason(error).value,
-                    "failure_kind": _runtime_failure_kind(error).value}
+                    "failure_kind": _runtime_failure_kind(error).value,
+                    **({"control_outcome": error.control_outcome} if getattr(error,"control_outcome",None) else {}),
+                    **({"pre_submission_failure": True} if getattr(error,"admission_cause",None) is not None else {})}
         from app.core.automap_scan import ScanStopped, ScanStopReason
         if isinstance(error, ScanStopped) and type(error.reason) is ScanStopReason:
             metadata["stop_reason"] = error.reason.value
@@ -230,7 +238,7 @@ class FastModelRuntime:
                 now = time.monotonic()
                 self._source_schedule_deadline = now + max(0, self._deadline - now) * .6
             reserve = 2 if self._max_calls >= 4 else 1 if self._max_calls >= 2 else 0
-            if time.monotonic() >= self._source_schedule_deadline or call_index > self._max_calls - reserve:
+            if time.monotonic() >= self._source_schedule_deadline + self.admission_wait_seconds or call_index > self._max_calls - reserve:
                 raise TimeoutError('Source scheduling budget reserved for transformation and finalization')
         if not self._lock.acquire(blocking=False):
             raise ValueError("Fast runtime permits only one operation at a time per batch")
@@ -273,6 +281,7 @@ class FastModelRuntime:
             self._backends[call_index] = backend
             request_text = self._archive_text({
                 "protocol": "automap_fast_model_request_v1",
+                "parent_request_id": str(self._req.request_id),
                 "snapshot_archive_ref": self.snapshot_archive_ref,
                 "job_id": self.bundle.admission.job_id, "call_index": call_index,
                 "operation": operation, "agent_fqn": backend._config.agent,
@@ -327,11 +336,14 @@ class FastModelRuntime:
             trace.archived_responses = 1
             trace.enter(RuntimePhase.FINAL_CHECK)
             request.check_active()
+            trace.finish()
             return raw, None, {"fast_diagnostics": {**metadata, **trace.snapshot(), "response_archive_ref": response_ref}}
         except BaseException as error:
             # A new operation is allowed only after a returned, durably archived
             # terminal answer. HTTP failures, lost ACKs and archive errors stop.
             self._stop.set()
+            if request is not None and request.runtime_trace is not None:
+                request.runtime_trace.finish()
             if request is not None and request_ref is not None:
                 self._record_failure(error, request, call_index, request_ref, diagnostics)
             raise
@@ -390,7 +402,7 @@ class FastSessionModelRuntime(FastModelRuntime):
                 now = time.monotonic()
                 self._source_schedule_deadline = now + max(0, self._deadline - now) * .6
             reserve = 2 if self._max_calls >= 4 else 1 if self._max_calls >= 2 else 0
-            if time.monotonic() >= self._source_schedule_deadline or call_index > self._max_calls - reserve:
+            if time.monotonic() >= self._source_schedule_deadline + self.admission_wait_seconds or call_index > self._max_calls - reserve:
                 raise TimeoutError('Source scheduling budget reserved for transformation and finalization')
         if not self._lock.acquire(blocking=False):
             raise ValueError('Concurrent calls within one Auto-map batch are forbidden')

@@ -60,6 +60,52 @@ if TYPE_CHECKING:
 from uuid import UUID, uuid4
 
 
+_CONTROL_TRACE = ContextVar("automap_control_trace", default=None)
+_CONTROL_DEADLINE = ContextVar("automap_control_deadline", default=None)
+
+
+def _control_failure(error, source, outcome):
+    from app.core.sql_failure import sql_failure_details
+    error.sql_failure = sql_failure_details(source)
+    error.control_outcome = outcome
+    return error
+
+
+def retry_control_operation(request, operation, callback, *, renewal=False):
+    """Retry only a positively rolled-back operation, never a remote call."""
+    deadline = time.monotonic() + 10
+    if not renewal:
+        deadline = min(deadline, request.effective_deadline)
+    trace_token = _CONTROL_TRACE.set(getattr(request, "runtime_trace", None))
+    token = _CONTROL_DEADLINE.set(deadline)
+    last_contention = None
+    try:
+        for attempt in range(3):
+            if not renewal:
+                request.check_active()
+            if time.monotonic() >= deadline:
+                if last_contention is not None:raise last_contention
+                raise AdmissionUnavailable('Control operation retry window exhausted')
+            try:
+                return callback()
+            except AdmissionContended as error:
+                last_contention = error
+                error.control_operation = operation
+                trace = getattr(request, 'runtime_trace', None)
+                if trace is not None:
+                    trace.control_retries[operation] = min(attempt + 1, 2)
+                if attempt == 2:
+                    raise
+                delay = (.15, .45)[attempt] * random.uniform(.8, 1.2)
+                remaining = deadline - time.monotonic()
+                if remaining <= delay:
+                    raise
+                time.sleep(delay)
+    finally:
+        _CONTROL_DEADLINE.reset(token)
+        _CONTROL_TRACE.reset(trace_token)
+
+
 class AdmissionError(RuntimeError):
     """No remote call is authorized by a failed admission operation."""
 
@@ -287,14 +333,23 @@ class SnowflakeCallAdmission:
         self._timeout = _positive_int(statement_timeout_seconds, "statement_timeout_seconds")
 
     def _sql(self, session: SqlSession, query: str, params: list[Any] | None = None) -> list[Any]:
+        deadline = _CONTROL_DEADLINE.get()
+        remaining = self._timeout if deadline is None else min(self._timeout, deadline - time.monotonic())
+        if remaining <= 0:
+            raise AdmissionUnavailable('Control operation deadline exhausted')
         return session.sql(query, params=params).collect(statement_params={
-            "STATEMENT_TIMEOUT_IN_SECONDS": str(self._timeout), "LOCK_TIMEOUT": "1"})
+            "STATEMENT_TIMEOUT_IN_SECONDS": str(max(1, math.ceil(remaining))), "LOCK_TIMEOUT": "1"})
 
     @contextmanager
     def _transaction(self) -> Iterator[SqlSession]:
         committed = False
         try:
-            with self._factory() as session:
+            deadline = _CONTROL_DEADLINE.get()
+            session_started = time.monotonic()
+            bounded = getattr(self._factory, 'with_deadline', None)
+            with (bounded(deadline) if deadline is not None and bounded is not None else self._factory()) as session:
+                trace = _CONTROL_TRACE.get()
+                if trace is not None:trace.control_session_wait_seconds += time.monotonic()-session_started
                 context = self._sql(session,
                     "SELECT CURRENT_ORGANIZATION_NAME() || '.' || CURRENT_ACCOUNT_NAME() AS ACCOUNT_NAMESPACE, "
                     "CURRENT_TRANSACTION() AS TRANSACTION_ID")
@@ -310,27 +365,28 @@ class SnowflakeCallAdmission:
                     yield session
                     try:
                         self._sql(session, "COMMIT")
-                    except Exception:
+                    except Exception as error:
                         # The COMMIT result is uncertain. Never claim another slot.
-                        raise AdmissionClaimUncertain("Claim COMMIT outcome uncertain") from None
+                        raise _control_failure(AdmissionClaimUncertain("Claim COMMIT outcome uncertain"), error, "commit_uncertain") from None
                     committed = True
                 except BaseException as exc:
                     # A failed rollback after a write leaves claim ownership uncertain.
                     try:
                         self._sql(session, "ROLLBACK")
-                    except Exception:
-                        raise AdmissionClaimUncertain("Claim rollback outcome uncertain") from None
+                    except Exception as rollback_error:
+                        failure = _control_failure(AdmissionClaimUncertain("Claim rollback outcome uncertain"), exc, "rollback_uncertain")
+                        raise failure from None
                     if isinstance(exc, Exception) and not isinstance(exc, AdmissionError) and _is_contention(exc):
                         # Classify before crossing the session wrapper, and only
                         # after an acknowledged rollback of this transaction.
-                        raise AdmissionContended("Admission claim contended") from None
+                        raise _control_failure(AdmissionContended("Admission claim contended"), exc, "rolled_back") from None
                     raise
             if not committed:
                 raise AdmissionUnavailable("Session factory suppressed a transaction failure")
         except AdmissionError:
             raise
-        except Exception:
-            raise AdmissionUnavailable("Admission store unavailable; reconciliation may be required") from None
+        except Exception as error:
+            raise _control_failure(AdmissionUnavailable("Admission store unavailable; reconciliation may be required"), error, "unavailable") from None
 
     def health(self) -> dict[str, int | float | None]:
         """Read-only administrator health; no owners, prompts or recovery side effects.
@@ -567,6 +623,18 @@ class ScanCallLifecycle:
         self._state.request.check_active()
         self._gate._validate_lifecycle(self._state)
 
+    def record_preparation(self, reference, archive_ref, seconds):
+        self._gate._validate_lifecycle(self._state)
+        if self._state.reference is not None:
+            raise AdmissionError('Thread reference was already recorded')
+        if type(reference) is not ThreadReference or reference.request_digest != request_digest(self._state.request):
+            raise AdmissionError('Thread reference request digest mismatch')
+        retry_control_operation(self._state.request, 'dispatch_preparation', lambda:
+            self._gate.store.record_preparation(self._state.permit, reference, archive_ref, seconds))
+        self._state.reference = reference
+        self._state.request.check_active()
+        self._gate._validate_lifecycle(self._state)
+
     def check_dispatch(self) -> None:
         self._gate._validate_lifecycle(self._state)
         if self._state.reference is None:
@@ -647,7 +715,7 @@ class ScanCallAdmission:
         def heartbeat() -> None:
             while not stop.wait(self._heartbeat):
                 try:
-                    self.store.renew(permit)
+                    retry_control_operation(request, "permit_renewal", lambda: self.store.renew(permit), renewal=True)
                 except Exception:
                     state.renewal_failed.set()
                     try:
@@ -749,7 +817,11 @@ class ScanCallAdmission:
             if trace is not None:
                 from app.core.automap_scan import RuntimePhase
                 trace.enter(RuntimePhase.PERMIT_RENEWAL)
-            self.store.renew(state.permit)
+            # Background transport proves ownership and renews the same lease
+            # in its atomic preparation UPDATE immediately before submission.
+            # Legacy transports still need this standalone renewal.
+            if getattr(backend, 'atomic_dispatch_preparation', False) is not True:
+                retry_control_operation(request, 'permit_renewal', lambda: self.store.renew(state.permit))
             request.check_active()
             state.completion = None
             try:

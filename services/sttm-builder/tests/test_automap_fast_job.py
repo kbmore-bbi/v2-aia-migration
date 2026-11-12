@@ -1631,7 +1631,13 @@ def test_parent_value_load_failure_is_not_frozen_as_successful_empty_roster(monk
     def unavailable(*args):
         raise RuntimeError("offline fixture load failure")
     monkeypatch.setattr(STTMBuilderService, "_load_project_firm_values", unavailable)
-    with pytest.raises(ContextPrecedentUnavailableError, match="Values could not be loaded"):
+    class StopAfterRecordedFailure(Exception):pass
+    def freeze(req, **kwargs):
+        assert req.meta['automap_values_unavailable'] is True
+        assert kwargs['project_attributes'] == []
+        raise StopAfterRecordedFailure
+    monkeypatch.setattr(client, '_freeze_resolution', freeze)
+    with pytest.raises(StopAfterRecordedFailure):
         client._prepare_job_request(authored(), session=object(), owner="ALICE", headers={})
 
 
