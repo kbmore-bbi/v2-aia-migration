@@ -9,8 +9,10 @@ import {
   AiaMenu,
   AiaMenuItem,
   AiaStack,
+  AiaSelect,
 } from "@/components/ui";
 import { AiaText } from "@/components/ui/aia-text";
+import { AIA_DATA_TABLE_FILTER_SELECT_SX } from "@/components/ui/aia-table/aia-data-table-styles";
 import { textStyleCssVars } from "@/config/typography-tokens";
 import { AI_AGENT_PAGE_CONTENT_MAX_WIDTH } from "@/features/ai-agent/ai-chat-layout-constants";
 import {
@@ -103,9 +105,11 @@ export function AiAgentPageComposer({
   const setModelId = (modelName: string | null) => changeOptions({ ...execution, modelName });
 
   const api = useAiAgentSendApi();
+  const assistantMode = api.assistantMode ?? "deep";
+  const deepMode = assistantMode === "deep";
   const submit = () => onSend(execution);
   const modelOptions = (api.modelOptions ?? []).map(id => ({ id, label: id }));
-  const canSend = !loading && !disabled && api.deepAvailable !== false && !api.attachmentUploading && !api.inputBlocked && value.trim().length > 0;
+  const canSend = !loading && !disabled && (!deepMode || api.deepAvailable !== false) && !api.attachmentUploading && !api.inputBlocked && value.trim().length > 0;
   const selectedEffort = EFFORT_OPTIONS.find((option) => option.id === effortId);
   const selectedModel = modelOptions.find((option) => option.id === modelId);
   const selectionLabel = selectedModel?.label ?? selectedEffort?.label ?? "Auto";
@@ -178,7 +182,7 @@ export function AiAgentPageComposer({
               size="small"
               aria-label="Add options"
               title="Add options"
-              disabled={disabled || loading}
+              disabled={disabled || loading || !deepMode}
               onClick={(event) => setPlusAnchor(event.currentTarget)}
               sx={{
                 width: 34,
@@ -193,8 +197,26 @@ export function AiAgentPageComposer({
               <AddRoundedIcon sx={{ fontSize: 20 }} />
             </AiaIconButton>
 
-            <AiaStack direction="row" spacing={0.75} sx={{ alignItems: "center" }}>
-              <AiaBox
+            <AiaStack direction="row" spacing={0.75} sx={{ alignItems: "center", flexWrap: "wrap" }}>
+              <AiaSelect
+                value={assistantMode}
+                options={api.deepAvailable === true
+                  ? [{ label: "Quick Assistant", value: "quick" }, { label: "Deep Agent", value: "deep" }]
+                  : [{ label: "Quick Assistant", value: "quick" }]}
+                menuItemSx={{ fontSize: 12.5, py: 0.8, "& .MuiListItemText-primary": { fontSize: 12.5, lineHeight: 1.4 } }}
+                menuPlacement="above"
+                onChange={(next) => api.onAssistantModeChange?.((Array.isArray(next) ? next[0] : next) as "quick" | "deep")}
+                disabled={disabled || loading || api.isRunning || !api.onAssistantModeChange}
+                fullWidth={false}
+                size="small"
+                sx={{
+                  ...AIA_DATA_TABLE_FILTER_SELECT_SX,
+                  width: "auto",
+                  minWidth: 136,
+                  "& .MuiSelect-select": { ...AIA_DATA_TABLE_FILTER_SELECT_SX["& .MuiSelect-select"], fontSize: 12.5 },
+                }}
+              />
+              {deepMode && <AiaBox
                 component="button"
                 type="button"
                 disabled={disabled || loading}
@@ -219,7 +241,7 @@ export function AiAgentPageComposer({
                   {selectionLabel}
                 </AiaText>
                 <KeyboardArrowDownRoundedIcon sx={{ fontSize: 18, color: "#94A3B8" }} />
-              </AiaBox>
+              </AiaBox>}
 
               <AiaIconButton
                 aria-label={api.isRunning ? "Stop agent" : "Send message"}
@@ -254,7 +276,7 @@ export function AiAgentPageComposer({
           hidden
           multiple
           onChange={async (event) => {
-            for (const file of Array.from(event.target.files ?? [])) await api.attachFile?.(file);
+            if (deepMode) for (const file of Array.from(event.target.files ?? [])) await api.attachFile?.(file);
             if (fileInputRef.current) fileInputRef.current.value = "";
           }}
         />

@@ -109,6 +109,13 @@ def _open_run_knowledge(settings, run, trace, session, access_scope: str, *, ena
     return knowledge
 
 
+def _deep_rest_host(settings, rest_context):
+    # Match the application's Agent/Analyst clients: direct caller OAuth uses
+    # the public configured REST host; local Snowflake session tokens retain
+    # their connector host. This does not change token, role or SQL routing.
+    return rest_context.host if settings.local_dev_auth_enabled else (settings.rest_snowflake_host or rest_context.host)
+
+
 def _worker_instance_id() -> str:
     existing = os.environ.get("MIGRATION_AGENT_INSTANCE_ID", "").strip()
     if existing:
@@ -419,6 +426,9 @@ def main() -> None:
         trace = DurableTraceWriter(trace_service, run)
         trace_service.repository.set_worker_fence(run)
         rest_context = user_client.get_rest_session_context()
+        rest_host = _deep_rest_host(settings, rest_context)
+        logger.info("Deep REST routing run_id=%s host=%s auth_mode=%s role=%s", run.run_id,
+            rest_host, "snowflake_token" if settings.local_dev_auth_enabled else "oauth_bearer", user_role)
         cortex_token = rest_context.token if settings.local_dev_auth_enabled else delegated_token
         cortex_auth_mode = "snowflake_token" if settings.local_dev_auth_enabled else "oauth_bearer"
         effort_order = [EffortLevel.LIGHT, EffortLevel.MEDIUM, EffortLevel.HIGH]
@@ -484,7 +494,7 @@ def main() -> None:
         specialist_client = SnowflakeAgentClient(
             before_request=before_cortex_request,
             token=cortex_token,
-            host=rest_context.host,
+            host=rest_host,
             auth_mode=cortex_auth_mode,
             role=delegated_role or run.actor.effective_role,
             warehouse=settings.snowflake_agent_warehouse or None,
@@ -492,7 +502,7 @@ def main() -> None:
         analyst_client = SnowflakeAnalystClient(
             before_request=before_cortex_request,
             token=cortex_token,
-            host=rest_context.host,
+            host=rest_host,
             auth_mode=cortex_auth_mode,
             role=delegated_role or run.actor.effective_role,
             warehouse=settings.snowflake_agent_warehouse or None,
@@ -612,7 +622,7 @@ def main() -> None:
             EffortLevel.HIGH: settings.migration_agent_model_high,
         }[run.policy.effort]
         model = build_snowflake_cortex_model(
-            host=rest_context.host,
+            host=rest_host,
             oauth_token=cortex_token,
             auth_mode=cortex_auth_mode,
             model=model_name,

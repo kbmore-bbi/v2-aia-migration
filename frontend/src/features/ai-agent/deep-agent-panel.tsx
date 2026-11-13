@@ -4,8 +4,7 @@ import { AiaAvatar, AiaBox, AiaButton, AiaCircularProgress, AiaIconButton, AiaIn
 import { AiaText } from '@/components/ui/aia-text';
 import { useRegisterAiAgentSend, type AiAgentSendOptions } from "./use-ai-agent-send";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import ReactMarkdown from "react-markdown";
-import remarkGfm from "remark-gfm";
+import { AssistantMarkdown } from "@/features/ai-agent/assistant-markdown";
 import {
   AutoAwesomeRoundedIcon,
   BoltIcon,
@@ -856,44 +855,7 @@ function formatInterpretationMessage(content: string) {
 function MessageContent({ content, formatPlainText = false }: { content: string; formatPlainText?: boolean }) {
   const normalized = formatInterpretationMessage(content).replace(/\r\n/g, "\n").trim();
   void formatPlainText;
-  return (
-    <AiaBox
-      sx={{
-        minWidth: 0,
-        maxWidth: "100%",
-        overflowX: "hidden",
-        overflowWrap: "anywhere",
-        wordBreak: "break-word",
-      }}
-    >
-      <ReactMarkdown
-        remarkPlugins={[remarkGfm]}
-        components={{
-          h1: ({ children }) => <AiaText component="h1" sx={{ m: 0, mb: 1.25, fontSize: 19, lineHeight: 1.3, fontWeight: 800, color: "#0f172a" }}>{children}</AiaText>,
-          h2: ({ children }) => <AiaText component="h2" sx={{ mt: 2.25, mb: 1, pb: 0.75, borderBottom: "1px solid #e2e8f0", fontSize: 16, lineHeight: 1.35, fontWeight: 800, color: "#0f172a", "&:first-of-type": { mt: 0 } }}>{children}</AiaText>,
-          h3: ({ children }) => <AiaText component="h3" sx={{ mt: 1.75, mb: 0.75, fontSize: 13, lineHeight: 1.4, fontWeight: 800, letterSpacing: "0.045em", textTransform: "uppercase", color: "#334155" }}>{children}</AiaText>,
-          p: ({ children }) => <AiaText component="p" sx={{ my: 1, fontSize: 13.5, lineHeight: 1.7, color: "#334155", "&:first-of-type": { mt: 0 }, "&:last-child": { mb: 0 } }}>{children}</AiaText>,
-          strong: ({ children }) => <AiaBox component="strong" sx={{ fontWeight: 800, color: "#0f172a" }}>{children}</AiaBox>,
-          em: ({ children }) => <AiaBox component="em" sx={{ color: "#475569" }}>{children}</AiaBox>,
-          ul: ({ children }) => <AiaBox component="ul" sx={{ my: 1.1, pl: 2.5, display: "grid", gap: 0.55, color: "#334155", "& ::marker": { color: "var(--aia-button-color)" } }}>{children}</AiaBox>,
-          ol: ({ children }) => <AiaBox component="ol" sx={{ my: 1.1, pl: 2.75, display: "grid", gap: 0.55, color: "#334155", "& ::marker": { color: "var(--aia-button-color)", fontWeight: 700 } }}>{children}</AiaBox>,
-          li: ({ children }) => <AiaBox component="li" sx={{ pl: 0.25, fontSize: 13.5, lineHeight: 1.65, "& > p": { my: 0 } }}>{children}</AiaBox>,
-          blockquote: ({ children }) => <AiaBox component="blockquote" sx={{ my: 1.5, mx: 0, px: 1.5, py: 0.75, borderLeft: "3px solid var(--aia-button-color)", borderRadius: "0 8px 8px 0", backgroundColor: "#f8fafc", color: "#334155", "& > p": { my: 0 } }}>{children}</AiaBox>,
-          table: ({ children }) => <AiaBox sx={{ my: 1.5, maxWidth: "100%", overflowX: "auto", border: "1px solid #dbe2ea", borderRadius: 1.5, "& td code": { fontSize: 10, color: "#64748b", backgroundColor: "transparent", p: 0 } }}><AiaBox component="table" sx={{ width: "100%", minWidth: 520, borderCollapse: "collapse", fontSize: 12 }}>{children}</AiaBox></AiaBox>,
-          thead: ({ children }) => <AiaBox component="thead" sx={{ backgroundColor: "#f1f5f9" }}>{children}</AiaBox>,
-          th: ({ children }) => <AiaBox component="th" sx={{ px: 1.25, py: 1, borderBottom: "1px solid #cbd5e1", textAlign: "left", verticalAlign: "top", fontWeight: 800, color: "#0f172a", whiteSpace: "nowrap" }}>{children}</AiaBox>,
-          td: ({ children }) => <AiaBox component="td" sx={{ px: 1.25, py: 1, borderBottom: "1px solid #e2e8f0", textAlign: "left", verticalAlign: "top", color: "#334155", overflowWrap: "anywhere" }}>{children}</AiaBox>,
-          pre: ({ children }) => <AiaBox component="pre" sx={{ my: 1.5, p: 1.5, maxWidth: "100%", overflowX: "auto", borderRadius: 1.5, border: "1px solid #334155", backgroundColor: "#111827", color: "#e5e7eb", fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace", fontSize: 11.5, lineHeight: 1.65, whiteSpace: "pre" }}>{children}</AiaBox>,
-          code: ({ children }) => <AiaBox component="code" sx={{ px: 0.55, py: 0.15, borderRadius: 0.75, backgroundColor: "#f1f5f9", color: "#334155", fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace", fontSize: "0.9em", "pre &": { p: 0, backgroundColor: "transparent", color: "inherit", fontSize: "inherit" } }}>{children}</AiaBox>,
-          a: ({ href, children }) => <AiaBox component="a" href={href} target="_blank" rel="noreferrer" sx={{ color: "var(--aia-button-color)", fontWeight: 700, textDecoration: "underline", textUnderlineOffset: 2 }}>{children}</AiaBox>,
-          hr: () => <AiaBox component="hr" sx={{ my: 2, border: 0, borderTop: "1px solid #e2e8f0" }} />,
-          input: (props) => <input {...props} ref={undefined} disabled style={{ marginRight: 7, accentColor: "var(--aia-button-color)" }} />,
-        }}
-      >
-        {normalized}
-      </ReactMarkdown>
-    </AiaBox>
-  );
+  return <AssistantMarkdown content={normalized} />;
 }
 
 function TypewriterMessageContent({
@@ -1898,9 +1860,6 @@ export default function AIAgentPanel({
 
       case 'assistant.progress':
         {
-          // The dedicated page uses one live activity strip. Keep narration in
-          // durable diagnostics without duplicating transient chat bubbles.
-          if (pageMode) break;
           const update = String(message.data?.text ?? '').trim();
           const durableId = String(message.data?.durable_event_id ?? message.event_id);
           const animate = animateMigrationAgentMessagesRef.current;
@@ -2200,6 +2159,7 @@ export default function AIAgentPanel({
 
   // Toggle Migration Agent mode
   const toggleMigrationAgentMode = useCallback(() => {
+    if (chatLoading || migrationAgentState.isRunning || migrationAgentState.isCancelling || migrationAgentState.isConnecting) return;
     // A mode switch is an explicit new-chat boundary. History restoration is
     // the only path that may reopen an earlier conversation.
     resetChatSession();
@@ -2241,7 +2201,7 @@ export default function AIAgentPanel({
           }));
         });
     }
-  }, [buildWorkspaceSnapshot, handleMigrationAgentDisconnect, handleMigrationAgentMessage, migrationAgentState.isActive, resetChatSession]);
+  }, [buildWorkspaceSnapshot, handleMigrationAgentDisconnect, handleMigrationAgentMessage, migrationAgentState.isActive, migrationAgentState.isRunning, migrationAgentState.isCancelling, migrationAgentState.isConnecting, chatLoading, resetChatSession]);
 
   // Open the dedicated agent page in Deep mode when there is no conversation
   // to preserve. The user can still switch modes from the shared composer.
@@ -2484,19 +2444,29 @@ export default function AIAgentPanel({
     }));
   }, [migrationAgentState.pendingPermission]);
 
+  // The page's registered sender must use current Quick review/edit state.
+  const currentSendRef = useRef(handleSend);
+  currentSendRef.current = handleSend;
   const deepSendApi = useMemo(() => ({
     send: (message: string, options?: AiAgentSendOptions) => {
+      if (!migrationAgentState.isActive) return currentSendRef.current(message);
       if (!message.trim() || migrationAttachmentUploading || migrationAgentState.isConnecting || migrationAgentState.isCancelling) return false;
-      if (migrationAgentState.pendingPermission) return handleSend(message);
+      if (migrationAgentState.pendingPermission) return currentSendRef.current(message);
       if (migrationAgentState.isRunning || pendingPlanOffer || !migrationAgentAvailable) return false;
       void connectAndSendMigrationAgentMessage(message.trim(), options);
       return true;
     },
-    isLoading: migrationAgentState.isConnecting || migrationAgentState.isCancelling || migrationAgentState.isRunning && !migrationAgentState.pendingPermission,
-    hasConversation: migrationAgentMessages.some(message => message.role === 'user'),
+    assistantMode: migrationAgentState.isActive ? "deep" as const : "quick" as const,
+    onAssistantModeChange: (mode: "quick" | "deep") => {
+      if ((mode === "deep") !== migrationAgentState.isActive && (mode === "quick" || migrationAgentAvailable)) toggleMigrationAgentMode();
+    },
+    isLoading: migrationAgentState.isActive
+      ? migrationAgentState.isConnecting || migrationAgentState.isCancelling || migrationAgentState.isRunning && !migrationAgentState.pendingPermission
+      : chatLoading,
+    hasConversation: migrationAgentState.isActive ? migrationAgentMessages.some(message => message.role === 'user') : chatMessages.some(message => message.role === 'user'),
     scopeProjectId: activeProjectId,
-    isRunning: migrationAgentState.isRunning,
-    inputBlocked: Boolean(pendingPlanOffer) || migrationAgentState.pendingPermission?.allow_free_text === false,
+    isRunning: migrationAgentState.isActive && migrationAgentState.isRunning,
+    inputBlocked: migrationAgentState.isActive && (Boolean(pendingPlanOffer) || migrationAgentState.pendingPermission?.allow_free_text === false),
     deepAvailable: migrationAgentAvailable === true,
     modelOptions: migrationModelOptions,
     attachFile: (file: File) => handleMigrationAttachment(file),
@@ -2507,7 +2477,7 @@ export default function AIAgentPanel({
       setMigrationAgentState(state => ({ ...state, isCancelling: true, statusMessage: 'Stopping…' }));
       migrationAgentClientRef.current?.cancel("");
     },
-  }), [activeProjectId, migrationAgentMessages, migrationAgentState, migrationAgentAvailable, migrationModelOptions, migrationAttachmentUploading, migrationAttachments, migrationContextUsage, pendingPlanOffer, connectAndSendMigrationAgentMessage, handleMigrationAttachment]);
+  }), [chatLoading, chatMessages, toggleMigrationAgentMode, activeProjectId, migrationAgentMessages, migrationAgentState, migrationAgentAvailable, migrationModelOptions, migrationAttachmentUploading, migrationAttachments, migrationContextUsage, pendingPlanOffer, connectAndSendMigrationAgentMessage, handleMigrationAttachment]);
   useRegisterAiAgentSend(deepSendApi);
 
   // Cleanup on unmount

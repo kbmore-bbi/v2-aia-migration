@@ -321,7 +321,7 @@ function AiAgentPageContent() {
   // selected project context before dispatching; never use the previous closure.
   useEffect(() => {
     const pending = pendingSendRef.current;
-    if (!pending || sendApi.deepAvailable !== true || sendApi.isLoading) return;
+    if (!pending || sendApi.assistantMode !== "quick" && sendApi.deepAvailable !== true || sendApi.isLoading) return;
     const expected = pending.projectId === GENERAL_PROJECT_VALUE ? null : pending.projectId;
     if ((sendApi.scopeProjectId ?? null) !== expected || (activeProjectId ?? null) !== expected) return;
     if (sendApi.send(pending.message, pending.options)) {

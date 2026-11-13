@@ -25,6 +25,8 @@ export type AiAgentSendApi = {
   isRunning?: boolean;
   inputBlocked?: boolean;
   deepAvailable?: boolean;
+  assistantMode?: "quick" | "deep";
+  onAssistantModeChange?: (mode: "quick" | "deep") => void;
   modelOptions?: string[];
   attachFile?: (file: File) => Promise<void>;
   attachmentUploading?: boolean;

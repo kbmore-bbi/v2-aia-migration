@@ -12,7 +12,7 @@ import {
     AI_CHAT_SHELL_Z_INDEX,
 } from '@/features/ai-agent/ai-chat-layout-constants';
 import { useAiChatLayout } from '@/features/ai-agent/ai-chat-layout-context';
-import AIAgentPanel from '@/features/ai-agent/ai-agent-panel';
+import AIAgentPanel from '@/features/ai-agent/deep-agent-panel';
 import { AiChatHistoryPanel } from '@/features/ai-agent/ai-chat-history-panel';
 import { guidanceForRow } from '../sttm/mapping/mapping-review-model';
 import { AiChatNotificationsPanel } from '@/features/ai-agent/ai-chat-notifications-panel';

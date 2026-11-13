@@ -31,6 +31,8 @@ export interface AiaSelectProps {
   fullWidth?: boolean;
   iconComponent?: React.ElementType;
   sx?: SxProps<Theme>;
+  menuItemSx?: SxProps<Theme>;
+  menuPlacement?: 'default' | 'above';
 }
 
 const ITEM_HEIGHT = 48;
@@ -64,6 +66,8 @@ const AiaSelect = ({
   fullWidth = true,
   iconComponent,
   sx,
+  menuItemSx,
+  menuPlacement = 'default',
 }: AiaSelectProps) => {
   const handleChange = (event: SelectChangeEvent<string | string[]>) => {
     const rawValue = event.target.value;
@@ -86,7 +90,7 @@ const AiaSelect = ({
       disabled={disabled}
       IconComponent={iconComponent}
       input={label ? <OutlinedInput label={label} size={size} /> : <OutlinedInput size={size} />}
-      MenuProps={MenuProps}
+      MenuProps={{ ...MenuProps, ...(menuPlacement === 'above' ? { anchorOrigin: { vertical: 'top', horizontal: 'left' }, transformOrigin: { vertical: 'bottom', horizontal: 'left' } } : {}) }}
       displayEmpty
       sx={[
         fullWidth ? { width: '100%' } : {},
@@ -122,7 +126,7 @@ const AiaSelect = ({
           : value === opt.value;
 
         return (
-          <MenuItem key={opt.value} value={opt.value}>
+          <MenuItem key={opt.value} value={opt.value} sx={menuItemSx}>
             {multiple && <Checkbox checked={!!isSelected} size="medium" />}
             <ListItemText primary={opt.label} />
           </MenuItem>
