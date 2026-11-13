@@ -15,7 +15,7 @@ import { dbService } from "@/services/dbService";
 import { restoreImportedPhysicalInstances } from "@/features/sttm/shared/imported-physical-instances";
 import { workbenchService, type TableRef } from "@/services/workbenchService";
 import {
-  type PreparedWorkspaceContext,
+  preparedContextService, type PreparedWorkspaceContext,
 } from "@/services/preparedContextService";
 import { authService } from "@/services/authService";
 import { getSttmBuilderAssistantPage } from "@/features/sttm/shared/sttm-builder-routes";
@@ -2569,26 +2569,33 @@ export function autoMapTargetOutcomeCodes(response: STTMBuilderEnvelopeResponse)
 }
 
 export function autoMapSourceInputs(state: SttmBuilderState): string {
+  const derivedIds = new Set((state.derivedSources ?? []).filter(source => source.isSelected).map(source => source.id));
+  const pending = [...derivedIds];
+  while (pending.length) {
+    const id = pending.pop();
+    const source = (state.derivedSources ?? []).find(item => item.id === id);
+    for (const parent of source?.parentDerivedSourceIds ?? source?.derivedSourceIds ?? []) {
+      if (!derivedIds.has(parent)) { derivedIds.add(parent); pending.push(parent); }
+    }
+  }
   return stablePreparedContextValue({
     project: state.activeProjectId, sttm: state.activeSttmId,
-    sources: (state.sources ?? []).filter(source => source.isSelected).map(source => source.qualifiedName).sort(),
+    sources: (state.sources ?? []).filter(source => source.isSelected).map(source => source.tableId?.startsWith("sql-instance:") ? `${source.tableId}:${source.qualifiedName}` : source.qualifiedName).sort(),
     target: (state.targets ?? []).filter(target => target.isSelected).map(target => target.qualifiedName),
-    sourceColumns: state.sourceAttributeGroups,
+    // Loaded catalog/count metadata is evidence, not an authored selection.
     targetColumns: state.targetAttributeGroup?.columns.map(column => ({name: column.name, type: column.type})),
-    derived: state.derivedSources, joins: state.relationships, driver: state.drivingTableId,
-    authoredSql: state.mappingSql, compiledSql: state.compiledMappingSql, sourceSql: state.sourceQuerySql,
+    derived: (state.derivedSources ?? []).filter(source => derivedIds.has(source.id)).map(source => ({
+      id: source.id, sql: source.sqlText, definition: source.definitionSql, scope: source.queryScope,
+      selectedColumns: source.selectedColumnsByTable, view: source.physicalViewName,
+    })), joins: state.relationships, driver: state.drivingTableId,
+    authoredSql: state.mappingSql === state.compiledMappingSql ? null : state.mappingSql, sourceSql: state.sourceQuerySql,
     filter: state.sourceFilterSql, groups: state.sourceFilterGroups, groupSql: state.sourceGroupBySql,
     orderSql: state.sourceOrderBySql, modifiers: state.sourceQueryModifiers, mappingIntent: state.mappingIntent,
   });
 }
 
 export function autoMapSharedInputs(state: SttmBuilderState): string {
-  return stablePreparedContextValue({ source: autoMapSourceInputs(state),
-    semanticBundle: state.semanticBundleId, semanticHash: state.semanticBundleHash,
-    semanticContext: state.semanticContextItems, semanticLineage: state.semanticLineage,
-    learningContextId: state.learningContextId, learningContextHash: state.learningContextHash,
-    values: state.validationValuesSignature,
-  });
+  return autoMapSourceInputs(state);
 }
 
 export function autoMapInputsMatch(state: SttmBuilderState): boolean {
@@ -2596,7 +2603,7 @@ export function autoMapInputsMatch(state: SttmBuilderState): boolean {
 }
 
 export function autoMapValuesSignature(values: unknown[]): string {
-  return stablePreparedContextValue(values.map(value => stablePreparedContextValue(value)).sort());
+  return firmValuesSignature(values as Array<Record<string, unknown>>);
 }
 
 function autoMapReviewIsApplicable(mapping: MappingState, review: PendingAiMappingReview): boolean {
@@ -3516,58 +3523,23 @@ export const runAutoMap = createAsyncThunk(
       const reusablePreparedContext = Boolean(state.workspaceContextId && state.workspaceContextHash
         && (state.workspaceContextStatus === "ready" || state.workspaceContextStatus === "partial")
         && state.semanticDependencySignature === semanticSignature);
-      if (!reusablePreparedContext && (!semanticBundleId || !semanticContextItems?.length || state.semanticDependencySignature !== semanticSignature)) {
-        dispatch(
-          autoMapStreamStatus({
-            text: "Resolving semantic context for the current selection...",
-          }),
-        );
-        const sourceTables = selectedSourceTables.map((t) => makeTableRef(t.qualifiedName));
-        const relationships = buildRelationshipPayload(state.relationships);
-        const semanticRequest = {
-          project_id: state.activeProjectId,
-          workspace_derived_sources: workspaceDerivedSources(state.derivedSources),
-          selected_source_tables: sourceTables,
-          selected_derived_sources: selectedDerivedSourceIds,
-          target_table: selectedTargetTable ? makeTableRef(selectedTargetTable.qualifiedName) : null,
-          relationships: relationships as Array<Record<string, unknown>>,
-          requested_level: "FULL_REGISTRY" as const,
-          force: false,
-        };
-        let semanticRefresh;
-        try {
-          semanticRefresh = await dbService.refreshSemanticContext(semanticRequest);
-        } catch (error) {
-          if (!isSemanticRelationshipCompatibilityError(error)) throw error;
-          dispatch(
-            autoMapStreamStatus({
-              text: "Loading table semantics; selected joins will be passed directly to Auto-map...",
-            }),
-          );
-          semanticRefresh = await dbService.refreshSemanticContext({
-            ...semanticRequest,
-            relationships: [],
-          });
-        }
-        semanticBundleId = semanticRefresh.bundle_id;
-        semanticViewName = semanticRefresh.semantic_view_name ?? null;
-        semanticContextItems =
-          (semanticRefresh.semantic_context as SemanticContextItem[] | null | undefined) ??
-          semanticContextItems;
-        semanticLineage = semanticRefresh.lineage ?? semanticLineage;
-        semanticDatahubContext = semanticRefresh.datahub_context ?? semanticDatahubContext;
-        if (!semanticBundleId && !semanticViewName && !semanticContextItems?.length) {
-          throw new Error(
-            'Auto-map could not resolve semantic context for the current selection. Please ensure tables are properly selected.',
-          );
-        }
+      let preparedHandle = {workspace_context_id: state.workspaceContextId, workspace_context_hash: state.workspaceContextHash};
+      if (!reusablePreparedContext) {
+        dispatch(autoMapStreamStatus({text: "Loading published semantics and prepared evidence..."}));
+        const preparation = preparedWorkspaceSnapshot(snapshotFromState(state, "assistant.requested", {
+          page: "mapping", surface: "MAPPING",
+        }) as unknown as Record<string, unknown>);
+        const prepared = await preparedContextService.prepare({workspace: preparation.workspace});
+        preparedHandle = prepared;
+        dispatch(applyPreparedWorkspaceContext({context: prepared, snapshotHash: preparation.dependencyHash}));
+        semanticBundleId = prepared.semantic_bundle_id ?? semanticBundleId;
       }
       dispatch(autoMapSemanticPrepared({signature: semanticSignature, semanticBundleId, semanticViewName,
         semanticContextItems, semanticLineage, semanticDatahubContext}));
       const requestSharedInputs = autoMapSharedInputs((getState() as {sttmBuilder: SttmBuilderState}).sttmBuilder);
       dispatch(
         autoMapStreamStatus({
-          text: "Semantic context ready. Starting auto-map...",
+          text: "Prepared evidence ready. Starting Auto-map...",
         }),
       );
 
@@ -3593,8 +3565,8 @@ export const runAutoMap = createAsyncThunk(
         .filter((value): value is string => Boolean(value));
       const autoMapRequest = {
         interface: "AUTO_MAP" as const,
-        workspace_context_id: state.workspaceContextId,
-        workspace_context_hash: state.workspaceContextHash,
+        workspace_context_id: preparedHandle.workspace_context_id,
+        workspace_context_hash: preparedHandle.workspace_context_hash,
         learning_context_id: state.learningContextId,
         learning_context_hash: state.learningContextHash,
         meta: {
@@ -3766,7 +3738,14 @@ export const runAutoMap = createAsyncThunk(
           await applyResponse(partial.response, partial.target_attributes, job.completed_attribute_count);
         }
         if (job.status === "failed") {
-          throw new Error(job.error?.message || "The Auto-map job failed.");
+          const failure = job.error;
+          const detail = failure?.code === "AUTO_MAP_PREPARATION_INVALID"
+            ? "Auto-map could not prepare its execution context. Please retry after the workspace finishes loading."
+            : failure?.message || "The Auto-map job failed.";
+          // Only server-controlled diagnostic identifiers belong in the visible error.
+          const reference = failure?.trace_id?.match(/^[A-Za-z0-9_-]{1,128}$/)?.[0];
+          const invariant = failure?.invariant?.match(/^[a-z0-9_]{1,80}$/)?.[0];
+          throw new Error(`${detail}${invariant ? ` (${invariant})` : ""}${reference ? ` Reference: ${reference}.` : ""}`);
         }
         // The merged terminal response is authoritative. Reapply it even when
         // partial batches were streamed so a missing/empty terminal partial

@@ -212,6 +212,9 @@ def test_full_37_target_parent_and_four_workers_reach_decisions_with_normal_revi
         return original_run(messages,**kwargs)
     monkeypatch.setattr(worker._agent,'run_detailed',model)
     headers={'X-Workbench-OAuth-Role':'SAME_CALLER_ROLE','X-Workbench-OAuth-User':'OFFLINE_CALLER'}
+    from app.core.conversation_memory import ConversationMemoryService
+    monkeypatch.setattr(ConversationMemoryService,'save_workspace_snapshot',lambda *a,**k:'offline-snapshot')
+    monkeypatch.setattr(ConversationMemoryService,'record_fir_event',lambda *a,**k:None)
     root=client._prepare_job_request(req,session=SimpleNamespace(sql=deny),owner='OFFLINE_CALLER',headers=headers)
     frozen=root.model_dump(mode='json')
     restored=client._restore_resolution(STTMBuilderEnvelopeRequest.model_validate(json.loads(json.dumps(frozen))))

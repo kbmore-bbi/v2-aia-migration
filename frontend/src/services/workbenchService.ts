@@ -147,7 +147,7 @@ export type AutoMapJob = {
   completed_attribute_count: number;
   partial_responses: AutoMapJobPartial[];
   response?: STTMBuilderEnvelopeResponse | null;
-  error?: { code?: string; message?: string } | null;
+  error?: { code?: string; message?: string; stage?: string; invariant?: string; trace_id?: string } | null;
   prepared_context_hash?: string | null;
   semantic_bundle_id?: string | null;
   timings_ms?: Record<string, number>;

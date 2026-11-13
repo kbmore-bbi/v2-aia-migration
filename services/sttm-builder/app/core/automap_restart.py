@@ -127,7 +127,7 @@ def restore_work(coordinator, settings, *, resume_jobs=False):
             register_caller(coordinator, settings, row['SESSION_ID'],
                             row['SNOWFLAKE_USER'], row['SNOWFLAKE_ROLE'])
         except Exception as exc:
-            logger.warning('Auto-map caller recovery authentication unavailable error_type=%s', type(exc).__name__)
+            logger.warning('Auto-map caller recovery authentication unavailable caller=%s role=%s error_type=%s', row['SNOWFLAKE_USER'], row['SNOWFLAKE_ROLE'], type(exc).__name__)
     if not (resume_jobs and settings.auto_map_pipeline_v2):
         return
     table = _fqn(settings.qualify_metadata_object_name('TBL_AUTO_MAP_JOBS'), 'job table')
@@ -142,7 +142,7 @@ def restore_work(coordinator, settings, *, resume_jobs=False):
         try:
             resume_job(settings, row)
         except Exception as exc:
-            logger.warning('Auto-map durable resume unavailable error_type=%s', type(exc).__name__)
+            logger.warning('Auto-map durable resume unavailable job_id=%s owner=%s error_type=%s', row['JOB_ID'], row['OWNER_ID'], type(exc).__name__)
 
 
 def resume_job(settings, row):

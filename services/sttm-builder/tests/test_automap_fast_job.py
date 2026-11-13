@@ -17,6 +17,12 @@ import httpx
 import pytest
 from fastapi import HTTPException, Request
 
+@pytest.fixture(autouse=True)
+def runtime_snapshot_storage(monkeypatch):
+    from app.core.conversation_memory import ConversationMemoryService
+    monkeypatch.setattr(ConversationMemoryService, "save_workspace_snapshot", lambda *args, **kwargs: "offline-runtime-snapshot")
+    monkeypatch.setattr(ConversationMemoryService, "record_fir_event", lambda *args, **kwargs: None)
+
 from app.core import auto_mapping_proxy as module
 from app.core import automap_deterministic as deterministic
 from app.core.auto_mapping_proxy import AutoMappingProxyClient
@@ -2115,3 +2121,29 @@ def test_real_parent_prepare_restore_proxy_wire_and_governed_worker_reuse_37_tar
         assert not any(retrieval["search_work"].values())
     assert root.model_dump(mode="json") == frozen
     assert frozen["meta"][module._RESOLUTION_PLAN_KEY]["handoff"]["discovery"] == discovery
+
+
+def test_preparation_invariant_is_persisted_with_specific_safe_diagnostics(monkeypatch):
+    from app.core.automap_batch import _FastInvariantError
+    client=proxy(AUTO_MAP_PIPELINE_V2=True)
+    finished=threading.Event();persisted=[]
+    monkeypatch.setattr(client,'_forward_headers',lambda request:{})
+    monkeypatch.setattr(client,'_load_persisted_job',lambda *a,**k:deepcopy(persisted[-1]) if persisted else None)
+    monkeypatch.setattr(client,'_persist_job',lambda record,**k:persisted.append(deepcopy(record)))
+    monkeypatch.setattr(client,'_open_job_client',lambda headers:SimpleNamespace(session=object(),close=finished.set))
+    monkeypatch.setattr(client,'_claim_job_lease',lambda *a,**k:True)
+    def invalid(*a,**k):
+        raise _FastInvariantError('execution_context_missing','private stack or SQL must not enter public error')
+    monkeypatch.setattr(client,'_prepare_job_request',invalid)
+    monkeypatch.setattr(client,'_invoke_batch',deny)
+    req=authored(pending=1)
+    accepted=client.start_job(request_context(),req,session=object(),prepare=True)
+    try:
+        assert finished.wait(5)
+        error=persisted[-1]['error']
+        assert error=={'code':'AUTO_MAP_PREPARATION_INVALID',
+            'message':'Auto-map execution context could not be prepared. Existing mappings were retained.',
+            'stage':'preparation','invariant':'execution_context_missing','trace_id':req.request_id}
+        assert client._public_job(persisted[-1])['error']==error
+    finally:
+        with module._AUTO_MAP_JOBS_LOCK:module._AUTO_MAP_JOBS.pop(accepted['job_id'],None)

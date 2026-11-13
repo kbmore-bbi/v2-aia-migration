@@ -34,6 +34,7 @@ export function readSourceValidation(history: unknown): SourceValidation|null {
 /** Ignore timestamps and display-only metadata when checking executable Values. */
 export function firmValuesSignature(values: Array<Record<string, unknown>>): string {
   return validationDigest(values.map(item=>({id:item.attribute_id??null,name:item.attribute_name??item.name??null,
-    type:item.attribute_type??null,value:item.attribute_value??item.value??null,status:item.status??null}))
+    type:item.attribute_type??null,value:item.attribute_value??item.value??null,status:item.status??null,
+    placeholder:item.placeholder??null,resolution:item.resolution_state??item.resolved??null}))
     .sort((a,b)=>JSON.stringify(a).localeCompare(JSON.stringify(b))));
 }

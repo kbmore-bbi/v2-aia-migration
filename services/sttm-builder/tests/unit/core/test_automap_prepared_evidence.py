@@ -20,11 +20,19 @@ def prepared():
 def test_warm_reuse_does_not_call_semantic_or_learning_services():
     from app.core.sttm_builder import STTMBuilderService
     req=prepared();service=STTMBuilderService.__new__(STTMBuilderService)
+    service._conversation_memory=Mock()
+    service._conversation_memory.save_workspace_snapshot.return_value="snapshot-1"
     service._with_semantic_context=Mock(side_effect=AssertionError('warm semantics must not refresh'))
     service._with_learning_context=Mock(side_effect=AssertionError('warm learning must not repeat'))
     result=service.prepare_auto_map_request(req)
     assert result.meta['automap_prepared_revision']==revision(req.context.workspace_context)
     assert result.context.learning_context is not None
+    assert result.context.execution_context is not None
+    from app.core.automap_policy import preparation_hash
+    assert result.context.prepared_context_hash == preparation_hash(result.context)
+    again=service._finalize_auto_map_preparation(result)
+    assert again is result
+    assert service._conversation_memory.save_workspace_snapshot.call_count == 1
     assert service._discover_auto_map_batch_evidence(result,list(trusted(req)['discovery']))==trusted(req)['discovery']
 
 
@@ -69,3 +77,31 @@ def test_legacy_authored_sql_invalidates_but_generated_results_do_not():
     req.context.workspace_context.mapping_sql='SELECT regenerated_output'
     req.context.workspace_context.compiled_mapping_sql=req.context.workspace_context.mapping_sql
     assert revision(req.context.workspace_context)==before
+
+
+def test_repeated_public_preparation_reuses_one_snapshot_and_same_proof():
+    from app.core.sttm_builder import STTMBuilderService
+    from app.core.automap_policy import preparation_hash
+    service=STTMBuilderService.__new__(STTMBuilderService)
+    service._conversation_memory=Mock()
+    service._conversation_memory.save_workspace_snapshot.return_value='snapshot'
+    first=service.prepare_auto_map_request(prepared())
+    second=service.prepare_auto_map_request(first)
+    assert second.context.execution_context == first.context.execution_context
+    assert second.context.prepared_context_hash == preparation_hash(second.context)
+    assert service._conversation_memory.save_workspace_snapshot.call_count == 1
+
+
+def test_browser_execution_context_and_private_hash_are_not_finalization_authority():
+    from app.schema.sttm_builder import STTMBuilderEnvelopeRequest
+    from app.core.sttm_builder import STTMBuilderService
+    req=prepared();payload=req.model_dump(mode='json')
+    payload['context']['execution_context']={'context_key':'browser-proof'}
+    payload['context']['_automap_finalization']='browser-proof'
+    restored=STTMBuilderEnvelopeRequest.model_validate(payload)
+    assert restored.context._automap_finalization is None
+    service=STTMBuilderService.__new__(STTMBuilderService);service._conversation_memory=Mock()
+    service._conversation_memory.save_workspace_snapshot.return_value='server-snapshot'
+    final=service._finalize_auto_map_preparation(restored)
+    assert final.context.execution_context.context_key!='browser-proof'
+    assert final.context.execution_context.snapshot_id=='server-snapshot'

@@ -963,6 +963,12 @@ export function SttmBuilderProvider({
     state.targets,
   ]);
 
+  // Re-entering the builder checks pipeline-published versions once, even if the
+  // selection is unchanged. No polling or active-job evidence refresh is needed.
+  useEffect(() => {
+    if (!isInSttmBuilder) lastPreparedContextSignatureRef.current = null;
+  }, [isInSttmBuilder]);
+
   // Prepare one immutable semantic/FIR/precedent handle after the exact
   // workspace selection settles. Full YAML and FIR evidence stay server-side.
   useEffect(() => {
@@ -1626,7 +1632,7 @@ export function SttmBuilderProvider({
         semantic_bundle_hash: state.semanticBundleHash,
         learning_context_id: state.learningContextId,
         learning_context_hash: state.learningContextHash,
-        force: true,
+        force: false,
       });
       dispatch(applyPreparedWorkspaceContext({
         context: prepared,
@@ -1948,69 +1954,8 @@ export function SttmBuilderProvider({
           }),
         );
       },
-      requestSemanticRefresh: async () => {
-        const selectedSourceTables = resolveSelectedSourceTables(state)
-          .map((table) => ({ database: table.qualifiedName.split(".", 3)[0], schema: table.qualifiedName.split(".", 3)[1], table: table.qualifiedName.split(".", 3)[2] }));
-        const selectedDerivedSourceIds = state.derivedSources
-          .filter((source) => source.isSelected)
-          .map((source) => source.id);
-        if (!selectedSourceTables.length && !selectedDerivedSourceIds.length) {
-          return;
-        }
-        const selectedTargetTable = resolveSelectedTargetTable(state);
-        const payload = {
-          project_id: state.activeProjectId,
-          workspace_derived_sources: workspaceDerivedSources(state.derivedSources),
-          selected_source_tables: selectedSourceTables,
-          selected_derived_sources: selectedDerivedSourceIds,
-          target_table: selectedTargetTable
-            ? { database: selectedTargetTable.qualifiedName.split(".", 3)[0], schema: selectedTargetTable.qualifiedName.split(".", 3)[1], table: selectedTargetTable.qualifiedName.split(".", 3)[2] }
-            : null,
-          relationships: state.relationships
-            .filter((join) => join.leftTableId && join.rightTableId && (join.conditions?.length || join.sqlPredicate))
-            .flatMap((join) => {
-              const leftParts = String(join.leftTableId).split(".", 3);
-              const rightParts = String(join.rightTableId).split(".", 3);
-              if (leftParts.length !== 3 || rightParts.length !== 3) return [];
-              return [{
-                left_table: { database: leftParts[0], schema: leftParts[1], table: leftParts[2] },
-                right_table: { database: rightParts[0], schema: rightParts[1], table: rightParts[2] },
-                constraint_name: join.constraintName ?? null,
-                join_type: join.joinType ?? "INNER",
-                source: join.source ?? "USER_DEFINED",
-                locked: join.locked ?? false,
-                sql_predicate: join.sqlPredicate || null,
-                conditions: (join.sqlPredicate ? [] : join.conditions ?? []).map((condition) => ({
-                  left_column: condition.leftColumn,
-                  right_column: condition.rightColumn,
-                  operator: condition.operator ?? "=",
-                  ...joinConnectorPayload(condition.connector),
-                })),
-              }];
-          }),
-          requested_level: "FULL_REGISTRY" as SemanticLevel,
-          force: false,
-        };
-        const signature = JSON.stringify(payload);
-        if (
-          semanticRefreshInFlightSignatureRef.current === signature ||
-          lastSemanticRefreshSignatureRef.current === signature
-        ) {
-          return;
-        }
-        semanticRefreshInFlightSignatureRef.current = signature;
-        try {
-          const refresh = await dbService.refreshSemanticContext(payload);
-          dispatch(applySemanticRefreshAction(refresh));
-          lastSemanticRefreshSignatureRef.current = signature;
-        } catch (error) {
-          console.warn("Semantic refresh request did not complete in the background.", error);
-        } finally {
-          if (semanticRefreshInFlightSignatureRef.current === signature) {
-            semanticRefreshInFlightSignatureRef.current = null;
-          }
-        }
-      },
+      // Compatibility action: one owner loads published semantics and FIR.
+      requestSemanticRefresh: refreshPreparedWorkspaceContext,
       refreshPreparedWorkspaceContext,
       flushWorkspace,
       getWorkspaceSnapshot,

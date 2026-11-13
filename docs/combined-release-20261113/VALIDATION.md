@@ -1,5 +1,17 @@
 # Combined release verification — 13 November 2026
 
+## v3 cached-preparation release
+
+Read [CACHED-PREPARATION.md](CACHED-PREPARATION.md) and [CACHED-PREPARATION-RESULTS.json](CACHED-PREPARATION-RESULTS.json) for the latest actual prepare/job/private-worker acceptance. Both Loan Income runs began with null execution context and completed: 32 supported proposals plus one explicit missing dependency per run, numeric confidence throughout, 5 source submissions per run and 4/3 transformation submissions. Persisted server snapshots and preparation proofs were independently checked. The first run’s 32 definitions compiled together and previewed three rows with LIMIT 5. Times were 200.72 and 223.70 seconds. This replaces the earlier manually seeded worker acceptance as evidence of the preparation path.
+
+Final backend suite: **5,737 passed, 32 skipped**, 326.48 seconds, including SQL-upload/preview/publication, confidence/FIR, administration and Deep Agent regressions. Additional final preparation/authorization/OAuth checks: **35 passed** (including a later browser-proof regression). Frontend: **482 passed** across all scripts, plus final TypeScript verification. The 32 skipped backend cases remain opt-in/environment-specific tests, not claimed as executed.
+
+The first full run exposed three obsolete test stubs that bypassed context attachment and two sandbox-blocked UDP tests. Stubs now exercise real attachment with only persistence mocked; UDP tests passed with loopback access. The complete corrected-environment suite passed.
+
+The v3 follow-up adds no production table, new environment variable or agent instruction. No client job was replayed, client mapping changed, remote branch pushed or new SPCS image deployed. Local endpoint concurrency is verified; fresh SPCS deployment and the 140-second performance target remain unverified.
+
+The sections below retain earlier cumulative-release evidence and its explicit limitations.
+
 ## Auto-map correctness
 
 The latest completed mixed acceptance returned **40/40 valid definitions**, confidence **0.79–0.95**, with expected Snowflake output values matching for all three synthetic rows. It exercised twelve sources, five parallel source batches of eight targets, five actual source model POSTs and two actual transformation POSTs. There were zero failed batches and zero occupied execution slots afterward. FIR was cited/reused; direct columns, direct Firm Value assignment, intentional SQL NULL, column-plus-Value custom SQL and Value-only CASE rules were all present.

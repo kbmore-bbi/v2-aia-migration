@@ -31,6 +31,7 @@ def main():
     parser.add_argument('--large-fixture', action='store_true', help='Sanitized 40-target representative-source fixture; requires --mixed-rules')
     parser.add_argument('--fixture-source-count', type=int, default=12, choices=range(2,288), metavar='2..287')
     parser.add_argument('--require-evidence-tool', action='store_true', help='Verify source and rule native retrieval against the retained DISPLAY_NAME FIR fixture')
+    parser.add_argument('--prepared-job-path', action='store_true', help='Actual page prepare/job/private worker endpoint acceptance without seeded execution context')
     parser.add_argument('--workspace-request', type=Path, help='Read-only acceptance of an existing authorized test-account workspace; never source/target writes')
     parser.add_argument('--mixed-rules', action='store_true', help='Exercise custom rules, Firm Values and persisted validated FIR in isolated fixtures')
     parser.add_argument('--semantic-coverage', choices=['full','partial','none'], default='full', help='Exercise actual partial bundle resolution plus builder chat; no existing semantic assets are changed')
@@ -476,6 +477,12 @@ def main():
             payload['context']['workspace_context']={'driving_relation_id':'src','target_table':target,'target_tables':[target],'mapping_rows':[baseline_row]}
         if args.scenario in {'sql-upload','cte'}:
             baseline_row=payload['context']['workspace_context']['mapping_rows'][0]
+        if args.prepared_job_path:
+            if not args.workspace_request:
+                raise ValueError('Prepared job acceptance requires an authorized workspace request')
+            from scripts.validate_automap_prepared_job import run
+            return run(settings=settings, session=session, independent=independent, payload=payload,
+                agent=agent, caller=service._parallel_caller, report=report, namespace=namespace)
         payload['context']['workspace_context']['driving_relation_id']=driving_id
         payload['meta']['auto_map_resolution_mode']='preserve_and_complete'
         req=STTMBuilderEnvelopeRequest.model_validate(payload)

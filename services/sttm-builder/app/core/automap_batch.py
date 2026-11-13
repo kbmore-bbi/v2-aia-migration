@@ -305,7 +305,7 @@ def canonical_model_wire_request(req, *, allow_sample_rows=None, wire=True):
         allow_sample_rows = ((req.meta.get("guardrails") or {}).get("policy") or {}).get("allow_sample_rows") is True
     payload = req.model_dump(mode="json", exclude_none=wire)
     if not allow_sample_rows:
-        for key in ("semantic_context", "datahub_context", "derived_source_lineage"):
+        for key in ("semantic_context", "datahub_context", "derived_source_lineage", "execution_context"):
             if key in payload["context"]:
                 payload["context"][key] = strip_sample_data(payload["context"][key])
     from app.core.agent_payload_budget import _remove_echoed_artifacts

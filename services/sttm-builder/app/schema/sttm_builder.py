@@ -714,6 +714,7 @@ class TestLearningContext(BaseModel):
 
 class STTMBuilderContext(OperationContext):
     _prepared_automap: Any = PrivateAttr(default=None)
+    _automap_finalization: str | None = PrivateAttr(default=None)
     source_tables: list[TableRef] | None = Field(default=None, min_length=1)
     driving_table: TableRef | None = None
     relationships: list[RelationshipContextItem] | None = None

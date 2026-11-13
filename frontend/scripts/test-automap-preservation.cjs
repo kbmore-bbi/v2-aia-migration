@@ -547,6 +547,8 @@ test('durable and compatibility requests carry mode, full inventory and selected
       autoMapSemanticPrepared: actionCreator('semantic-prepared'), autoMapBatchStarted: actionCreator('started'), autoMapBatchApplied: actionCreator('applied'),
       getSelectedDerivedSourceIds: () => [], listProjectAttributes: async () => [], snapshotFromState,
       preparedWorkspaceSnapshot: () => ({dependencyHash: 'snapshot-hash'}),
+      preparedContextService: {prepare: async () => ({workspace_context_id:'prepared', workspace_context_hash:'hash', status:'ready'})},
+      applyPreparedWorkspaceContext: actionCreator('prepared-context'),
       findTargetDescription: () => null, qualifiedTableRefOrNull: () => null, buildRelationshipPayload: () => [],
       buildRelationGraph: () => ({}), buildSelectedColumnsByTable: () => ({}),
       getErrorMessage: error => error.message,

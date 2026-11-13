@@ -2104,6 +2104,28 @@ class STTMBuilderService:
             }
         )
 
+    @staticmethod
+    def _auto_map_preparation_identity(value):
+        context = value.context.model_dump(mode="json", exclude={"execution_context", "prepared_context_hash"})
+        return hashlib.sha256(json.dumps({"context": context,
+            "actor": value.actor.model_dump(mode="json") if value.actor else None},
+            sort_keys=True, default=str).encode()).hexdigest()
+
+    def _finalize_auto_map_preparation(self, req):
+        """Seal server-owned execution context after evidence/Values assembly."""
+        from app.core.automap_policy import preparation_hash
+        if req.context.execution_context is not None and req.context._automap_finalization == self._auto_map_preparation_identity(req):
+            return req
+        prepared = attach_agent_execution_context(req, self._conversation_memory)
+        # The runtime snapshot belongs in execution_context; keep authored workspace bytes stable.
+        prepared.context.workspace_context = req.context.workspace_context
+        if prepared.context.execution_context is None:
+            from app.core.automap_batch import _FastInvariantError
+            raise _FastInvariantError("execution_context_missing", "Auto-map execution context was not prepared")
+        prepared.context.prepared_context_hash = preparation_hash(prepared.context)
+        prepared.context._automap_finalization = self._auto_map_preparation_identity(prepared)
+        return prepared
+
     def prepare_auto_map_request(
         self,
         req: STTMBuilderEnvelopeRequest,
@@ -2115,10 +2137,13 @@ class STTMBuilderService:
         req = self._with_intent_route(req)
         if req.data.intent != Interface.AUTO_MAP:
             return req
+        if (req.context.execution_context is not None
+                and req.context._automap_finalization == self._auto_map_preparation_identity(req)):
+            return req
         from app.core.automap_prepared_evidence import reuse
         reused = reuse(req)
         if reused is not None:
-            return reused
+            return self._finalize_auto_map_preparation(reused)
         draft_generation = req.meta.get('automap_generation_policy') == 'draft-v3'
         semantic_started = time.perf_counter()
         try:
@@ -2194,11 +2219,10 @@ class STTMBuilderService:
             logger.warning('Auto-map semantics unavailable request_id=%s error_type=%s', req.request_id, type(exc).__name__)
 
         semantic_ms = (time.perf_counter() - semantic_started) * 1000
-        prepared = attach_agent_execution_context(prepared, self._conversation_memory)
         learning_started = time.perf_counter()
         prepared = self._with_learning_context(prepared)
         learning_ms = (time.perf_counter() - learning_started) * 1000
-        prepared = attach_agent_execution_context(prepared, self._conversation_memory)
+        prepared = self._finalize_auto_map_preparation(prepared)
         execution = prepared.context.execution_context
         settings = getattr(self, "_settings", None)
         return prepared.model_copy(

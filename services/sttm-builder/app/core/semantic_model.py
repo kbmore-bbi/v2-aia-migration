@@ -168,6 +168,32 @@ class SemanticModelService:
 
         return {"generated": generated, "skipped": skipped}
 
+    def published_registry_version(self, session, tables):
+        """One bounded metadata fingerprint read; never generate semantic assets."""
+        if not tables:
+            return "empty-selection"
+        requested = ",".join("(" + ",".join(self._sql_literal(value.upper()) for value in
+            (table.database, table.schema, table.table)) + ")" for table in tables)
+        registries = list(dict.fromkeys((self._table_views_table, self._native_views_table,
+                                        self._column_views_table, self._table)))
+        branches = [f"SELECT {index} AS REGISTRY, HASH_AGG(t.*) AS ASSET_STAMP, COUNT(*) AS ASSET_COUNT "
+            f"FROM {registry} t JOIN requested r ON UPPER(t.{'DB_NAME' if registry == self._table else 'DATABASE_NAME'})=r.DB "
+            "AND UPPER(t.SCHEMA_NAME)=r.SCH AND UPPER(t.TABLE_NAME)=r.TBL"
+            for index, registry in enumerate(registries)]
+        curated = self._settings.qualify_metadata_object_name('TBL_SEMANTIC_VIEW_VERSIONS')
+        branches.append(f"SELECT {len(registries)} AS REGISTRY, HASH_AGG(t.*) AS ASSET_STAMP, COUNT(*) AS ASSET_COUNT "
+            f"FROM {curated} t JOIN requested r ON UPPER(t.SEMANTIC_VIEW_FQN)=r.DB||'.'||r.SCH||'.'||r.TBL "
+            "WHERE COALESCE(LOWER(t.VALIDATION_STATUS), 'unvalidated') IN ('validated','approved','active','confirmed')")
+        try:
+            rows = session.sql("WITH requested(DB,SCH,TBL) AS (SELECT * FROM VALUES " + requested + ") "
+                               + " UNION ALL ".join(branches) + " ORDER BY REGISTRY").collect()
+            import hashlib
+            return hashlib.sha256(json.dumps([row.as_dict() for row in rows], sort_keys=True, default=str).encode()).hexdigest()
+        except Exception as exc:
+            # Missing legacy/optional registries must not authorize a stale cache hit.
+            logger.warning("Published semantic version unavailable error_type=%s", type(exc).__name__)
+            return None
+
     def get_table_records(
         self,
         session: Session,

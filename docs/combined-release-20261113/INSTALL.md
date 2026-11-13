@@ -2,6 +2,10 @@
 
 This package combines the Auto-map remediation with the supplied `deep-agent-develop-20261112-4ea56d6.zip`. Apply the contents of `files/` to the repository root, preserving paths. It is cumulative relative to the supplied client UAT ZIP; previous remediation files are included. Preserve local environment files, credentials, account configuration and deployment secrets. The manifest records every included file.
 
+## v3 preparation follow-up
+
+Read `CACHED-PREPARATION.md` for this release’s cached-handoff, authored-revision, published-semantics and authentication changes. If the previous cumulative release is already installed, deploy matching rebuilt frontend, API and Auto-map workers together on all replicas. This follow-up adds no new environment variable, table, grant, agent instruction, capacity, timeout or context ceiling. Keep the existing client configuration. Previous failed client jobs are not replayed automatically. The steps below still apply to cumulative features not yet installed.
+
 ## Deploy in this order
 
 1. Install the included merged backend dependency lock through the existing image build. Apply the additive Deep Agent migrations listed in `docs/deep-agent-integration/DEPLOYMENT.md`, in that order, against the existing metadata namespace. Do not replace the metadata schema or reset existing operational tables.

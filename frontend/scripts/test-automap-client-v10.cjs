@@ -31,6 +31,8 @@ function harness({checked=[],options,advanced=true,unresolved=false,partial=true
     makeTableRef:q=>{const[database,schema,table]=q.split('.');return{database,schema,table};},
     estimateAutoMapComplexity:()=>0,autoMapBatchesInitialized:creator('initialized'),autoMapStreamStatus:creator('status'),
     autoMapSemanticPrepared:creator('semantic'),autoMapBatchStarted:creator('started'),autoMapBatchApplied:creator('applied'),
+    preparedContextService:{prepare:async()=>({workspace_context_id:'prepared',workspace_context_hash:'hash',status:'ready'})},
+    applyPreparedWorkspaceContext:creator('prepared'),
     getSelectedDerivedSourceIds:()=>[],listProjectAttributes:async()=>values,
     snapshotFromState:s=>({mapping_rows:s.mappings.map(row=>({id:row.id,target_column:row.targetColumn,
       source_columns:row.sourceColumns??(row.sourceColumn?[row.sourceColumn]:[]),expression:row.expression,

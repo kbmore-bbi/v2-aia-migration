@@ -312,3 +312,40 @@ def test_activity_bookkeeping_is_throttled_but_revocation_is_always_read(monkeyp
     cursor.execute.reset_mock();cursor.fetchone.return_value=None
     assert oauth._session_select_row('session',settings,touch=True) is None
     assert cursor.execute.call_count==1  # Revoked on next call, never served from cache.
+
+def test_worker_rejected_grant_marks_only_owner_session_inactive_without_repeat(monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from app.auth import custom_oauth as oauth
+    record=SimpleNamespace(session_id='own', snowflake_user='user', is_active=True,
+        access_token_expires_at=datetime.now(timezone.utc)-timedelta(seconds=1))
+    monkeypatch.setattr(oauth,'_session_select_row',lambda *a:record)
+    monkeypatch.setattr(oauth,'decrypt_refresh_token',lambda *a:'private-token')
+    refresh=Mock(side_effect=OAuthTokenExchangeError('Rejected', details=[{'message':'invalid_grant'}]))
+    monkeypatch.setattr(oauth,'_refresh_tokens',refresh)
+    invalidated=[]
+    def inactive(session_id,settings):
+        invalidated.append(session_id);record.is_active=False
+    monkeypatch.setattr(oauth,'invalidate_session',inactive)
+    for _ in range(2):
+        with pytest.raises(oauth.HTTPException) as error:
+            oauth.resolve_worker_oauth_context('own','user',_settings())
+        assert error.value.status_code==401
+    refresh.assert_called_once()
+    assert invalidated==['own']
+
+
+def test_transient_worker_refresh_failure_is_not_grant_rejection(monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from app.auth import custom_oauth as oauth
+    record=SimpleNamespace(session_id='own', snowflake_user='user', is_active=True,
+        access_token_expires_at=datetime.now(timezone.utc)-timedelta(seconds=1))
+    monkeypatch.setattr(oauth,'_session_select_row',lambda *a:record)
+    monkeypatch.setattr(oauth,'decrypt_refresh_token',lambda *a:'private-token')
+    monkeypatch.setattr(oauth,'_refresh_tokens',Mock(side_effect=OAuthTokenExchangeError('Unavailable', details=[{'message':'server_error'}])))
+    inactive=Mock();monkeypatch.setattr(oauth,'invalidate_session',inactive)
+    with pytest.raises(OAuthTokenExchangeError):oauth.resolve_worker_oauth_context('own','user',_settings())
+    inactive.assert_not_called()

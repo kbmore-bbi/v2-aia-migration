@@ -1068,6 +1068,16 @@ class AutoMappingProxyClient:
                 )
                 error = {"code": "AUTO_MAPPING_JOB_FAILED",
                          "message": "The Auto-map Agent job could not be completed."}
+                if isinstance(exc, HTTPException) and exc.status_code == 401:
+                    error = {"code": "AUTO_MAP_AUTHENTICATION_REQUIRED",
+                        "message": "Your session expired. Sign in again to recover retained Auto-map results.",
+                        "stage": "authentication", "trace_id": str(req.request_id)}
+                from app.core.automap_batch import _FastInvariantError
+                if isinstance(exc, _FastInvariantError):
+                    error = {"code": "AUTO_MAP_PREPARATION_INVALID",
+                        "message": "Auto-map execution context could not be prepared. Existing mappings were retained.",
+                        "stage": "preparation", "invariant": exc.code,
+                        "trace_id": str(req.request_id)}
                 if isinstance(exc, AgentPayloadBudgetError):
                     from app.core.automap_shards import MessageBudgetError
                     cause = exc
@@ -1193,13 +1203,15 @@ class AutoMappingProxyClient:
             access_scope=scope)
         if plan:
             service._with_project_firm_values = lambda graph, project_id: MappingSqlService.with_project_values(graph, project_attributes)
+        # Install authoritative Values before execution context is constructed.
+        req = req.model_copy(update={"context": req.context.model_copy(update={
+            "relation_graph": MappingSqlService.with_project_values(req.context.relation_graph, project_attributes)})}) if plan else req
         prepared = service.prepare_auto_map_request(req.model_copy(deep=True) if plan else req)
         if plan:
-            from app.core.automap_policy import preparation_hash
             prepared = prepared.model_copy(update={"data": req.data, "context": prepared.context.model_copy(update={
                 "workspace_context": req.context.workspace_context,
                 "relation_graph": MappingSqlService.with_project_values(prepared.context.relation_graph, project_attributes)})})
-            prepared.context.prepared_context_hash = preparation_hash(prepared.context)
+            prepared = service._finalize_auto_map_preparation(prepared)
             frozen = _BackendResolutionPlan(deepcopy(plan))
             frozen["input_hash"] = self._resolution_digest(self._resolution_inputs(prepared)[1])
             prepared.meta = {**prepared.meta, _RESOLUTION_PLAN_KEY: frozen}

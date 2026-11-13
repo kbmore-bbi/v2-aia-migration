@@ -508,6 +508,8 @@ def decrypt_refresh_token(record: OAuthSessionRecord, settings: Settings) -> str
 
 
 def _refresh_session_if_needed(record: OAuthSessionRecord, settings: Settings, *, touch: bool = True) -> OAuthSessionRecord:
+    if not record.is_active:
+        raise HTTPException(status_code=401, detail="OAuth session requires authentication")
     now = _utcnow()
     if record.access_token_expires_at > now + timedelta(
         seconds=max(30, settings.auth_access_token_refresh_skew_seconds)
@@ -521,7 +523,13 @@ def _refresh_session_if_needed(record: OAuthSessionRecord, settings: Settings, *
         invalidate_session(record.session_id, settings)
         raise HTTPException(status_code=401, detail="OAuth session has expired")
 
-    refreshed = _refresh_tokens(refresh_token, settings)
+    try:
+        refreshed = _refresh_tokens(refresh_token, settings)
+    except OAuthTokenExchangeError as exc:
+        if any(item.get("message") in {"invalid_grant", "invalid_token"} for item in (exc.details or [])):
+            invalidate_session(record.session_id, settings)
+            raise HTTPException(status_code=401, detail="OAuth session requires authentication") from exc
+        raise
     principal_context = {
         "snowflake_user": record.snowflake_user,
         "email": record.email,
@@ -732,7 +740,7 @@ def resolve_worker_oauth_context(
 ) -> tuple[str, str | None]:
     """Refresh and decrypt an initiating user's durable OAuth session for a worker."""
     record = _session_select_row(session_id, settings)
-    if record is None:
+    if record is None or not record.is_active:
         raise HTTPException(status_code=401, detail="The delegated OAuth session is unavailable")
     if record.snowflake_user.casefold() != expected_snowflake_user.casefold():
         raise HTTPException(status_code=403, detail="The delegated OAuth session owner does not match the run actor")

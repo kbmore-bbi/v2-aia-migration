@@ -305,7 +305,9 @@ def test_semantic_service_outage_is_optional_for_new_drafts_only(monkeypatch, dr
         raise RuntimeError('unavailable')
     builder._with_semantic_context = unavailable
     builder._with_learning_context = lambda request: request
-    monkeypatch.setattr('app.core.sttm_builder.attach_agent_execution_context', lambda request, memory: request)
+    from unittest.mock import Mock
+    builder._conversation_memory=Mock()
+    builder._conversation_memory.save_workspace_snapshot.return_value='offline-snapshot'
     if not draft:
         with pytest.raises(RuntimeError):
             builder.prepare_auto_map_request(req)

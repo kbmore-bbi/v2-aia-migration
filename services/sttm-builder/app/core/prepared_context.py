@@ -259,6 +259,25 @@ class PreparedWorkspaceContextService:
     def prepare(
         self, request: PreparedWorkspaceContextRequest
     ) -> PreparedWorkspaceContextResponse:
+        # Resolve the pipeline-published version before considering any L1/L2 hit.
+        model = getattr(getattr(self, "_semantic_service", None), "_semantic_model_service", None)
+        resolver = getattr(model, "published_registry_version", None)
+        tables = list(request.workspace.source_tables)
+        if request.workspace.target_table and request.workspace.target_table not in tables:
+            tables.append(request.workspace.target_table)
+        # Include physical inputs retained by selected CTE dependency closures.
+        from app.schema.sttm_builder import TableRef
+        for derived in request.workspace.derived_sources:
+            for item in derived.base_source_tables:
+                table = TableRef.model_validate(item) if isinstance(item, dict) else item
+                if table not in tables:
+                    tables.append(table)
+        version = resolver(self._session, tables) if callable(resolver) else None
+        if not isinstance(version, str) or not version:
+            from uuid import uuid4
+            request = request.model_copy(update={"force": True, "semantic_registry_version": "unavailable:" + uuid4().hex})
+        else:
+            request = request.model_copy(update={"semantic_registry_version": version})
         request = self._resolve_fir_epoch(request)
         workspace_context_id, workspace_context_hash = self._identity(request)
         cache_key = f"{self._access_fingerprint}:{workspace_context_hash}"
@@ -511,7 +530,7 @@ class PreparedWorkspaceContextService:
             workspace_version=workspace.context_version,
             semantic_bundle_id=semantic.bundle_id if semantic else None,
             semantic_bundle_hash=semantic.bundle_hash if semantic else None,
-            semantic_registry_version=semantic.registry_version if semantic else None,
+            semantic_registry_version=request.semantic_registry_version,
             learning_context_id=(
                 learning.learning_context_id if learning else None
             ),
@@ -564,7 +583,9 @@ class PreparedWorkspaceContextService:
             if can_reuse and not request.force and cached and now - cached[0] <= self._settings.prepared_context_l1_idle_seconds:
                 increment("prepared_context.semantic.selection_hit")
                 return deepcopy(cached[1])
-            result = refresh(request)
+            # Selection-cache misses read current published assets, bypassing only
+            # the bundle cache. refresh_bundle never triggers semantic generation.
+            result = refresh(request.model_copy(update={"force": True}))
             with _SEMANTIC_SELECTION_LOCK:
                 if len(_SEMANTIC_SELECTION_CACHE) >= 128:
                     oldest = min(_SEMANTIC_SELECTION_CACHE, key=lambda item: _SEMANTIC_SELECTION_CACHE[item][0])
