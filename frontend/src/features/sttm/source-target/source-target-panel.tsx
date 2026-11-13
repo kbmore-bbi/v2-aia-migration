@@ -19,6 +19,7 @@ import {
   parseWorkspaceDragPayload,
 } from "./source-workspace-dnd";
 import { useWorkspaceListSelection } from "./use-workspace-list-selection";
+import { useDirectTableSelection } from "./use-direct-table-selection";
 import {
   WorkspaceRemoveConfirmDialog,
   type WorkspaceRemoveMode,
@@ -72,6 +73,7 @@ export default function SourceTargetPanel({ type }: { type: "source" | "target" 
   const [searchTerm, setSearchTerm] = React.useState("");
   const [isDropActive, setIsDropActive] = React.useState(false);
   const workspaceSelection = useWorkspaceListSelection();
+  const { addSources } = useDirectTableSelection();
 
   React.useEffect(() => {
     if (type === "derived" && derivedSourceDraftRequested && pendingDerivedSourceDraft) {
@@ -244,17 +246,7 @@ export default function SourceTargetPanel({ type }: { type: "source" | "target" 
       if (firstTarget) selectTarget(firstTarget);
       return;
     }
-    const selectedIds = new Set(
-      resolveSelectedSourceTables({
-        sourceDatabases: fullData?.sources ?? [],
-        sources,
-      }).map((table) => table.tableId),
-    );
-    for (const tableId of tableIds) {
-      if (!selectedIds.has(tableId)) {
-        toggleSource(tableId);
-      }
-    }
+    addSources(tableIds);
   };
 
   return (

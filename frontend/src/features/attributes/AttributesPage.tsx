@@ -3,7 +3,8 @@
 
 import { Suspense, useCallback, useEffect, useMemo, useState } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
-import { AiaBox, AiaButton, AiaCircularProgress } from "@/components/ui";
+import { AiaBox, AiaButton, AiaLoadingOverlay } from "@/components/ui";
+import { MODAL_ABOVE_AI_CHAT_Z_INDEX } from "@/features/ai-agent/ai-chat-layout-constants";
 
 import AttributesHeader from "./attributes-header";
 import AttributesTable from "./attributes-table";
@@ -49,8 +50,20 @@ function AttributesPageContent() {
   const [editingAttribute, setEditingAttribute] = useState<HardcodedAttribute | null>(null);
   const [deletingAttribute, setDeletingAttribute] = useState<HardcodedAttribute | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
-  const [isLoading, setIsLoading] = useState(false);
   const [reloadToken, setReloadToken] = useState(0);
+  // Labels of firm value requests still running; while any remain, the whole
+  // app is blocked so the user cannot leave or change data mid-request.
+  const [pendingRequests, setPendingRequests] = useState<string[]>([]);
+
+  const trackRequest = useCallback(<T,>(label: string, request: Promise<T>): Promise<T> => {
+    setPendingRequests((current) => [...current, label]);
+    return request.finally(() => {
+      setPendingRequests((current) => {
+        const index = current.indexOf(label);
+        return index === -1 ? current : [...current.slice(0, index), ...current.slice(index + 1)];
+      });
+    });
+  }, []);
 
   const loadAttributes = useCallback(async () => {
     if (!projectId) {
@@ -58,9 +71,8 @@ function AttributesPageContent() {
       return;
     }
     setLoadError(null);
-    setIsLoading(true);
     try {
-      const records = await listProjectAttributes(projectId);
+      const records = await trackRequest("Loading firm values…", listProjectAttributes(projectId));
       setAttributes(records.map(toHardcodedAttribute));
     } catch (error) {
       setAttributes([]);
@@ -69,10 +81,8 @@ function AttributesPageContent() {
           ? error.message
           : "Unable to load firm values from the metadata service.",
       );
-    } finally {
-      setIsLoading(false);
     }
-  }, [projectId]);
+  }, [projectId, trackRequest]);
 
   useEffect(() => {
     if (!projectId) {
@@ -110,11 +120,11 @@ function AttributesPageContent() {
 
   const handleSubmitAttribute = (values: NewAttributeFormValues) => {
     if (modalMode === "edit" && editingAttribute) {
-      void updateProjectAttribute(projectId, editingAttribute.id, {
+      void trackRequest("Saving firm value…", updateProjectAttribute(projectId, editingAttribute.id, {
         attribute_name: values.attributeName,
         attribute_type: values.attributeType,
         attribute_value: values.attributeValue,
-      }).then((record) => {
+      })).then((record) => {
         setAttributes((current) => current.map((item) =>
           item.id === editingAttribute.id ? toHardcodedAttribute(record) : item,
         ));
@@ -124,11 +134,11 @@ function AttributesPageContent() {
       });
       return;
     }
-    void createProjectAttribute(projectId, {
+    void trackRequest("Creating firm value…", createProjectAttribute(projectId, {
       attribute_name: values.attributeName,
       attribute_type: values.attributeType,
       attribute_value: values.attributeValue,
-    }).then((record) => {
+    })).then((record) => {
       setAttributes((current) => [toHardcodedAttribute(record), ...current]);
       notifyProjectAttributesChanged(projectId);
     }).catch((error) => {
@@ -141,14 +151,17 @@ function AttributesPageContent() {
     rows.forEach((row) => {
       byProject.set(row.projectId, [...(byProject.get(row.projectId) ?? []), row.id]);
     });
-    void Promise.all(
-      Array.from(byProject.entries()).map(([sourceProjectId, attributeIds]) =>
-        importProjectAttributes(projectId, {
-          source_project_id: sourceProjectId,
-          attribute_ids: attributeIds,
-        }),
-      ),
-    ).then(() => listProjectAttributes(projectId))
+    void trackRequest(
+      "Importing firm values…",
+      Promise.all(
+        Array.from(byProject.entries()).map(([sourceProjectId, attributeIds]) =>
+          importProjectAttributes(projectId, {
+            source_project_id: sourceProjectId,
+            attribute_ids: attributeIds,
+          }),
+        ),
+      ).then(() => listProjectAttributes(projectId)),
+    )
       .then((records) => {
         setAttributes(records.map(toHardcodedAttribute));
         notifyProjectAttributesChanged(projectId);
@@ -164,7 +177,7 @@ function AttributesPageContent() {
     }
     const attributeId = deletingAttribute.id;
     setDeletingAttribute(null);
-    void deleteProjectAttribute(projectId, attributeId)
+    void trackRequest("Deleting firm value…", deleteProjectAttribute(projectId, attributeId))
       .then(() => {
         setAttributes((current) => current.filter((item) => item.id !== attributeId));
         notifyProjectAttributesChanged(projectId);
@@ -260,18 +273,12 @@ function AttributesPageContent() {
           ) : null}
 
           <AiaBox sx={{ mt: 2.5 }}>
-            {isLoading ? (
-              <AiaBox sx={{ display: 'flex', justifyContent: 'center', alignItems: 'center', py: 4 }}>
-                <AiaCircularProgress />
-              </AiaBox>
-            ) : (
-              <AttributesTable
-                variant="landing"
-                rows={filteredAttributes}
-                onEdit={handleOpenEdit}
-                onDelete={setDeletingAttribute}
-              />
-            )}
+            <AttributesTable
+              variant="landing"
+              rows={filteredAttributes}
+              onEdit={handleOpenEdit}
+              onDelete={setDeletingAttribute}
+            />
           </AiaBox>
         </AiaBox>
       </AiaBox>
@@ -298,6 +305,13 @@ function AttributesPageContent() {
         attribute={deletingAttribute}
         onClose={() => setDeletingAttribute(null)}
         onConfirm={handleConfirmDelete}
+      />
+
+      <AiaLoadingOverlay
+        blocking
+        open={pendingRequests.length > 0}
+        label={pendingRequests[pendingRequests.length - 1] ?? "Loading firm values…"}
+        zIndex={MODAL_ABOVE_AI_CHAT_Z_INDEX}
       />
     </>
   );
