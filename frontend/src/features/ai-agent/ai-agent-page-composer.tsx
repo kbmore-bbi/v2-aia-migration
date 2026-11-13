@@ -20,8 +20,12 @@ import {
   FileUploadOutlinedIcon,
   KeyboardArrowDownRoundedIcon,
   NorthIcon,
+  CloseRoundedIcon,
   SmartToyIcon,
 } from "@/utils/icons";
+
+import { useAiAgentSendApi, type AiAgentSendOptions } from "./use-ai-agent-send";
+import { ContextMeter } from "./context-meter";
 
 type ChatMode = "plan" | "agent";
 
@@ -59,14 +63,12 @@ const EFFORT_OPTIONS: EffortOption[] = [
   },
 ];
 
-const MODEL_OPTIONS: ModelOption[] = [
-  { id: "cortex", label: "Cortex" },
-];
-
 type AiAgentPageComposerProps = {
   value: string;
   onChange: (value: string) => void;
-  onSend: () => void;
+  onSend: (options?: AiAgentSendOptions) => void;
+  options?: AiAgentSendOptions;
+  onOptionsChange?: (options: AiAgentSendOptions) => void;
   disabled?: boolean;
   loading?: boolean;
   /** Centered under empty-state greeting vs docked at bottom of chat. */
@@ -80,6 +82,8 @@ export function AiAgentPageComposer({
   value,
   onChange,
   onSend,
+  options,
+  onOptionsChange,
   disabled = false,
   loading = false,
   placement = "docked",
@@ -89,13 +93,21 @@ export function AiAgentPageComposer({
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [plusAnchor, setPlusAnchor] = useState<null | HTMLElement>(null);
   const [modelAnchor, setModelAnchor] = useState<null | HTMLElement>(null);
-  const [chatMode, setChatMode] = useState<ChatMode>("agent");
-  const [effortId, setEffortId] = useState(EFFORT_OPTIONS[0].id);
-  const [modelId, setModelId] = useState<string | null>(null);
+  const [localOptions, setLocalOptions] = useState<AiAgentSendOptions>({ runMode: "auto", effort: "auto", modelName: null });
+  const execution = options ?? localOptions;
+  const changeOptions = onOptionsChange ?? setLocalOptions;
+  const chatMode: ChatMode = execution.runMode === "plan" ? "plan" : "agent";
+  const effortId = execution.effort === "light" ? "low" : execution.effort;
+  const modelId = execution.modelName;
+  const setChatMode = (mode: ChatMode) => changeOptions({ ...execution, runMode: mode === "plan" ? "plan" : "auto" });
+  const setModelId = (modelName: string | null) => changeOptions({ ...execution, modelName });
 
-  const canSend = !loading && !disabled && value.trim().length > 0;
+  const api = useAiAgentSendApi();
+  const submit = () => onSend(execution);
+  const modelOptions = (api.modelOptions ?? []).map(id => ({ id, label: id }));
+  const canSend = !loading && !disabled && api.deepAvailable !== false && !api.attachmentUploading && !api.inputBlocked && value.trim().length > 0;
   const selectedEffort = EFFORT_OPTIONS.find((option) => option.id === effortId);
-  const selectedModel = MODEL_OPTIONS.find((option) => option.id === modelId);
+  const selectedModel = modelOptions.find((option) => option.id === modelId);
   const selectionLabel = selectedModel?.label ?? selectedEffort?.label ?? "Auto";
 
   const closePlusMenu = () => setPlusAnchor(null);
@@ -135,7 +147,7 @@ export function AiAgentPageComposer({
             onKeyDown={(event) => {
               if (event.key === "Enter" && !event.shiftKey) {
                 event.preventDefault();
-                if (canSend) onSend();
+                if (canSend) submit();
               }
             }}
             placeholder={placeholder}
@@ -210,9 +222,9 @@ export function AiAgentPageComposer({
               </AiaBox>
 
               <AiaIconButton
-                aria-label="Send message"
-                onClick={onSend}
-                disabled={!canSend}
+                aria-label={api.isRunning ? "Stop agent" : "Send message"}
+                onClick={api.isRunning ? api.cancel : submit}
+                disabled={api.isRunning ? !api.cancel : !canSend}
                 sx={{
                   width: 36,
                   height: 36,
@@ -228,18 +240,21 @@ export function AiAgentPageComposer({
                   },
                 }}
               >
-                <NorthIcon sx={{ fontSize: 20 }} />
+                {api.isRunning ? <CloseRoundedIcon sx={{ fontSize: 20 }} /> : <NorthIcon sx={{ fontSize: 20 }} />}
               </AiaIconButton>
             </AiaStack>
           </AiaStack>
         </AiaBox>
 
+        {api.attachments?.map(file => <AiaText key={file.id} sx={{ fontSize: 12, px: 2 }}>{file.name}</AiaText>)}
+        {api.contextUsage ? <ContextMeter usage={api.contextUsage} /> : null}
         <input
           ref={fileInputRef}
           type="file"
           hidden
           multiple
-          onChange={() => {
+          onChange={async (event) => {
+            for (const file of Array.from(event.target.files ?? [])) await api.attachFile?.(file);
             if (fileInputRef.current) fileInputRef.current.value = "";
           }}
         />
@@ -369,8 +384,7 @@ export function AiAgentPageComposer({
                   key={option.id}
                   selected={selected}
                   onClick={() => {
-                    setEffortId(option.id);
-                    setModelId(null);
+                    changeOptions({ ...execution, effort: option.id === "low" ? "light" : option.id as AiAgentSendOptions["effort"], modelName: null });
                     closeModelMenu();
                   }}
                   sx={{ alignItems: "flex-start", py: 1.1 }}
@@ -411,7 +425,7 @@ export function AiAgentPageComposer({
             >
               MODELS
             </AiaText>
-            {MODEL_OPTIONS.map((option) => {
+            {modelOptions.map((option) => {
               const selected = modelId === option.id;
               return (
                 <AiaMenuItem

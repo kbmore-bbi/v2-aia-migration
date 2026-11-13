@@ -5,6 +5,12 @@ export type StoredChatSession = {
   title: string;
   messages: ChatMessage[];
   updatedAt: number;
+  mode?: "quick" | "deep";
+  backendConversationId?: string | null;
+  projectId?: string | null;
+  sttmId?: string | null;
+  storageScope?: string;
+  pinned?: boolean;
 };
 
 export const AI_CHAT_SESSIONS_STORAGE_KEY = "sttm-ai-chat-sessions";
@@ -20,8 +26,23 @@ export function createChatSessionId() {
 export function deriveSessionTitle(messages: ChatMessage[]) {
   const userMessage = messages.find((message) => message.role === "user");
   if (!userMessage?.content.trim()) return "New chat";
-  const trimmed = userMessage.content.trim();
-  return trimmed.length > 56 ? `${trimmed.slice(0, 56)}…` : trimmed;
+  const content = userMessage.content.toLowerCase();
+  if (/\b(continue|complete|finish)\b/.test(content) && /\b(migration|mapping|draft)\b/.test(content)) {
+    return /\bsql\b/.test(content) && /\b(preview|sample results?)\b/.test(content)
+      ? "Complete mapping SQL and preview" : "Complete migration mapping";
+  }
+  if (/\b(summarize|summarise|review)\b/.test(content) && /\b(transcript|call notes?)\b/.test(content)) {
+    return "Review client call transcript";
+  }
+  if (/\b(recommend|find|identify)\b/.test(content) && /\b(source|derived sources?)\b/.test(content)) {
+    return "Review source candidates";
+  }
+  const first = userMessage.content.trim().replace(/\s+/g, ' ').split(/[.!?;\n]/, 1)[0]
+    .replace(/^(?:(?:please|can you|could you)\s+|i (?:want|need|would like) (?:you )?to\s+)+/i, '')
+    .replace(/\b(?:a new|an existing|the existing)\b\s*/gi, '');
+  const concise = first.split(' ').slice(0, 9).join(' ').trim().replace(/[, :\-]+$/, '');
+  const title = concise.length > 72 ? concise.slice(0, 72).replace(/\s+\S*$/, '') : concise;
+  return title ? title[0].toUpperCase() + title.slice(1) : 'New chat';
 }
 
 export function formatSessionRelativeTime(timestamp: number) {
@@ -41,10 +62,28 @@ export function loadStoredChatSessions(scope: string): StoredChatSession[] {
     const raw = window.localStorage.getItem(storageKey(scope));
     if (!raw) return [];
     const parsed = JSON.parse(raw) as StoredChatSession[];
-    return Array.isArray(parsed) ? parsed : [];
+    return Array.isArray(parsed) ? parsed.map((session) => ({
+      ...session,
+      storageScope: scope,
+      projectId: Object.prototype.hasOwnProperty.call(session, 'projectId')
+        ? session.projectId
+        : (() => { const segment = scope.split('::')[1]; return segment && segment !== 'new' && segment !== 'general' ? segment : null; })(),
+    })) : [];
   } catch {
     return [];
   }
+}
+
+export function loadAllStoredChatSessions(userId: string): StoredChatSession[] {
+  if (typeof window === 'undefined') return [];
+  const prefix = `${AI_CHAT_SESSIONS_STORAGE_KEY}::${userId}::`;
+  const sessions: StoredChatSession[] = [];
+  for (let index = 0; index < window.localStorage.length; index += 1) {
+    const key = window.localStorage.key(index);
+    if (key?.startsWith(prefix)) sessions.push(...loadStoredChatSessions(key.slice(`${AI_CHAT_SESSIONS_STORAGE_KEY}::`.length)));
+  }
+  return Array.from(new Map(sessions.map((session) => [session.id, session])).values())
+    .sort((left, right) => right.updatedAt - left.updatedAt);
 }
 
 export function persistChatSessions(scope: string, sessions: StoredChatSession[]) {

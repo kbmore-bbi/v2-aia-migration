@@ -68,6 +68,8 @@ class JoinPattern:
     # "subquery". Only outer joins belong on the workspace relationship canvas.
     scope: str = "outer"
     key_pairs: list[dict[str, str]] = field(default_factory=list)
+    column_pairs: list[dict[str, str]] = field(default_factory=list)
+    scope_aliases: dict[str, str] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -78,6 +80,8 @@ class JoinPattern:
             "keys": self.keys,
             "scope": self.scope,
             "key_pairs": self.key_pairs,
+            "column_pairs": self.column_pairs,
+            "scope_aliases": self.scope_aliases,
         }
 
 
@@ -249,6 +253,42 @@ class ParsedSqlDocument:
                 "variables": len(self.variable_bindings),
             },
         }
+
+
+def active_sql_lineage(sql: str, parsed: ParsedSqlDocument) -> tuple[list[str], set[str]]:
+    """Return physical references and CTEs reachable from the final query."""
+    if not HAS_SQLGLOT:
+        return list(parsed.source_tables), {item.name.upper() for item in parsed.ctes}
+    try:
+        statements = sqlglot.parse(sql, read="snowflake")
+    except Exception:
+        return list(parsed.source_tables), {item.name.upper() for item in parsed.ctes}
+    query = next((item for item in reversed(statements) if isinstance(item, exp.Query)), None)
+    if query is None:
+        return list(parsed.source_tables), {item.name.upper() for item in parsed.ctes}
+
+    def immediate_tables(select: exp.Expression) -> list[str]:
+        from_clause = select.args.get("from_") or select.args.get("from")
+        relations = [from_clause.this] if from_clause is not None else []
+        relations.extend(join.this for join in select.args.get("joins") or [])
+        return [
+            ".".join(part for part in (item.catalog, item.db, item.name) if part)
+            for item in relations if isinstance(item, exp.Table)
+        ]
+
+    ctes = {item.name.upper(): item for item in parsed.ctes}
+    pending = immediate_tables(query)
+    visited_ctes: set[str] = set()
+    physical: list[str] = []
+    while pending:
+        reference = pending.pop(0)
+        cte = ctes.get(reference.upper())
+        if cte is None:
+            physical.append(reference)
+        elif cte.name.upper() not in visited_ctes:
+            visited_ctes.add(cte.name.upper())
+            pending.extend([*cte.tables_referenced, *cte.dependencies])
+    return list(dict.fromkeys(physical)), visited_ctes
 
 
 def parse_sql_document(sql_text: str) -> ParsedSqlDocument:
@@ -994,6 +1034,27 @@ def _parse_with_sqlglot(sql_text: str) -> ParsedSqlDocument:
                 ),
                 "",
             )
+            column_pairs: list[dict[str, str]] = []
+            # Keys are individual column references, not SQL predicates.
+            # Keep only scoped equality pairs from an AND-only ON clause so
+            # historical evidence never invents a join from adjacent keys.
+            if on_clause is not None and on_clause.find(exp.Or) is None:
+                for predicate in on_clause.find_all(exp.EQ):
+                    left_column, right_column = predicate.this, predicate.expression
+                    if not isinstance(left_column, exp.Column) or not isinstance(right_column, exp.Column):
+                        continue
+                    left_source = scope_aliases.get(str(left_column.table or "").upper())
+                    right_source = scope_aliases.get(str(right_column.table or "").upper())
+                    if left_source == left_table and right_source == right_table:
+                        column_pairs.append({
+                            "left_column": left_column.name,
+                            "right_column": right_column.name,
+                        })
+                    elif left_source == right_table and right_source == left_table:
+                        column_pairs.append({
+                            "left_column": right_column.name,
+                            "right_column": left_column.name,
+                        })
 
             result.join_patterns.append(JoinPattern(
                 join_type=join_type,
@@ -1002,6 +1063,8 @@ def _parse_with_sqlglot(sql_text: str) -> ParsedSqlDocument:
                 condition=condition,
                 keys=keys,
                 scope=scope,
+                column_pairs=column_pairs,
+                scope_aliases=dict(scope_aliases),
                 key_pairs=_oriented_key_pairs(
                     on_clause,
                     right_alias=right_alias,
@@ -1356,12 +1419,14 @@ def _projection_outputs(select: Any, scope=None) -> list[dict[str, Any]]:
         if not output_name and isinstance(inner, exp.Column):
             output_name = str(inner.name or "")
         if isinstance(inner, exp.Star):
+            star_relation = relations[0] if len(relations) == 1 else ""
             outputs.append(
                 {
                     "name": "*",
                     "expression": "*",
-                    "source_references": [],
-                    "unresolved_references": ["wildcard:*"],
+                    "source_references": ([{"relation": star_relation, "column": "*", "reference": "*"}]
+                                          if star_relation else []),
+                    "unresolved_references": [] if star_relation else ["ambiguous_wildcard:*"],
                     "ordinal": index,
                 }
             )

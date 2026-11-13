@@ -2,6 +2,9 @@ import logging
 import hashlib
 import math
 import time
+import base64
+import hmac
+from pathlib import Path
 from contextlib import contextmanager
 from dataclasses import dataclass
 from threading import BoundedSemaphore, Lock, Condition
@@ -213,6 +216,39 @@ def build_caller_token(settings: Settings, user_token: str) -> str:
     return token
 
 
+def _key_pair_credentials(settings: Settings) -> dict[str, Any]:
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+
+    if not settings.snowflake_private_key_path.strip():
+        raise SnowflakeConnectionError("SNOWFLAKE_PRIVATE_KEY_PATH is required for key-pair authentication.")
+    try:
+        encoded = Path(settings.snowflake_private_key_path).expanduser().read_bytes()
+        passphrase = settings.snowflake_private_key_passphrase.get_secret_value()
+        key = serialization.load_pem_private_key(encoded, password=passphrase.encode() if passphrase else None)
+    except (OSError, ValueError, TypeError):
+        raise SnowflakeConnectionError("Unable to load the configured private key; verify its path and passphrase.") from None
+    if not isinstance(key, rsa.RSAPrivateKey) or key.key_size < 2048:
+        raise SnowflakeConnectionError("Snowflake key-pair authentication requires an RSA key of at least 2048 bits.")
+    public_der = key.public_key().public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+    fingerprint = "SHA256:" + base64.b64encode(hashlib.sha256(public_der).digest()).decode()
+    expected = settings.snowflake_private_key_fingerprint.strip()
+    if expected and not hmac.compare_digest(expected, fingerprint):
+        raise SnowflakeConnectionError("The configured private key does not match SNOWFLAKE_PRIVATE_KEY_FINGERPRINT.")
+    return {"authenticator": "SNOWFLAKE_JWT", "private_key": key.private_bytes(
+        serialization.Encoding.DER, serialization.PrivateFormat.PKCS8, serialization.NoEncryption())}
+
+
+def _local_auth_identity(settings: Settings) -> str:
+    mode = settings.normalized_snowflake_authenticator
+    if mode in {"snowflake_jwt", "key_pair"}:
+        # Read the key before cache lookup so removal/rotation cannot keep a stale
+        # session alive. Only an irreversible digest is retained in the cache key.
+        credentials = _key_pair_credentials(settings)
+        return "snowflake_jwt:" + hashlib.sha256(credentials["private_key"]).hexdigest()
+    return "externalbrowser" if settings.local_dev_uses_externalbrowser else "password"
+
+
 def _direct_connection_kwargs(
     settings: Settings,
     role: Optional[str] = None,
@@ -309,7 +345,7 @@ def _local_cache_key(
             resolve_warehouse(settings, workload),
             settings.snowflake_database or "",
             settings.snowflake_schema or "",
-            "externalbrowser" if settings.local_dev_uses_externalbrowser else "password",
+            _local_auth_identity(settings),
         ]
     )
 
@@ -351,7 +387,8 @@ def get_local_cached_client(
             ):
                 return client
             try:
-                client.session.sql("SELECT 1").collect()
+                with client.request_scope():
+                    client.session.sql("SELECT 1").collect()
                 _LOCAL_CLIENT_LAST_VALIDATED[key] = time.monotonic()
                 return client
             except Exception:
@@ -371,6 +408,31 @@ def get_local_cached_client(
         _LOCAL_CLIENT_CACHE[key] = client
         _LOCAL_CLIENT_LAST_VALIDATED[key] = time.monotonic()
         return client
+
+
+def is_expired_snowflake_session(error: Exception) -> bool:
+    """Recognize a server-rejected Snowflake session without exposing credentials."""
+    message = str(error).lower()
+    return "390114" in message or "authentication token has expired" in message
+
+
+def invalidate_local_cached_client(
+    settings: Settings,
+    role: Optional[str],
+    workload: WarehouseWorkload,
+    client: "SnowflakeClient",
+) -> None:
+    """Discard only the failed cached client; the next request reconnects."""
+    key = _local_cache_key(settings, role, workload)
+    with _LOCAL_CLIENT_LOCK:
+        if _LOCAL_CLIENT_CACHE.get(key) is not client:
+            return
+        _LOCAL_CLIENT_CACHE.pop(key, None)
+        _LOCAL_CLIENT_LAST_VALIDATED.pop(key, None)
+    try:
+        client.close()
+    except Exception:
+        logger.debug("Failed to close expired cached Snowpark session", exc_info=True)
 
 
 def _oauth_user_cache_key(
@@ -465,7 +527,7 @@ def _local_connector_cache_key(
             resolve_warehouse(settings, workload),
             settings.snowflake_database or "",
             settings.snowflake_schema or "",
-            "externalbrowser" if settings.local_dev_uses_externalbrowser else "password",
+            _local_auth_identity(settings),
             "connector",
         ]
     )
@@ -568,6 +630,11 @@ class SnowflakeClient:
         role: Optional[str] = None,
         workload: WarehouseWorkload = WarehouseWorkload.CONTROL,
     ) -> None:
+        # Snowpark sessions are stateful and are not safe to share across
+        # concurrent request transactions. Cached clients therefore serialize
+        # each complete API request through this lease. Worker processes own
+        # separate clients, so agent execution remains parallel across slots.
+        self._request_lock = Lock()
         self._workload = workload
         self._warehouse = resolve_warehouse(settings, workload)
         if using_local_dev_auth(settings, user_token):
@@ -650,6 +717,16 @@ class SnowflakeClient:
     @property
     def warehouse(self) -> str:
         return self._warehouse
+
+    @contextmanager
+    def request_scope(self):
+        """Lease this session to one request for the full request lifetime."""
+
+        self._request_lock.acquire()
+        try:
+            yield self
+        finally:
+            self._request_lock.release()
 
     def get_rest_session_context(self) -> RestSessionContext:
         return rest_session_context_from_session(self._session)

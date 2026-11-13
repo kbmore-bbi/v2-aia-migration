@@ -1995,10 +1995,13 @@ export function preparedWorkspaceSnapshot(
     auto_map_outcome: null,
   };
   const filters = (preparedWorkspace.filters ?? {}) as Record<string, unknown>;
-  // Empty compiled SQL is meaningful but cannot mask authored SQL. Each
+  // Compiled output cannot mask authored SQL or invalidate cached evidence. Each
   // representation has a separate dependency in prepared-context reuse.
   const sqlRepresentations = {
     authored: preparedWorkspace.raw_mapping_sql ?? null,
+    legacyAuthored: preparedWorkspace.mapping_sql
+      && preparedWorkspace.mapping_sql !== preparedWorkspace.compiled_mapping_sql
+      ? preparedWorkspace.mapping_sql : null,
   };
   const dependency = {
     project_id: preparedWorkspace.project_id ?? null,

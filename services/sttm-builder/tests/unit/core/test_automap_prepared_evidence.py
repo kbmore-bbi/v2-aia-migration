@@ -58,3 +58,14 @@ def test_projection_retains_private_marker_only_in_memory():
     req=prepared();projected=canonical_model_wire_request(req)
     assert isinstance(projected.context._prepared_automap,TrustedPreparedAutoMap)
     assert '_prepared_automap' not in projected.model_dump(mode='json')['context']
+
+
+def test_legacy_authored_sql_invalidates_but_generated_results_do_not():
+    req=prepared();before=revision(req.context.workspace_context)
+    req.context.workspace_context.mapping_sql='SELECT changed_authored_input'
+    assert trusted(req) is None and revision(req.context.workspace_context)!=before
+    req.context.workspace_context.compiled_mapping_sql=req.context.workspace_context.mapping_sql
+    assert revision(req.context.workspace_context)==before
+    req.context.workspace_context.mapping_sql='SELECT regenerated_output'
+    req.context.workspace_context.compiled_mapping_sql=req.context.workspace_context.mapping_sql
+    assert revision(req.context.workspace_context)==before

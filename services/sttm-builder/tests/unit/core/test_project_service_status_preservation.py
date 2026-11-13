@@ -534,3 +534,18 @@ def test_incomplete_source_refs_are_never_written_as_blank_rows() -> None:
 
     persisted = json.loads(session.calls[-1][1][0])
     assert [row["table_name"] for row in persisted] == ["ACCOUNTS"]
+
+
+def test_deep_draft_artifacts_enqueue_without_becoming_learning():
+    service, _ = _autosave_service(_snapshot())
+    result = service.autosave_sttm('42', STTMAutosaveRequest(
+        workspace_snapshot=_snapshot(raw_mapping_sql='SELECT 2'), action='migration_agent.draft_saved',
+        agent_artifacts=[{'type': 'specialist_decision', 'source_decisions': [{'target_column': 'ID'}]}]), user_id='u')
+    assert result.post_save_job_id == 'job'
+    service._async_jobs.enqueue.assert_called_once()
+    service._record_agent_artifacts = Mock(return_value=1)
+    service._record_autosave_fir_events = Mock(side_effect=AssertionError('Generated drafts must not become feedback'))
+    payload = service._async_jobs.enqueue.call_args.kwargs['payload']
+    assert ProjectService._run_postsave_projections(service, project_id='9', sttm_id='42', projection_payload=payload) == (1, 0)
+    service._record_agent_artifacts.assert_called_once()
+    service._record_autosave_fir_events.assert_not_called()

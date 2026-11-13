@@ -292,6 +292,8 @@ export type WorkbenchContextSnapshotV2 = {
     joins?: Array<Record<string, unknown>>;
     filters?: Array<Record<string, unknown>>;
     selected_columns_by_table?: Record<string, string[]>;
+    /** "agent" for CTEs the Deep Agent designed; absent or "user" otherwise. */
+    origin?: string | null;
     lineage?: Array<Record<string, unknown>>;
   }>;
   relation_graph?: RelationGraphContext | null;
@@ -754,6 +756,25 @@ export type MappingSqlCompileResponse = {
   unresolved_placeholders: string[];
   warnings: string[];
   input_hash?: string | null;
+};
+
+export type MappingSqlGraphRepairResponse = {
+  repaired: boolean;
+  summary: string;
+  changes: Array<{
+    target_column: string;
+    previous_expression?: string | null;
+    proposed_expression: string;
+    source_dependencies: string[];
+    reason: string;
+  }>;
+  cte_changes: Array<{
+    relation_id: string;
+    previous_sql: string;
+    proposed_sql: string;
+    reason: string;
+  }>;
+  compiled?: MappingSqlCompileResponse | null;
 };
 
 export type MappingSqlReviewRequest = {

@@ -93,10 +93,12 @@ def invalidate_relationship_cache() -> None:
 
 
 class TableSelectionService:
-    def __init__(self, client: SnowflakeClient, settings: Settings, access_scope: str = "default") -> None:
+    def __init__(self, client: SnowflakeClient, settings: Settings, access_scope: str = "default",
+                 allow_legacy_relationship_procedure: bool = True) -> None:
         self._session = client.session
         self._settings = settings
         self._semantic_knowledge = SemanticKnowledgeResolver(settings)
+        self._allow_legacy_relationship_procedure = allow_legacy_relationship_procedure
         self._cache_ttl_seconds = max(1.0, float(settings.table_selection_cache_seconds))
         self._stale_if_error_seconds = max(
             0.0,
@@ -475,7 +477,8 @@ class TableSelectionService:
             # The legacy relationship procedure is table-at-a-time. Keep it for
             # compact selections, but never fan it out across a large workspace.
             if (
-                not payload
+                self._allow_legacy_relationship_procedure
+                and not payload
                 and len(tables) <= 3
                 and self._schema_may_have_foreign_keys(table)
             ):

@@ -205,6 +205,9 @@ def main():
                 for index in range(1,36))
             report['large_fixture']={'targets':len(chosen),'sources':1+len(large_sources),
                 'physical_sources_created':True,'data':'sanitized_three_rows_unique_id'}
+        if args.mixed_rules:
+            target_columns = ','.join('"' + item['column'] + '" ' + item['data_type'] for item in chosen)
+            session.sql(f'CREATE TRANSIENT TABLE {namespace}.LOGICAL_IDENTITY_TARGET ({target_columns})').collect()
         journal=Path('/tmp/automap-durable-fixtures.jsonl')
         with journal.open('a') as entry:entry.write(json.dumps({'schema':schema,'created_at':datetime.now(UTC).isoformat()})+'\n')
         legacy=namespace+'.LEGACY_PERMITS'
@@ -243,6 +246,8 @@ def main():
         report['deployed_agent_specs']={'AGT_SOURCE_MAPPING':{'template_sha256':hashlib.sha256((ROOT/'infra/snowflake/agents/agent_spec_source_mapping.yaml').read_bytes()).hexdigest()}}
         spec['tool_resources']['ReadAutoMapEvidence']['identifier']=namespace+'.SP_AUTOMAP_READ_EVIDENCE'
         spec['tool_resources']['ReadAutoMapEvidence']['execution_environment']['warehouse']=config['warehouse']
+        if args.require_evidence_tool:
+            spec['instructions']['orchestration'] += ('\nIsolated wiring acceptance only: for DISPLAY_NAME, reading its retained FIR record with ReadAutoMapEvidence is a required contract check before the final response, even when the packet already contains it. Use the supplied handle and exact record ID. This fixture requirement takes precedence over optional-tool guidance.\n')
         spec['orchestration']['budget']['seconds']=180
         report['deployed_agent_specs']['AGT_SOURCE_MAPPING']['fixture_spec_sha256']=hashlib.sha256(json.dumps(spec,sort_keys=True).encode()).hexdigest()
         literal=json.dumps(spec).replace(chr(92),chr(92)*2).replace("'","''")
@@ -251,6 +256,8 @@ def main():
             rule_spec = yaml.safe_load((ROOT/'infra/snowflake/agents/agent_spec_transformation_rule.yaml').read_text())
             rule_spec['tool_resources']['ReadAutoMapEvidence']['identifier']=namespace+'.SP_AUTOMAP_READ_EVIDENCE'
             rule_spec['tool_resources']['ReadAutoMapEvidence']['execution_environment']['warehouse']=config['warehouse']
+            if args.require_evidence_tool:
+                rule_spec['instructions']['orchestration'] += ('\nIsolated wiring acceptance only: for DISPLAY_NAME, call ReadAutoMapEvidence for its exact retained FIR record before the final response, using the supplied handle. This fixture requirement takes precedence over optional-tool guidance.\n')
             report['deployed_agent_specs']['AGT_TRANSFORMATION_RULE']={'template_sha256':hashlib.sha256((ROOT/'infra/snowflake/agents/agent_spec_transformation_rule.yaml').read_bytes()).hexdigest(),'fixture_spec_sha256':hashlib.sha256(json.dumps(rule_spec,sort_keys=True).encode()).hexdigest()}
             rule_literal = json.dumps(rule_spec).replace(chr(92), chr(92)*2).replace("'", "''")
             session.sql(f"CREATE AGENT {namespace}.AGT_TRANSFORMATION_RULE FROM SPECIFICATION '{rule_literal}'").collect()
@@ -548,11 +555,14 @@ def main():
             'model_call_count':v.get('auto_map_retrieval',{}).get('model_call_count'),
             'failure':(v.get('auto_map_fast_path') or {}).get('fast_diagnostics'),
             'warnings':(v.get('auto_map_fast_path') or {}).get('warnings',[])} for v in invocations]
+        selected_status = {key: next((candidate.get('validation_status') for candidate in value.get('candidates', [])
+            if candidate.get('candidate_id') == (value.get('selected_candidate_id') or value.get('draft_candidate_id'))), None)
+            for key, value in mappings.items()}
         report.update(source_table=fqn,semantic_registry=settings.resolved_semantic_native_views_table,
             requested_targets=[v['column'] for v in chosen],elapsed_seconds=round(time.monotonic()-started,2),
-            proposals=sum(bool(v.get('source_attributes')) for v in mappings.values()),unresolved=sum(not v.get('source_attributes') for v in mappings.values()),
+            proposals=sum(value == 'valid' for value in selected_status.values()),unresolved=sum(value != 'valid' for value in selected_status.values()),
             selected_sources={k:v.get('source_attributes') for k,v in mappings.items()},
-            unresolved_reasons={k:v.get('unmatched_reason') for k,v in mappings.items() if not v.get('source_attributes')},
+            unresolved_reasons={k:v.get('unmatched_reason') for k,v in mappings.items() if selected_status[k] != 'valid'},
             fast_status=meta.get('auto_map_fast_path'),
             validation_errors={k:next((c.get('validation_errors',[]) for c in v.get('candidates',[]) if c.get('candidate_id')==(v.get('selected_candidate_id') or v.get('draft_candidate_id'))),[]) for k,v in mappings.items()},
             validation_status={k:next((c.get('validation_status') for c in v.get('candidates',[]) if c.get('candidate_id')==(v.get('selected_candidate_id') or v.get('draft_candidate_id'))),None) for k,v in mappings.items()},

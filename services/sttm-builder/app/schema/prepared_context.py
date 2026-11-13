@@ -19,6 +19,8 @@ class PreparedWorkspaceContextRequest(BaseModel):
     semantic_bundle_hash: str | None = None
     learning_context_id: str | None = None
     learning_context_hash: str | None = None
+    document_index_version: str | None = None
+    source_contract_version: str | None = None
     semantic_registry_version: str | None = None
     fir_epoch: str | None = None
     precedent_version: str | None = None
@@ -35,6 +37,8 @@ class PreparedWorkspaceContextResponse(BaseModel):
     workspace_version: str
     semantic_bundle_id: str | None = None
     semantic_bundle_hash: str | None = None
+    document_index_version: str | None = None
+    source_contract_version: str | None = None
     semantic_registry_version: str | None = None
     semantic_projection_ids: list[str] = Field(default_factory=list)
     learning_context_id: str | None = None

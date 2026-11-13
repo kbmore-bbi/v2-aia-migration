@@ -9,7 +9,7 @@ import {
   AiaTooltip,
 } from "@/components/ui";
 import { AiaText } from "@/components/ui/aia-text";
-import AIAgentPanel from "@/features/ai-agent/ai-agent-panel";
+import AIAgentPanel from "@/features/ai-agent/deep-agent-panel";
 import { AiAgentEmptyState } from "@/features/ai-agent/ai-agent-empty-state";
 import {
   AiAgentProjectTree,
@@ -103,6 +103,8 @@ function AiAgentPageContent() {
     handleSelectSession,
     renameSession,
     deleteSession,
+    handleUpdateSession,
+    handleDeleteSession,
   } = useAiChatLayout();
   const {
     chatMessages,
@@ -111,7 +113,10 @@ function AiAgentPageContent() {
     setActiveProjectIdentity,
     session,
   } = useSttmBuilderContext();
-  const { send, isLoading } = useAiAgentSendApi();
+  const sendApi = useAiAgentSendApi();
+  const { send, isLoading, hasConversation } = sendApi;
+  const [executionOptions, setExecutionOptions] = useState<import("./use-ai-agent-send").AiAgentSendOptions>({ runMode: "auto", effort: "auto", modelName: null });
+  const pendingSendRef = useRef<{ message: string; projectId: string; options?: import("./use-ai-agent-send").AiAgentSendOptions } | null>(null);
 
   const [projects, setProjects] = useState<ProjectRecord[]>([]);
   const [sessionsByProjectId, setSessionsByProjectId] = useState<
@@ -236,14 +241,20 @@ function AiAgentPageContent() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [setAgentPageProjectId, setActiveProjectIdentity]);
 
-  // Keep the selected project's branch in sync with live session list from layout context.
   useEffect(() => {
-    const projectKey = agentPageProjectId ?? GENERAL_PROJECT_VALUE;
-    setSessionsByProjectId((current) => ({
-      ...current,
-      [projectKey]: sessions,
-    }));
-  }, [agentPageProjectId, sessions]);
+    setSessionsByProjectId(current => {
+      const next = { ...current };
+      const grouped = new Map<string, StoredChatSession[]>();
+      for (const item of sessions) {
+        const key = item.projectId ?? GENERAL_PROJECT_VALUE;
+        const rows = grouped.get(key) ?? [];
+        rows.push(item);
+        grouped.set(key, rows);
+      }
+      for (const [key, rows] of grouped) next[key] = rows;
+      return next;
+    });
+  }, [sessions]);
 
   // After switching project for a history click, select the pending session once scope reloads.
   useEffect(() => {
@@ -267,7 +278,7 @@ function AiAgentPageContent() {
   );
 
   const selectedProjectId = agentPageProjectId ?? GENERAL_PROJECT_VALUE;
-  const showEmptyState = !browsingProjectId && !hasUserChatMessages(chatMessages);
+  const showEmptyState = !browsingProjectId && !hasUserChatMessages(chatMessages) && !hasConversation;
   const browsingProjectLabel =
     projectOptions.find((option) => option.value === browsingProjectId)?.label ?? "Project";
   const browsingProjectChats = useMemo(() => {
@@ -290,27 +301,34 @@ function AiAgentPageContent() {
     }
   };
 
-  const handleSend = () => {
-    if (send(draft)) {
+  const handleSend = (options?: import("./use-ai-agent-send").AiAgentSendOptions) => {
+    if (send(draft, options)) {
       setBrowsingProjectId(null);
       setDraft("");
     }
   };
 
-  const handleSendFromBrowse = () => {
-    if (!browsingProjectId) return;
-    const message = draft;
-    if (!message.trim()) return;
+  const handleSendFromBrowse = (options?: import("./use-ai-agent-send").AiAgentSendOptions) => {
+    if (!browsingProjectId || !draft.trim()) return;
     pendingSessionRef.current = null;
-    if (browsingProjectId !== selectedProjectId) {
-      applyProjectSelection(browsingProjectId);
-    }
-    setBrowsingProjectId(null);
+    pendingSendRef.current = { message: draft, projectId: browsingProjectId, options };
+    if (browsingProjectId !== selectedProjectId) applyProjectSelection(browsingProjectId);
     handleNewChat();
-    if (send(message)) {
+    setBrowsingProjectId(null);
+  };
+
+  // The browse view has no mounted sender. Wait for the new panel and its
+  // selected project context before dispatching; never use the previous closure.
+  useEffect(() => {
+    const pending = pendingSendRef.current;
+    if (!pending || sendApi.deepAvailable !== true || sendApi.isLoading) return;
+    const expected = pending.projectId === GENERAL_PROJECT_VALUE ? null : pending.projectId;
+    if ((sendApi.scopeProjectId ?? null) !== expected || (activeProjectId ?? null) !== expected) return;
+    if (sendApi.send(pending.message, pending.options)) {
+      pendingSendRef.current = null;
       setDraft("");
     }
-  };
+  }, [sendApi, activeProjectId]);
 
   const handleUseProject = (nextProjectId: string) => {
     if (!nextProjectId) return;
@@ -362,6 +380,10 @@ function AiAgentPageContent() {
     if (!browsingProjectId) return;
     const nextTitle = title.trim();
     if (!nextTitle) return;
+    if (chatSession.backendConversationId) {
+      void handleUpdateSession(chatSession, { title: nextTitle }).catch(error => console.warn('Could not rename conversation', error));
+      return;
+    }
 
     if (browsingProjectId === selectedProjectId) {
       renameSession(chatSession.id, nextTitle);
@@ -382,6 +404,10 @@ function AiAgentPageContent() {
 
   const handleDeleteBrowseSession = (chatSession: StoredChatSession) => {
     if (!browsingProjectId) return;
+    if (chatSession.backendConversationId) {
+      void handleDeleteSession(chatSession).catch(error => console.warn('Could not delete conversation', error));
+      return;
+    }
 
     if (browsingProjectId === selectedProjectId) {
       deleteSession(chatSession.id);
@@ -623,6 +649,8 @@ function AiAgentPageContent() {
                   value={draft}
                   onChange={setDraft}
                   onSend={handleSendFromBrowse}
+                  options={executionOptions}
+                  onOptionsChange={setExecutionOptions}
                   loading={isLoading}
                   placement="centered"
                   contentMaxWidth="100%"
@@ -665,9 +693,8 @@ function AiAgentPageContent() {
                 <AIAgentPanel
                   variant="sidebar"
                   expanded
+                  pageMode
                   hideComposer
-                  draft={draft}
-                  onDraftChange={setDraft}
                 />
               </AiaBox>
               {showEmptyState ? (
@@ -679,6 +706,8 @@ function AiAgentPageContent() {
                     value={draft}
                     onChange={setDraft}
                     onSend={handleSend}
+                    options={executionOptions}
+                    onOptionsChange={setExecutionOptions}
                     loading={isLoading}
                     placement="centered"
                   />
@@ -693,6 +722,8 @@ function AiAgentPageContent() {
             value={draft}
             onChange={setDraft}
             onSend={handleSend}
+            options={executionOptions}
+            onOptionsChange={setExecutionOptions}
             loading={isLoading}
           />
         ) : null}

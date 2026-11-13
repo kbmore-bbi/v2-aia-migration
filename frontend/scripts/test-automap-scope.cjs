@@ -77,13 +77,13 @@ for (const [name,change] of [
   assert.match(state.errorState.autoMap,/held/);
 });
 
-test('empty compiled SQL cannot mask either authored SQL representation', () => {
+test('authored SQL representations invalidate evidence while compiled output alone does not', () => {
   const fn=h.compile(`${h.functions(h.slice,['stablePreparedContextValue','compactPreparedContextHash','preparedWorkspaceSnapshot'])}; return preparedWorkspaceSnapshot;`);
   const workspace={compiled_mapping_sql:'',raw_mapping_sql:'SELECT first',mapping_sql:'SELECT display'};
   const before=fn(workspace).dependencyHash;
   assert.notEqual(fn({...workspace,raw_mapping_sql:'SELECT second'}).dependencyHash,before);
   assert.notEqual(fn({...workspace,mapping_sql:'SELECT other'}).dependencyHash,before);
-  assert.notEqual(fn({...workspace,compiled_mapping_sql:'SELECT compiled'}).dependencyHash,before);
+  assert.equal(fn({...workspace,compiled_mapping_sql:'SELECT compiled'}).dependencyHash,before);
 });
 
 let semanticReducer,condition;

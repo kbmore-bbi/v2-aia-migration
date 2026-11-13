@@ -153,6 +153,10 @@ class PreparedWorkspaceContextService:
             "mapping_sql_hash": hashlib.sha256(
                 mapping_sql.encode("utf-8")
             ).hexdigest() if mapping_sql else None,
+            "legacy_authored_sql": (workspace.mapping_sql
+                if workspace.mapping_sql != workspace.compiled_mapping_sql else None),
+            "document_index_version": request.document_index_version,
+            "source_contract_version": request.source_contract_version,
             "semantic_registry_version": request.semantic_registry_version,
             "fir_epoch": request.fir_epoch,
             "precedent_version": request.precedent_version,
@@ -203,6 +207,12 @@ class PreparedWorkspaceContextService:
             if target_scoped_invalidation
             else "global"
         )
+        # Module caches are shared across sessions, accounts and replicas' roles.
+        epoch_scope = json.dumps([
+            getattr(self._settings, "snowflake_account", ""),
+            self._settings.qualify_table_name(self._settings.snowflake_target_mapping_patterns_table),
+            getattr(self, "_access_fingerprint", ""), epoch_scope,
+        ], separators=(",", ":"))
         with _CACHE_LOCK:
             cached_epoch = _FIR_EPOCH_CACHE.get(epoch_scope)
             if (
@@ -242,7 +252,9 @@ class PreparedWorkspaceContextService:
             return request.model_copy(update={"fir_epoch": epoch})
         except Exception as exc:
             logger.warning("Unable to resolve target-pattern FIR epoch: %s", exc)
-            return request
+            # An unavailable version must never reuse a previously cached snapshot.
+            from uuid import uuid4
+            return request.model_copy(update={"fir_epoch": f"unavailable:{uuid4().hex}"})
 
     def prepare(
         self, request: PreparedWorkspaceContextRequest

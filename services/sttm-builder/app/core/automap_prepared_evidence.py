@@ -19,6 +19,8 @@ def evidence_inputs(workspace):
             'derived_sources', 'relationships', 'relation_graph', 'driving_table',
             'driving_relation_id', 'mapping_intent', 'filters', 'raw_mapping_sql')
     result = {key: deepcopy(value.get(key)) for key in keys}
+    # Legacy authored SQL can live in mapping_sql. Generated SQL is not an evidence input.
+    result['legacy_authored_sql'] = value.get('mapping_sql') if value.get('mapping_sql') != value.get('compiled_mapping_sql') else None
     result['target_contracts'] = [{key: row.get(key) for key in ('target_column', 'target_type')}
                                   for row in value.get('mapping_rows') or []]
     return result

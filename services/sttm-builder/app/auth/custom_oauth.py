@@ -725,3 +725,16 @@ def extract_custom_oauth_context(request: Request, settings: Settings) -> dict[s
         "snowflake_role": record.snowflake_role,
         "oauth_session_id": record.session_id,
     }
+def resolve_worker_oauth_context(
+    session_id: str,
+    expected_snowflake_user: str,
+    settings: Settings,
+) -> tuple[str, str | None]:
+    """Refresh and decrypt an initiating user's durable OAuth session for a worker."""
+    record = _session_select_row(session_id, settings)
+    if record is None:
+        raise HTTPException(status_code=401, detail="The delegated OAuth session is unavailable")
+    if record.snowflake_user.casefold() != expected_snowflake_user.casefold():
+        raise HTTPException(status_code=403, detail="The delegated OAuth session owner does not match the run actor")
+    refreshed = _refresh_session_if_needed(record, settings)
+    return decrypt_access_token(refreshed, settings), refreshed.snowflake_role

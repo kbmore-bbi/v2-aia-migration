@@ -277,6 +277,7 @@ class WorkbenchContextSnapshotV1(BaseModel):
     compiled_mapping_preview_sql: str | None = None
     compiled_mapping_script_sql: str | None = None
     compiled_mapping_ready: bool = False
+    compiled_mapping_script: str | None = None
     compiled_mapping_context_hash: str | None = None
     compiled_mapping_semantic_context: list[dict[str, Any]] | None = None
     semantic: WorkspaceSemanticRef = Field(default_factory=WorkspaceSemanticRef)
@@ -306,7 +307,9 @@ class WorkbenchContextSnapshotV1(BaseModel):
                 normalized[key] = normalized[legacy]
         derived_sources: list[dict[str, Any]] = []
         for item in normalized.get("derived_sources") or []:
-            if isinstance(item, str):
+            if isinstance(item, WorkspaceDerivedSourceRef):
+                derived_sources.append(item.model_dump(mode="json"))
+            elif isinstance(item, str):
                 derived_sources.append({"id": item})
             elif isinstance(item, dict):
                 item_id = item.get("id") or item.get("derived_source_id")

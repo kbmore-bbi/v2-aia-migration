@@ -99,6 +99,12 @@ export const API_ROUTES = {
     firJobResume: (jobId: string) =>
       `/v1/workbench/fir/jobs/${encodeURIComponent(jobId)}/resume`,
     firPatterns: '/v1/workbench/fir/patterns',
+    firPatternsBrowse: '/v1/workbench/fir/patterns/browse',
+    firPatternsPromotionCandidates: '/v1/workbench/fir/patterns/promotion-candidates',
+    firPatternScope: (patternId: string) =>
+      `/v1/workbench/fir/patterns/${encodeURIComponent(patternId)}/scope`,
+    firPatternRetire: (patternId: string) =>
+      `/v1/workbench/fir/patterns/${encodeURIComponent(patternId)}/retire`,
     recommendations: '/v1/workbench/recommendations',
     recommendationPreview: (recommendationId: string) =>
       `/v1/workbench/recommendations/${encodeURIComponent(recommendationId)}/preview`,

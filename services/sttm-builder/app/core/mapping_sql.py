@@ -21,6 +21,10 @@ from app.core.performance import measured, observe
 from app.schema.mapping_sql import (
     MappingSqlCompileRequest,
     MappingSqlCompileResponse,
+    MappingSqlGraphRepairRequest,
+    MappingSqlGraphRepairResponse,
+    MappingSqlGraphRepairChange,
+    MappingSqlGraphRepairCteChange,
     MappingSqlMappingItem,
     MappingSqlPreviewColumn,
     MappingSqlPreviewRequest,
@@ -38,8 +42,11 @@ from app.schema.sttm_builder import (
     RelationNodeKind,
     RelationshipConditionItem,
     ValueBinding,
+    RelationshipLiteralFilter,
 )
-from app.core.sql_parser import parse_sql_document
+from app.core.sql_parser import active_sql_lineage, parse_sql_document
+from app.core.lookup_sql import normalized_lookup_relation
+from app.core.sql_execution_guard import is_single_read_only_query
 from app.core.cortex_completion import CortexCompletionUnavailable, complete_text
 
 logger = logging.getLogger(__name__)
@@ -86,6 +93,17 @@ _PLACEHOLDER_MESSAGES = (
     "-- Select source tables and relationships in Step 1 to generate SQL.",
 )
 
+# Snowflake reserved keywords (plus a few clause words): never used as a relation alias.
+_SQL_RESERVED_WORDS = frozenset("""
+ACCOUNT ALL ALTER AND ANY AS BETWEEN BY CASE CAST CHECK COLUMN CONNECT CONNECTION CONSTRAINT CREATE CROSS
+CURRENT CURRENT_DATE CURRENT_TIME CURRENT_TIMESTAMP CURRENT_USER DATABASE DELETE DISTINCT DROP ELSE EXCEPT
+EXISTS FALSE FOLLOWING FOR FROM FULL GRANT GROUP GSCLUSTER HAVING ILIKE IN INCREMENT INNER INSERT INTERSECT
+INTO IS ISSUE JOIN LATERAL LEFT LIKE LIMIT LOCALTIME LOCALTIMESTAMP MINUS NATURAL NOT NULL OF OFFSET ON OR
+ORDER ORGANIZATION OVER PARTITION QUALIFY REGEXP REVOKE RIGHT RLIKE ROW ROWS SAMPLE SCHEMA SELECT SET SOME
+START TABLE TABLESAMPLE THEN TO TOP TRIGGER TRUE TRY_CAST UNION UNIQUE UPDATE USING VALUES VIEW WHEN
+WHENEVER WHERE WINDOW WITH
+""".split())
+
 
 @dataclass
 class _QueryExecutionResult:
@@ -104,6 +122,156 @@ class MappingSqlService:
         self._session = session
         self._analyst = analyst_client
         self._settings = settings
+
+    def repair_graph(self, body: MappingSqlGraphRepairRequest) -> MappingSqlGraphRepairResponse:
+        """Propose row-level repairs against the current graph; accept only compiled SQL."""
+        request = body.compile_request
+        try:
+            self.compile(request.model_copy(update={"validate_with_explain": True}))
+        except Exception as exc:
+            compiler_error = str(exc)
+        else:
+            return MappingSqlGraphRepairResponse(repaired=False, summary="The current mapping already compiles.")
+
+        graph = request.relation_graph
+        graph_contract = [
+            {
+                "relation_id": node.relation_id,
+                "alias": node.alias,
+                "columns": sorted(self._relation_output_columns(node)),
+                "sql_text": node.sql_text if node.kind in {RelationNodeKind.DERIVED_SOURCE, RelationNodeKind.CTE} else None,
+            }
+            for node in graph.nodes
+        ]
+        mappings = [
+            {
+                "target_column": mapping.target_column,
+                "expression": mapping.expression,
+                "source_dependencies": mapping.source_dependencies or mapping.source_columns,
+                "rule": mapping.nl_rule or mapping.rule,
+            }
+            for mapping in request.mappings
+        ]
+        prompt = (
+            "Repair only mapping expressions, source dependencies, or saved derived SQL/CTEs that cause this Snowflake SQL compiler error. "
+            "Use only columns and aliases in the current relation graph. Preserve the business rule, joins, "
+            "target aliases, and all unaffected rows. Do not invent a relation or column. "
+            "For a CTE repair, keep its output columns and business meaning. Never alter a join relationship or physical table. "
+            "If the error cannot be repaired from verified columns, return empty arrays. "
+            "Return JSON only: {\"changes\":[{\"target_column\":\"...\",\"expression\":\"scalar SQL\","
+            "\"source_dependencies\":[\"alias.COLUMN\"],\"reason\":\"...\"}],"
+            "\"cte_changes\":[{\"relation_id\":\"...\",\"sql\":\"SELECT ...\",\"reason\":\"...\"}]}.\n"
+            f"Compiler error: {compiler_error}\n"
+            f"Current graph: {json.dumps(graph_contract)}\n"
+            f"Mappings: {json.dumps(mappings)}"
+        )
+        model = self._settings.fir_upload_explanation_model if self._settings else "claude-haiku-4-5"
+        try:
+            parsed = self._parse_json_object(complete_text(self._session, model=model, prompt=prompt))
+        except Exception as exc:
+            logger.warning("Mapping graph repair unavailable: %s", exc)
+            return MappingSqlGraphRepairResponse(repaired=False, summary=f"No validated repair was available: {compiler_error}")
+        proposed = parsed.get("changes")
+        proposed_ctes = parsed.get("cte_changes")
+        if not isinstance(proposed, list):
+            proposed = []
+        if not isinstance(proposed_ctes, list):
+            proposed_ctes = []
+        if not proposed and not proposed_ctes:
+            return MappingSqlGraphRepairResponse(repaired=False, summary=f"The mapping agent could not safely repair this graph: {compiler_error}")
+
+        by_target = {mapping.target_column.upper(): mapping for mapping in request.mappings}
+        changes: list[MappingSqlGraphRepairChange] = []
+        cte_changes: list[MappingSqlGraphRepairCteChange] = []
+        updated = {mapping.target_column.upper(): mapping for mapping in request.mappings}
+        for raw in proposed:
+            if not isinstance(raw, dict):
+                continue
+            target = str(raw.get("target_column") or "").strip().upper()
+            expression = str(raw.get("expression") or "").strip()
+            dependencies = raw.get("source_dependencies")
+            original = by_target.get(target)
+            if not original or not expression or not isinstance(dependencies, list):
+                continue
+            if original.mapping_mode != "source":
+                continue
+            dependency_list = [str(item).strip() for item in dependencies if str(item).strip()]
+            if not dependency_list:
+                continue
+            updated[target] = original.model_copy(update={
+                "expression": expression,
+                "source_column": ", ".join(dependency_list),
+                "source_columns": dependency_list,
+                "source_dependencies": dependency_list,
+            })
+            changes.append(MappingSqlGraphRepairChange(
+                target_column=original.target_column,
+                previous_expression=original.expression,
+                proposed_expression=expression,
+                source_dependencies=dependency_list,
+                reason=str(raw.get("reason") or "Aligned with the current relation graph."),
+            ))
+        updated_nodes = {node.relation_id: node for node in graph.nodes}
+        for raw in proposed_ctes:
+            if not isinstance(raw, dict):
+                continue
+            relation_id = str(raw.get("relation_id") or "").strip()
+            proposed_sql = str(raw.get("sql") or "").strip().rstrip(";")
+            original_node = updated_nodes.get(relation_id)
+            if not original_node or original_node.kind not in {RelationNodeKind.DERIVED_SOURCE, RelationNodeKind.CTE}:
+                continue
+            if not original_node.sql_text or not proposed_sql or proposed_sql == original_node.sql_text:
+                continue
+            try:
+                self._assert_read_only_query(proposed_sql)
+                from app.core.sql_execution_guard import validate_relations
+                allowed = {
+                    node.table.qualified_name
+                    for node in graph.nodes if node.table is not None
+                }
+                allowed.update(
+                    node.physical_view_name
+                    for node in graph.nodes if node.physical_view_name
+                )
+                validate_relations(
+                    proposed_sql,
+                    allowed,
+                    allowed_functions=set(getattr(self._settings, "migration_agent_sql_allowed_functions", []) or []),
+                )
+            except (ValueError, PermissionError):
+                continue
+            proposed_node = original_node.model_copy(update={"sql_text": proposed_sql})
+            required_outputs = self._relation_output_columns(original_node)
+            parsed_outputs = self._relation_output_columns(proposed_node.model_copy(update={"output_columns": []}))
+            if required_outputs and not required_outputs.issubset(parsed_outputs):
+                continue
+            updated_nodes[relation_id] = proposed_node
+            cte_changes.append(MappingSqlGraphRepairCteChange(
+                relation_id=relation_id,
+                previous_sql=original_node.sql_text,
+                proposed_sql=proposed_sql,
+                reason=str(raw.get("reason") or "Corrected the saved derived SQL while preserving its output contract."),
+            ))
+        if not changes and not cte_changes:
+            return MappingSqlGraphRepairResponse(repaired=False, summary="The agent returned no valid mapping changes.")
+        candidate = request.model_copy(update={
+            "mappings": [updated[mapping.target_column.upper()] for mapping in request.mappings],
+            "relation_graph": graph.model_copy(update={"nodes": [updated_nodes[node.relation_id] for node in graph.nodes]}),
+            "validate_with_explain": True,
+        })
+        try:
+            compiled = self.compile(candidate)
+        except Exception as exc:
+            return MappingSqlGraphRepairResponse(repaired=False, summary=f"The proposed changes did not compile: {exc}")
+        if not compiled.ready:
+            return MappingSqlGraphRepairResponse(repaired=False, summary="The proposed SQL still has unresolved value bindings.")
+        return MappingSqlGraphRepairResponse(
+            repaired=True,
+            summary="The proposed mapping changes passed Snowflake compilation. Review them before applying.",
+            changes=changes,
+            cte_changes=cte_changes,
+            compiled=compiled,
+        )
 
     @measured("mapping_sql.review.total")
     def review(self, body: MappingSqlReviewRequest) -> MappingSqlReviewResponse:
@@ -362,10 +530,11 @@ class MappingSqlService:
     @measured("mapping_sql.compile.total")
     def compile(self, body: MappingSqlCompileRequest) -> MappingSqlCompileResponse:
         """Compile the UI/agent relation graph into a single query namespace."""
-        # Linked precedent is evidence for agent mapping decisions only. Never
-        # replace the current relation graph with a prior mapping's stored SQL;
-        # the compiler must prove the current mapping by compiling its current
-        # nodes, joins, bindings, derived SQL, and attribute expressions.
+        # Exact completed-precedent reuse is a separate, hash-bound compiler
+        # path. It verifies the current target, source graph and every mapped
+        # decision before restoring the accepted query shaping.
+        if body.accepted_precedent_sttm_id and body.accepted_precedent_sql_hash:
+            return self._compile_accepted_precedent(body)
         graph = body.relation_graph
         nodes = {node.relation_id: node for node in graph.nodes}
         if not nodes:
@@ -455,10 +624,12 @@ class MappingSqlService:
                 required_relation_ids.add(relation_id)
                 target_relation_ids[mapping.target_column].add(relation_id)
 
+            mapping_bindings = []
             for binding_id in mapping.value_binding_ids:
                 binding = bindings.get(binding_id)
                 if binding is None:
                     raise ValueError(f"Undefined Value binding: {binding_id}")
+                mapping_bindings.append(binding)
                 if (
                     binding.is_placeholder
                     and binding.resolution_status.lower() not in {"resolved", "project_attribute"}
@@ -717,6 +888,7 @@ class MappingSqlService:
         # run as an undefined session variable or load the literal name; block it.
         unresolved_placeholders.update(self._placeholders_in_sql(preview_sql))
         generated_sql = preview_sql
+        script_sql: str | None = None
         if body.target_table:
             target_name = body.target_table.qualified_name
             generated_sql = (
@@ -1097,7 +1269,8 @@ class MappingSqlService:
         if not precedent_id:
             raise ValueError("Accepted precedent mapping ID is empty.")
         if not body.mappings or any(
-            str(mapping.precedent_decision or "").lower() != "accept_precedent"
+            str(mapping.precedent_decision or "").lower()
+            not in {"accept_precedent", "reuse_precedent_candidate"}
             or str(mapping.precedent_mapping_id or "") != precedent_id
             for mapping in body.mappings
         ):
@@ -1112,7 +1285,7 @@ class MappingSqlService:
             SELECT RAW_MAPPING_SQL, STATUS
             FROM {table}
             WHERE TO_VARCHAR(STTM_ID) = ?
-              AND UPPER(COALESCE(STATUS, '')) IN ('COMPLETE', 'PUBLISHED')
+              AND UPPER(COALESCE(STATUS, '')) IN ('COMPLETE', 'PUBLISHED', 'IN_PROGRESS')
               AND COALESCE(RUNTIME_SUPPRESSED, FALSE) = FALSE
             LIMIT 1
             """,
@@ -1121,9 +1294,17 @@ class MappingSqlService:
         if not rows:
             raise ValueError(f"Accepted precedent {precedent_id} is not available or complete.")
         row = rows[0].as_dict() if hasattr(rows[0], "as_dict") else dict(rows[0])
+        status = str(row.get("STATUS") or "").upper()
+        required_decision = (
+            "reuse_precedent_candidate" if status == "IN_PROGRESS" else "accept_precedent"
+        )
+        if any(str(item.precedent_decision or "").lower() != required_decision for item in body.mappings):
+            raise ValueError("Precedent decision does not match its current approval status.")
         raw_sql = str(row.get("RAW_MAPPING_SQL") or "")
         if not raw_sql.strip():
             raise ValueError(f"Accepted precedent {precedent_id} has no stored SQL.")
+        if not body.accepted_precedent_sql_hash or hashlib.sha256(raw_sql.strip().encode("utf-8")).hexdigest() != body.accepted_precedent_sql_hash:
+            raise ValueError("Accepted precedent SQL changed after source preparation.")
         parsed = parse_sql_document(raw_sql)
         expected_targets = {mapping.target_column.upper() for mapping in body.mappings}
         precedent_targets = {item.target_alias.upper() for item in parsed.column_mappings}
@@ -1141,8 +1322,56 @@ class MappingSqlService:
         if query_match is None:
             raise ValueError(f"Accepted precedent {precedent_id} has no query body.")
         preview_sql = raw_sql[query_match.start():].strip()
+        if not is_single_read_only_query(preview_sql):
+            raise ValueError("Accepted precedent query is not one read-only SELECT.")
+        selected_sources = [
+            node.table.qualified_name.upper()
+            for node in body.relation_graph.nodes
+            if node.kind == RelationNodeKind.PHYSICAL_TABLE and node.table is not None
+        ]
+        active_sources, active_ctes = active_sql_lineage(raw_sql, parsed)
+        for reference in active_sources:
+            normalized = reference.replace('"', '').upper()
+            matches = [
+                source for source in selected_sources
+                if source == normalized or source.endswith(f".{normalized}")
+            ]
+            if len(matches) != 1:
+                raise ValueError("Accepted precedent source is missing or ambiguous in the current graph.")
+        query_ast = parse_one(preview_sql, read="snowflake")
+        with_clause = query_ast.args.get("with_") or query_ast.args.get("with")
+        if with_clause is not None:
+            with_clause.set("expressions", [
+                cte for cte in with_clause.expressions
+                if cte.alias_or_name.upper() in active_ctes
+            ])
+        preview_sql = query_ast.sql(dialect="snowflake")
         resolved_placeholders = self._resolved_placeholder_sql(body.relation_graph)
+        for variable in parsed.variable_bindings:
+            placeholder = f"${variable.name}"
+            if not variable.resolved_value or not re.search(
+                rf"(?i)IDENTIFIER\s*\(\s*{re.escape(placeholder)}\s*\)", preview_sql
+            ):
+                continue
+            reference = variable.resolved_value.replace('"', '').upper()
+            matches = [
+                source for source in selected_sources
+                if source == reference or source.endswith(f".{reference}")
+            ]
+            if len(matches) != 1:
+                raise ValueError("An accepted precedent table variable is outside the current source graph.")
+            resolved_placeholders[placeholder] = self._compile_constant(matches[0], "VARCHAR")
         preview_sql = self._substitute_placeholders(preview_sql, resolved_placeholders)
+        # Snowflake accepts IDENTIFIER('DB.SCHEMA.TABLE') in a FROM clause, but
+        # the read-only preview guard deliberately requires an AST-qualified
+        # physical table. Lower only exact, authorized table identifiers here;
+        # leave any other dynamic identifier for the guard to reject.
+        source_by_name = {source.upper(): source for source in selected_sources}
+        preview_sql = re.sub(
+            r"(?i)\bIDENTIFIER\s*\(\s*'([A-Za-z_][\w$]*(?:\.[A-Za-z_][\w$]*){2})'\s*\)",
+            lambda match: source_by_name.get(match.group(1).upper(), match.group(0)),
+            preview_sql,
+        )
         preview_sql = self._qualify_precedent_physical_tables(
             preview_sql,
             body.relation_graph,
@@ -1161,8 +1390,10 @@ class MappingSqlService:
             )
         ready = not unresolved
         warnings = [
-            f"Restored complete query shaping from accepted precedent {precedent_id}."
+            f"Restored complete query shaping from precedent {precedent_id}."
         ]
+        if status == "IN_PROGRESS":
+            warnings.append("Historical mapping is in progress; business-rule approval is required before completion.")
         if unresolved:
             warnings.append("Resolve project-specific Value placeholders before execution.")
         if body.validate_with_explain and ready:
@@ -1408,6 +1639,11 @@ class MappingSqlService:
             return token.upper()
         # Snowflake interprets backslash escapes as well as doubled quotes.
         return "'" + raw.replace("\\", "\\\\").replace("'", "''") + "'"
+
+    @staticmethod
+    def _string_literal(value: str) -> str:
+        """An exact Snowflake single-quoted string literal for ``value``."""
+        return "'" + str(value).replace("\\", "\\\\").replace("'", "''") + "'"
 
     @staticmethod
     def _reject_query_level_expression(expression: str, *, target: str) -> None:
@@ -2229,6 +2465,21 @@ class MappingSqlService:
                         )
                     if not rewritten:
                         continue
+                    base_side = "left" if base_on_left else "right"
+                    filters: list[RelationshipLiteralFilter] = []
+                    for literal_filter in edge.literal_filters:
+                        if literal_filter.side != base_side:
+                            filters.append(literal_filter)
+                            continue
+                        derived_column = cls._derived_output_column_for_parent(node, base_id, literal_filter.column)
+                        if derived_column is None:
+                            # Without its discriminator the join would be wrong.
+                            filters = []
+                            rewritten = []
+                            break
+                        filters.append(literal_filter.model_copy(update={"column": derived_column}))
+                    if not rewritten:
+                        continue
                     edge_id = f"lineage:{relation_id}:{edge.edge_id}"
                     if edge_id in existing_edge_ids:
                         continue
@@ -2241,6 +2492,7 @@ class MappingSqlService:
                             join_type=edge.join_type,
                             conditions=rewritten,
                             additional_predicate=edge.additional_predicate,
+                            literal_filters=filters,
                             provenance="DERIVED_LINEAGE",
                             validation_status=edge.validation_status,
                         )
@@ -2544,6 +2796,7 @@ class MappingSqlService:
             source_rows = _QueryExecutionResult(columns=[], rows=[])
 
         return MappingSqlPreviewResponse(
+            validation_receipt={"sql_hash": hashlib.sha256(preview_sql.encode()).hexdigest(), "validation_kind": "executed_preview", "validated": True},
             valid=True,
             variant_used=body.chosen_variant,
             executed_preview_sql=preview_sql,
@@ -2559,6 +2812,14 @@ class MappingSqlService:
     def _validate_preview_sql(self, sql_text: str) -> bool:
         self._compile_preview_sql(sql_text)
         return True
+
+    def probe_preview(self, preview_sql: str, *, limit: int) -> None:
+        """Run a compiled SELECT with a row limit and discard the rows.
+
+        Used to find which column rules fail on real values; raises
+        Snowflake's error unchanged.
+        """
+        self._execute_preview_sql(preview_sql, limit=limit)
 
     def _compile_preview_sql(self, sql_text: str) -> None:
         normalized = self._normalize_sql(sql_text)
@@ -3182,3 +3443,40 @@ class MappingSqlService:
     def _contains_aggregate(expression: str) -> bool:
         upper_expression = expression.upper()
         return any(func in upper_expression for func in ("MAX(", "MIN(", "SUM(", "AVG(", "COUNT(", "LISTAGG(", "ARRAY_AGG(", "OBJECT_AGG("))
+
+    @classmethod
+    def _without_unused_optional_joins(
+        cls, driving_id: str, required_ids: set[str], ordered_edges: list[Any],
+    ) -> list[Any]:
+        """Drop outer-joined relations that no mapped column or needed join uses.
+
+        The join plan attaches every edge touching a joined relation until all
+        required relations are reached, so it can pick up an optional relation
+        nothing reads. A LEFT-joined leaf like that cannot change the result
+        rows except by fanning them out, so it is removed; an INNER join filters
+        rows and is kept.
+        """
+        kept = list(ordered_edges)
+        while True:
+            joined = {driving_id}
+            attach: dict[int, tuple[str, str]] = {}
+            for index, edge in enumerate(kept):
+                left_joined = edge.left_relation_id in joined
+                attached = edge.right_relation_id if left_joined else edge.left_relation_id
+                join_type = cls._normalize_join_type(edge.join_type)
+                if not left_joined:
+                    join_type = cls._reverse_join_type(join_type)
+                attach[index] = (attached, join_type)
+                joined.add(attached)
+            touches: dict[str, int] = {}
+            for edge in kept:
+                for relation_id in (edge.left_relation_id, edge.right_relation_id):
+                    touches[relation_id] = touches.get(relation_id, 0) + 1
+            removable = next((
+                index for index in reversed(range(len(kept)))
+                if attach[index][0] not in required_ids and touches.get(attach[index][0], 0) == 1
+                and attach[index][1].startswith("LEFT")
+            ), None)
+            if removable is None:
+                return kept
+            kept.pop(removable)

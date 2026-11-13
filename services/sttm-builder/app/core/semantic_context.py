@@ -5,6 +5,7 @@ import logging
 import re
 import threading
 import time
+import weakref
 from collections.abc import Iterable
 from datetime import datetime, timezone
 from typing import Any
@@ -12,10 +13,10 @@ from typing import Any
 from snowflake.snowpark import Session
 import yaml
 
+from app.core.datahub import DataHubAdapter
 from app.core.config import Settings
 from app.core.join_connector import join_connector
 from app.core.exceptions import SemanticAssetNotFoundError, SemanticRelationshipInvalidError
-from app.core.datahub import DataHubAdapter
 from app.core.derived_source import DerivedSourceService
 from app.core.workspace_derived_sources import derived_revision_fingerprint, resolve_derived_closure
 from app.core.derived_semantic_lineage import inherit_derived_semantics
@@ -80,6 +81,10 @@ def _normalize_logical_names(node: Any) -> None:
             _normalize_logical_names(item)
 
 
+
+
+
+
 def invalidate_semantic_bundle_cache() -> None:
     """Invalidate prepared bundles after workspace semantic inputs mutate."""
     global _SEMANTIC_CACHE_GENERATION
@@ -120,10 +125,11 @@ class SemanticContextService:
         self._settings = settings
         self._semantic_model_service = semantic_model_service
         self._table_selection_service = table_selection_service
-        self._derived_source_service = derived_source_service
         self._datahub = datahub_adapter or DataHubAdapter(settings)
+        self._derived_source_service = derived_source_service
         self._bundle_table = settings.qualify_table_name(settings.snowflake_semantic_bundles_table)
         self._projection_table = settings.qualify_table_name(settings.snowflake_semantic_projections_table)
+        self._overrides_table = settings.qualify_table_name(settings.snowflake_semantic_overrides_table)
         self._bundle_versions_table = settings.qualify_metadata_object_name(
             "TBL_SEMANTIC_BUNDLE_VERSIONS"
         )
@@ -171,7 +177,7 @@ class SemanticContextService:
         request: SemanticContextRefreshRequest,
         *,
         agent_client: SnowflakeAgentClient | None = None,
-        allow_agent_refresh: bool = True,
+        allow_agent_refresh: bool = False,
     ) -> SemanticContextBundleResponse:
         # Physical-table semantics are produced by AGT_SEMANTIC_MODEL_V2 and its
         # scheduled pipeline. Request paths are deliberately read-only: they
@@ -765,7 +771,7 @@ class SemanticContextService:
         request: SemanticContextRefreshRequest,
         *,
         agent_client: SnowflakeAgentClient | None = None,
-        allow_agent_refresh: bool = True,
+        allow_agent_refresh: bool = False,
     ) -> SemanticContextBundleResponse:
         storage_available = True
         notes: list[str] = []
@@ -1194,6 +1200,10 @@ class SemanticContextService:
         self._upsert_projection(projection)
         return SemanticProjectionResponse(**projection)
 
+    # Sessions (weakly held) whose storage tables this process already created or
+    # verified; the DDL below is eight statements and ran on every cached-projection read.
+    _storage_verified: "weakref.WeakKeyDictionary[Any, set[tuple[str, str, str]]]" = weakref.WeakKeyDictionary()
+
     def ensure_storage_exists(self) -> None:
         # Request-time DDL is intentionally disabled for execute-as-caller OAuth
         # sessions. The deployment/bootstrap path owns schema creation and grants;
@@ -1203,6 +1213,13 @@ class SemanticContextService:
             self._settings.uses_custom_oauth
             and self._settings.spcs_execute_as_caller_enabled
         ):
+            return
+        storage_key = (str(self._bundle_table), str(self._projection_table), str(self._overrides_table))
+        try:
+            verified = SemanticContextService._storage_verified.setdefault(self._session, set())
+        except TypeError:  # a session type that cannot be weakly referenced
+            verified = set()
+        if storage_key in verified:
             return
         try:
             self._session.sql(
@@ -1264,6 +1281,13 @@ class SemanticContextService:
                 )
                 """
             ).collect()
+            self._session.sql(f"""CREATE TABLE IF NOT EXISTS {self._overrides_table} (
+                OVERRIDE_ID STRING, SEMANTIC_BUNDLE_ID STRING, OBJECT_SCOPE STRING,
+                OBJECT_KEY STRING, OVERRIDE_TYPE STRING, OVERRIDE_PAYLOAD VARIANT,
+                CREATED_BY STRING, CREATED_AT TIMESTAMP_NTZ DEFAULT CURRENT_TIMESTAMP(),
+                UPDATED_AT TIMESTAMP_NTZ DEFAULT CURRENT_TIMESTAMP()
+            )""").collect()
+            verified.add(storage_key)
         except Exception as exc:
             logger.warning("Semantic bundle storage setup skipped: %s", exc)
             raise
@@ -2585,15 +2609,24 @@ class SemanticContextService:
             model = record.get("semantic_model")
             if owner is None or not isinstance(model, dict):
                 continue
-            relationship_model = model.get("relationship_candidates") or model.get("relationships")
+            # Compose only relationships the Workbench semantic pipeline marks
+            # active. Medium/low inferred candidates remain review evidence;
+            # a valid column pair alone does not grant business approval.
+            relationship_model = model.get("relationships")
+            if not isinstance(relationship_model, dict):
+                relationship_model = model.get("relationship_candidates")
             if not isinstance(relationship_model, dict):
                 continue
+            from app.core.semantic_knowledge_resolver import SemanticKnowledgeResolver
+            curated_version = model.get("curated_semantic_version") or {}
+            curated = str(curated_version.get("validation_status") or "").upper() in {
+                "VALIDATED", "APPROVED", "ACTIVE", "CONFIRMED",
+            }
             for direction in ("outgoing", "incoming"):
                 for candidate in relationship_model.get(direction) or []:
                     if not isinstance(candidate, dict):
                         continue
-                    confidence = str(candidate.get("confidence") or "").upper()
-                    if confidence and confidence not in {"HIGH", "MEDIUM"}:
+                    if not SemanticKnowledgeResolver._relationship_is_confirmed(candidate, curated=curated):
                         continue
                     related = TableRef(
                         database=str(candidate.get("database") or owner.database),

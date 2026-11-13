@@ -34,4 +34,4 @@ COPY app ./app
 COPY knowledge ./knowledge
 
 EXPOSE 8000
-CMD ["sh", "-c", "uvicorn ${APP_MODULE} --host 0.0.0.0 --port ${PORT} --loop ${UVICORN_LOOP}"]
+CMD ["python", "-m", "app.service_main"]
