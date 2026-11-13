@@ -4875,10 +4875,8 @@ class STTMBuilderService:
             or getattr(semantic_refresh, "semantic_model_yaml", None)
         ):
             return False
-        # Explicit derived-source generation has a deterministic specialist
-        # route: compose/verify the registry bundle, then call Analyst directly.
-        if req.operation == STTMOperation.DERIVED_SQL_GENERATE:
-            return True
+        # A derived-source intent still belongs to the builder orchestrator.
+        # Only an explicitly governed internal bypass may skip that agent.
         return bool(req.meta.get("allow_direct_analyst_bypass"))
 
     @staticmethod
@@ -5035,6 +5033,11 @@ class STTMBuilderService:
         from app.core.semantic_evidence import missing_semantic_assets
         if missing_semantic_assets(req.context, semantic_refresh):
             return self._with_semantic_gap_notice(req, response)
+        if semantic_refresh is not None and not getattr(semantic_refresh, "analyst_ready", True):
+            response.warnings.append(ApiWarning(code="SEMANTIC_RELATIONSHIP_GAP",
+                message="Analyst execution is unavailable for the incomplete relationship graph. Review the builder draft and confirm missing join/population contracts."))
+            response.meta = {**(response.meta or {}), "analyst_delegation_status": "relationship_gap"}
+            return response
         if self._settings.agent_request_scoped_analyst_v1:
             # Native tool results have already returned through the orchestrator.
             # Never duplicate execution through the legacy backend fallback.
@@ -6704,6 +6707,10 @@ class STTMBuilderService:
     ]:
         sse_message = _extract_sse_text(raw)
         if sse_message is not None:
+            # A streamed terminal text may itself contain the structured answer.
+            # Parse it through the same artifact path rather than displaying JSON.
+            if self._parse_embedded_envelope(sse_message) is not None:
+                return self._parse_chat_response(sse_message, raw_payload)
             return None, None, sse_message, [], None, {}, STTMStatus.COMPLETED, None, None, None, None
 
         try:

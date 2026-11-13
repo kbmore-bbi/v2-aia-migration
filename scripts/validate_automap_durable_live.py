@@ -31,6 +31,7 @@ def main():
     parser.add_argument('--large-fixture', action='store_true', help='Sanitized 40-target representative-source fixture; requires --mixed-rules')
     parser.add_argument('--fixture-source-count', type=int, default=12, choices=range(2,288), metavar='2..287')
     parser.add_argument('--require-evidence-tool', action='store_true', help='Verify source and rule native retrieval against the retained DISPLAY_NAME FIR fixture')
+    parser.add_argument('--workspace-request', type=Path, help='Read-only acceptance of an existing authorized test-account workspace; never source/target writes')
     parser.add_argument('--mixed-rules', action='store_true', help='Exercise custom rules, Firm Values and persisted validated FIR in isolated fixtures')
     parser.add_argument('--semantic-coverage', choices=['full','partial','none'], default='full', help='Exercise actual partial bundle resolution plus builder chat; no existing semantic assets are changed')
     parser.add_argument('--session-strategy', choices=['cold','pooled'], default='pooled', help='Use the production reusable caller lease pool by default')
@@ -252,7 +253,7 @@ def main():
         report['deployed_agent_specs']['AGT_SOURCE_MAPPING']['fixture_spec_sha256']=hashlib.sha256(json.dumps(spec,sort_keys=True).encode()).hexdigest()
         literal=json.dumps(spec).replace(chr(92),chr(92)*2).replace("'","''")
         session.sql(f"CREATE AGENT {namespace}.AGT_SOURCE_MAPPING FROM SPECIFICATION '{literal}'").collect()
-        if args.mixed_rules:
+        if args.mixed_rules or args.workspace_request:
             rule_spec = yaml.safe_load((ROOT/'infra/snowflake/agents/agent_spec_transformation_rule.yaml').read_text())
             rule_spec['tool_resources']['ReadAutoMapEvidence']['identifier']=namespace+'.SP_AUTOMAP_READ_EVIDENCE'
             rule_spec['tool_resources']['ReadAutoMapEvidence']['execution_environment']['warehouse']=config['warehouse']
@@ -271,7 +272,7 @@ def main():
         agent=SnowflakeAgentClient(token=conn._rest._token,host=settings.rest_snowflake_host,auth_mode='snowflake_token',role=identity['R'],request_timeout=300)
         service=STTMBuilderService.__new__(STTMBuilderService)
         service._settings=settings;service._session=session;service._query_session=session;service._agent=agent
-        service._source_mapping_agent_name=namespace+'.AGT_SOURCE_MAPPING';service._transformation_agent_name=namespace+'.AGT_TRANSFORMATION_RULE' if args.mixed_rules else None
+        service._source_mapping_agent_name=namespace+'.AGT_SOURCE_MAPPING';service._transformation_agent_name=namespace+'.AGT_TRANSFORMATION_RULE' if args.mixed_rules or args.workspace_request else None
         from types import SimpleNamespace
         service._postflight_guard=SimpleNamespace(finalize_sttm_response=lambda response, decision: response)
         service._parallel_caller=RuntimeCaller(identity['U'],identity['U'],identity['R'],account)
@@ -425,6 +426,26 @@ def main():
                     'right_relation_id':alias,'join_type':'LEFT','conditions':[{'left_column':'ID','right_column':'ID','operator':'='}]})
         baseline_row = None
         driving_id = 'src'
+        if args.workspace_request:
+            if args.mixed_rules or args.large_fixture or args.scenario != 'new':
+                raise ValueError('Workspace acceptance is separate from synthetic fixture options')
+            external = STTMBuilderEnvelopeRequest.model_validate_json(args.workspace_request.read_text())
+            if not external.context.target_table or external.context.target_table.database != 'BBI_STTM_TEST_DB' or any(ref.database != 'BBI_STTM_TEST_DB' for ref in external.context.source_tables or []):
+                raise ValueError('Workspace acceptance is restricted to existing BBI_STTM_TEST_DB sources')
+            payload = external.model_dump(mode='json')
+            # Same logical test project as the existing native runner; no project writes.
+            payload['context']['project_id'] = external.context.project_id or '1'
+            payload['meta'].update(auto_map_fast_path='v1', auto_map_deadline_at=until.isoformat(), _automap_deadline=until.timestamp())
+            chosen = [{'column':a.target_attribute,'data_type':a.target_data_type,'description':a.target_description or ''} for a in external.data.attributes]
+            source = external.context.driving_table.model_dump(mode='json')
+            target = external.context.target_table.model_dump(mode='json')
+            fqn = external.context.driving_table.qualified_name
+            driving_id = external.context.workspace_context.driving_relation_id
+            actual_records = SemanticModelService(settings.model_copy(update={'snowflake_schema':'SCH_STTM_METADATA'})).get_table_records(session,external.context.source_tables)
+            payload['context']['semantic_context'] = [{'table':{'database':r['database'],'schema':r['schema_name'],'table':r['table_name']},'semantic_model':r['semantic_model']} for r in actual_records]
+            payload['context']['learning_context'] = {'automap_policy_version':POLICY_VERSION}
+            report['external_workspace_acceptance'] = {'sources':len(external.context.source_tables),'targets':len(chosen),'existing_semantic_records':len(actual_records),'history':'No fixture FIR injected; separate mixed acceptance covers FIR reuse.'}
+
         if args.scenario in {'sql-upload','cte'}:
             import subprocess
             from app.core.sql_parser import parse_sql_document
@@ -493,7 +514,7 @@ def main():
                 response=STTMBuilderResponse.from_invocation(batch_request,thread_id=thread,parent_message_id=None,
                     agent=SubAgent.SOURCE_MAPPING_AGENT,result=SourceMappingResult.model_validate(envelope['data']['result']),
                     message=None,status=STTMStatus.COMPLETED,meta={**envelope.get('meta',{}),**dict(metadata)})
-                if args.mixed_rules:
+                if args.mixed_rules or args.workspace_request:
                     import asyncio
                     response._auto_map_execution = getattr(metadata, 'execution', None)
                     response = asyncio.run(worker._apply_complex_transformation_stage(batch_request, response, governance_decision=decision))
@@ -613,6 +634,13 @@ def main():
                 and all(value > 0 for value in report['confidence_scores'].values())
                 and report['execution_occupied_after'] == 0 and report['old_quarantines_unchanged']
                 and report['evidence_review_model_posts'] == 0 and (not baseline_row or report.get('baseline_preserved'))) else 'failed'
+        if args.workspace_request:
+            report['status'] = 'passed' if (set(mappings)=={v['column'] for v in chosen}
+                and report['proposals'] > 0
+                and all(isinstance(v.get('confidence_score'),(int,float)) for v in mappings.values())
+                and report['execution_occupied_after']==0 and not (report.get('batch_dispatch') or {}).get('failed_batches')) else 'failed'
+            report['rule_stages'] = {key:value.get('rule_stage') for key,value in mappings.items()}
+            report['business_approval'] = False
         if args.require_evidence_tool:
             report['required_native_tool_verified']=all(any(row['STAGE']==stage and row['CALLS']>0 and row['RECORDS']>0
                 for row in report['native_evidence_tool_usage']) for stage in ('source_mapping','transformation_rule'))

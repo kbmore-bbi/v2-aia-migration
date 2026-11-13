@@ -2226,11 +2226,11 @@ function extractAssistantDisplayText(
       (rootMessage.includes("{")
         ? rootMessage.slice(0, rootMessage.indexOf("{")).trim()
         : rootMessage);
-    const lines = ["## Derived Source Ready"];
+    const lines = ["## Derived Source Draft"];
 
-    if (requestSummary) {
+    if (requestSummary && !/```|^\s*(?:WITH|SELECT)\b/i.test(requestSummary)) {
       lines.push(`- **What I generated:** ${requestSummary}`);
-    } else if (detailText && !looksLikeEmbeddedAgentEnvelope(detailText)) {
+    } else if (detailText && !looksLikeEmbeddedAgentEnvelope(detailText) && !/```|^\s*(?:WITH|SELECT)\b/im.test(detailText)) {
       lines.push(`- **What I generated:** ${detailText}`);
     }
     if (sourceNameSuggestion) {

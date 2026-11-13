@@ -11,7 +11,7 @@
     },
     "AGT_STTM_BUILDER": {
       "file": "agent_spec_sttm_builder.yaml",
-      "sha256": "47b3426d18ddb983567af3bbb4fad473057888cc0d2520b13bf66a4c66caab18"
+      "sha256": "71e6f0cb50e82466dddecacf337c3d2d017de56556adc75802b244829ec74219"
     }
   }
 }

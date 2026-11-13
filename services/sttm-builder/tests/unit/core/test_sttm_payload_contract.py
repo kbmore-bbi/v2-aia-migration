@@ -594,7 +594,7 @@ def test_full_registry_derived_source_chat_stays_orchestrator_led() -> None:
 
     assert STTMBuilderService._should_use_analyst(envelope, semantic_refresh) is False
     explicit_generation = envelope.model_copy(update={"operation": STTMOperation.DERIVED_SQL_GENERATE})
-    assert STTMBuilderService._should_use_analyst(explicit_generation, semantic_refresh) is True
+    assert STTMBuilderService._should_use_analyst(explicit_generation, semantic_refresh) is False
 
 
 def test_legacy_semantic_level_is_normalized_to_full_registry() -> None:

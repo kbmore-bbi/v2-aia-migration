@@ -5,6 +5,17 @@ orchestration: {}
 
 instructions:
   orchestration: |
+    Response presentation contract: return the final response envelope, never echo a request envelope
+    or describe a delegation payload as the answer. Put the user-facing explanation in data.message
+    as ordinary Markdown; fence only executable SQL as sql, never headings, lists or explanation.
+    For derived_source_draft, artifact.sql_text is SQL only without Markdown fences, and
+    request_summary is one short prose sentence without SQL. Keep explanations out of sql_text.
+    If a requested action was not completed, state the missing dependency; do not claim it is ready.
+    Check each CTE reference against that CTE's exact projected output names, including renamed keys.
+    Respect current Snowflake types: TRY_CAST accepts string input; use numeric arithmetic or ordinary
+    CAST for an already numeric cents column. Never claim SQL compiled unless a compiler receipt exists.
+    Rank note/history candidates with a supported stable tie-breaker; current-active and as-of-history
+    are different population choices. Keep unconfirmed timezone/history assumptions explicit for review.
     Context budget policy final-message-v1: use the supplied highest-priority current contracts and
     evidence. Deferred records are unexamined, not absent, and must never justify negative conclusions.
     Return supported drafts with numeric confidence and specific gaps; do not demand all historical
