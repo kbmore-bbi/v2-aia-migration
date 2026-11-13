@@ -5246,11 +5246,13 @@ export const sttmBuilderSlice = createSlice({
     },
     restoreChatSession: (
       state,
-      action: PayloadAction<{ messages: ChatMessage[] }>,
+      action: PayloadAction<{ messages: ChatMessage[]; logicalConversationId?: string | null }>,
     ) => {
       state.chatMessages = upgradeAssistantWelcome(action.payload.messages);
+      // Like reopening a mapping: keep the logical conversation so the agent
+      // continues it, and let the backend mint a fresh physical thread.
       state.agentThreadId = null;
-      state.agentLogicalConversationId = null;
+      state.agentLogicalConversationId = action.payload.logicalConversationId ?? null;
       state.agentPhysicalThreadSegment = null;
       state.agentParentMessageId = null;
     },

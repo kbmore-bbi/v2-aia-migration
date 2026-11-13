@@ -1,3 +1,4 @@
+import { loadStoredChatSessions } from "@/features/ai-agent/ai-chat-history-store";
 import type { ChatMessage } from "@/features/sttm/types/sttm.types";
 
 export type StoredChatSession = {
@@ -5,13 +6,14 @@ export type StoredChatSession = {
   title: string;
   messages: ChatMessage[];
   updatedAt: number;
+  /** Backend conversation the chat belongs to, so a reopened chat continues it. */
+  logicalConversationId?: string | null;
 };
 
-export const AI_CHAT_SESSIONS_STORAGE_KEY = "sttm-ai-chat-sessions";
-
-function storageKey(scope: string) {
-  return `${AI_CHAT_SESSIONS_STORAGE_KEY}::${scope || "anonymous::new::new"}`;
-}
+export type ChatSessionGroup = {
+  label: string;
+  sessions: StoredChatSession[];
+};
 
 export function createChatSessionId() {
   return `session_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
@@ -35,25 +37,31 @@ export function formatSessionRelativeTime(timestamp: number) {
   return `${days} day${days === 1 ? "" : "s"} ago`;
 }
 
-export function loadStoredChatSessions(scope: string): StoredChatSession[] {
-  if (typeof window === "undefined") return [];
-  try {
-    const raw = window.localStorage.getItem(storageKey(scope));
-    if (!raw) return [];
-    const parsed = JSON.parse(raw) as StoredChatSession[];
-    return Array.isArray(parsed) ? parsed : [];
-  } catch {
-    return [];
-  }
+function startOfDay(date: Date) {
+  return new Date(date.getFullYear(), date.getMonth(), date.getDate()).getTime();
 }
 
-export function persistChatSessions(scope: string, sessions: StoredChatSession[]) {
-  if (typeof window === "undefined") return;
-  try {
-    window.localStorage.setItem(storageKey(scope), JSON.stringify(sessions.slice(0, 30)));
-  } catch {
-    // Ignore quota errors in mock/dev mode.
+/** Today / Yesterday / Older, newest first, empty groups left out. */
+export function groupSessionsByRecency(sessions: StoredChatSession[]): ChatSessionGroup[] {
+  const todayStart = startOfDay(new Date());
+  const yesterdayStart = startOfDay(new Date(todayStart - 1));
+
+  const today: StoredChatSession[] = [];
+  const yesterday: StoredChatSession[] = [];
+  const older: StoredChatSession[] = [];
+
+  const sorted = [...sessions].sort((a, b) => b.updatedAt - a.updatedAt);
+  for (const session of sorted) {
+    if (session.updatedAt >= todayStart) today.push(session);
+    else if (session.updatedAt >= yesterdayStart) yesterday.push(session);
+    else older.push(session);
   }
+
+  return [
+    { label: "TODAY", sessions: today },
+    { label: "YESTERDAY", sessions: yesterday },
+    { label: "OLDER", sessions: older },
+  ].filter((group) => group.sessions.length > 0);
 }
 
 /** Load agent-page chat sessions keyed by project id (includes `"general"`). */

@@ -19,9 +19,9 @@ import { AiAgentPageComposer } from "@/features/ai-agent/ai-agent-page-composer"
 import { AiAgentProjectBrowseView } from "@/features/ai-agent/ai-agent-project-browse-view";
 import { AI_AGENT_PAGE_CONTENT_MAX_WIDTH } from "@/features/ai-agent/ai-chat-layout-constants";
 import { useAiChatLayout } from "@/features/ai-agent/ai-chat-layout-context";
+import { persistChatSessions } from "@/features/ai-agent/ai-chat-history-store";
 import {
   loadAgentSessionsByProjectId,
-  persistChatSessions,
   type StoredChatSession,
 } from "@/features/ai-agent/ai-chat-session-utils";
 import {

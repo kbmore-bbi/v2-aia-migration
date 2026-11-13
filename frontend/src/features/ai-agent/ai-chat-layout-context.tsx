@@ -24,10 +24,12 @@ import {
     loadSidebarWidth,
 } from '@/features/ai-agent/ai-chat-layout-constants';
 import {
-    createChatSessionId,
-    deriveSessionTitle,
     loadStoredChatSessions,
     persistChatSessions,
+} from '@/features/ai-agent/ai-chat-history-store';
+import {
+    createChatSessionId,
+    deriveSessionTitle,
     type StoredChatSession,
 } from '@/features/ai-agent/ai-chat-session-utils';
 import { useSttmBuilderContext } from '@/features/sttm/context/sttm-builder-context';
@@ -101,6 +103,7 @@ export function AiChatLayoutProvider({ children }: { children: ReactNode }) {
 
     const {
         chatMessages,
+        agentLogicalConversationId,
         resetChatSession,
         restoreChatSession,
         session,
@@ -180,21 +183,24 @@ export function AiChatLayoutProvider({ children }: { children: ReactNode }) {
         if (!hasUserMessages(chatMessages)) return;
 
         const sessionId = activeSessionId ?? createChatSessionId();
-        const nextSession: StoredChatSession = {
-            id: sessionId,
-            title: deriveSessionTitle(chatMessages),
-            messages: chatMessages.map((message) => ({ ...message })),
-            updatedAt: Date.now(),
-        };
 
         setSessions((previous) => {
+            const existing = previous.find((session) => session.id === sessionId);
+            const nextSession: StoredChatSession = {
+                id: sessionId,
+                // Keep a title the user renamed; only new chats get one from the first message.
+                title: existing?.title ?? deriveSessionTitle(chatMessages),
+                messages: chatMessages.map((message) => ({ ...message })),
+                updatedAt: Date.now(),
+                logicalConversationId: agentLogicalConversationId,
+            };
             const filtered = previous.filter((session) => session.id !== sessionId);
             const next = [nextSession, ...filtered].slice(0, 30);
             persistChatSessions(chatScope, next);
             return next;
         });
         setActiveSessionId(sessionId);
-    }, [activeSessionId, chatMessages, chatScope]);
+    }, [activeSessionId, agentLogicalConversationId, chatMessages, chatScope]);
 
     useEffect(() => {
         if (!hasUserMessages(chatMessages)) return;
@@ -280,7 +286,10 @@ export function AiChatLayoutProvider({ children }: { children: ReactNode }) {
     const handleSelectSession = useCallback(
         (session: StoredChatSession) => {
             setActiveSessionId(session.id);
-            restoreChatSession({ messages: session.messages });
+            restoreChatSession({
+                messages: session.messages,
+                logicalConversationId: session.logicalConversationId ?? null,
+            });
             setPanelView('chat');
         },
         [restoreChatSession],

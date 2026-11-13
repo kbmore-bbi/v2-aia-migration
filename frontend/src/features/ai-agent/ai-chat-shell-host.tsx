@@ -187,6 +187,8 @@ export function AiChatSidebarPanel() {
         handleShowNotifications,
         handleSelectRecommendation,
         handleSelectSession,
+        renameSession,
+        deleteSession,
         toggleFullscreen,
         beginSidebarResize,
     } = useAiChatLayout();
@@ -269,6 +271,8 @@ export function AiChatSidebarPanel() {
                         searchQuery={historySearch}
                         activeSessionId={activeSessionId}
                         onSelectSession={handleSelectSession}
+                        onRenameSession={renameSession}
+                        onDeleteSession={deleteSession}
                     />
                 ) : panelView === 'notifications' ? (
                     <AiChatNotificationsPanel

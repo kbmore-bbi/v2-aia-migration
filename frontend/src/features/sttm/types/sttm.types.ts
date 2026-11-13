@@ -371,6 +371,7 @@ export type SttmBuilderContextValue = {
 
   // Chat
   chatMessages: ChatMessage[];
+  agentLogicalConversationId: string | null;
   chatLoading: boolean;
   assistantSignals: AssistantSignal[];
   assistantInferences: AssistantInferenceRecord[];
@@ -450,7 +451,10 @@ export type SttmBuilderContextValue = {
     projectName?: string | null;
   }) => void;
   resetChatSession: () => void;
-  restoreChatSession: (payload: { messages: ChatMessage[] }) => void;
+  restoreChatSession: (payload: {
+    messages: ChatMessage[];
+    logicalConversationId?: string | null;
+  }) => void;
   submitChatFeedback: (payload: {
     messageId: string;
     rating: number;

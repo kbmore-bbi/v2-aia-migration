@@ -1743,6 +1743,7 @@ export function SttmBuilderProvider({
 
       // Chat
       chatMessages: state.chatMessages,
+      agentLogicalConversationId: state.agentLogicalConversationId,
       chatLoading: state.chatLoading,
       assistantSignals: state.assistantSignals,
       assistantInferences: state.assistantInferences,
@@ -1915,8 +1916,8 @@ export function SttmBuilderProvider({
       resetChatSession: () => {
         dispatch(resetChatSessionAction());
       },
-      restoreChatSession: ({ messages }) => {
-        dispatch(restoreChatSessionAction({ messages }));
+      restoreChatSession: ({ messages, logicalConversationId }) => {
+        dispatch(restoreChatSessionAction({ messages, logicalConversationId }));
       },
       submitChatFeedback: ({ messageId, rating, comment }) => {
         const targetMessage = state.chatMessages.find((item) => item.id === messageId);
