@@ -821,6 +821,7 @@ class Settings(BaseSettings):
     # Provisioned scan/reduce admission only, not an account-wide cap on all LLM calls.
     # Zero is the renderer's disabled sentinel; enabling requires capacity 1..32.
     automap_queue_seconds: int = Field(default=900, ge=30, le=3600, alias="AUTOMAP_QUEUE_SECONDS")
+    automap_shared_capacity_limit: bool = Field(default=False, alias="AUTOMAP_SHARED_CAPACITY_LIMIT")
     automap_durable_runs_v2: bool = Field(default=False, alias="AUTOMAP_DURABLE_RUNS_V2")
     automap_recovery_capacity: int = Field(default=4, ge=1, le=16, alias="AUTOMAP_RECOVERY_CAPACITY")
     automap_run_seconds: int = Field(default=180, ge=10, le=600, alias="AUTOMAP_RUN_SECONDS")

@@ -140,7 +140,7 @@ class AutoMappingProxyClient:
             _RESOLUTION_PLAN_KEY, "_automap_deadline", "auto_map_deadline_at", "automap_preserved_targets",
             "auto_mapping_review", "automap_baseline_preservation", "automap_resolution",
             "auto_map_parent_resolution_version", "auto_map_fast_path", "_automap_acceptance",
-            "_automap_fast_handoff", "auto_map_prepared_readonly", "automap_generation_policy", "automap_rules_policy",
+            "_automap_call_tracking", "_automap_fast_handoff", "auto_map_prepared_readonly", "automap_generation_policy", "automap_rules_policy",
         }}
 
     def _accept_resolution(self, req):
@@ -151,6 +151,7 @@ class AutoMappingProxyClient:
         meta = self._without_resolution_meta(req.meta)
         if getattr(self._settings,'automap_durable_runs_v2',False):
             meta['_automap_execution_protocol']='background_v2'
+            meta['_automap_call_tracking']='pooled_v2' if getattr(self._settings,'automap_shared_capacity_limit',True) else 'operation_v3'
         meta[SCORING_META_KEY] = SCORING_POLICY_VERSION
         meta.pop("automap_draft_validation", None)
         if not fast_project_enabled(self._settings, req.context.project_id):
@@ -852,6 +853,7 @@ class AutoMappingProxyClient:
             "generation_policy": req.meta.get("automap_generation_policy"),
             "rules_policy": req.meta.get("automap_rules_policy"),
             "execution_protocol": 'background_v2' if getattr(self._settings,'automap_durable_runs_v2',False) else 'legacy_sync_v1',
+            "call_tracking": req.meta.get("_automap_call_tracking","pooled_v2"),
             "acceptance_hash": acceptance_hash,
             "status": "queued",
             "created_at": created_at.isoformat(),
@@ -1400,6 +1402,8 @@ class AutoMappingProxyClient:
         if session is None or public.get('status') != 'running' or not getattr(self._settings, 'automap_durable_runs_v2', False):
             return public
         table = getattr(self._settings, 'automap_parallel_permit_table_fqn', '')
+        if record.get('call_tracking') == 'operation_v3':
+            table = self._settings.qualify_metadata_object_name('TBL_AUTOMAP_CALL_OPERATIONS')
         archive = getattr(self._settings, 'automap_parallel_archive_table_fqn', '')
         import re
         if not all(type(name) is str and re.fullmatch(r'[A-Za-z_][A-Za-z0-9_$]*(\.[A-Za-z_][A-Za-z0-9_$]*){2}', name) for name in (table,archive)):
@@ -1414,7 +1418,7 @@ class AutoMappingProxyClient:
                 WHEN P.STATE = 'FREE' THEN 'finalizing'
                 WHEN P.MODEL_RUN_ID IS NOT NULL THEN 'model_run'
                 WHEN P.SLOT_ID IS NOT NULL THEN 'thread_persist'
-                ELSE 'admission_wait' END AS PHASE, COUNT(DISTINCT A.CONTENT_HASH) AS N
+                ELSE '{'operation_claim' if record.get('call_tracking') == 'operation_v3' else 'admission_wait'}' END AS PHASE, COUNT(DISTINCT A.CONTENT_HASH) AS N
                 FROM {archive} A LEFT JOIN {table} P
                 ON P.CALLER_ID = A.OWNER_ID AND P.GENERATION = A.SNAPSHOT_ID
                 AND P.JOB_ID = TRY_PARSE_JSON(A.BODY):value:job_id::VARCHAR
@@ -1431,10 +1435,10 @@ class AutoMappingProxyClient:
             phases = {}
             for row in rows:
                 data=row.as_dict() if hasattr(row,'as_dict') else dict(row)
-                if data.get('PHASE') in {'recovering','finalizing','model_run','thread_persist','admission_wait'} and type(data.get('N')) is int and 0 < data['N'] <= 64:
+                if data.get('PHASE') in {'recovering','finalizing','model_run','thread_persist','admission_wait','operation_claim'} and type(data.get('N')) is int and 0 < data['N'] <= 64:
                     phases[data['PHASE']]=data['N']
             if phases:
-                public={**public,'phase_counts':phases,'stage':next(phase for phase in ('model_run','thread_persist','admission_wait','recovering','finalizing') if phase in phases)}
+                public={**public,'phase_counts':phases,'stage':next(phase for phase in ('model_run','thread_persist','operation_claim','admission_wait','recovering','finalizing') if phase in phases)}
         except Exception:
             logger.debug('Auto-map runtime progress unavailable; retaining durable job stage')
         return public

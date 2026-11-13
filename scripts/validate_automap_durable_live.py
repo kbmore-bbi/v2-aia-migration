@@ -64,7 +64,7 @@ def main():
     schema='SCH_AUTOMAP_ACCEPTANCE_'+uuid4().hex[:12].upper()
     db='FFP_HDP_CRM_MIG_DB_DEV';namespace=db+'.'+schema
     table=namespace+'.PERMITS_V2';archive=namespace+'.ARCHIVE'
-    epoch=str(uuid4());created=False;report={'status':'started','publishing':False,'execution_slots':12,'legacy_quarantines':4}
+    epoch=str(uuid4());created=False;operation_tracking_ready=False;report={'status':'started','publishing':False,'execution_slots':12,'legacy_quarantines':4}
     from app.core.automap_admission import SnowflakeCallAdmission
     from app.core.automap_background_transport import BackgroundRunTransport
     original_admission_sql=SnowflakeCallAdmission._sql
@@ -154,7 +154,7 @@ def main():
             print(json.dumps({'stage':'full_inventory','source_table':fqn,'target_count':len(chosen)}),flush=True)
         source=dict(zip(['database','schema','table'],fqn.split('.')))
         target={'database':db,'schema':schema,'table':'LOGICAL_IDENTITY_TARGET'}
-        session.sql('CREATE TRANSIENT SCHEMA '+namespace).collect();created=True
+        session.sql('CREATE SCHEMA '+namespace).collect();created=True
         mixed_evidence = {}
         if args.mixed_rules:
             from app.core.target_mapping_patterns import TargetMappingPatternService
@@ -244,6 +244,11 @@ def main():
         for statement,_ in split_statements(io.StringIO(tool_sql)):
             if statement.strip():session.sql(statement).collect()
         report['native_evidence_tool_installed']=True
+        operation_sql=(ROOT/'infra/snowflake/automap-call-operations.sql').read_text().replace('__STTM_METADATA_NAMESPACE__',namespace)
+        for statement,_ in split_statements(io.StringIO(operation_sql)):
+            if statement.strip():session.sql(statement).collect()
+        operation_tracking_ready=True
+        report['shared_application_capacity_limit']=False
         spec=yaml.safe_load((ROOT/'infra/snowflake/agents/agent_spec_source_mapping.yaml').read_text())
         report['deployed_agent_specs']={'AGT_SOURCE_MAPPING':{'template_sha256':hashlib.sha256((ROOT/'infra/snowflake/agents/agent_spec_source_mapping.yaml').read_bytes()).hexdigest()}}
         spec['tool_resources']['ReadAutoMapEvidence']['identifier']=namespace+'.SP_AUTOMAP_READ_EVIDENCE'
@@ -599,9 +604,10 @@ def main():
             model_call_count=sum(item.get('auto_map_retrieval',{}).get('model_call_count',0) for item in invocations))
         report['identity_sources_correct']=all(len(sources)==1 and sources[0].split('.')[-1].strip('"').upper()==name.upper()
             for name,sources in report['selected_sources'].items())
-        rows=session.sql(f'SELECT SLOT_ID,STATE,MODEL_RUN_ID FROM {table} ORDER BY SLOT_ID').collect()
-        report['execution_occupied_after']=sum(r['STATE']!='FREE' for r in rows if r['SLOT_ID']<=12)
-        report['old_quarantines_unchanged']=sum(r['STATE']=='QUARANTINED' for r in rows if r['SLOT_ID']>12)==4
+        legacy_rows=session.sql(f'SELECT SLOT_ID,STATE,MODEL_RUN_ID FROM {table} ORDER BY SLOT_ID').collect()
+        rows=session.sql(f'SELECT SLOT_ID,STATE,MODEL_RUN_ID FROM {namespace}.TBL_AUTOMAP_CALL_OPERATIONS ORDER BY SLOT_ID').collect()
+        report['execution_occupied_after']=sum(r['STATE']!='FREE' for r in rows)
+        report['old_quarantines_unchanged']=sum(r['STATE']=='QUARANTINED' for r in legacy_rows if r['SLOT_ID']>12)==4
         report['status']='passed' if (set(mappings)=={v['column'] for v in chosen}
             and report['proposals']==len(chosen) and report['execution_occupied_after']==0
             and report['old_quarantines_unchanged']
@@ -681,6 +687,8 @@ def main():
                 occupied=session.sql(f"SELECT COUNT(*) C FROM {table} WHERE STATE<>'FREE' AND NOT "
                     "(CALLER_ID='LEGACY_TEST_CALLER' AND JOB_ID='old-test' AND OWNER_TOKEN='legacy-fixture' "
                     "AND RECONCILIATION_REF IS NULL AND MODEL_RUN_ID IS NULL)").collect()[0]['C']
+                if operation_tracking_ready:
+                    occupied+=session.sql(f"SELECT COUNT(*) C FROM {namespace}.TBL_AUTOMAP_CALL_OPERATIONS WHERE STATE<>'FREE'").collect()[0]['C']
                 if not occupied and args.retain_successful_fixture and report['status']=='passed':
                     report.update(scratch_cleanup='retained_for_local_review',scratch_schema=namespace)
                 elif not occupied:

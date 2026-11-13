@@ -72,7 +72,7 @@ export function MappingRowCandidates({row}:{row:MappingState}) {
   },[row.id,search]);
   if(!row.aiCandidates?.length&&!suggestions.length&&!row.aiReviewStatus&&!row.confidenceReason&&!row.nlRule)return null;
   const disabled=busy||mappingLoading;
-  const clean=(option:AutoMapCandidate)=>({...option,warnings:relevantWarnings(row,[...(option.warnings??[]),...(option.scoring_issues??[]).map(issue=>issue.message)],context.mappings.map(item=>item.targetColumn))});
+  const clean=(option:AutoMapCandidate)=>({...option,warnings:[]});
   const act=async(candidateId:string,confirm=false,validateOnly=false)=>{setBusy(true);setError(null);
     try{await selectSheetCandidate(row.id,candidateId,confirm,validateOnly);}catch(cause){setError(cause&&typeof cause==='object'&&'message'in cause?String(cause.message):'Unable to validate this mapping.');}finally{setBusy(false);}};
   const joinReview=(suggestion:AutoMapSuggestion)=>{

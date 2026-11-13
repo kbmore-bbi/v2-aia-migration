@@ -421,6 +421,7 @@ export type AutoMapCandidate = Omit<MappingOption, "confidence_score"> & {
 };
 
 export type AutoMapSuggestion = {
+  origin?: "model" | "validation" | "history" | null;
   recommendation_status?: "pending" | "saved";
   suggestion_id: string;
   kind: "relationship" | "value" | "business_rule" | "source_data" | "outside_selection" | "evidence" | "cte" | "transformation";

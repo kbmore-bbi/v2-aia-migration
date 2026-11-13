@@ -976,6 +976,11 @@ def build_parallel_runtime(service, *, req, decision, store, deadline, fast=Fals
         from app.core.automap_durable_admission import DurableRunAdmission
         admission_type = DurableRunAdmission
         admission_options['recovery_capacity'] = settings.automap_recovery_capacity
+        from app.core.automap_operation_tracking import operations_enabled, operation_table, OperationCallTracking
+        if fast and operations_enabled(settings, req):
+            admission_type = OperationCallTracking
+            permit_table = _fqn(operation_table(settings), 'operation table')
+            limits = replace(limits, max_workers=workers)
     admission = admission_type(session_factory=sessions, table=permit_table,
         account_namespace=namespace, pool_epoch=epoch, capacity=capacity, **admission_options)
     archive = SnowflakeReductionArchive(session_factory=sessions, table=archive_table,

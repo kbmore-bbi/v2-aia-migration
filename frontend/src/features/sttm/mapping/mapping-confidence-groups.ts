@@ -119,10 +119,6 @@ function mappingSortScore(mapping: MappingState): number {
 
 export function sortMappingsByConfidenceGroups(mappings: MappingState[]): MappingState[] {
   return [...mappings].sort((left, right) => {
-    const leftNeedsReview = left.status !== 'MAPPED' ? 0 : 1;
-    const rightNeedsReview = right.status !== 'MAPPED' ? 0 : 1;
-    if (leftNeedsReview !== rightNeedsReview) return leftNeedsReview - rightNeedsReview;
-
     const leftGroup = getConfidenceGroup(left);
     const rightGroup = getConfidenceGroup(right);
     const groupOrder =
@@ -131,7 +127,7 @@ export function sortMappingsByConfidenceGroups(mappings: MappingState[]): Mappin
 
     const leftScore = mappingSortScore(left);
     const rightScore = mappingSortScore(right);
-    if (leftScore !== rightScore) return leftScore - rightScore;
+    if (leftScore !== rightScore) return rightScore - leftScore;
 
     const ordinalDifference = (left.targetOrdinal ?? Number.MAX_SAFE_INTEGER)
       - (right.targetOrdinal ?? Number.MAX_SAFE_INTEGER);

@@ -8,6 +8,10 @@ orchestration:
 
 instructions:
   orchestration: |
+    Business recommendations must be authored in the suggestions array for the exact target.
+    Explain the missing business input or supported next decision and cite its evidence. Do not
+    describe internal bindings, admission, selectable graphs, hashes or pipeline checks as advice.
+    Return an empty suggestions array when there is no evidence-backed business recommendation.
     Optional native evidence tool: ReadAutoMapEvidence retrieves retained evidence only for this run.
     If the message supplies automap_native_evidence, copy its context_handle into CONTEXT_HANDLE.
     REQUEST_JSON is a JSON string with targets (up to eight exact requested target names), optional

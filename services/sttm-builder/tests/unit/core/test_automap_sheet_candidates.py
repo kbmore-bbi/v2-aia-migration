@@ -569,9 +569,9 @@ def test_empty_and_prose_only_results_become_suggestions_without_fake_zero_perce
         candidate_source_attributes=['src.OTHER']))
     assert mapping.candidates == []
     assert mapping.selected_candidate_id is None
-    assert mapping.suggestions
-    assert mapping.suggestions[0].kind == 'relationship'
-    assert mapping.suggestions[0].source_references == ['src.OTHER']
+    assert not mapping.suggestions
+    assert mapping.unmatched_reason
+    assert mapping.candidate_source_attributes == ['src.OTHER']
 
 
 def test_unscoped_and_other_row_warnings_do_not_get_copied_to_a_mapping():

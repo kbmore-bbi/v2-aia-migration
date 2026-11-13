@@ -1180,6 +1180,7 @@ class MappingDependencyProposal(BaseModel):
 
 
 class MappingSuggestion(BaseModel):
+    origin: Literal["model", "validation", "history"] | None = None
     suggestion_id: str = ""
     kind: Literal["relationship", "value", "business_rule", "source_data", "outside_selection", "evidence", "cte", "transformation"] = "evidence"
     message: str

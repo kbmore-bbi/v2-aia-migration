@@ -514,7 +514,8 @@ test('invalid explicit manual save remains owned through snapshot and normalized
    for(const key of ['expression','sourceColumns','sourceDependencies','proposedSqlSource','confidenceScore','confidenceReason','aiCandidates','draftIssues','manuallySaved','manuallyEditedAfterAutoMap'])assert.deepEqual(actual[key],saved[key],key);
    assert.equal(actual.status,'MAPPED');assert.notEqual(actual.validation?.result,'valid');assert.notEqual(actual.validation?.result,'valid');assert.notEqual(actual.aiReviewStatus,'confirmed');
    assert.equal(actual.reconciliationWarnings.length,1);assert.match(actual.reconciliationWarnings[0],/missing.NAME/);
-   assert.ok(review.guidanceForRow(actual).some(item=>item.message==='Missing Value'));
+   assert.ok(!review.guidanceForRow(actual).some(item=>item.message==='Missing Value'));
+ assert.ok(actual.validation?.error || actual.draftIssues?.length || actual.reconciliationWarnings?.length, 'manual validation remains recorded independently of AI suggestions');
    initial=slice.default(initial,slice.hydrateBuilderSession(JSON.parse(JSON.stringify(initial))));
   }
   const delivered=applyDraft(initial,draftResponse([option('new','D.S.ACCOUNTS.NAME')]));

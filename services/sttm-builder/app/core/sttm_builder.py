@@ -7109,7 +7109,7 @@ def _normalize_source_mappings(raw_result: dict[str, Any]) -> dict[str, Attribut
                 transformation_classification="unresolved",
                 unmatched_reason="Agent mapping failed schema validation for: " + ", ".join(fields),
                 candidates=captured,
-                suggestions=[{"kind": "evidence", "message": "Unusable proposal fields (not executable): "
+                suggestions=[{"origin": "validation", "kind": "evidence", "message": "Unusable proposal fields (not executable): "
                     + json.dumps({key: row.get(key) for key in {field.split('.')[0] for field in fields}},
                                  default=str)[:2000]}] if isinstance(row, dict) else [],
             )

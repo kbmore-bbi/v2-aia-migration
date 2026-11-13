@@ -38,6 +38,7 @@ class RuntimeFailureKind(str, Enum):
     ADMISSION_UNAVAILABLE = "admission_unavailable"
     CAPACITY_BLOCKED = "admission_capacity_blocked"
     ADMISSION_CONTENDED = "admission_contended"
+    OPERATION_RECORDED = "operation_already_recorded"
     ADMISSION_INVARIANT = "admission_invariant"
     STOPPED = "stopped"
     TRANSPORT = "transport"
@@ -48,6 +49,7 @@ def _runtime_failure_kind(error):
     error = getattr(error, "admission_cause", None) or error
     from app.core.automap_runtime import ArchiveDeadlineExpired, ArchiveStorageFailure, RuntimeConfigurationError
     from app.core.automap_admission import AdmissionCapacityBlocked, AdmissionClaimUncertain, AdmissionContended, AdmissionError, AdmissionUnavailable
+    from app.core.automap_operation_tracking import OperationAlreadyRecorded
     from app.core.automap_scan import ScanStopped
     for error_type, kind in (
         (ArchiveDeadlineExpired, RuntimeFailureKind.ARCHIVE_DEADLINE),
@@ -57,6 +59,7 @@ def _runtime_failure_kind(error):
         (AdmissionContended, RuntimeFailureKind.ADMISSION_CONTENDED),
         (AdmissionCapacityBlocked, RuntimeFailureKind.CAPACITY_BLOCKED),
         (AdmissionUnavailable, RuntimeFailureKind.ADMISSION_UNAVAILABLE),
+        (OperationAlreadyRecorded, RuntimeFailureKind.OPERATION_RECORDED),
         (AdmissionError, RuntimeFailureKind.ADMISSION_INVARIANT),
         (ScanStopped, RuntimeFailureKind.STOPPED),
     ):
@@ -345,7 +348,7 @@ class FastModelRuntime:
             if cached is not None:
                 return cached, None, {'fast_diagnostics':{**self._metadata(request,call_index,request_ref,()),
                     'reused_terminal_result':True,'model_post_attempts':0}}
-            trace.enter(RuntimePhase.ADMISSION_WAIT)
+            trace.enter(RuntimePhase.ADMISSION_WAIT if getattr(self.bundle.admission.store,"shared_capacity_limit",True) else RuntimePhase.OPERATION_CLAIM)
             with self.bundle.admission(request) as admitted:
                 if admitted is not True:
                     raise ValueError("Fast model dispatch requires global admission")
@@ -367,7 +370,8 @@ class FastModelRuntime:
             # provider completion and model-schema correctness are separate.
             trace.enter(RuntimePhase.RESPONSE_WRITE)
             metadata = {**self._metadata(request, call_index, request_ref, diagnostics),
-                "stage": stage, "global_admission": True, "pool_capacity": self.bundle.admission.store.capacity}
+                "stage": stage, "global_admission": getattr(self.bundle.admission.store,"shared_capacity_limit",True),
+                "operation_tracking": True, "pool_capacity": self.bundle.admission.store.capacity if getattr(self.bundle.admission.store,"shared_capacity_limit",True) else None}
             response_ref = self._save_text(self._archive_text({
                 "protocol": "automap_fast_model_response_v1", "request_archive_ref": request_ref,
                 "raw": raw, "fast_diagnostics": metadata,

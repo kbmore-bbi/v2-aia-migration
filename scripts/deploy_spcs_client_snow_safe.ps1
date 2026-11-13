@@ -584,6 +584,7 @@ $env:AUTO_MAPPING_WORKER_MAX_CONCURRENCY = $autoMappingWorkerConcurrency
 $env:AUTO_MAPPING_PROXY_BATCH_SIZE = $autoMappingProxyBatchSize
 $env:AUTO_MAPPING_PROXY_MAX_IN_FLIGHT = $autoMappingProxyMaxInFlight
 $env:AUTO_MAP_PIPELINE_V2 = $autoMapPipelineV2
+$env:AUTOMAP_SHARED_CAPACITY_LIMIT = if ($cfg.ContainsKey("AUTOMAP_SHARED_CAPACITY_LIMIT")) { $cfg["AUTOMAP_SHARED_CAPACITY_LIMIT"] } else { "false" }
 $env:AGENT_SPEC_SOURCE_MAPPING_SHA256 = $agentSpecSourceMappingSha256
 $env:AGENT_SPEC_TRANSFORMATION_RULE_SHA256 = $agentSpecTransformationRuleSha256
 $env:SNOWFLAKE_SESSION_RETRY_ATTEMPTS = $snowflakeSessionRetries

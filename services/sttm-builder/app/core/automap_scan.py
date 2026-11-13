@@ -195,6 +195,7 @@ class RuntimePhase(str, Enum):
     SNAPSHOT_READBACK = "snapshot_readback"
     REQUEST_WRITE = "request_write"
     REQUEST_READBACK = "request_readback"
+    OPERATION_CLAIM = "operation_claim"
     ADMISSION_WAIT = "admission_wait"
     PERMIT_RENEWAL = "permit_renewal"
     LIFECYCLE_BIND = "lifecycle_bind"
@@ -221,6 +222,9 @@ class RuntimeCallTrace:
     terminal_responses: int = 0
     archived_responses: int = 0
     capacity_wait_seconds: float = 0.0
+    admission_claim_attempts: int = 0
+    admission_contention_count: int = 0
+    admission_backoff_seconds: dict[str, float] = field(default_factory=dict)
     failure_operation: str | None = None
     sql_failure: dict[str, str] = field(default_factory=dict)
     control_session_wait_seconds: float = 0.0
@@ -238,7 +242,7 @@ class RuntimeCallTrace:
         self.phase_seconds[self.phase.value] = self.phase_seconds.get(self.phase.value, 0.0) + max(0.0, now - self.phase_started)
         self.phase_started_at.setdefault(phase.value, time.time())
         import logging
-        labels = {'admission_wait': 'Waiting for execution capacity', 'thread_persist': 'Saving execution state', 'model_run': 'Model running'}
+        labels = {'operation_claim': 'Saving execution state', 'admission_wait': 'Waiting for execution capacity', 'thread_persist': 'Saving execution state', 'model_run': 'Model running'}
         logging.getLogger(__name__).info('Auto-map phase=%s state=%s at=%.6f', phase.value, labels.get(phase.value, 'Preparing evidence'), time.time())
         self.phase, self.phase_started = phase, now
 
@@ -256,6 +260,9 @@ class RuntimeCallTrace:
                 "runtime_phase": (self.failure_phase or self.phase).value, "runtime_attempts": 1,
                 "runtime_seconds": round(max(0.0, now - self.started), 6),
                 "phase_seconds": {key: round(value, 6) for key, value in timings.items()},
+                "admission_claim_attempts": self.admission_claim_attempts,
+                "admission_contention_count": self.admission_contention_count,
+                "admission_backoff_seconds": {key: round(value,6) for key,value in self.admission_backoff_seconds.items()},
                 "thread_post_attempts": self.thread_post_attempts,
                 "model_post_attempts": self.model_post_attempts,
                 "terminal_responses": self.terminal_responses,

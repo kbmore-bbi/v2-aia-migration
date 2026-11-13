@@ -271,7 +271,8 @@ test('adjusted confidence ranks concrete drafts and unknown provenance never bec
  const first=structuredClone(state.mappings[0]);deliver(state,[unknown,scored]);
  assert.equal(state.mappings[0].confidenceScore,.49);assert.deepEqual(state.mappings[0].aiCandidates,first.aiCandidates);
  assert.equal(state.mappings[0].aiCandidates[0].original_confidence_score,.95);
- assert.equal(h.helpers.guidanceForRow(state.mappings[0]).filter(item=>item.message.includes('$FIRM')).length,1);
+ assert.equal(h.helpers.guidanceForRow(state.mappings[0]).filter(item=>item.message.includes('$FIRM')).length,0);
+ assert.ok(state.mappings[0].aiCandidates[0].scoring_issues.length,'validation diagnostics are retained');
  const unknownState=stateFor(h.blank());begin(unknownState);deliver(unknownState,[unknown]);
  assert.equal(unknownState.mappings[0].confidenceScore,null);assert.equal(unknownState.mappings[0].validation,null);
  assert.equal(unknownState.mappings[0].status,'MAPPED');
@@ -369,7 +370,7 @@ test('Value comparison uses the approved named placeholder rather than ephemeral
 
 test('empty/prose-only responses become guidance, never invented confidence candidates',()=>{
  const empty=candidate('empty',{source_attributes:[],source_dependencies:[],confidence_score:0,transformation_classification:'unresolved',unmatched_reason:'SI_FIRM is entirely null; consider a lookup.'});
- const row={...h.blank(),aiCandidates:[empty]};
+ const row={...h.blank(),aiCandidates:[empty],aiSuggestions:[{origin:'model',suggestion_id:'m',kind:'relationship',message:'SI_FIRM is entirely null; consider a lookup.',source_references:[]}]};
  assert.equal(review.alternativeCandidates(row).length,0);assert.equal(review.guidanceForRow(row).length,1);
  assert.match(review.guidanceForRow(row)[0].message,/entirely null/);
 });
@@ -523,7 +524,7 @@ test('row controls render beneath the source and current-only candidates have no
 });
 
 test('guidance-only results render Suggestions, collapsed by default, without a fake 0%-Direct option',()=>{
- const row={...h.blank(),aiCandidates:[candidate('empty',{source_attributes:[],source_dependencies:[],confidence_score:0,unmatched_reason:'No suitable source <script>alert(1)</script>'})]};
+ const row={...h.blank(),aiCandidates:[candidate('empty',{source_attributes:[],source_dependencies:[],confidence_score:0,unmatched_reason:'No suitable source <script>alert(1)</script>'})],aiSuggestions:[{origin:'model',suggestion_id:'m',kind:'evidence',message:'No suitable source <script>alert(1)</script>',source_references:[]}]};
  const html=renderReviewRow(row);assert.match(html,/Suggestions \(1\)/);assert.doesNotMatch(html,/0%|View candidates|No source columns|<script/);
  const expanded=renderReviewRow(row,{open:'suggestions'});assert.match(expanded,/No suitable source/);assert.doesNotMatch(expanded,/<script>/);
 });
@@ -606,4 +607,25 @@ test('row join suggestion opens the matching bell recommendation instead of the 
  const callback=findInitializer(ast,'joinReview');const events=[],storage=[];
  const action=h.compile(`return (${callback.getText(ast)});`,{window:{sessionStorage:{setItem:(...args)=>storage.push(args)},dispatchEvent:event=>events.push(event)},CustomEvent:class{constructor(type,options){this.type=type;this.detail=options.detail;}}});
  action({suggestion_id:'join-for-name',kind:'relationship'});assert.deepEqual(storage,[['sttm:focused-join-recommendation','join-for-name']]);assert.equal(events[0].type,'sttm:open-join-recommendation');assert.equal(events[0].detail.suggestionId,'join-for-name');
+});
+
+
+test('Auto-map rows sort by descending estimated confidence regardless of mapping status',()=>{
+ const groups=h.loadPure(path.resolve(__dirname,'../src/features/sttm/mapping/mapping-confidence-groups.ts'));
+ const rows=[{id:'low',confidenceScore:.1,status:'UNMAPPED'},{id:'high',confidenceScore:.98,status:'MAPPED'},
+  {id:'mid',confidenceScore:85,status:'UNMAPPED'},{id:'unknown',confidenceScore:null,status:'UNMAPPED'},
+  {id:'zero',confidenceScore:0,status:'MAPPED'}].map((r,i)=>({...r,targetOrdinal:i,targetColumn:r.id}));
+ const before=JSON.stringify(rows);
+ assert.deepEqual(groups.sortMappingsByConfidenceGroups(rows).map(r=>r.id),['high','mid','low','zero','unknown']);
+ assert.equal(JSON.stringify(rows),before);
+});
+test('business Suggestions contain only explicit model recommendations, retaining technical diagnostics',()=>{
+ const row={...h.blank(),status:'UNMAPPED',unmatchedReason:'Source binding does not exist in the current selectable graph',
+  draftIssues:[{message:'Source binding does not exist in the current selectable graph'}],
+  aiSuggestions:[{suggestion_id:'model',origin:'model',kind:'business_rule',message:'Confirm whether household or account consent should drive this field.',source_references:[]},
+   {suggestion_id:'system',origin:'validation',kind:'evidence',message:'Provide the required approved project Value before using this mapping.',source_references:[]},
+   {suggestion_id:'legacy',kind:'evidence',message:'Review the source selection.',source_references:[]}]};
+ assert.deepEqual(review.guidanceForRow(row).map(r=>r.suggestion_id),['model']);
+ assert.ok(review.technicalGuidanceForRow(row).some(r=>r.message.includes('Source binding')));
+ assert.equal(review.businessReviewText(row.unmatchedReason),'');
 });

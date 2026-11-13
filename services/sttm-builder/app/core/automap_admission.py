@@ -411,7 +411,12 @@ class SnowflakeCallAdmission:
         Validate full inventory before aggregation; Snowflake PKs are informational.
         """
         try:
-            with self._factory() as session:
+            deadline = _CONTROL_DEADLINE.get()
+            bounded = getattr(self._factory, 'with_deadline', None)
+            session_started = time.monotonic()
+            with (bounded(deadline) if deadline is not None and bounded is not None else self._factory()) as session:
+                trace = _CONTROL_TRACE.get()
+                if trace is not None: trace.control_session_wait_seconds += time.monotonic() - session_started
                 context = self._sql(session,
                     "SELECT CURRENT_ORGANIZATION_NAME() || '.' || CURRENT_ACCOUNT_NAME() AS ACCOUNT_NAMESPACE, "
                     "CURRENT_TRANSACTION() AS TRANSACTION_ID")
@@ -734,8 +739,17 @@ class ScanCallAdmission:
             trace_token = _CONTROL_TRACE.set(getattr(request, 'runtime_trace', None))
             try:
                 try:
-                    permit = self.store.try_claim(identity)
+                    if request.runtime_trace is not None: request.runtime_trace.admission_claim_attempts += 1
+                    if getattr(self.store,"shared_capacity_limit",True) is False:
+                        permit = retry_control_operation(request,"operation_claim",lambda: self.store.try_claim(identity))
+                    else:
+                        permit = self.store.try_claim(identity)
+                    wait_reason = "claim_unavailable"
                 except AdmissionContended:
+                    if getattr(self.store,"shared_capacity_limit",True) is False: raise
+                    wait_reason = "database_contention"
+                    if request.runtime_trace is not None:
+                        request.runtime_trace.admission_contention_count += 1
                     # Acknowledged rollback contention remains retryable; SQL
                     # statement timeouts are unchanged. Pool waiting is bounded
                     # by the existing execution-capacity/request deadline.
@@ -750,7 +764,11 @@ class ScanCallAdmission:
             delay = min(2.0, max(0.25, self._poll) * 2 ** min(attempt, 3))
             delay *= 0.75 + random.random() * 0.5
             attempt += 1
+            sleep_started = time.monotonic()
             time.sleep(min(delay, request.remaining_seconds()))
+            if request.runtime_trace is not None:
+                waits = request.runtime_trace.admission_backoff_seconds
+                waits[wait_reason] = waits.get(wait_reason, 0.0) + time.monotonic() - sleep_started
         state = _CallState(request, permit, Event())
         stop = Event()
 

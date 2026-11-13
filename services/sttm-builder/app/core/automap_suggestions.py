@@ -66,11 +66,9 @@ def reviewed_join(req, recommendation, references=()):
 
 
 def row_suggestions(req, target, mapping, empty_options):
-    result = list(mapping.suggestions)
-    if empty_options or mapping.unmatched_reason:
-        message = mapping.unmatched_reason or 'No complete mapping option was found. Review the source coverage and required business inputs.'
-        result.append(MappingSuggestion(kind=suggestion_kind(message), message=message,
-                      source_references=list(mapping.candidate_source_attributes)))
+    # Only explicit model suggestions are business recommendations. Unmatched
+    # reasons and compiler failures remain diagnostic outcomes, not advice.
+    result = [item.model_copy(update={'origin': item.origin or 'model'}) for item in mapping.suggestions]
     seen = set()
     clean = []
     other_targets = {item.target_attribute.upper() for item in req.data.attributes or []} - {target.upper()}

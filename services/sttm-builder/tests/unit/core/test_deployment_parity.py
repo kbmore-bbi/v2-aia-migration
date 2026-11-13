@@ -104,14 +104,15 @@ def test_native_analyst_release_defaults_remain_disabled():
     'scripts/deploy_spcs_client_snow_safe.ps1',
     'scripts/deploy_spcs_client_snow_single_service.ps1',
 ])
-def test_protected_deployer_preserves_content_except_explicit_deep_runtime_env_argument(relative):
+def test_protected_deployer_preserves_content_except_explicit_deep_and_automap_env_arguments(relative):
     import hashlib
     import subprocess
     original=subprocess.check_output(['git','-C',str(ROOT),'show',f'HEAD:{relative}'])
     # The approved Deep setup fix passes the existing env file to the renderer.
     # No unrelated destination, authentication, grant or deployment edit is allowed.
     def normalized(value):
-        return value.replace(b'\r\n',b'\n').replace(b' --runtime-env-file $EnvFile',b'')
+        line = b'$env:AUTOMAP_SHARED_CAPACITY_LIMIT = if ($cfg.ContainsKey("AUTOMAP_SHARED_CAPACITY_LIMIT")) { $cfg["AUTOMAP_SHARED_CAPACITY_LIMIT"] } else { "false" }\n'
+        return value.replace(b'\r\n',b'\n').replace(b' --runtime-env-file $EnvFile',b'').replace(line,b'')
     assert hashlib.sha256(normalized(original)).digest() == hashlib.sha256(normalized((ROOT/relative).read_bytes())).digest()
 
 

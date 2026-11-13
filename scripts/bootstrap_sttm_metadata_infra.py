@@ -29,6 +29,7 @@ BASE_SQL_FILES = [
     ROOT_DIR / "infra/snowflake/create-table-ddl.sql",
     ROOT_DIR / "infra/snowflake/project-bootstrap-lock.sql",
     ROOT_DIR / "infra/snowflake/automap-evidence-tool.sql",
+    ROOT_DIR / "infra/snowflake/automap-call-operations.sql",
     ROOT_DIR / "infra/snowflake/sql_upload_recovery_v1.sql",
     ROOT_DIR
     / "infra/snowflake/migrations/20260723_warehouse_routing_conversation_artifacts.sql",
@@ -598,6 +599,36 @@ def validate_project_bootstrap_lock(connection, namespace: str) -> None:
         raise RuntimeError("Invalid project bootstrap lock inventory; expected one project-bootstrap row with a nonnegative integer fence. No automatic repair was performed.")
 
 
+def validate_automap_operations(connection, namespace: str) -> None:
+    with connection.cursor() as cursor:
+        cursor.execute(f"SHOW HYBRID TABLES LIKE 'TBL_AUTOMAP_CALL_OPERATIONS' IN SCHEMA {namespace}")
+        if len(cursor.fetchall()) != 1:
+            raise RuntimeError("Auto-map operations requires its enforced-key hybrid table; no replacement performed")
+        cursor.execute(f"SHOW PRIMARY KEYS IN TABLE {namespace}.TBL_AUTOMAP_CALL_OPERATIONS")
+        columns = [str(column[0]).lower() for column in cursor.description]
+        keys = [dict(zip(columns,row)) for row in cursor.fetchall()]
+        if len(keys) != 1 or keys[0].get("column_name", "").upper() != "OPERATION_KEY":
+            raise RuntimeError("Auto-map operations must enforce its operation-key primary key")
+        cursor.execute(f"SHOW UNIQUE KEYS IN TABLE {namespace}.TBL_AUTOMAP_CALL_OPERATIONS")
+        columns = [str(column[0]).lower() for column in cursor.description]
+        unique = [dict(zip(columns,row)) for row in cursor.fetchall()]
+        if not any(row.get("column_name", "").upper() == "SLOT_ID" for row in unique):
+            raise RuntimeError("Auto-map operation identifiers must be unique")
+        cursor.execute(f"SELECT COUNT(*) FROM {namespace}.TBL_AUTOMAP_CALL_OPERATIONS WHERE "
+            "SLOT_ID IS NULL OR SLOT_ID<1 OR FENCE<0 OR STATE NOT IN ('FREE','HELD','QUARANTINED') "
+            "OR ((STATE='FREE') <> (OWNER_TOKEN IS NULL)) OR DISPATCH_PROTOCOL <> 'background_v2'")
+        invalid = cursor.fetchall()
+        if len(invalid) != 1 or invalid[0][0] != 0:
+            raise RuntimeError("Invalid Auto-map operation inventory; no reset performed")
+        cursor.execute(f"SELECT JOB_ID FROM {namespace}.TBL_AUTOMAP_CALL_OPERATIONS "
+            "GROUP BY ACCOUNT_NAMESPACE,POOL_EPOCH,JOB_ID,CALLER_ID,GENERATION,SHARD_ID HAVING COUNT(*)<>1 LIMIT 1")
+        if cursor.fetchall():
+            raise RuntimeError("Duplicate Auto-map operation identity; no repair performed")
+        cursor.execute(f"SELECT SLOT_ID FROM {namespace}.TBL_AUTOMAP_CALL_OPERATIONS GROUP BY SLOT_ID HAVING COUNT(*)<>1 LIMIT 1")
+        if cursor.fetchall():
+            raise RuntimeError("Duplicate Auto-map operation identifier; no repair performed")
+
+
 def validate_automap_evidence_tool(connection, namespace: str) -> None:
     """Validate existing operational inventory without resetting usage or owners."""
     with connection.cursor() as cursor:
@@ -645,6 +676,8 @@ def apply_sql_files(
         execute_multi_statement(connection, sql_text, str(path.relative_to(ROOT_DIR)))
         if path.name == "project-bootstrap-lock.sql":
             validate_project_bootstrap_lock(connection, namespace)
+        if path.name == "automap-call-operations.sql":
+            validate_automap_operations(connection, namespace)
         if path.name == "automap-evidence-tool.sql":
             validate_automap_evidence_tool(connection, namespace)
 

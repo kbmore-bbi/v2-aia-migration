@@ -406,7 +406,7 @@ def validate_row_candidates(service, req, response):
             kind = "relationship" if any(token in errors for token in ("join", "connect", "undefined relation", "relationship")) else "value" if any(token in errors for token in ("value", "placeholder")) else None
             if kind and not any(item.kind == kind for item in guidance):
                 message = "Review the required source tables and relationship before using this mapping." if kind == "relationship" else "Provide the required approved project Value before using this mapping."
-                extra = MappingSuggestion(kind=kind, message=message,
+                extra = MappingSuggestion(origin="validation", kind=kind, message=message,
                     source_references=list(dict.fromkeys([*option.source_attributes, *option.source_dependencies])),
                     join_recommendation=JoinRecommendation() if kind == "relationship" else None)
                 guidance = row_suggestions(req, target, mapping.model_copy(update={"suggestions": [*guidance, extra], "unmatched_reason": None}), False)

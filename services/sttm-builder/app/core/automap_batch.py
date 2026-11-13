@@ -154,7 +154,7 @@ def _fast_failure_diagnostics(runtime, call_index):
         retries = metadata.get('control_retries')
         if type(retries) is dict:
             safe['control_retries'] = {key: value for key, value in retries.items()
-                if key in {'dispatch_preparation', 'permit_renewal'} and type(value) is int and 0 <= value <= 3}
+                if key in {'dispatch_preparation', 'permit_renewal', 'operation_claim'} and type(value) is int and 0 <= value <= 3}
         timestamps = metadata.get('phase_started_at')
         if type(timestamps) is dict:
             import math
@@ -182,6 +182,14 @@ def _fast_failure_diagnostics(runtime, call_index):
             return value
         if "runtime_seconds" in metadata:
             safe["runtime_seconds"] = duration(metadata["runtime_seconds"])
+        for key in ("admission_claim_attempts", "admission_contention_count"):
+            if key in metadata:
+                value = metadata[key]
+                if type(value) is not int or not 0 <= value <= 10000: return None
+                safe[key] = value
+        if type(metadata.get("admission_backoff_seconds")) is dict:
+            safe["admission_backoff_seconds"] = {key: duration(value) for key,value in metadata["admission_backoff_seconds"].items()
+                if key in {"database_contention", "claim_unavailable"}}
         if "control_session_wait_seconds" in metadata:
             safe["control_session_wait_seconds"] = duration(metadata["control_session_wait_seconds"])
         if "phase_seconds" in metadata:

@@ -156,7 +156,7 @@ export function relevantWarnings(row: MappingState, warnings: string[], targets:
 }
 
 export function technicalReviewMessage(message:string):boolean {
-  return /precedents? were supplied without|precedent_decision|packet\s*receipts?|packet evidence|citation|linked precedent does not support|exact evidence was examined in blocks|\b(?:capture_\w+|AUTO_MAP\w*|unresolvedFirmValue|missing_project_value|source_binding_\w+|scoring_issues|validation_errors)\b|\b(?:SQL|EXPLAIN|traceback|exception|stack trace|SQLSTATE|tool|payload|malformed proposal field)\b|\b\w*(?:Error|Exception)\b|\b(?:SELECT|INSERT|UPDATE|DELETE)\b[\s\S]*\b(?:FROM|INTO|SET)\b|https?:\/\/|\b[A-Z]:\\/i.test(message);
+  return /source binding|selectable graph|exact evidence admission|current table instances|exposed selectable output|qualified SQL column|precedents? were supplied without|precedent_decision|packet\s*receipts?|packet evidence|citation|linked precedent does not support|exact evidence was examined in blocks|\b(?:capture_\w+|AUTO_MAP\w*|unresolvedFirmValue|missing_project_value|source_binding_\w+|scoring_issues|validation_errors)\b|\b(?:SQL|EXPLAIN|traceback|exception|stack trace|SQLSTATE|tool|payload|malformed proposal field)\b|\b\w*(?:Error|Exception)\b|\b(?:SELECT|INSERT|UPDATE|DELETE)\b[\s\S]*\b(?:FROM|INTO|SET)\b|https?:\/\/|\b[A-Z]:\\/i.test(message);
 }
 
 /** Display-only: never rewrite stored model reasoning, scores or diagnostics. */
@@ -181,7 +181,9 @@ export function mappingDisplayStatus(row: MappingState) {
 }
 
 export function guidanceForRow(row:MappingState):AutoMapSuggestion[] {
-  return rawGuidanceForRow(row).map(item => ({...item, message: businessReviewText(item.message)})).filter(item => item.message);
+  // Legacy warnings and inferred next steps have no model provenance.
+  return (row.aiSuggestions ?? []).filter(item => item.origin === 'model')
+    .map(item => ({...item, message: businessReviewText(item.message)})).filter(item => item.message);
 }
 export function technicalGuidanceForRow(row:MappingState):AutoMapSuggestion[] {
   const entries=rawGuidanceForRow(row).filter(item=>technicalReviewMessage(item.message));

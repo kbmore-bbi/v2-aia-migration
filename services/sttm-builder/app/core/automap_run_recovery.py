@@ -78,7 +78,7 @@ class RunRecoveryCoordinator:
     def tick(self,bundle,backend,specialist,settings):
         from app.core.automap_durable_admission import DurableRunAdmission
         original=bundle.admission.store
-        pool=DurableRunAdmission(session_factory=getattr(original._factory,'recovery_factory',original._factory),
+        pool=type(original)(session_factory=getattr(original._factory,'recovery_factory',original._factory),
             table=original._table,account_namespace=original.account_namespace,pool_epoch=original.pool_epoch,
             capacity=original.capacity,recovery_capacity=original.recovery_capacity)
         recovery_bundle=replace(bundle,admission=ScanCallAdmission(pool,
@@ -109,7 +109,7 @@ class RunRecoveryCoordinator:
                 logger.warning('Auto-map recovery incomplete slot=%s error_type=%s',permit.slot_id,type(exc).__name__)
             else:
                 continue
-            if permit.slot_id<=pool.capacity and row.get('STATE')=='HELD':
+            if getattr(pool,'shared_capacity_limit',True) and permit.slot_id<=pool.capacity and row.get('STATE')=='HELD':
                 # A crashed dispatcher must not strand uncertain exposure in an
                 # execution reservation. Handoff preserves it in bounded recovery
                 # inventory; it does not assert termination or resubmit anything.
