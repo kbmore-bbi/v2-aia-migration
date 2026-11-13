@@ -1282,7 +1282,10 @@ def invoke_batch(service, req, decision=None):
     fast_meta = {}
     if fast_enabled:
         from app.core.automap_fast_transport import FastModelRuntime
-        global_admission = isinstance(fast_runtime, FastModelRuntime) and hasattr(fast_runtime, "bundle")
+        durable_runtime = isinstance(fast_runtime, FastModelRuntime) and hasattr(fast_runtime, "bundle")
+        call_store = getattr(getattr(getattr(fast_runtime,"bundle",None),"admission",None),"store",None)
+        ownership_only = durable_runtime and getattr(call_store,"shared_capacity_limit",True) is False
+        global_admission = durable_runtime and not ownership_only
         unscanned = (sorted(group for group in fast_plan.groups if group.startswith("table:") and fast_plan.group_relation.get(group) != store.target_table) if model_calls == 0 else list(fast_plan.omitted_source_groups)) if fast_plan else None
         if fast_plan is not None and model_calls == 0:
             fast_warnings.extend(ApiWarning(code="auto_map_fast_table_unscanned", field=group.removeprefix("table:"),
@@ -1303,7 +1306,8 @@ def invoke_batch(service, req, decision=None):
                 "deferred_group_ids": list(fast_plan.omitted) if fast_plan else [],
                 "budget_deferred_targets": sorted(budget_deferred_targets)}).model_dump(mode='json'),
             "scan_model_calls": 0, "reducer_model_calls": 0, "global_admission": global_admission,
-            "admission": "durable_global_pool" if global_admission else "process_semaphore" if fast_runtime and not getattr(fast_runtime, "is_test_runtime", False) else "test_runtime" if fast_runtime else "not_started",
+            "operation_tracking": ownership_only,
+            "admission": "durable_operation_tracking" if ownership_only else "durable_global_pool" if global_admission else "process_semaphore" if fast_runtime and not getattr(fast_runtime, "is_test_runtime", False) else "test_runtime" if fast_runtime else "not_started",
             "deadline_at": req.meta.get("auto_map_deadline_at"), "validation_reserve_seconds": 20,
             "unscanned_groups": unscanned,
             "planned_groups": sorted(fast_plan.selected) if fast_plan else [],

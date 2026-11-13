@@ -12,7 +12,7 @@ import time
 from uuid import uuid4
 
 
-def run(*, settings, session, independent, payload, agent, caller, report, namespace):
+def run(*, settings, session, independent, payload, agent, caller, report, namespace, control_factory=None):
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
     from app import api
@@ -59,13 +59,15 @@ def run(*, settings, session, independent, payload, agent, caller, report, names
         with independent() as s:
             svc=STTMBuilderService(agent,analyst_client=None,settings=settings,session=s,
                 semantic_model_service=SemanticModelService(settings),semantic_context_service=semantic(s),
-                access_scope=scope,parallel_caller=caller,parallel_session_factory=independent)
+                access_scope=scope,parallel_caller=caller,parallel_session_factory=control_factory or independent)
             original=svc.invoke_auto_map_parallel
             async def observe(req, **kwargs):
                 assert req.context.execution_context is not None
+                assert req.meta.get('_automap_call_tracking') == 'operation_v3'
                 row={'batch':req.meta.get('auto_mapping_batch_index'),'received_at':datetime.now(UTC).isoformat(),
                     'targets':[a.target_attribute for a in req.data.attributes],
                     'snapshot_present':bool(req.context.execution_context.snapshot_id),
+                    'call_tracking':req.meta['_automap_call_tracking'],
                     'preparation_hash':req.context.prepared_context_hash}
                 worker_records.append(row)
                 result=await original(req,**kwargs)
@@ -104,7 +106,7 @@ def run(*, settings, session, independent, payload, agent, caller, report, names
     body['meta'].update(automap_generation_policy='draft-v3',automap_rules_policy='rules-v2')
     report['acceptance_path']='HTTP prepare -> HTTP durable job -> actual private worker endpoint -> native source/rule agents'
     report['execution_context_seeded']=False
-    report['worker_control_session_strategy']='independent_native_caller_factory'
+    report['worker_control_session_strategy']='production_reusable_caller_pool' if control_factory is not None else 'independent_native_caller_factory'
     report['operational_fixture_tables']=len(statements)
     report['runs']=[]
     try:
@@ -165,6 +167,8 @@ def run(*, settings, session, independent, payload, agent, caller, report, names
                 from app.schema.sttm_builder import STTMBuilderEnvelopeRequest
                 from app.core.automap_policy import preparation_hash
                 frozen=STTMBuilderEnvelopeRequest.model_validate(persisted['request_envelope'])
+                assert frozen.meta.get('_automap_call_tracking') == 'operation_v3'
+                assert persisted.get('call_tracking') == 'operation_v3'
                 assert frozen.context.execution_context is not None
                 assert frozen.context.execution_context.snapshot_id
                 assert frozen.context.prepared_context_hash==preparation_hash(frozen.context)

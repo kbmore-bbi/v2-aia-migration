@@ -2147,3 +2147,33 @@ def test_preparation_invariant_is_persisted_with_specific_safe_diagnostics(monke
         assert client._public_job(persisted[-1])['error']==error
     finally:
         with module._AUTO_MAP_JOBS_LOCK:module._AUTO_MAP_JOBS.pop(accepted['job_id'],None)
+
+
+@pytest.mark.parametrize('limited,expected', [(False,'operation_v3'),(True,'pooled_v2')])
+def test_server_tracking_policy_survives_child_projection_and_durable_restore(limited, expected):
+    from app.core.automap_operation_tracking import operations_enabled
+    client=proxy(automap_durable_runs_v2=False)
+    client._settings=client._settings.model_copy(update={"automap_durable_runs_v2":True,
+        "automap_shared_capacity_limit":limited})
+    req=authored(pending=3,expressions=())
+    # Browser metadata cannot override the backend policy.
+    req.meta['_automap_call_tracking']='pooled_v2' if not limited else 'operation_v3'
+    root=client._freeze_resolution(req,project_attributes=[])
+    assert root.meta['_automap_call_tracking']==expected
+    pending=client._pending_resolution_request(root)
+    assert pending.meta['_automap_call_tracking']==expected
+    assert operations_enabled(client._settings,pending) is (not limited)
+    restored=client._restore_resolution(STTMBuilderEnvelopeRequest.model_validate(root.model_dump(mode='json')))
+    recovered=client._pending_resolution_request(restored)
+    assert recovered.meta['_automap_call_tracking']==expected
+    # Rollback/configuration changes cannot change an already frozen generation.
+    client._settings=client._settings.model_copy(update={"automap_shared_capacity_limit":not limited})
+    assert client._pending_resolution_request(restored).meta['_automap_call_tracking']==expected
+
+
+def test_legacy_frozen_job_without_tracking_marker_stays_on_original_store():
+    from app.core.automap_operation_tracking import operations_enabled
+    client=proxy();root=client._freeze_resolution(authored(pending=2,expressions=()),project_attributes=[])
+    root.meta.pop('_automap_call_tracking',None)
+    pending=client._pending_resolution_request(root)
+    assert not operations_enabled(client._settings,pending)

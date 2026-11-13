@@ -354,7 +354,7 @@ class AutoMappingProxyClient:
         pending_req = req.model_copy(update={
             "data": req.data.model_copy(update={"attributes": [item for item in req.data.attributes or [] if item.target_attribute in pending]}),
             "context": req.context.model_copy(update={"replay_exact_precedent": False}),
-            "meta": {**meta, **{key: req.meta[key] for key in ("automap_generation_policy", "automap_rules_policy") if key in req.meta}, "_automap_deadline": plan["deadline_at"],
+            "meta": {**meta, **{key: req.meta[key] for key in ("automap_generation_policy", "automap_rules_policy", "_automap_call_tracking") if key in req.meta}, "_automap_deadline": plan["deadline_at"],
                      "auto_map_deadline_at": datetime.fromtimestamp(plan["deadline_at"], UTC).isoformat(),
                      "auto_map_parent_resolution_version": plan["version"], "auto_map_fast_path": "v1",
                      "auto_map_prepared_readonly": True, "_automap_fast_handoff": deepcopy(plan.get("handoff"))},

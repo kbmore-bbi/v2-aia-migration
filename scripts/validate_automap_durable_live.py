@@ -27,6 +27,7 @@ def main():
     parser.add_argument('--retain-successful-fixture', action='store_true', help='Keep only a successful isolated fixture for local review; never publish')
     parser.add_argument('--review-output', type=Path, help='Save sanitized fixture workspace and returned definitions after success')
     parser.add_argument('--warehouse', help='Existing test warehouse; does not modify the credential file')
+    parser.add_argument('--control-session-capacity',type=int,choices=range(1,9),help='Explicit existing caller control-session setting for representative acceptance; does not modify configuration files')
     parser.add_argument('--generation-policy', choices=['legacy', 'draft-v3'], default='legacy')
     parser.add_argument('--large-fixture', action='store_true', help='Sanitized 40-target representative-source fixture; requires --mixed-rules')
     parser.add_argument('--fixture-source-count', type=int, default=12, choices=range(2,288), metavar='2..287')
@@ -78,10 +79,13 @@ def main():
                     'query_id':item.query_id,'elapsed_ms':round((time.monotonic()-started)*1000,2)} for item in history.queries)
     def observed_exchange(self,method,url,request,**kwargs):
         if kwargs.get('model_post'):
+            assert request.runtime_trace is not None
+            assert 'operation_claim' in request.runtime_trace.snapshot()['phase_seconds'], 'Expected ownership-only runtime; pooled fallback is forbidden in this acceptance'
             body=kwargs.get('body',b'').decode('utf-8')
             report.setdefault('model_inputs',[]).append({'agent':self._config.agent.split('.')[-1],
                 'final_chars':len(request.message),'final_bytes':len(request.message.encode('utf-8')),
                 'target_count':len(request.target_ids),
+                'pre_submission_trace':request.runtime_trace.snapshot() if request.runtime_trace else None,
                 'shard_id':request.shard_id,'at':datetime.now(UTC).isoformat(),
                 'semantic_markers':[value for value in ('Contact name','Stable row identifier','Whether the contact is active') if value in body],
                 'fir_ids_in_request':[value for value in report.get('persisted_fir_recipe_ids',[]) if value in body],
@@ -134,6 +138,8 @@ def main():
             SNOWFLAKE_REST_HOST='a0581299278961-bbinsight-partner.snowflakecomputing.com',
             SNOWFLAKE_SOURCE_MAPPING_AGENT=namespace+'.AGT_SOURCE_MAPPING',
             SNOWFLAKE_TRANSFORMATION_AGENT=namespace+'.AGT_TRANSFORMATION_RULE')
+        if args.control_session_capacity is not None:
+            values['AUTOMAP_ADMISSION_SESSION_CAPACITY']=args.control_session_capacity
         settings=Settings(_env_file=None,**values)
         refs=[TableRef(database='BBI_STTM_TEST_DB',schema='DW_OPS',table=n) for n in ['PORTAL_USER_HISTORY','LOAN_INCOME_AMOUNT_CALCULATION']]
         records=SemanticModelService(settings.model_copy(update={'snowflake_schema': 'SCH_STTM_METADATA'})).get_table_records(session,refs)
@@ -487,7 +493,8 @@ def main():
                 raise ValueError('Prepared job acceptance requires an authorized workspace request')
             from scripts.validate_automap_prepared_job import run
             return run(settings=settings, session=session, independent=independent, payload=payload,
-                agent=agent, caller=service._parallel_caller, report=report, namespace=namespace)
+                agent=agent, caller=service._parallel_caller, report=report, namespace=namespace,
+                control_factory=service._parallel_session_factory if args.session_strategy == "pooled" else None)
         payload['context']['workspace_context']['driving_relation_id']=driving_id
         payload['meta']['auto_map_resolution_mode']='preserve_and_complete'
         req=STTMBuilderEnvelopeRequest.model_validate(payload)

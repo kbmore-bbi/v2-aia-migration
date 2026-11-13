@@ -127,10 +127,10 @@ PARALLEL_DEFAULTS = {
     "AUTOMAP_RECOVERY_POLL_SECONDS": "5",
     "AUTOMAP_RUN_RETRY_ATTEMPTS": "2",
     "AUTOMAP_ADMISSION_SESSION_CAPACITY": "2",
-    "AUTOMAP_FAST_BATCH_TARGETS": "4",
+    "AUTOMAP_FAST_BATCH_TARGETS": "8",
     "AUTOMAP_FAST_MAX_IN_FLIGHT": "8",
-    # A 4-target batch needs up to five model calls (source mapping, repair,
-    # specialist); 60s/180s expired real 37-target jobs before the last batch.
+    # A batch may need source mapping, repair and transformation calls;
+    # retain the existing execution budgets while reducing redundant batches.
     "AUTOMAP_FAST_BATCH_SECONDS": "150",
     "AUTOMAP_FAST_JOB_SECONDS": "600",
     "AUTOMAP_FAST_PATH_V1": "false",

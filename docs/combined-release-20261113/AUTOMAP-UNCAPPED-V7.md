@@ -1,5 +1,7 @@
 # Auto-map ownership-only parallel dispatch — cumulative v7
 
+**Superseded by v8:** a later audit found the child-batch projection dropped the new tracking marker. The standalone ownership test below was valid, but the v7 full model runs still used pooled admission. Read AUDIT-HANDOFF-V8.md and use the corrected release.
+
 ## What changes
 
 New durable Auto-map generations no longer acquire preallocated shared execution slots. Each logical model call inserts its own record in TBL_AUTOMAP_CALL_OPERATIONS, using an enforced unique operation key. Concurrent independent calls do not wait for other calls to finish; simultaneous duplicates are refused, completed receipts can be reused during recovery, and uncertain submissions are never replayed blindly. The existing per-job batch scheduler, shared submission budget, worker concurrency, caller authorization, context limits and Snowflake/provider throttling remain. This removes the global application slot ceiling, not every resource safeguard or infrastructure failure.
