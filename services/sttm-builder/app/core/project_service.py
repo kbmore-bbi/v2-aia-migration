@@ -2771,12 +2771,18 @@ class ProjectService:
             details = sql_failure_details(exc)
             query_id = details.get('query_id')
             code = details.get('sql_error_code')
-            message = 'Snowflake could not compile the publication SQL. Check its sources, target columns and current firm values.'
+            message = 'Snowflake could not compile the publication SELECT. Check source bindings and current firm values.'
+            permission_failure = str(details.get('sql_state') or '') == '42501' or str(code or '').lstrip('0') == '3001'
+            if permission_failure:
+                message = 'Publication validates read-only SQL. The current role cannot read a required source or metadata object. Target INSERT permission is not required.'
             if code:
                 message += f' SQL error: {code}.'
             if query_id:
                 message += f' Query ID: {query_id}.'
             logger.warning('Publication SQL validation failed metadata=%s', details)
+            if permission_failure:
+                from app.core.exceptions import AuthorizationError
+                raise AuthorizationError(message, details=[{'field': 'mapping_sql', 'message': message}]) from None
             raise AppValidationError(message=message, details=[{'field': 'mapping_sql', 'message': message}]) from None
 
     def publish_sttm(

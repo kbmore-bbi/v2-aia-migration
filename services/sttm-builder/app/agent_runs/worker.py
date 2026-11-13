@@ -305,7 +305,7 @@ class AgentWorker:
             # the durable review lookup.
             answered_items = [] if is_new_run else [
                 item for item in self.repository.list_review_items(run.run_id)
-                if item.status.value == "ANSWERED" and (not run.current_step_id or item.step_id == run.current_step_id)
+                if item.status.value == "ANSWERED" and item.category != "authentication_required" and (not run.current_step_id or item.step_id == run.current_step_id)
             ]
             answered = max(answered_items, key=lambda item: item.answered_at or item.created_at) if answered_items else None
             # A new run in a long conversation starts from the supervisor's last
@@ -422,7 +422,7 @@ class AgentWorker:
                         effort=run.policy.effort,
                         context_refs=run.request.attachment_ids,
                         resume_value=answer_value if answered else None,
-                        is_resume=bool((run.resume_attempt or run.effort_history) and not answered),
+                        is_resume=bool(not is_new_run and not answered),
                         workflow_input=trusted_workflow_input,
                     )
                 )
@@ -801,7 +801,12 @@ class AgentWorker:
             # Log the original failure before any recovery I/O can fail and
             # replace its traceback. This includes failures before the first
             # model call or checkpoint write.
-            logger.exception("Migration worker failed for run %s", run.run_id)
+            from app.core.exceptions import DelegatedSessionRequired
+            authentication_required = _exception_chain_contains(exc, DelegatedSessionRequired)
+            if authentication_required:
+                logger.info("Migration run awaiting application authentication run_id=%s", run.run_id)
+            else:
+                logger.exception("Migration worker failed for run %s", run.run_id)
             if runtime is not None and hasattr(runtime, "flush_traces"):
                 try:
                     runtime.flush_traces()
@@ -834,6 +839,24 @@ class AgentWorker:
                     "cancelled",
                     "Migration run cancelled at a safe execution boundary.",
                 )
+                return True
+            if authentication_required:
+                if runtime is not None and hasattr(runtime, "budget_snapshot"):
+                    usage = runtime.budget_snapshot()
+                    run.elapsed_seconds_used = usage.get("elapsed_seconds", run.elapsed_seconds_used)
+                    run.model_calls_used, run.tool_calls_used = runtime.usage_snapshot()
+                run.error_code = "authentication_required"
+                run.safe_error = "Sign in again, then resume this run. Completed drafts and checkpoints are retained."
+                run.completed_at = None
+                if step is not None:
+                    step.status = StepStatus.AWAITING_INPUT
+                    step.safe_summary = run.safe_error
+                    self.repository.save_step(step)
+                self.service.create_question(run, category="authentication_required",
+                    question="Sign in to the application again, then choose Resume run.",
+                    safe_summary=run.safe_error, step_id=run.current_step_id,
+                    choices=[{"choice_id":"resume_after_sign_in", "label":"Resume run"}],
+                    allow_free_text=False, worker_owned=True)
                 return True
             run.status = RunStatus.FAILED
             from app.agent_runs.recovery import failure_code

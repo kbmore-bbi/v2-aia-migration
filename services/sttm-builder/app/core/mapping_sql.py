@@ -1036,12 +1036,11 @@ class MappingSqlService:
         if preview and self._artifact_tree(self._resolve_publication_sources(self.resolve_sql_placeholders(preview, graph), allowed_names)) != self._artifact_tree(query_sql):
             raise ValueError("Publication preview SQL does not match the published SQL.")
         self._compile_preview_sql(query_sql)
-        # Compile the actual INSERT too: SELECT EXPLAIN alone cannot check target types.
-        if isinstance(tree, exp.Insert):
-            self._session.sql(f"EXPLAIN USING TEXT {resolved}").collect()
-        else:
-            self._session.sql(f"EXPLAIN USING TEXT {compiled.generated_sql}").collect()
+        # Publication stores definitions in metadata. EXPLAIN INSERT requires
+        # target-write privileges even though it inserts no rows. Validate only
+        # the exact SELECT here; target DML privileges belong to execution.
         return {"sql": resolved, "preview_sql": query_sql,
+                "validation_kind": "read_only_definition", "execution_permissions_validated": False,
                 "context_hash": hashlib.sha256(json.dumps({"graph": graph.model_dump(mode="json"),
                     "mappings": [item.model_dump(mode="json") for item in mappings], "filters": filters,
                     "target": target, "project_id": project_id}, sort_keys=True).encode()).hexdigest()}

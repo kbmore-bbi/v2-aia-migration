@@ -599,12 +599,12 @@ $RenderedSpec = Join-Path $ArtifactsDir ("webapp.{0}.yaml" -f $ImageTag)
 $AutomapRenderedSpec = Join-Path $ArtifactsDir ("automap-worker.{0}.yaml" -f $ImageTag)
 
 Invoke-Checked -Description "Rendering webapp service spec" -Command {
-    & $PythonExe $RenderScript --template $SpecTemplate --output $RenderedSpec
+    & $PythonExe $RenderScript --template $SpecTemplate --output $RenderedSpec --runtime-env-file $EnvFile
 }
 
 if ($deployAutomap) {
     Invoke-Checked -Description "Rendering auto-mapping worker service spec" -Command {
-        & $PythonExe $RenderScript --template $AutomapSpecTemplate --output $AutomapRenderedSpec
+        & $PythonExe $RenderScript --template $AutomapSpecTemplate --output $AutomapRenderedSpec --runtime-env-file $EnvFile
     }
 }
 

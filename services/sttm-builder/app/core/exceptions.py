@@ -66,6 +66,11 @@ class AuthenticationError(AppError):
     status_code = 401
 
 
+class DelegatedSessionRequired(AuthenticationError):
+    """Detached work must wait for the initiating user's login."""
+    error_code = "authentication_required"
+
+
 class OAuthTokenExchangeError(AuthenticationError):
     """Snowflake rejected an OAuth authorization-code or refresh exchange."""
 

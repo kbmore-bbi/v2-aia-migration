@@ -594,11 +594,11 @@ $AutomapRenderedSpec = Join-Path $ArtifactsDir ("automap-worker.{0}.yaml" -f $Im
 
 Write-Host ""
 Write-Host "Rendering single-service webapp spec to $RenderedSpec"
-python $RenderScript --template $SpecTemplate --output $RenderedSpec
+python $RenderScript --template $SpecTemplate --output $RenderedSpec --runtime-env-file $EnvFile
 
 if ($deployAutomap) {
     Invoke-Checked -Description "Rendering auto-mapping worker service spec" -Command {
-        python $RenderScript --template $AutomapSpecTemplate --output $AutomapRenderedSpec
+        python $RenderScript --template $AutomapSpecTemplate --output $AutomapRenderedSpec --runtime-env-file $EnvFile
     }
 }
 

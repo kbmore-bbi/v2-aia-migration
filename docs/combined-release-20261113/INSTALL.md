@@ -1,5 +1,10 @@
 # Cumulative Auto-map and Deep Agent overlay
 
+## v4 publication and Deep Agent authentication follow-up
+
+Read `PUBLICATION-DEEP-AUTH.md` first for the latest changes and deployment steps. Publication validates SELECT only and writes definitions to metadata; target INSERT grants are not required. Deep housekeeping uses explicit SPCS service identity while user work reuses the app OAuth session. Existing Deep flags now reach the backend through all supported deployment scripts. Apply the existing Deep migrations if not installed, retain shared OAuth secret mappings and rebuild matching images. No new OAuth credential or production schema migration is introduced by v4. `PUBLICATION-OAUTH-RESULTS.json` records the accepted isolated native checks and their limits.
+
+
 This package combines the Auto-map remediation with the supplied `deep-agent-develop-20261112-4ea56d6.zip`. Apply the contents of `files/` to the repository root, preserving paths. It is cumulative relative to the supplied client UAT ZIP; previous remediation files are included. Preserve local environment files, credentials, account configuration and deployment secrets. The manifest records every included file.
 
 ## v3 preparation follow-up

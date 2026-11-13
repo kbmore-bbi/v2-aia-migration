@@ -307,7 +307,7 @@ def main() -> None:
         _supervise_worker_slots(settings.migration_agent_max_concurrency)
         return
     slot_index = int(slot_value or "0")
-    client = SnowflakeClient(settings=settings, user_token="", role=settings.snowflake_role or None)
+    client = SnowflakeClient.for_service(settings)
     # A detached transaction can hold the lease row after a killed replica.
     # Bound lock waits on this worker session so one claim cannot consume the
     # warehouse's full statement timeout before the worker retries.
@@ -319,21 +319,13 @@ def main() -> None:
         database=settings.snowflake_database,
         schema=settings.snowflake_schema,
     )
-    heartbeat_client = SnowflakeClient(
-        settings=settings,
-        user_token="",
-        role=settings.snowflake_role or None,
-    )
+    heartbeat_client = SnowflakeClient.for_service(settings)
     heartbeat_repository = SnowflakeAgentRunRepository(
         heartbeat_client.session,
         database=settings.snowflake_database,
         schema=settings.snowflake_schema,
     )
-    checkpoint_client = SnowflakeClient(
-        settings=settings,
-        user_token="",
-        role=settings.snowflake_role or None,
-    )
+    checkpoint_client = SnowflakeClient.for_service(settings)
     # Sessions are reused across the runs this slot executes serially. With
     # local externalbrowser auth every new session is an interactive SSO, and
     # even key-pair/OAuth logins cost seconds on the critical path.
@@ -345,7 +337,7 @@ def main() -> None:
     def trace_session_client() -> SnowflakeClient:
         client = shared_trace_client.get("client")
         if client is None:
-            client = SnowflakeClient(settings=settings, user_token="", role=settings.snowflake_role or None)
+            client = SnowflakeClient.for_service(settings)
             shared_trace_client["client"] = client
         return client
 
@@ -393,12 +385,11 @@ def main() -> None:
             delegated_token, delegated_role = resolve_worker_oauth_context(
                 run.actor.delegation_ref,
                 run.actor.snowflake_username or "",
-                settings,
+                settings, expected_role=run.actor.effective_role,
             )
         else:
-            raise PermissionError(
-                "Detached migration execution requires a refreshable delegated user session"
-            )
+            from app.core.exceptions import DelegatedSessionRequired
+            raise DelegatedSessionRequired("Sign in to the application again to resume this run.")
         user_role = delegated_role or run.actor.effective_role
         if settings.local_dev_auth_enabled:
             user_pool = local_user_pool(user_role)
@@ -464,6 +455,11 @@ def main() -> None:
             finalization_seconds=run.policy.finalization_seconds,
             token_limit=settings.migration_agent_token_budget,
         )
+        if not settings.local_dev_auth_enabled:
+            from app.auth.custom_oauth import delegated_session_guard
+            budget.set_authentication_check(delegated_session_guard(
+                run.actor.delegation_ref, run.actor.snowflake_username or "", user_role,
+                delegated_token, settings))
         domain_session = BudgetedSession(user_client.session, budget)
         derived_source_service = DerivedSourceService(domain_session, settings)
         access_scope = (
@@ -513,7 +509,7 @@ def main() -> None:
                             "project": run.project_id or ""}
             scopes = settings.migration_agent_capacity_scopes
             capacity_pool = CapacityLeasePool(
-                client_factory=lambda: SnowflakeClient(settings=settings,user_token="",role=settings.snowflake_role or None),
+                client_factory=lambda: SnowflakeClient.for_service(settings),
                 table=table, scopes=scopes, scope_values=scope_values,
                 scope_limits=settings.migration_agent_capacity_limits,
                 provision_procedure=settings.qualify_metadata_object_name(settings.migration_agent_capacity_procedure),

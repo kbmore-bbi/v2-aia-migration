@@ -1077,6 +1077,16 @@ class Settings(BaseSettings):
     migration_agent_effort_overrides: dict[str, dict[str, int | float | str]] = Field(
         default_factory=dict, alias="MIGRATION_AGENT_EFFORT_OVERRIDES"
     )
+    @field_validator("migration_agent_effort_overrides", "migration_agent_capacity_scopes", "migration_agent_capacity_limits", mode="before")
+    @classmethod
+    def parse_deep_runtime_json(cls, value):
+        # Environment sources decode JSON already; deployment dictionaries and
+        # direct constructor callers can supply the equivalent serialized form.
+        if isinstance(value, str):
+            import json
+            return json.loads(value)
+        return value
+
     migration_agent_capacity_scopes: list[str] = Field(default_factory=list, alias="MIGRATION_AGENT_CAPACITY_SCOPES")
     migration_agent_capacity_limits: dict[str, int] = Field(default_factory=dict, alias="MIGRATION_AGENT_CAPACITY_LIMITS")
     migration_agent_capacity_procedure: str = Field(default="SP_ENSURE_AGENT_CAPACITY", alias="MIGRATION_AGENT_CAPACITY_PROCEDURE")

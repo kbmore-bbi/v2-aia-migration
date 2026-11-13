@@ -94,6 +94,10 @@ class ExecutionBudget:
         self._cache_hits = 0
         self._lock = threading.Lock()
         self._cancellation_check = cancellation_check or (lambda: False)
+        self._authentication_check = lambda: None
+
+    def set_authentication_check(self, check) -> None:
+        self._authentication_check = check
 
     def set_cancellation_check(self, check: Callable[[], bool | str | None]) -> None:
         self._cancellation_check = check
@@ -103,6 +107,7 @@ class ExecutionBudget:
             available = self._elapsed_limit - (0 if self._finalization_active else self._finalization_seconds)
             if self._elapsed_used + time.monotonic() - self._started >= available:
                 raise BudgetExceededError("Elapsed-time budget exhausted; resume the durable run", kind="elapsed")
+        self._authentication_check()
         state = self._cancellation_check()
         if state == "lease_lost":
             raise ExecutionLeaseLostError(f"Worker lease was lost before {operation}")

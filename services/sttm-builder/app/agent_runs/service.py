@@ -505,6 +505,14 @@ class AgentRunService:
             if selected
             else str(request.answer or "").strip()
         )
+        if item.category == "authentication_required":
+            if (not actor.delegation_ref or not actor.snowflake_username
+                    or actor.snowflake_username.casefold() != str(run.actor.snowflake_username or "").casefold()):
+                raise RunAuthorizationError("Sign in again as the initiating user before resuming this run")
+            # Only an authenticated API actor may rebind the same user's session.
+            run.actor = run.actor.model_copy(update={"delegation_ref": actor.delegation_ref})
+            run.error_code = None
+            run.safe_error = None
         item.status = ReviewItemStatus.ANSWERED
         item.answer = resolved_answer
         item.selected_choice_id = selected.choice_id if selected else None
@@ -625,6 +633,10 @@ class AgentRunService:
                 "model_offset":run.model_calls_used,"tool_offset":run.tool_calls_used,
                 "category_offsets":dict(run.category_usage),"elapsed_offset":run.elapsed_seconds_used + extension,
             })
+        if actor.delegation_ref:
+            if str(actor.snowflake_username or "").casefold() != str(run.actor.snowflake_username or "").casefold():
+                raise RunAuthorizationError("The authenticated Snowflake user does not own this run")
+            run.actor = run.actor.model_copy(update={"delegation_ref": actor.delegation_ref})
         run.resume_attempt += 1
         run.run_revision += 1
         run.last_resume_idempotency_key = request.idempotency_key

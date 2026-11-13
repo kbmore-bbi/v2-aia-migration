@@ -286,8 +286,8 @@ fi
 
 echo
 echo "Rendering service specs"
-"${PYTHON_BIN}" "${RENDER_SCRIPT}" --template "${WEBAPP_SPEC_TEMPLATE}" --output "${WEBAPP_SPEC_FILE}"
-"${PYTHON_BIN}" "${RENDER_SCRIPT}" --template "${AUTOMAP_SPEC_TEMPLATE}" --output "${AUTOMAP_SPEC_FILE}"
+"${PYTHON_BIN}" "${RENDER_SCRIPT}" --template "${WEBAPP_SPEC_TEMPLATE}" --output "${WEBAPP_SPEC_FILE}" --runtime-env-file "${CLIENT_ENV_FILE}"
+"${PYTHON_BIN}" "${RENDER_SCRIPT}" --template "${AUTOMAP_SPEC_TEMPLATE}" --output "${AUTOMAP_SPEC_FILE}" --runtime-env-file "${CLIENT_ENV_FILE}"
 
 echo
 echo "Ensuring deploy stage exists"

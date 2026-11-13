@@ -1,5 +1,14 @@
 # Combined release verification — 13 November 2026
 
+## v4 publication and Deep Agent authentication follow-up
+
+Latest verification: the full backend run had **5,751 passed, 32 skipped** and one admission assertion expecting only HELD. The production coordinator also conservatively protects an active timed-out call as QUARANTINED. The assertion now accepts either non-free state and explicitly checks its retained owner/job. The complete admission/publication/worker-authentication rerun passed **157 tests**. There are no remaining failing assertions from that run; this is reported as a full run plus corrected focused rerun, not a second all-green full-suite invocation. Deployment/rendering regression suite: **291 passed, 4 skipped**; final OAuth/worker checks: **31 passed**. All **482 frontend checks** passed. Two shell deployers passed bash syntax checks; all three PowerShell deployers parsed. Mapping-agent specification hashes verified.
+
+Native test: read-only SELECT EXPLAIN, one scratch metadata definition, zero target rows; two independent refresh connections, exactly one synthetic provider exchange. No grants, roles, actual user OAuth session or business objects changed. The mounted SPCS-token path and denied-target-DML publication behavior are offline regression checks, not a claimed new SPCS deployment.
+
+Read `PUBLICATION-DEEP-AUTH.md` first for the latest changes and deployment steps. Publication validates SELECT only and writes definitions to metadata; target INSERT grants are not required. Deep housekeeping uses explicit SPCS service identity while user work reuses the app OAuth session. Existing Deep flags now reach the backend through all supported deployment scripts. Apply the existing Deep migrations if not installed, retain shared OAuth secret mappings and rebuild matching images. No new OAuth credential or production schema migration is introduced by v4. `PUBLICATION-OAUTH-RESULTS.json` records the accepted isolated native checks and their limits.
+
+
 ## v3 cached-preparation release
 
 Read [CACHED-PREPARATION.md](CACHED-PREPARATION.md) and [CACHED-PREPARATION-RESULTS.json](CACHED-PREPARATION-RESULTS.json) for the latest actual prepare/job/private-worker acceptance. Both Loan Income runs began with null execution context and completed: 32 supported proposals plus one explicit missing dependency per run, numeric confidence throughout, 5 source submissions per run and 4/3 transformation submissions. Persisted server snapshots and preparation proofs were independently checked. The first run’s 32 definitions compiled together and previewed three rows with LIMIT 5. Times were 200.72 and 223.70 seconds. This replaces the earlier manually seeded worker acceptance as evidence of the preparation path.

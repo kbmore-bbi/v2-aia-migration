@@ -623,6 +623,24 @@ class SnowflakeClient:
     Snowflake OAuth access token directly.
     """
 
+    @classmethod
+    def for_service(cls, settings: Settings, workload: WarehouseWorkload = WarehouseWorkload.CONTROL):
+        """Explicit operational identity; never an automatic caller fallback.
+
+        SPCS supplies the mounted service token and owner role. User/domain
+        execution continues to require a separate delegated caller client.
+        """
+        if settings.local_dev_auth_enabled:
+            return cls(settings=settings, user_token="", role=settings.snowflake_role or None, workload=workload)
+        client = cls.__new__(cls)
+        client._request_lock = Lock()
+        client._workload = workload
+        client._warehouse = resolve_warehouse(settings, workload)
+        client._session = Session.builder.configs(
+            _oauth_connection_kwargs(settings, get_service_token(), workload)
+        ).create()
+        return client
+
     def __init__(
         self,
         settings: Settings,
