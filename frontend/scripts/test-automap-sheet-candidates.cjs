@@ -148,10 +148,11 @@ test('complete alternatives preserve every field and do not manufacture missing 
  assert.equal(sheet.exports.rankedRowCandidates([candidate()]).length,1);
 });
 
-test('human-authored and confirmed definitions remain unchanged while alternatives appear in the row',()=>{
+test('explicit regeneration replaces human-authored and confirmed definitions with Undo',()=>{
  for(const row of [h.imported(),{...h.imported(),aiReviewStatus:'confirmed'},{...h.imported(),manuallySaved:true}]) {
   const state=stateFor(structuredClone(row));begin(state);deliver(state,[candidate()]);
-  for(const field of ['expression','sourceColumn','sourceColumns','rule','mappingMode']) assert.deepEqual(state.mappings[0][field],row[field]);
+  assert.equal(state.mappings[0].sourceColumn,'src.Name');assert.equal(state.mappings[0].expression,null);
+  assert.equal(state.mappings[0].aiUndoSnapshot.expression,row.expression);assert.equal(state.mappings[0].aiReviewStatus,'unreviewed');
   assert.equal(state.mappings[0].aiCandidates.length,1);assert.equal(state.pendingAiMappingReviews.length,0);
  }
 });

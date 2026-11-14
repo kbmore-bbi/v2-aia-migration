@@ -546,10 +546,10 @@ class PreparedWorkspaceContextService:
             cache_source="fresh",
             dependency_fingerprint=workspace_context_hash,
             readiness=readiness,
-            automap_readiness={"version":"prepared-automap-v1", "status":automap_state,
+            automap_readiness={"version":"prepared-automap-v2", "status":automap_state,
                 "revision":automap.get("input_revision"), "target_count":len(target_columns),
                 "coverage":{target:(item.get("diagnostics") or {}).get("status", "available")
-                    for target,item in automap.get("discovery", {}).items()},
+                    for target,item in ((automap.get("evidence_index") or {}).get("targets") or automap.get("discovery", {})).items()},
                 "stage_timings_ms":{"automap":timings.get("automap",0)}},
             stage_timings_ms=timings,
             warnings=warnings,

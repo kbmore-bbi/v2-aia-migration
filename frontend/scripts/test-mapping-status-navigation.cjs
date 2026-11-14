@@ -171,7 +171,7 @@ test('actual reducer handles 45 targets as drafts, not successful validation or 
  assert.ok(next.mappings.slice(0,30).every(item=>item.validation.origin==='generation'));
  assert.ok(next.mappings.every(item=>review.mappingDisplayStatus(item)==='MAPPED'));
  assert.doesNotMatch(summary,/unresolved|review needed|validation failed|requiring validation|review the highlighted/i);
- assert.equal(next.autoMapStatusMessage,'45 mapped, 0 unmapped.');
+ assert.match(next.autoMapStatusMessage,/45 new drafts applied/);
 });
 
 test('all 45 invalid generated drafts have neutral presentation without changing execution guards',()=>{
@@ -205,7 +205,7 @@ test('actual candidate delivery fences stale request, workspace, shared revision
  }
 });
 
-test('actual sheet drafts preserve imported, saved, confirmed and midrun edited definitions',()=>{
+test('actual regeneration replaces saved definitions and protects only edits made during execution',()=>{
  for(const mode of ['imported','saved','confirmed','edited','midrun','after-partial']) {
   const baseline=mode==='midrun'||mode==='after-partial'?blankRow():{...row(),expression:'TRIM(src.NAME)',rule:'Custom'};
   if(mode==='saved')baseline.manuallySaved=true;
@@ -217,7 +217,9 @@ test('actual sheet drafts preserve imported, saved, confirmed and midrun edited 
   if(mode==='midrun'||mode==='after-partial')next=slice.default(next,slice.updateMapping({id:'name',updates:{sourceColumn:'src.MANUAL',sourceColumns:['src.MANUAL'],expression:'UPPER(src.MANUAL)',rule:'Custom'}}));
   const before=next.mappings[0];
   next=applyDraft(next,draftResponse([{...option('bad','src.BAD'),validation_status:'invalid',validation_errors:['Unknown source']}]));
-  for(const key of ['sourceColumn','sourceColumns','expression','rule','aiReviewStatus','validation'])assert.deepEqual(next.mappings[0][key],before[key],mode+':'+key);
+  if(['midrun','after-partial'].includes(mode)) {
+   for(const key of ['sourceColumn','sourceColumns','expression','rule','aiReviewStatus','validation'])assert.deepEqual(next.mappings[0][key],before[key],mode+':'+key);
+  } else {assert.equal(next.mappings[0].sourceColumn,'src.BAD');assert.equal(next.mappings[0].aiReviewStatus,'unreviewed');assert.equal(next.mappings[0].aiUndoSnapshot.expression,baseline.expression);}
   if(!['midrun','after-partial'].includes(mode))assert.equal(next.mappings[0].aiCandidates.length,1);
  }
 });

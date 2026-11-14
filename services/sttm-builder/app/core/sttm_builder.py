@@ -1148,7 +1148,8 @@ class STTMBuilderService:
         from app.core.automap_prepared_evidence import trusted
         artifact = trusted(req)
         if artifact is not None and not followup:
-            return {target: deepcopy(artifact["discovery"][target]) for target in targets}
+            from app.core.automap_prepared_evidence import discovery_for
+            return discovery_for(artifact, targets)
         from app.core.mapping_search import MappingSearchService
         from app.core.target_mapping_patterns import TargetMappingPatternService
         from app.core.mapping_context import _targets
@@ -1688,7 +1689,8 @@ class STTMBuilderService:
                            | set(selected.override_evidence))
                 cited = set(rule.learning_evidence + rule.used_inference_ids + rule.used_recommendation_ids + rule.override_evidence)
                 if not cited <= allowed:
-                    return reject("invalid_evidence_citation", "rule_evidence")
+                    return reject("invalid_evidence_citation", "rule_evidence", issues=[
+                        "A returned evidence ID is not authorized for this target. Use only evidence_citation_contract.allowed_evidence_ids; labels, source-agent names and example tags are not citations."])
             if not valid_attribute_expression(rule.rule):
                 try:
                     if rule.rule:
@@ -5816,11 +5818,11 @@ class STTMBuilderService:
                                                      or fast):
             from app.core.automap_retrieval import AutoMapContext, batch_packet, encoded, digest
             from app.core.assistant_retrieval import budget_messages
-            raw = STTMAgentRequestEnvelope.from_builder_request(req).model_dump(mode="json", exclude_none=True)
-            from app.core.automap_policy import focused_learning
-            raw["context"]["learning_context"] = focused_learning(raw["context"].get("learning_context") or {})
+            from app.core.automap_packet_policy import source_planning_input
+            raw = source_planning_input(req)
             from app.core.automap_batch import _FastAutoMapContext
-            store = _FastAutoMapContext(raw) if fast else AutoMapContext(raw)
+            from app.core.automap_packet_policy import source_context
+            store = source_context(req, fast=fast, raw=raw)
             if fast:
                 from app.core.automap_fast_context import FastContextPlan, validate_derived_output_contracts
                 store.manifest()
@@ -5834,6 +5836,10 @@ class STTMBuilderService:
                 plan = FastContextPlan(store, max_chars=settings.agent_outbound_message_max_chars,
                                        max_bytes=settings.agent_outbound_message_max_bytes,
                                        validated_derived=proofs, retry_outcomes=req.meta.get("auto_map_retry_outcomes"))
+                from app.core.automap_evidence_tool import enabled, tool_hint
+                if enabled(settings, 'source_mapping'):
+                    from uuid import uuid4
+                    plan.native_tool_hint = tool_hint(uuid4().hex, sorted(store.targets))
                 from app.core.automap_exact_reads import initial_operations, read_operations
                 from app.core.automap_policy import source_preparation_issues
                 results, events = [], []
@@ -5859,6 +5865,8 @@ class STTMBuilderService:
                     except FastContextBudgetError:
                         subdivision_required = True
                         ordered = sorted(group)
+                        if req.meta.get('automap_generation_policy') == 'draft-v3':
+                            break
                         if len(ordered) > 1:
                             middle = len(ordered) // 2
                             preflight_groups[:0] = [set(ordered[:middle]), set(ordered[middle:])]
@@ -5871,15 +5879,27 @@ class STTMBuilderService:
                     result.diagnostics['fast_preflight'] = {'requires_target_subdivision': True,
                         'essential_contract_overflow': True, 'input_sizing_ready': False, 'runtime_ready': False}
                     return result
+                if subdivision_required and req.meta.get('automap_generation_policy') == 'draft-v3':
+                    result = budget_agent_payload({'preflight_only': True, 'context_budget': {'requires_target_subdivision': True}},
+                        max_chars=plan.max_chars, max_bytes=plan.max_bytes, enabled=False)
+                    result.diagnostics['fast_preflight'] = {'requires_target_subdivision': True,
+                        'input_sizing_ready': False, 'runtime_ready': False}
+                    return result
                 block_manifest = plan.evidence_read_manifest()
                 if not block_manifest['evidence_review_feasible']:
                     from app.core.automap_evidence_blocks import EvidenceReviewBudgetError
                     raise EvidenceReviewBudgetError(block_manifest)
                 result = budget_agent_payload(json.loads(messages[0]["content"][0]["text"]),
                     max_chars=plan.max_chars, max_bytes=plan.max_bytes, enabled=False)
+                if (not subdivision_required and req.meta.get('automap_generation_policy') == 'draft-v3'
+                        and isinstance(req.meta.get('_automap_fast_handoff'), dict)):
+                    from dataclasses import replace
+                    from app.core.automap_frozen_packet import freeze
+                    result = replace(result, frozen_packet=freeze(plan, messages, results, events))
                 result.diagnostics["fast_preflight"] = {"requires_target_subdivision": subdivision_required, "baseline_only": not discovered, "runtime_ready": False, "input_sizing_ready": True,
                     "exact_reads_included": True, "discovery_complete": discovered, "exact_read_count": len(results),
-                    "model_calls": 0, "complete_message_chars": len(encoded(messages)),
+                    "model_calls": 0, "packet_timings": getattr(plan, 'packet_timings', {}),
+                    "complete_message_chars": len(encoded(messages)),
                     "complete_message_bytes": len(encoded(messages).encode("utf-8")), "complete_message_digest": digest(messages),
                     "evidence_review_required": bool(block_manifest["required_block_calls"]),
                     "pending_evidence_blocks": block_manifest["required_block_calls"],

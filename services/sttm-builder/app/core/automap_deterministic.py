@@ -593,6 +593,42 @@ def _mapping(text: str, tree: exp.Expression, references: list[str], ids: list[s
     )
 
 
+def regeneration_targets(req: STTMBuilderEnvelopeRequest) -> AuthoredTargetsResolution:
+    """Capture exact old rows for Undo without certifying definitions being replaced.
+
+    Requested identity/ownership is checked independently of old SQL. Authored
+    query population stays in the workspace and is validated with new proposals.
+    This projection cannot certify an old definition as preserved or executable.
+    """
+    workspace = req.context.workspace_context
+    baseline = tuple(row.model_copy(deep=True) for row in workspace.mapping_rows) if workspace else ()
+    table = workspace.target_table if workspace and workspace.target_table else req.context.target_table
+    row_index = {}
+    for row in baseline:
+        try:
+            row_index.setdefault(_key(_identifier(row.target_column)), []).append(row)
+        except _Unproven:
+            # Keep every original row in the immutable baseline; malformed old
+            # identifiers never become a current selectable binding.
+            continue
+    identities, results = set(), []
+    for attribute in req.data.attributes or []:
+        identity = (_parts(attribute.target_table.qualified_name), _key(_identifier(attribute.target_attribute)))
+        if identity in identities or table is None or identity[0] != _parts(table.qualified_name):
+            raise ValueError('Regeneration requires unique targets owned by the current workspace')
+        identities.add(identity)
+        rows = tuple(row_index.get(identity[1], []))
+        results.append(AuthoredTargetResolution(attribute=attribute.model_copy(deep=True), status='pending',
+            origin='current_rule' if rows else 'none', mapping=None, baseline_rows=rows, definition_sql=None,
+            requires_authored_query=bool(workspace and (workspace.mapping_sql or workspace.raw_mapping_sql)),
+            compiler_valid=False, execution_status='not_validated', required_relation_ids=(),
+            unresolved_values=(), diagnostics=()))
+    return AuthoredTargetsResolution(targets=tuple(results),
+        pending_attributes=tuple(item.attribute for item in results), baseline_rows=baseline,
+        mapping_sql=workspace.mapping_sql if workspace else None,
+        raw_mapping_sql=workspace.raw_mapping_sql if workspace else None, diagnostics=())
+
+
 def resolve_authored_targets(
     req: STTMBuilderEnvelopeRequest, *, project_attributes: Sequence[Any] | None = None,
 ) -> AuthoredTargetsResolution:

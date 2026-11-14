@@ -323,6 +323,7 @@ def canonical_model_wire_request(req, *, allow_sample_rows=None, wire=True):
     # Private provenance is never deserialized from a caller or a worker body.
     # Keep it only within this server-owned pure projection.
     result.context._prepared_automap = req.context._prepared_automap
+    result._automap_durable_receipt = req._automap_durable_receipt
     return result
 
 
@@ -339,6 +340,7 @@ def fast_handoff_request_hash(req, discovery, target_requirements):
     payload["context"].pop("prepared_context_hash", None)
     payload["data"].pop("attributes", None)  # Compared separately per owning batch.
     payload["meta"].pop("_automap_fast_handoff", None)
+    payload["meta"].pop("_automap_frozen_packet", None)
     payload["meta"].pop("auto_mapping_batch_index", None)
     return digest({"request": payload, "discovery": discovery, "target_requirements": target_requirements})
 
@@ -434,14 +436,10 @@ def invoke_batch(service, req, decision=None):
         req = canonical_model_wire_request(req)
     started = time.monotonic()
     from app.core.automap_policy import focused_learning, retrieval_diagnostic_summary, source_preparation_issues
-    raw_context = STTMAgentRequestEnvelope.from_builder_request(req).model_dump(mode="json", exclude_none=True)
-    if req.meta.get('automap_rules_policy') == 'rules-v2':
-        # The model envelope intentionally omits request metadata. Preserve the
-        # backend-owned policy marker in the private context planner; otherwise
-        # new jobs silently fall back to legacy quote-review and binding gates.
-        raw_context['meta'] = {'automap_generation_policy': 'draft-v3', 'automap_rules_policy': 'rules-v2'}
-    raw_context["context"]["learning_context"] = focused_learning(raw_context["context"].get("learning_context") or {})
-    store = _FastAutoMapContext(raw_context) if fast_enabled else AutoMapContext(raw_context)
+    from app.core.automap_packet_policy import source_planning_input
+    raw_context = source_planning_input(req)
+    from app.core.automap_packet_policy import source_context
+    store = source_context(req, fast=fast_enabled, raw=raw_context)
     preparation_issues = source_preparation_issues(raw_context.get("context") or {})
     model_issues = list(preparation_issues)
     eligibility_repair_attempted = False
@@ -467,6 +465,8 @@ def invoke_batch(service, req, decision=None):
     preparation, projection, runtime = None, None, None
     fast_plan, fast_runtime = None, None
     fast_failure = None
+    frozen_messages = None
+    frozen_receipt = None
     deadline = started + settings.automap_context_target_seconds
     fast_warnings = []
     parallel_warnings = []
@@ -508,11 +508,13 @@ def invoke_batch(service, req, decision=None):
         return fast_runtime
 
     def bounded_messages():
+        nonlocal repair_targets, budget_subdivision
+        if frozen_messages is not None and model_calls == 0 and not deficits and not repair_targets:
+            return deepcopy(frozen_messages)
         if fast_plan is not None:
             # The complete serialized model message is the governing budget.
             # A separate aggregate FIR ceiling can fail an otherwise small,
             # relevant target batch as the archive grows.
-            nonlocal repair_targets, budget_subdivision
             from app.core.automap_fast_context import FastContextBudgetError
             while True:
                 try:
@@ -600,13 +602,27 @@ def invoke_batch(service, req, decision=None):
             preparation_started = time.monotonic()
             if remaining() <= 0:
                 raise _BatchReadBudgetError("Fast request deadline exhausted during discovery")
-            validated_derived = validate_derived_output_contracts(req, getattr(service, "_session", None))
-            fast_plan = FastContextPlan(store, max_chars=settings.agent_outbound_message_max_chars,
-                                       max_bytes=settings.agent_outbound_message_max_bytes,
-                                       validated_derived=validated_derived, retry_outcomes=req.meta.get("auto_map_retry_outcomes"))
-            fast_warnings.extend(ApiWarning.model_validate(item) for item in fast_plan.warnings)
-            bounded_messages()
-            timings["preparation"] = time.monotonic() - preparation_started
+            try:
+                packet = req.meta.get('_automap_frozen_packet')
+                if packet is not None:
+                    from app.core.automap_frozen_packet import hydrate
+                    fast_plan, frozen_messages, results, events = hydrate(packet, store,
+                        expected_digest=handoff.get('packet_digest'),
+                        max_chars=settings.agent_outbound_message_max_chars,
+                        max_bytes=settings.agent_outbound_message_max_bytes, deadline=deadline)
+                    operation_count = len(events)
+                    frozen_receipt = {'packet_version': packet['version'], 'packet_digest': packet['receipt_digest'],
+                        'message_digest': packet['message_digest'], 'final_chars': packet['final_chars'],
+                        'final_bytes': packet['final_bytes'], 'worker_verified': True}
+                else:
+                    validated_derived = validate_derived_output_contracts(req, getattr(service, "_session", None))
+                    fast_plan = FastContextPlan(store, max_chars=settings.agent_outbound_message_max_chars,
+                                               max_bytes=settings.agent_outbound_message_max_bytes,
+                                               validated_derived=validated_derived, retry_outcomes=req.meta.get("auto_map_retry_outcomes"))
+                fast_warnings.extend(ApiWarning.model_validate(item) for item in fast_plan.warnings)
+                bounded_messages()
+            finally:
+                timings["preparation"] = time.monotonic() - preparation_started
         elif parallel_enabled:
             stage = "parallel_preparation"
             preparation_started = time.monotonic()
@@ -633,7 +649,8 @@ def invoke_batch(service, req, decision=None):
         if fast_plan is not None:
             from app.core.automap_exact_reads import initial_operations
             mandatory = initial_operations(store, fast_plan)
-        read_operations(mandatory)
+        if frozen_messages is None:
+            read_operations(mandatory)
         previous_deficits = None
         from app.core.automap_fast_context import MAX_FAST_MODEL_CALLS
         from app.core.automap_fast_context import MAX_FAST_DECISION_ROUNDS
@@ -715,6 +732,10 @@ def invoke_batch(service, req, decision=None):
                     model_calls += 1
                     try:
                         try:
+                            if frozen_messages is not None and model_calls == 1:
+                                from app.core.automap_retrieval import digest
+                                if digest(messages) != frozen_receipt['message_digest']:
+                                    raise ValueError('Frozen Auto-map packet changed before model dispatch')
                             raw, final_thread, final_payload = fast_runtime.run(messages, call_index=model_calls + block_review_calls)
                         finally:
                             timings["model"] += time.monotonic() - model_started
@@ -767,6 +788,7 @@ def invoke_batch(service, req, decision=None):
                     if parse_attempt or remaining() <= 1 or (fast_enabled and model_calls >= MAX_FAST_MODEL_CALLS):
                         raise
             if fast_plan is not None:
+                fast_plan.native_tool_hint = None
                 fast_plan.mark_dispatched(response_targets)
             stage = "mapping_validation"
             if parallel_enabled or fast_enabled:
@@ -1324,6 +1346,10 @@ def invoke_batch(service, req, decision=None):
             fast_meta["fast_diagnostics"] = fast_failure
         envelope["warnings"] = warnings
         fast_meta["evidence_review_calls"] = block_review_calls
+        if frozen_receipt is not None:
+            fast_meta['frozen_packet'] = frozen_receipt
+            fast_meta['context_budget'].update({key:frozen_receipt[key]
+                for key in ('packet_version','packet_digest','message_digest')})
         fast_meta["evidence_blocks"] = {"total": len(fast_plan.blocks.blocks), "reviewed": len(fast_plan.blocks.reviews),
             "pending": len(fast_plan.blocks.pending)} if fast_plan else {}
         envelope["meta"] = {"auto_map_fast_path": fast_meta,

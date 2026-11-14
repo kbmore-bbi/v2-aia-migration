@@ -1590,9 +1590,12 @@ export function autoMapCompletionCounts(state: SttmBuilderState, targetNames: st
   void _unresolved; // Count unresolved rows from the resulting state, not model estimates.
   const run = state.autoMapRun;
   const rows = state.mappings.filter(row => targetNames.some(name => normalizeTargetKey(name) === normalizeTargetKey(row.targetColumn)));
+  const original = (id: string) => run?.requestId === requestId ? run.baseline[id] : undefined;
+  const current = rows.filter(row => row.aiGeneration?.generationId === requestId);
+  // Old durable jobs retain their original review-queue counting contract.
+  if (!current.length && !rows.some(row => row.aiGeneration)) {
   const pending = state.pendingAiMappingReviews.filter(review => review.autoMapRunId === requestId
     && targetNames.some(name => normalizeTargetKey(name) === normalizeTargetKey(review.targetColumn)));
-  const original = (id: string) => run?.requestId === requestId ? run.baseline[id] : undefined;
   return {
     newMappings: rows.filter(row => {
       const baseline = original(row.id);
@@ -1608,14 +1611,38 @@ export function autoMapCompletionCounts(state: SttmBuilderState, targetNames: st
     }).length,
     unresolved: rows.filter(row => rowMappingStatus(row, selectionValidationSignature(state)) === "UNMAPPED").length,
   };
+  }
+  const count = (outcome: string) => current.filter(row => row.aiGeneration?.outcome === outcome).length;
+  const supported = current.filter(row => row.aiGeneration?.supportedProposal).length;
+  return {
+    requested: targetNames.length,
+    processed: current.length,
+    supportedProposals: supported,
+    newMappings: count("applied"),
+    replaced: count("replaced"),
+    unchanged: count("unchanged"),
+    heldForEdits: count("held"),
+    withoutSupportedProposal: targetNames.length - supported,
+    newProposals: current.filter(row => row.aiGeneration?.supportedProposal && !autoMapHasDefinition(original(row.id) ?? {} as MappingState)).length,
+    replacementProposals: current.filter(row => row.aiGeneration?.supportedProposal && autoMapHasDefinition(original(row.id) ?? {} as MappingState)).length,
+    preservedDefinitions: rows.filter(row => autoMapHasDefinition(original(row.id) ?? {} as MappingState)
+      && !["applied", "replaced"].includes(row.aiGeneration?.generationId === requestId ? row.aiGeneration.outcome : "")).length,
+    unresolved: targetNames.length - supported,
+  };
 }
 
 export function autoMapCompletionMessage(total: number, counts: {
   newMappings: number; newProposals: number; replacementProposals: number; preservedDefinitions: number; unresolved: number;
+  replaced?: number; unchanged?: number; heldForEdits?: number; supportedProposals?: number;
 }) {
+  if (counts.replaced === undefined) {
   return `Auto-map processed ${total} targets: ${counts.newMappings} new draft mappings applied, ${counts.newProposals} new proposals, `
     + `${counts.replacementProposals} replacement proposals available, ${counts.preservedDefinitions} existing definitions retained, `
     + `${counts.unresolved} with no suggestion returned.`;
+  }
+  return `Auto-map processed ${total} targets: ${counts.newMappings} new drafts applied, ${counts.replaced ?? 0} definitions replaced, `
+    + `${counts.unchanged ?? 0} reevaluated and unchanged, ${counts.heldForEdits ?? 0} held for your edits, `
+    + `${counts.unresolved} without a supported proposal.`;
 }
 
 function formatAutoMappingReview(review: AutoMapPreservationReview): string {
@@ -2856,6 +2883,12 @@ function applyAutoMapResponseToState(
     // while this request was running. Suggestions remain available for review.
     if (state.autoMapRun?.targetNames && !state.autoMapRun.targetNames.some(name => normalizeTargetKey(name) === normalizeTargetKey(mapping.targetColumn))) continue;
     if (failedTargets.has(normalizeTargetKey(mapping.targetColumn))) {
+      const generationId = state.autoMapRun?.requestId ?? response.request_id;
+      // Record a terminal unfinished outcome, while retaining any successful
+      // receipt already applied for this generation.
+      if (draftResults && generationId && !(mapping.aiGeneration?.generationId === generationId && mapping.aiGeneration.supportedProposal)) {
+        mapping.aiGeneration = {generationId, supportedProposal: false, outcome: "unsupported"};
+      }
       restoreAutoMapStatus(state, mapping);
       continue;
     }
@@ -2863,28 +2896,37 @@ function applyAutoMapResponseToState(
     if (rowResult && ((Array.isArray(rowResult.candidates) && rowResult.candidates.length > 0)
       || response.meta?.automap_sheet_candidates_v1 === true)) {
       const expected = state.autoMapRun?.expectedInputs[mapping.id];
-      if (state.autoMapRun?.manualEditsDuringRun?.includes(mapping.id)
+      const heldForEdits = Boolean(state.autoMapRun?.manualEditsDuringRun?.includes(mapping.id)
         || state.pendingManualEditSnapshots[mapping.id]
-        || (expected !== undefined && expected !== autoMapInputSignature(mapping))) continue;
+        || (expected !== undefined && expected !== autoMapInputSignature(mapping)));
       const original = state.autoMapRun?.baseline[mapping.id] ?? mapping;
-      const protectedDefinition = Boolean(original.manuallySaved || original.manuallyEditedAfterAutoMap
+      // A fresh button run explicitly authorizes replacing saved definitions.
+      // Only edits made after its baseline was captured hold the returned draft.
+      const explicitRegeneration = Boolean(state.autoMapRun?.targetNames?.some(name => normalizeTargetKey(name) === normalizeTargetKey(mapping.targetColumn)));
+      const protectedDefinition = heldForEdits || (!explicitRegeneration && Boolean(original.manuallySaved || original.manuallyEditedAfterAutoMap
         || original.aiReviewStatus === "confirmed" || original.aiReviewStatus === "edited"
         || mapping.manuallySaved || mapping.manuallyEditedAfterAutoMap
         || mapping.aiReviewStatus === "confirmed" || mapping.aiReviewStatus === "edited"
-        || (autoMapHasDefinition(original) && original.aiReviewStatus !== "unreviewed"));
+        || (autoMapHasDefinition(original) && original.aiReviewStatus !== "unreviewed")));
+      const generationId = state.autoMapRun?.requestId ?? response.request_id;
       const historical = (mapping.aiCandidates ?? []).filter(candidate => !candidatePolicyCompatible(candidate));
-      const fresh = rankedRowCandidates(rowResult.candidates ?? []);
+      const incoming = rankedRowCandidates(rowResult.candidates ?? []);
+      const fresh = incoming.length || mapping.aiGeneration?.generationId !== generationId ? incoming
+        : rankedRowCandidates((mapping.aiCandidates ?? []).filter(candidatePolicyCompatible));
       mapping.aiCandidates = [...fresh, ...historical];
       mapping.aiSuggestions = rowResult.suggestions ?? [];
       mapping.candidateSourceColumns = [];
       state.pendingAiMappingReviews = state.pendingAiMappingReviews.filter(review => review.mappingId !== mapping.id);
       // Backend draft selection is independent of the legacy valid-only choice.
       const selected = fresh.find(candidate => concreteCandidate(candidate) && candidatePolicyCompatible(candidate));
+      mapping.aiGeneration = generationId ? {generationId, supportedProposal: Boolean(selected), outcome: protectedDefinition ? "held"
+        : !selected ? "unsupported" : definitionKey(original, reviewCatalog(state.sources, state.derivedSources)) === definitionKey(selected, reviewCatalog(state.sources, state.derivedSources))
+          ? "unchanged" : autoMapHasDefinition(original) ? "replaced" : "applied"} : null;
       if (protectedDefinition) {
         const diagnostic = preservedDiagnostic(mapping.targetColumn);
         restoreAutoMapStatus(state, mapping, diagnostic ? diagnostic.status === "definition_preserved" : undefined);
       } else if (selected) {
-        const undo = mapping.aiUndoSnapshot ?? aiUndoSnapshot(original);
+        const undo = explicitRegeneration ? aiUndoSnapshot(original) : mapping.aiUndoSnapshot ?? aiUndoSnapshot(original);
         Object.assign(mapping, candidateRowUpdates(selected), {aiUndoSnapshot: undo});
         if (selected.validation_status === "invalid") {
           mapping.validation = validatedRow(mapping, selectionValidationSignature(state), "failed", mapping.unmatchedReason ?? undefined, "generation");
@@ -2901,7 +2943,7 @@ function applyAutoMapResponseToState(
           mapping.unmatchedReason = rowResult.unmatched_reason || "No concrete draft was returned.";
         }
       }
-      if (state.autoMapRun) state.autoMapRun.expectedInputs[mapping.id] = autoMapInputSignature(mapping);
+      if (state.autoMapRun && !heldForEdits) state.autoMapRun.expectedInputs[mapping.id] = autoMapInputSignature(mapping);
       continue;
     }
     const reevaluate = state.autoMapRun?.reevaluateTargets?.some(name => normalizeTargetKey(name) === normalizeTargetKey(mapping.targetColumn)) || evidenceRequiresReview(mapping.targetColumn);
@@ -3836,8 +3878,13 @@ export const runAutoMap = createAsyncThunk(
           targetKeyVariants(target).has(normalizeTargetKey(name)));
         return !entry || autoMapRecord(entry[1])?.transformation_classification === "unresolved";
       }).length : autoMappingReviewHolder.current?.unresolved_count ?? failures.length;
+      const completion = autoMapCompletionCounts(latestState, scope.names, requestId, unresolvedCount);
+      if (autoMapOutcome) {
+        autoMapOutcome.completion = completion;
+        autoMapOutcome.browser_generation_id = requestId;
+      }
       return {
-        completion: autoMapCompletionCounts(latestState, scope.names, requestId, unresolvedCount),
+        completion,
         processedCount,
         autoMapOutcome,
         sheetReviewV1: true,
@@ -4572,6 +4619,7 @@ function cloneMappingSnapshot(mapping: MappingState): MappingState {
     ...mapping,
     aiCandidates: mapping.aiCandidates ? JSON.parse(JSON.stringify(mapping.aiCandidates)) : undefined,
     aiUndoSnapshot: mapping.aiUndoSnapshot ? JSON.parse(JSON.stringify(mapping.aiUndoSnapshot)) : null,
+    aiGeneration: mapping.aiGeneration ? {...mapping.aiGeneration} : null,
     sourceColumns: mapping.sourceColumns ? [...mapping.sourceColumns] : undefined,
     candidateSourceColumns: mapping.candidateSourceColumns
       ? [...mapping.candidateSourceColumns]
@@ -6455,6 +6503,8 @@ export const sttmBuilderSlice = createSlice({
         for (const mapping of state.mappings) {
           restoreAutoMapStatus(state, mapping);
         }
+        const completedCounts = action.payload ? action.payload.completion ?? autoMapCompletionCounts(state,
+          state.autoMapRun?.targetNames ?? [], action.meta.requestId, 0) : null;
         const nativeDelivery = state.autoMapRun?.deliveryTrace;
         const reviewedTargetNames = state.autoMapRun?.targetNames ?? [];
         const reviewedBaseline = state.autoMapRun?.baseline ?? {};
@@ -6475,9 +6525,9 @@ export const sttmBuilderSlice = createSlice({
         const sheetRows = state.mappings.filter(row => reviewedTargetNames.some(name => normalizeTargetKey(name) === normalizeTargetKey(row.targetColumn)));
         const sheetReview = action.payload.sheetReviewV1 || sheetRows.some(row => row.aiCandidates?.length);
         if (sheetReview) {
-          if (!action.payload.failedTargets.length) state.autoMapStatusMessage = `${sheetRows.filter(hasMappingDefinition).length} mapped, ${sheetRows.filter(row => !hasMappingDefinition(row)).length} unmapped.`;
+          if (completedCounts) state.autoMapStatusMessage = autoMapCompletionMessage(reviewedTargetNames.length, completedCounts);
           state.chatMessages.push({id: createChatMessageId(), role: "assistant",
-            content: mappingReviewSummary(sheetRows, reviewedBaseline, resolveSelectedSourceTables(state), state.derivedSources, state.activeSttmId),
+            content: mappingReviewSummary(sheetRows, reviewedBaseline, resolveSelectedSourceTables(state), state.derivedSources, state.activeSttmId, action.meta.requestId),
             status: "completed"});
           state.assistantUnreadCount += 1;
         } else if (action.payload.reviewSummary) {

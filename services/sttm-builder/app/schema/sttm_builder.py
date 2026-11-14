@@ -13,6 +13,9 @@ from app.schema.workspace_context import WorkbenchContextSnapshotV1
 
 class AutoMapContextBudget(BaseModel):
     policy_version: str = "final-message-v1"
+    packet_version: str | None = None
+    packet_digest: str | None = None
+    message_digest: str | None = None
     exhaustive: bool = False
     final_chars: int = Field(default=0, ge=0)
     final_bytes: int = Field(default=0, ge=0)
@@ -924,6 +927,8 @@ class STTMBuilderEnvelopeRequest(BaseModel):
     error: ApiError | None = None
     meta: dict[str, Any] = Field(default_factory=dict)
 
+    _automap_durable_receipt: bool = PrivateAttr(default=False)
+
     def to_worker_payload(self) -> dict[str, Any]:
         """Send exact mirrored recipes once, without changing the prepared context."""
         payload = self.model_dump(mode="json", exclude_none=True)
@@ -1382,7 +1387,9 @@ class STTMBuilderResponse(BaseModel):
             data=data,
             warnings=response_warnings,
             error=normalized_error,
-            meta={**request.meta, **(meta or {})},
+            meta={key:value for key,value in {**request.meta, **(meta or {})}.items()
+                  if key not in {'_automap_frozen_packet','_automap_packet_ref',
+                                 '_automap_fast_handoff','_automap_resolution_plan'}},
             thread_id=thread_id,
             parent_message_id=parent_message_id,
             agent=agent,

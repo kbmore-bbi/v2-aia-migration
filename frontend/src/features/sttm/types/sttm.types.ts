@@ -625,6 +625,8 @@ export interface MappingState {
   selectedAiCandidateId?: string | null;
   aiReviewStatus?: "unreviewed" | "confirmed" | "edited" | null;
   aiUndoSnapshot?: Partial<MappingState> | null;
+  aiGeneration?: {generationId: string; supportedProposal: boolean;
+    outcome: "applied" | "replaced" | "unchanged" | "held" | "unsupported"} | null;
   targetSqlName?: string;
   learningOrigin?: { kind: "assistant_apply"; requestId: string | null; artifactType: string | null } | null;
   id: string;

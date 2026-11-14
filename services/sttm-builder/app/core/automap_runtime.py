@@ -308,8 +308,10 @@ class ArchiveDeadlineExpired(RuntimeConfigurationError):
 class ArchiveStorageFailure(RuntimeConfigurationError):
     """Archive operation failed; expose only the underlying exception type."""
 
-    def __init__(self, message: str, *, cause_type: str) -> None:
+    def __init__(self, message: str, *, cause_type: str, sql_failure=None, control_outcome=None) -> None:
         self.cause_type = cause_type
+        self.sql_failure = sql_failure or {'error_type':cause_type}
+        self.control_outcome = control_outcome
         super().__init__(message)
 
 
@@ -635,6 +637,8 @@ class SnowflakeReductionArchive:
         is durable until this context exits successfully, including COMMIT ACK.
         """
         committed = False
+        commit_attempted = False
+        rollback_acknowledged = False
         body_error = None
         try:
             with self._session() as session:
@@ -651,12 +655,14 @@ class SnowflakeReductionArchive:
                         raise
                     if view.failed:
                         raise RuntimeConfigurationError("Archive checkpoint contains a failed operation")
+                    commit_attempted = True
                     self._sql(session, "COMMIT")
                     committed = True
                 except BaseException:
                     try:
                         session.sql("ROLLBACK", _emit_ast=False).collect(_emit_ast=False, statement_params={
                             "STATEMENT_TIMEOUT_IN_SECONDS": "5", "LOCK_TIMEOUT": "1"})
+                        rollback_acknowledged = True
                     except Exception:
                         pass
                     raise
@@ -669,7 +675,10 @@ class SnowflakeReductionArchive:
         except Exception as exc:
             if exc is body_error:
                 raise
-            raise ArchiveStorageFailure("Durable archive write failed", cause_type=type(exc).__name__) from None
+            from app.core.sql_failure import sql_failure_details
+            raise ArchiveStorageFailure("Durable archive write failed", cause_type=type(exc).__name__,
+                sql_failure=sql_failure_details(exc), control_outcome='commit_uncertain' if commit_attempted else
+                    'rolled_back' if rollback_acknowledged else 'rollback_uncertain') from None
 
 
 class _ArchiveCheckpoint:
@@ -857,9 +866,18 @@ def reconcile_parallel_runtime(bundle: ParallelRuntimeBundle, *, permit: Permit,
         snapshot = json.loads(archive.get(snapshot_archive_ref))
         if (snapshot.get("generation") != bundle.scope.snapshot_id
                 or type(snapshot.get("value")) is not dict
-                or snapshot["value"].get("protocol") != "automap_exact_snapshot_v1"
+                or snapshot["value"].get("protocol") not in {"automap_exact_snapshot_v1", "automap_prepared_snapshot_v2"}
                 or type(snapshot["value"].get("state")) is not dict):
             return ReconciliationResult(ReconciliationStatus.REJECTED)
+        if snapshot['value']['protocol'] == 'automap_prepared_snapshot_v2':
+            state = snapshot['value']['state']
+            if (state.get('packet_version') != 'automap-packet-v1'
+                    or not isinstance(state.get('shared_snapshot_id'), str) or not state['shared_snapshot_id']
+                    or not isinstance(state.get('root_request_id'), str) or not state['root_request_id']
+                    or any(not isinstance(state.get(key), str) or len(state[key]) != 64
+                        or any(c not in '0123456789abcdef' for c in state[key]) for key in (
+                            'prepared_context_hash', 'packet_digest', 'packet_message_digest', 'context_hash'))):
+                return ReconciliationResult(ReconciliationStatus.REJECTED)
         recovery.check_active()
         observation = bundle.backend.recover_thread(permit, recovery)
         if (type(observation) is not ThreadRecoveryObservation or observation.permit != permit

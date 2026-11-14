@@ -196,7 +196,7 @@ contract and population reads may be reused across this batch; historical citati
 
 
 class AutoMapContext:
-    def __init__(self, payload: dict[str, Any]):
+    def __init__(self, payload: dict[str, Any], *, catalog_index=None):
         self.original = deepcopy(payload)
         self.snapshot_hash = digest(payload)
         context = self.original.get("context") or {}
@@ -237,67 +237,82 @@ class AutoMapContext:
             if requirements and self.target_table:
                 self.columns.setdefault(self.target_table, {}).setdefault(target, []).append({"name": target, **requirements})
                 self.inventory.setdefault(self.target_table, {})[target] = requirements.get("target_data_type")
-        for item in context.get("semantic_context") or []:
-            relation = table_name(item.get("table"))
-            model = item.get("semantic_model")
-            self._index_model(relation, model)
-        graph = context.get("relation_graph") or {}
-        for node in graph.get("nodes") or []:
-            relation = table_name(node.get("table")) or str(node.get("relation_id"))
-            for alias in (relation, node.get("relation_id"), node.get("alias")):
-                if alias:
-                    self.aliases.setdefault(str(alias), set()).add(relation)
-            derived_id = node.get("derived_source_id")
-            if derived_id:
-                for item in context.get("semantic_context") or []:
-                    model = item.get("semantic_model")
-                    if isinstance(model, dict) and model.get("derived_source_id") == derived_id:
-                        self.aliases.setdefault(str(node["relation_id"]), set()).add(table_name(item.get("table")))
-            # Every handle of one node (relation, relation_id, SQL alias) names the
-            # same relation, so exact reads through any handle satisfy citations
-            # through any other (e.g. CTE alias vs derived relation id).
-            names = {str(name) for name in (relation, node.get("relation_id"), node.get("alias")) if name}
-            owners = set().union(*(self.aliases.get(name, set()) for name in names))
-            for name in names:
-                self.aliases[name] = set(owners)
-                self.node_owners.setdefault(name, relation)
-            for column in node.get("output_columns") or []:
-                if isinstance(column, dict) and column.get("name"):
-                    name = str(column["name"])
-                    self.inventory.setdefault(relation, {}).setdefault(name, column.get("data_type"))
-                    if self.focused and self.inventory[relation][name] is None and column.get("data_type") is not None:
-                        self.inventory[relation][name] = column["data_type"]
-                    self.columns.setdefault(relation, {}).setdefault(name, []).append(deepcopy(column))
-            for column in node.get("column_semantics") or []:
-                name = column.get("name") or column.get("column_name") if isinstance(column, dict) else None
-                if name:
-                    self.columns.setdefault(relation, {}).setdefault(str(name), []).append(deepcopy(column))
-            if node.get("sql_text"):
-                self.dependencies[str(node["relation_id"])] = deepcopy(node)
-        self.nodes = {str(node["relation_id"]): deepcopy(node) for node in graph.get("nodes") or []}
-        # Saved uploaded SQL can wrap private CTE parents inside a selected
-        # derived node. They are dependency evidence, not additional legal
-        # mapping sources. Recover only exact AST bodies already in that SQL.
-        for node in list(self.nodes.values()):
-            missing_parents = [str(parent) for parent in node.get("parent_relation_ids") or []
-                               if str(parent) not in self.nodes]
-            if not missing_parents or not node.get("sql_text"):
-                continue
-            try:
-                tree = parse_one(node["sql_text"], read="snowflake")
-                with_clause = tree.args.get("with") or tree.args.get("with_")
-                embedded = {cte.alias: cte for cte in (with_clause.expressions if with_clause else [])}
-                for parent in missing_parents:
-                    name = parent.rsplit(":", 1)[-1]
-                    cte = embedded.get(name)
-                    if cte is not None:
-                        self.nodes[parent] = {"relation_id": parent, "kind": "CTE",
-                            "alias": name, "sql_text": cte.this.sql(dialect="snowflake"),
-                            "embedded_in_relation_id": node["relation_id"], "parent_relation_ids": []}
-            except Exception:
-                pass  # Unparseable or genuinely missing parents remain unresolved.
-        for relation in self.tables.keys() | self.inventory.keys():
-            self.aliases.setdefault(relation, set()).add(relation)
+        from app.core.automap_packet_policy import CATALOG_VERSION, CATALOG_FIELDS, catalog_fingerprint
+        reusable = (isinstance(catalog_index, dict) and catalog_index.get('version') == CATALOG_VERSION
+            and catalog_index.get('fingerprint') == catalog_fingerprint(context))
+        if reusable:
+            requested_columns, requested_inventory = self.columns, self.inventory
+            for key in CATALOG_FIELDS:
+                setattr(self, key, deepcopy(catalog_index['fields'][key]))
+            self.aliases = {key: set(values) for key, values in self.aliases.items()}
+            for relation, columns in requested_columns.items():
+                for name, values in columns.items():
+                    self.columns.setdefault(relation, {}).setdefault(name, [])[:0] = values
+            for relation, columns in requested_inventory.items():
+                for name, value in columns.items():
+                    self.inventory.setdefault(relation, {})[name] = value
+        else:
+            for item in context.get("semantic_context") or []:
+                relation = table_name(item.get("table"))
+                model = item.get("semantic_model")
+                self._index_model(relation, model)
+            graph = context.get("relation_graph") or {}
+            for node in graph.get("nodes") or []:
+                relation = table_name(node.get("table")) or str(node.get("relation_id"))
+                for alias in (relation, node.get("relation_id"), node.get("alias")):
+                    if alias:
+                        self.aliases.setdefault(str(alias), set()).add(relation)
+                derived_id = node.get("derived_source_id")
+                if derived_id:
+                    for item in context.get("semantic_context") or []:
+                        model = item.get("semantic_model")
+                        if isinstance(model, dict) and model.get("derived_source_id") == derived_id:
+                            self.aliases.setdefault(str(node["relation_id"]), set()).add(table_name(item.get("table")))
+                # Every handle of one node (relation, relation_id, SQL alias) names the
+                # same relation, so exact reads through any handle satisfy citations
+                # through any other (e.g. CTE alias vs derived relation id).
+                names = {str(name) for name in (relation, node.get("relation_id"), node.get("alias")) if name}
+                owners = set().union(*(self.aliases.get(name, set()) for name in names))
+                for name in names:
+                    self.aliases[name] = set(owners)
+                    self.node_owners.setdefault(name, relation)
+                for column in node.get("output_columns") or []:
+                    if isinstance(column, dict) and column.get("name"):
+                        name = str(column["name"])
+                        self.inventory.setdefault(relation, {}).setdefault(name, column.get("data_type"))
+                        if self.focused and self.inventory[relation][name] is None and column.get("data_type") is not None:
+                            self.inventory[relation][name] = column["data_type"]
+                        self.columns.setdefault(relation, {}).setdefault(name, []).append(deepcopy(column))
+                for column in node.get("column_semantics") or []:
+                    name = column.get("name") or column.get("column_name") if isinstance(column, dict) else None
+                    if name:
+                        self.columns.setdefault(relation, {}).setdefault(str(name), []).append(deepcopy(column))
+                if node.get("sql_text"):
+                    self.dependencies[str(node["relation_id"])] = deepcopy(node)
+            self.nodes = {str(node["relation_id"]): deepcopy(node) for node in graph.get("nodes") or []}
+            # Saved uploaded SQL can wrap private CTE parents inside a selected
+            # derived node. They are dependency evidence, not additional legal
+            # mapping sources. Recover only exact AST bodies already in that SQL.
+            for node in list(self.nodes.values()):
+                missing_parents = [str(parent) for parent in node.get("parent_relation_ids") or []
+                                   if str(parent) not in self.nodes]
+                if not missing_parents or not node.get("sql_text"):
+                    continue
+                try:
+                    tree = parse_one(node["sql_text"], read="snowflake")
+                    with_clause = tree.args.get("with") or tree.args.get("with_")
+                    embedded = {cte.alias: cte for cte in (with_clause.expressions if with_clause else [])}
+                    for parent in missing_parents:
+                        name = parent.rsplit(":", 1)[-1]
+                        cte = embedded.get(name)
+                        if cte is not None:
+                            self.nodes[parent] = {"relation_id": parent, "kind": "CTE",
+                                "alias": name, "sql_text": cte.this.sql(dialect="snowflake"),
+                                "embedded_in_relation_id": node["relation_id"], "parent_relation_ids": []}
+                except Exception:
+                    pass  # Unparseable or genuinely missing parents remain unresolved.
+            for relation in self.tables.keys() | self.inventory.keys():
+                self.aliases.setdefault(relation, set()).add(relation)
         learning = context.get("learning_context") or {}
         execution = context.get("execution_context") or {}
         if self.focused:
@@ -443,10 +458,13 @@ class AutoMapContext:
                     # serialization under the exact table reader as well.
                     try:
                         parsed = yaml.safe_load(child)
-                        visit(parsed)
+                        if isinstance(parsed, (dict, list)):
+                            result['published_yaml_contract'] = visit(parsed)
+                            result['published_yaml_digest'] = digest(child)
+                        else:
+                            result[key] = child
                     except yaml.YAMLError:
-                        pass
-                    result[key] = child
+                        result[key] = child
                 else:
                     result[key] = visit(child) if isinstance(child, (dict, list)) else deepcopy(child)
             return result

@@ -513,7 +513,8 @@ def test_host_passes_one_monotonic_deadline_through_real_metadata_free_projectio
     monkeypatch.setattr(context_module, "factor_fast_packet", factor)
     monkeypatch.setattr(client, "_invoke_batch", deny)
     response = client._invoke_with_headers(root, headers={})
-    assert len(conversions) == len(renders) == 1
+    assert len(conversions) == 1
+    assert len(renders) == 0  # Deadline lacks finalization reserve; skip packing.
     assert context_module._PROJECTION_DEADLINE.get() is None
     assert response.meta["auto_mapping_review"]["unresolved_count"] == 10
     assert {warning.code for warning in response.warnings} == {module._PREFLIGHT_DEADLINE_CODE}

@@ -9,7 +9,7 @@ import hashlib
 import json
 import time
 
-VERSION = 'prepared-automap-v1'
+VERSION = 'prepared-automap-v2'
 
 
 def evidence_inputs(workspace):
@@ -35,6 +35,10 @@ def revision(workspace):
 class TrustedPreparedAutoMap:
     body: dict
 
+    def __post_init__(self):
+        from app.core.automap_stored_json import load_stored
+        object.__setattr__(self, 'body', load_stored(self.body))
+
 
 def trusted(req):
     marker = getattr(req.context, '_prepared_automap', None)
@@ -43,7 +47,7 @@ def trusted(req):
     body = marker.body
     if body.get('version') != VERSION or body.get('input_revision') != revision(req.context.workspace_context):
         return None
-    discovery = body.get('discovery') or {}
+    discovery = (body.get('evidence_index') or {}).get('targets') or body.get('discovery') or {}
     from app.core.automap_retrieval import target_name
     if not all(target_name(item.target_attribute) in discovery for item in req.data.attributes or []):
         return None
@@ -102,7 +106,44 @@ def build(*, workspace, semantic_context, target_columns, session, settings, lea
     service._session = service._query_session = session
     service._settings = settings
     discovery = service._discover_auto_map_batch_evidence(request, [target_name(name) for name in target_columns])
-    return {'version':VERSION,'input_revision':revision(workspace),
-        'learning':learning.model_dump(mode='json'),'discovery':discovery,
+    from app.core.automap_packet_policy import catalog_index, source_planning_input
+    index = catalog_index(source_planning_input(request))
+    return {'version':VERSION,'input_revision':revision(workspace), 'catalog_index':index,
+        'learning':learning.model_dump(mode='json'),'evidence_index':indexed_discovery(discovery),
         'target_requirements':attributes,
         'preparation_ms':round((time.perf_counter()-started)*1000,2)}
+
+
+def indexed_discovery(discovery):
+    """Retain each complete evidence body once, with target/category references."""
+    from app.core.automap_retrieval import digest, encoded
+    records, targets = {}, {}
+    for target, item in discovery.items():
+        value = deepcopy(item)
+        categories = value.pop('evidence', {})
+        references = {}
+        for category, entries in categories.items():
+            ids = []
+            for entry in entries:
+                identity = 'prepared-evidence:' + digest(entry)
+                if identity not in records:
+                    text = encoded(entry)
+                    records[identity] = {'body': deepcopy(entry), 'chars':len(text), 'bytes':len(text.encode('utf-8'))}
+                ids.append(identity)
+            references[category] = ids
+        targets[target] = {**value, 'evidence_refs':references}
+    return {'version':'automap-evidence-index-v1', 'records':records, 'targets':targets}
+
+
+def discovery_for(body, targets):
+    index = body.get('evidence_index')
+    if not isinstance(index, dict) or index.get('version') != 'automap-evidence-index-v1':
+        return {target:deepcopy(body['discovery'][target]) for target in targets}
+    result = {}
+    for target in targets:
+        value = deepcopy(index['targets'][target])
+        references = value.pop('evidence_refs')
+        value['evidence'] = {category:[deepcopy(index['records'][identity]['body']) for identity in ids]
+                             for category, ids in references.items()}
+        result[target] = value
+    return result

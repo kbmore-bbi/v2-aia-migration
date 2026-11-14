@@ -115,9 +115,22 @@ class FastModelRuntime:
         self._stage_calls = dict.fromkeys(STAGE_CALL_LIMITS, 0)
         self._backends = {}
         self._failure_diagnostics = None
-        self._snapshot_text = self._archive_text({
-            "protocol": "automap_exact_snapshot_v1", "state": _snapshot(vars(store)),
-        }, bundle.scope.snapshot_id)
+        packet = getattr(req, 'meta', {}).get('_automap_frozen_packet')
+        execution = getattr(getattr(req, 'context', None), 'execution_context', None)
+        if (isinstance(packet, dict) and getattr(execution, 'snapshot_id', None)
+                and getattr(service._settings, 'automap_durable_runs_v2', False)):
+            # The owner-scoped parent job already committed the complete run
+            # evidence and packet receipts. Archive only the immutable reference
+            # here, rather than copying the full catalog for every model batch.
+            snapshot = {'protocol': 'automap_prepared_snapshot_v2', 'state': {
+                'shared_snapshot_id': execution.snapshot_id,
+                'prepared_context_hash': req.context.prepared_context_hash,
+                'root_request_id': str(req.request_id), 'packet_version': packet['version'],
+                'packet_digest': packet['receipt_digest'], 'packet_message_digest': packet['message_digest'],
+                'context_hash': req.meta['_automap_fast_handoff']['context_hash']}}
+        else:
+            snapshot = {'protocol': 'automap_exact_snapshot_v1', 'state': _snapshot(vars(store))}
+        self._snapshot_text = self._archive_text(snapshot, bundle.scope.snapshot_id)
         self.snapshot_archive_ref = _hash(self._snapshot_text)
         self._snapshot_committed = False
         self._guarded = bundle.admission.wrap_backend(bundle.backend)
@@ -199,6 +212,9 @@ class FastModelRuntime:
                     "failure_kind": _runtime_failure_kind(error).value,
                     **({"control_outcome": error.control_outcome} if getattr(error,"control_outcome",None) else {}),
                     **({"pre_submission_failure": True} if getattr(error,"admission_cause",None) is not None else {})}
+        if getattr(error,'sql_failure',None):
+            from app.core.sql_failure import sql_failure_details
+            metadata['sql_failure'] = sql_failure_details(error)
         from app.core.automap_scan import ScanStopped, ScanStopReason
         if isinstance(error, ScanStopped) and type(error.reason) is ScanStopReason:
             metadata["stop_reason"] = error.reason.value
@@ -275,13 +291,23 @@ class FastModelRuntime:
                     message_chars=0, message_bytes=0)
                 tool.body['targets'] = list(operation_targets)
                 tool.body['records'] = [record for record in tool.body['records'] if set(record['targets']).intersection(operation_targets)]
+                from app.core.automap_evidence_tool import message_context_handle
+                prepared_handle = message_context_handle(normalized)
+                if prepared_handle:
+                    tool.handle = prepared_handle
                 with_hint = deepcopy(normalized)
-                with_hint[0]['content'].append(tool_hint(tool.handle, operation_targets))
+                if not prepared_handle:
+                    with_hint[0]['content'].append(tool_hint(tool.handle, operation_targets))
                 candidate_message = _json(with_hint)
                 if len(candidate_message) <= self._budget.max_chars and len(candidate_message.encode()) <= self._budget.max_bytes:
                     normalized = with_hint
                 else:
                     tool = None
+            packet = self._req.meta.get('_automap_frozen_packet')
+            if stage == 'source_mapping' and call_index == 1 and isinstance(packet, dict):
+                from app.core.automap_retrieval import digest
+                if digest(normalized) != packet.get('message_digest'):
+                    raise ValueError('Frozen Auto-map final dispatch digest mismatch')
             message = _json(normalized)
             if tool is not None:
                 tool.max_chars = max(0, min(32000, self._budget.max_chars-len(message)))

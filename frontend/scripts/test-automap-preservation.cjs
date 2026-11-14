@@ -595,8 +595,9 @@ if (proxyReplay) {
       totalCount: state.mappings.length}});
     trace.push(structuredClone(state.mappings));
   }
-  finish(state, {autoMappingReview: input.terminal.meta.auto_mapping_review});
-  process.stdout.write(JSON.stringify({trace, rows: state.mappings, reviews: state.pendingAiMappingReviews,
+  const completion = helpers.autoMapCompletionCounts(state, state.autoMapRun.targetNames, 'run-one', 0);
+  finish(state, {autoMappingReview: input.terminal.meta.auto_mapping_review, completion});
+  process.stdout.write(JSON.stringify({completion, trace, rows: state.mappings, reviews: state.pendingAiMappingReviews,
     suggestions: state.mappingSuggestions}));
 }
 module.exports = {helpers, loadPure, compile, slice, functions, reducer, pendingReducer, fulfilledReducer, rejectedReducer,

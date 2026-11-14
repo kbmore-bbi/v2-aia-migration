@@ -68,6 +68,24 @@ def tool_hint(handle, targets=()):
         'instruction':'Use supplied evidence first. Only if necessary, retrieve retained evidence for requested targets. At most two calls. Never use a tool when this context handle is absent.'}},separators=(',',':'))}
 
 
+def message_context_handle(messages):
+    handles = []
+    for message in messages:
+        for block in message.get('content', []):
+            try:
+                value = json.loads(block.get('text', '')).get('automap_native_evidence', {})
+            except (ValueError, AttributeError):
+                continue
+            if value.get('version') == 'native-evidence-v1':
+                handle = value.get('context_handle')
+                if not isinstance(handle, str) or len(handle) != 32 or any(c not in '0123456789abcdef' for c in handle):
+                    raise ValueError('Invalid prepared native evidence handle')
+                handles.append(handle)
+    if len(handles) > 1:
+        raise ValueError('Duplicate prepared native evidence handles')
+    return handles[0] if handles else None
+
+
 def context_handle(request):
     for message in json.loads(request.message):
         for block in message.get('content', []):

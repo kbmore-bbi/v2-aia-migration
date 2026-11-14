@@ -410,6 +410,7 @@ export function buildWorkbenchContextSnapshot(
       selected_ai_candidate_id: mapping.selectedAiCandidateId ?? null,
       ai_review_status: mapping.aiReviewStatus ?? null,
       ai_undo_snapshot: mapping.aiUndoSnapshot ?? null,
+      ai_generation: mapping.aiGeneration ?? null,
       validation: mapping.validation ?? null,
       target_ordinal: mapping.targetOrdinal ?? targetOrdinal,
       manually_saved: mapping.manuallySaved ?? false,

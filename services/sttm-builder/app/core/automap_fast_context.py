@@ -179,10 +179,18 @@ def _factor_small_exact_records(packet):
     return result
 
 
-def factor_fast_packet(packet, *, max_chars=None, max_bytes=None):
+def factor_fast_packet(packet, *, max_chars=None, max_bytes=None, fixed_policy=False):
     """Factor evidence losslessly; keep the decision request directly readable."""
     data = deepcopy(packet.get("data"))
     evidence = {key: deepcopy(value) for key, value in packet.items() if key != "data"}
+    if fixed_policy:
+        # One canonical representation, not three competing factoring searches.
+        candidate = _factor_small_exact_records(evidence)
+        _factor_repeated_context_values(candidate)
+        candidate = factor_exact_object_shapes(factor_exact_text_lines(candidate))
+        if data is not None:
+            candidate['data'] = data
+        return candidate
     candidates = [deepcopy(packet)]
     for factor in (factor_exact_records, _factor_small_exact_records):
         candidate = factor(deepcopy(evidence))
@@ -519,7 +527,18 @@ class FastContextPlan(AdmissionContext):
         # New draft runs use complete inline evidence. Oversized targets are
         # split by parent preflight rather than requiring model quote certification.
         draft_generation = meta.get('automap_generation_policy') == 'draft-v3'
-        for allow_blocks in ((False,) if draft_generation else (False, True)):
+        if draft_generation:
+            # Select using precomputed atomic record sizes. Exact wire rendering
+            # happens only after reads are installed, not in a nested shortlist search.
+            self.candidate_cap = 8
+            ids = {identity for ranked in self.column_rankings.values() for identity in ranked[:self.candidate_cap]}
+            ids.update(identity for values in self.forced_candidates.values() for identity in values)
+            self.selected = set(self.required_groups)
+            self.pinned = set(self.required_pins) | ids
+            self._close_pins()
+            self.read_operations = self.selection_operations()
+            self.mandatory_oversized = False
+        for allow_blocks in (() if draft_generation else (False, True)):
             self.restore_admission(before)
             self.mandatory_oversized = not self._preview_fits(allow_blocks=allow_blocks)
             if self.mandatory_oversized and allow_blocks:
@@ -704,10 +723,18 @@ class FastContextPlan(AdmissionContext):
             before = self.admission_state()
             protected = set(self.required_pins) | set(self.requested_pins)
             protected.update(identity for values in self.forced_candidates.values() for identity in values)
-            for count in (10, 6, 3, 1, 0):
+            # At most three further full renders, including essential-only.
+            # Complete optional cards are removed as units; SQL is never sliced.
+            for count in (3, 1, 0):
                 self.restore_admission(before)
                 ids = protected | {identity for ranked in self.column_rankings.values() for identity in ranked[:count]}
-                self._replace_optional(ids, targets=targets, missing=missing, issues=issues, allow_blocks=False)
+                self.selected = set(self.required_groups)
+                self.pinned = set(self.required_pins) | ids
+                self.read_operations = list(self.base_operations)
+                self._close_pins()
+                self.read_operations = self.selection_operations()
+                self._refresh_allowed()
+                self._refresh_coverage()
                 messages = self._render(results, missing=missing, issues=issues, targets=targets)
                 text = wire_text(messages)
                 fits = len(text) <= int(self.max_chars * .98) and len(text.encode('utf-8')) <= int(self.max_bytes * .98)
@@ -717,18 +744,34 @@ class FastContextPlan(AdmissionContext):
                         'policy': 'final-message-v1', 'exhaustive': False})
                     break
             else:
-                self.restore_admission(before)
-                messages = self._render(results, missing=missing, issues=issues, targets=targets)
+                # Keep the measured essential-only packet for subdivision.
+                self.mandatory_oversized = True
         if not self._fits(messages):
             raise FastContextBudgetError(self, messages, mandatory=self.mandatory_oversized)
         return budget_messages(messages, max_chars=self.max_chars, max_bytes=self.max_bytes)
 
     def _render(self, results, *, missing=None, issues=(), targets=None):
+        started = time.perf_counter()
+        timings = getattr(self, 'packet_timings', {'render_count': 0, 'sizing_ms': 0.0})
+        self.packet_timings = timings
+        timings['render_count'] += 1
+        try:
+            return self._render_packet(results, missing=missing, issues=issues, targets=targets)
+        finally:
+            timings['sizing_ms'] += round((time.perf_counter() - started) * 1000, 2)
+
+    def _render_packet(self, results, *, missing=None, issues=(), targets=None):
         from app.core.automap_retrieval import target_name
         self._check_deadline()
         self.blocks.begin(preview=self._preview_mode)
         def model_record(record):
             value = self.blocks.record(record)
+            if (self.store.original.get('meta', {}).get('automap_generation_policy') == 'draft-v3'
+                    and value['kind'] == 'target' and isinstance(value.get('body'), dict)):
+                # data.attributes is the single readable current requirement.
+                attribute = value['body'].get('attribute')
+                if isinstance(attribute, dict):
+                    attribute.pop('target_description', None)
             # Eligibility is meaningful only for selectable source columns.
             # A false flag on lineage/table/target metadata confused the final
             # agent into claiming the entire source had no eligible columns.
@@ -822,7 +865,7 @@ class FastContextPlan(AdmissionContext):
         intent = ((self.store.original.get("context") or {}).get("mapping_intent") or {})
         packet["context"]["target_cards"] = {
             item["target_attribute"]: {"name": item["target_attribute"],
-                "data_type": item.get("target_data_type"), "description": item.get("target_description"),
+                "data_type": item.get("target_data_type"),
                 "logical_target_key": intent.get("logical_target_key")}
             for item in data.get("attributes") or [] if targets is None or target_name(item["target_attribute"]) in targets}
         by_record = {item["record_id"]: item for item in selectable}
@@ -840,6 +883,12 @@ class FastContextPlan(AdmissionContext):
             | {"fir:" + identity for target in self.store.targets for identity in self.store.evidence_ids(target)})
         self.global_evidence_roots.update(self.blocks.referenced_roots(packet["context"]["archived_source_inventory"]))
         packet["context"]["evidence_graph"] = self.evidence_graph()
+        if self.store.original.get('meta', {}).get('automap_packet_policy') == 'frozen-packets-v1':
+            packet['context']['evidence_citation_contract'] = {target: {
+                'allowed_evidence_ids':sorted(self.store.evidence_ids(target)),
+                'allowed_recipe_ids':sorted(self.store.recipe_ids(target)),
+                'policy':'used_learning_ids and related attribution arrays copy exact raw IDs from this target. Do not use descriptions, source-agent names, example tags or the fir: display prefix as raw IDs. Use empty arrays when no historical evidence was used.'}
+                for target in self.store.targets if targets is None or target in targets}
         self._refresh_allowed()
         mandatory_block_evidence = any(self.blocks.blocks[identity]["root_id"] in self.blocks.required_roots for identity in self.blocks.active)
         packet["context"]["auto_map_retrieval"]["evidence_block_coverage"] = {
@@ -950,10 +999,24 @@ class FastContextPlan(AdmissionContext):
         def measure_packed(value):
             self.refresh_packed_evidence(value)
             return len(wire_text(batch_messages(value)).encode("utf-8"))
+        fixed_policy = self.store.original.get('meta', {}).get('automap_packet_policy') == 'frozen-packets-v1'
         try:
-            packet = pack_context(packet, max_bytes=min(80_000, self.max_bytes),
-                measure=measure_packed,
-                trim_precedent_sql=getattr(self, "candidate_cap", 15) <= 6)
+            if fixed_policy:
+                # An unexamined full-schema name index is not mapping evidence.
+                # Keep admitted bindings/semantics and complete dependency bodies;
+                # retain the other catalog entries in the immutable run artifact.
+                deferred = [key for key in ('compact_index','archived_source_inventory')
+                    if packet['context'].pop(key, None) is not None]
+                packet['context'].pop('inventory_instruction', None)
+                packet['context']['source_inventory_coverage'] = {
+                    'retained_count':len(self.inventory_ids), 'exhaustive':False,
+                    'policy':'Only selectable_sources are admitted. Other catalog records remain retained for bounded retrieval or a focused follow-up.'}
+                packet['context_manifest'] = {'policy_version':'frozen-packets-v1', 'exhaustive':False,
+                    'budget_bytes':self.max_bytes, 'trimmed_sections':deferred}
+            else:
+                packet = pack_context(packet, max_bytes=min(80_000, self.max_bytes),
+                    measure=measure_packed,
+                    trim_precedent_sql=getattr(self, "candidate_cap", 15) <= 6)
         except ContextBudgetError as budget_error:
             # Keep completed trimming stages; admission alone owns source removal.
             packet = budget_error.packet or packet
@@ -962,7 +1025,10 @@ class FastContextPlan(AdmissionContext):
             "An explicit source assignment there is supplied business input; do not report it missing "
             "solely because other columns exist or a target suffix differs. Current explicit requirements "
             "take precedence over historical naming patterns; current binding checks still apply.")
+        self.refresh_packed_evidence(packet)
         messages = wire_messages(batch_messages(factor_fast_packet(packet,
-            max_chars=self.max_chars, max_bytes=self.max_bytes)))
+            max_chars=self.max_chars, max_bytes=self.max_bytes, fixed_policy=fixed_policy)))
+        if getattr(self, 'native_tool_hint', None):
+            messages[0]['content'].append(deepcopy(self.native_tool_hint))
         self._check_deadline()
         return messages

@@ -173,13 +173,17 @@ def test_default_settings_do_not_enable_frontend_resolution_mode():
 
 
 @pytest.mark.parametrize("failure", ["timeout", "429", "500"])
-def test_fast_proxy_http_never_retries_uncertain_worker_result(monkeypatch, failure):
+@pytest.mark.parametrize('reference',[False,True])
+def test_fast_proxy_http_never_retries_uncertain_worker_result(monkeypatch, failure, reference):
     import httpx
     from app.core.exceptions import SnowflakeAgentError
     proxy = AutoMappingProxyClient(Settings(_env_file=None, AUTO_MAPPING_SERVICE_URL="http://worker.internal:8000",
         AUTO_MAPPING_SERVICE_RETRY_ATTEMPTS=5))
     req = _request(1)
     req.meta = {"auto_map_fast_path": "v1", "_automap_deadline": time.time() + 160}
+    if reference:
+        req.meta.pop('auto_map_fast_path')
+        req.meta['_automap_packet_ref']={'version':'automap-packet-v1','batch_index':0,'receipt_digest':'a'*64}
     calls = []
     class Client:
         def __init__(self, **kwargs):
@@ -1945,7 +1949,7 @@ def test_real_fast_projection_uses_request_absolute_deadline_without_mutating_me
         with context_module.fast_projection_deadline(context_module.request_deadline(req.meta)):
             STTMBuilderService.project_agent_payload(req, client._settings)
     assert len(conversions) == 1
-    assert len(renders) == (0 if expired else 1)
+    assert len(renders) == 0  # Less than finalization reserve: do not pack doomed work.
     assert req.model_dump(mode="json") == before
     assert context_module._PROJECTION_DEADLINE.get() is None
 

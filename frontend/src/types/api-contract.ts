@@ -511,6 +511,9 @@ export type STTMBuilderEnvelopeRequest = ApiEnvelope<
 
 export type AutoMapContextBudget = {
   policy_version: string;
+  packet_version?: string | null;
+  packet_digest?: string | null;
+  message_digest?: string | null;
   exhaustive: boolean;
   final_chars: number;
   final_bytes: number;

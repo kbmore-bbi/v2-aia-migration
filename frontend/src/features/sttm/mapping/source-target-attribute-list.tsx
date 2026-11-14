@@ -204,8 +204,8 @@ const SourceTargetAttributeList = ({ embedded = false }: SourceTargetAttributeLi
         <AiaBox sx={{ mb: 1 }}>
           {autoMapButton}
           <AiaText sx={{ fontSize: '0.7rem', color: 'text.secondary', mt: .5 }}>
-            {checkedRows.length ? `Only ${checkedRows.length} checked targets. Existing definitions stay until replacements are accepted.`
-              : 'All targets reevaluated. Existing definitions stay until replacements are accepted.'}
+            {checkedRows.length ? `Only ${checkedRows.length} checked targets. Supported drafts replace current definitions. Undo restores the previous definition.`
+              : 'All targets reevaluated. Supported drafts replace current definitions. Undo restores the previous definition.'}
           </AiaText>
         </AiaBox>
         <AiaSearchbox

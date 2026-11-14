@@ -30,7 +30,7 @@ assert.equal(missingTargetMappings([blank('NAME', 'VALUE')], [blank('VALUE')])[0
 assert.deepEqual(savedMappingEvidence({unmatched_reason:'exact reason', used_learning_ids:['learn'],
   candidate_source_attributes:['cte."Name"']}), {
   proposedSqlSource:null, draftIssues:[], reconciliationWarnings:[], descriptionEdited:false,
-  aiCandidates:[], aiSuggestions:[], selectedAiCandidateId:null, aiReviewStatus:null, aiUndoSnapshot:null, validation:null,
+  aiGeneration:null, aiCandidates:[], aiSuggestions:[], selectedAiCandidateId:null, aiReviewStatus:null, aiUndoSnapshot:null, validation:null,
   unmatchedReason:'exact reason', usedLearningIds:['learn'], candidateSourceColumns:['cte."Name"'],
   usedInferenceIds:[], usedRecommendationIds:[],
 });

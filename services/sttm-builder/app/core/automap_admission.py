@@ -640,10 +640,13 @@ class ScanCallLifecycle:
                 or archive._caller.native_user != state.permit.identity.caller_id):
             raise AdmissionError('Terminal commit requires its original paired lifecycle')
         with archive.checkpoint() as checkpoint:
+            # All lifecycle writes lock the fenced operation row before standard
+            # audit/archive tables. Keep that order during terminal persistence
+            # too; publication remains atomic and invisible until COMMIT ACK.
+            gate.store.complete_on_session(checkpoint.session, state.permit, Completion.SUCCEEDED)
             checkpoint.put(reference, body)
             if checkpoint.get(reference) != body:
                 raise AdmissionError('Terminal result readback differs from exact content')
-            gate.store.complete_on_session(checkpoint.session, state.permit, Completion.SUCCEEDED)
         state.terminal_commit_acknowledged = True
 
     def record_reconciliation(self, reference: ThreadReference) -> None:

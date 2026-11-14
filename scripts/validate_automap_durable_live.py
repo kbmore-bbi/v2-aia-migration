@@ -29,6 +29,8 @@ def main():
     parser.add_argument('--warehouse', help='Existing test warehouse; does not modify the credential file')
     parser.add_argument('--control-session-capacity',type=int,choices=range(1,9),help='Explicit existing caller control-session setting for representative acceptance; does not modify configuration files')
     parser.add_argument('--generation-policy', choices=['legacy', 'draft-v3'], default='legacy')
+    parser.add_argument('--incident-fixture', action='store_true', help='37-target, six-source, 600-column prepared/job/worker acceptance')
+    parser.add_argument('--fixture-target-count', type=int, default=40, choices=range(5,41))
     parser.add_argument('--large-fixture', action='store_true', help='Sanitized 40-target representative-source fixture; requires --mixed-rules')
     parser.add_argument('--fixture-source-count', type=int, default=12, choices=range(2,288), metavar='2..287')
     parser.add_argument('--require-evidence-tool', action='store_true', help='Verify source and rule native retrieval against the retained DISPLAY_NAME FIR fixture')
@@ -41,6 +43,10 @@ def main():
     parser.add_argument('--concurrent-batches', action='store_true', help='Exercise the normal concurrent batch scheduler with mixed targets')
     parser.add_argument('--full-mapping',action='store_true',help='Map every physical column of the larger existing semantic fixture, using normal batches')
     args=parser.parse_args();logging.basicConfig(level=logging.ERROR)
+    if args.incident_fixture:
+        args.large_fixture=args.mixed_rules=args.prepared_job_path=True
+        args.fixture_source_count=6;args.fixture_target_count=37
+        args.generation_policy='draft-v3'
     from dotenv import dotenv_values
     from snowflake.snowpark import Session
     import yaml
@@ -70,6 +76,7 @@ def main():
     from app.core.automap_background_transport import BackgroundRunTransport
     original_admission_sql=SnowflakeCallAdmission._sql
     original_exchange=BackgroundRunTransport._json_exchange
+    observed_requests={}
     def observed_admission_sql(self,session,query,params=None):
         started=time.monotonic()
         with session.query_history(include_error=True) as history:
@@ -79,6 +86,7 @@ def main():
                     'query_id':item.query_id,'elapsed_ms':round((time.monotonic()-started)*1000,2)} for item in history.queries)
     def observed_exchange(self,method,url,request,**kwargs):
         if kwargs.get('model_post'):
+            observed_requests[request.shard_id]=request
             assert request.runtime_trace is not None
             assert 'operation_claim' in request.runtime_trace.snapshot()['phase_seconds'], 'Expected ownership-only runtime; pooled fallback is forbidden in this acceptance'
             body=kwargs.get('body',b'').decode('utf-8')
@@ -98,12 +106,15 @@ def main():
     BackgroundRunTransport._json_exchange=observed_exchange
     original_collect=SnowflakeReductionArchive._collect_sql
     def observed_collect(self,*args,**kwargs):
+        started=time.monotonic()
         try:return original_collect(self,*args,**kwargs)
         except Exception as exc:
             # Record types/codes only: never query text, binds or error bodies.
             report.setdefault('archive_sql_failures',[]).append({'error_type':type(exc).__name__,
                 'error_code':getattr(exc,'sql_error_code',None)})
             raise
+        finally:
+            report.setdefault('archive_operations',[]).append({'elapsed_ms':round((time.monotonic()-started)*1000,2)})
     SnowflakeReductionArchive._collect_sql=observed_collect
     config=dict(account=c['SNOWFLAKE_ACCOUNT'],user=c['SNOWFLAKE_USER'],authenticator='PROGRAMMATIC_ACCESS_TOKEN',
         token=c['SNOWFLAKE_PASSWORD'],role=c['SNOWFLAKE_ROLE'],warehouse=args.warehouse or c['SNOWFLAKE_WAREHOUSE'],
@@ -210,9 +221,26 @@ def main():
             session.sql('BEGIN ' + ' '.join(statements) + ' END').collect()
             chosen.extend({'column':f'ID_COPY_{index:02d}','data_type':'NUMBER',
                 'description':'Direct copy of the current src.ID stable identifier; no transformation or historical defaults.'}
-                for index in range(1,36))
+                for index in range(1,args.fixture_target_count-4))
             report['large_fixture']={'targets':len(chosen),'sources':1+len(large_sources),
                 'physical_sources_created':True,'data':'sanitized_three_rows_unique_id'}
+        if args.incident_fixture:
+            fields = [{'name':f'FIELD_{index:03d}', 'data_type':'VARCHAR',
+                'description':f'Unrelated source business field {index}; ' + 'Published semantic description. '*20} for index in range(597)]
+            session.sql(f'ALTER TABLE {fqn} ADD COLUMN ' + ','.join(item['name']+' VARCHAR' for item in fields)).collect()
+            record['semantic_model']['attributes'].extend(fields)
+            # All selectable outputs really exist in the isolated table.
+            catalog.extend({'column':item['name'],'data_type':item['data_type'],'description':item['description']} for item in fields)
+            pattern_rows=patterns.extract_document_patterns(asset_id='isolated-incident-precedents',project_id='1',
+                evidence_class='validated_mapping',base_confidence=.9,parsed_document={
+                    'target_table':namespace+'.LOGICAL_IDENTITY_TARGET','source_tables':[fqn],
+                    'column_mappings':[{'target_alias':item['column'],'source_columns':['src.ID'],
+                        'transformation':'src.ID','field_definition':('Direct stable identifier precedent and population rationale. '*52)}
+                        for item in chosen if item['column'].startswith('ID_COPY_')]})
+            patterns.upsert_patterns([item.model_copy(update={'validation_status':'validated'}) for item in pattern_rows])
+            report['incident_fixture']={'targets':37,'sources':6,'driver_columns':600,
+                'precedent_payload_bytes':sum(len(json.dumps(item.model_dump(mode='json')).encode()) for item in pattern_rows),
+                'sanitized':True,'actual_catalog_columns':True}
         if args.mixed_rules:
             target_columns = ','.join('"' + item['column'] + '" ' + item['data_type'] for item in chosen)
             session.sql(f'CREATE TRANSIENT TABLE {namespace}.LOGICAL_IDENTITY_TARGET ({target_columns})').collect()
@@ -430,12 +458,18 @@ def main():
                 alias=f'source_{index:03d}'
                 payload['context']['semantic_context'].append({'table':extra,'semantic_model':{
                     'description':'Auxiliary sanitized contact identity reference; primary current driver src retains population.',
-                    'attributes':record['semantic_model']['attributes']}})
+                    'attributes':record['semantic_model']['attributes'][:3]}})
                 payload['context']['relation_graph']['nodes'].append({'relation_id':alias,'alias':alias,
                     'kind':'PHYSICAL_TABLE','table':extra,
-                    'output_columns':[{'name':v['column'],'data_type':v['data_type']} for v in catalog]})
+                    'output_columns':[{'name':v['column'],'data_type':v['data_type']} for v in catalog[:3]]})
                 payload['context']['relation_graph']['edges'].append({'edge_id':alias,'left_relation_id':'src',
                     'right_relation_id':alias,'join_type':'LEFT','conditions':[{'left_column':'ID','right_column':'ID','operator':'='}]})
+        if args.incident_fixture:
+            payload['context']['relation_graph']['nodes'].append({'relation_id':'cte_current','alias':'cte_current','kind':'CTE',
+                'sql_text':f'SELECT ID FROM {fqn}','output_columns':[{'name':'ID','data_type':'NUMBER'}],
+                'parent_relation_ids':['src']})
+            payload['context']['workspace_context'].update(raw_mapping_sql=f'SELECT src.ID AS ID FROM {fqn} src',
+                mapping_sql=f'SELECT src.ID AS ID FROM {fqn} src')
         baseline_row = None
         driving_id = 'src'
         if args.workspace_request:
@@ -489,8 +523,8 @@ def main():
         if args.scenario in {'sql-upload','cte'}:
             baseline_row=payload['context']['workspace_context']['mapping_rows'][0]
         if args.prepared_job_path:
-            if not args.workspace_request:
-                raise ValueError('Prepared job acceptance requires an authorized workspace request')
+            if not args.workspace_request and not args.incident_fixture:
+                raise ValueError('Prepared job acceptance requires an authorized workspace request or isolated incident fixture')
             from scripts.validate_automap_prepared_job import run
             return run(settings=settings, session=session, independent=independent, payload=payload,
                 agent=agent, caller=service._parallel_caller, report=report, namespace=namespace,
@@ -681,6 +715,8 @@ def main():
         report.update(status='failed',error_type=type(exc).__name__,error_code=getattr(exc,'errno',None))
         raise
     finally:
+        report['observed_runtime_calls']=[{'shard_id':key,'target_ids':list(value.target_ids),
+            **value.runtime_trace.snapshot()} for key,value in observed_requests.items()]
         from app.core.automap_run_recovery import recovery_coordinator
         recovery_coordinator.stop()
         from app.core.snowflake import close_write_pools

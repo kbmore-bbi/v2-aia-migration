@@ -19,6 +19,7 @@ from app.auth.models import AppPersona
 from app.core.agent_payload_budget import AgentPayloadBudgetError, budget_agent_payload
 from app.core.automap_batch import FAST_INTEGRATION_VERSION, fast_project_enabled
 from app.core.automap_row_candidates import SCORING_POLICY_VERSION, SCORING_META_KEY
+from app.core.automap_stored_json import store_json
 from app.core.config import Settings
 from app.core.exceptions import ContextPrecedentUnavailableError, SnowflakeAgentError
 from app.core.snowflake import SnowflakeClient, get_local_transaction_pool
@@ -51,7 +52,7 @@ _MIN_CONTEXT_PRESERVING_BATCH = 4
 _RESOLUTION_PLAN_KEY = "_automap_resolution_plan"
 _RESOLUTION_VERSION = FAST_INTEGRATION_VERSION
 _RESOLUTION_DEADLINE_SECONDS = 180.0
-_PREFLIGHT_VERSION = "fast-target-preflight-v6-evidence-review-budget"
+_PREFLIGHT_VERSION = "fast-target-preflight-v7-frozen-packets"
 _PREFLIGHT_BUDGET_CODE = "AUTO_MAP_PREFLIGHT_BUDGET_EXCEEDED"
 _PREFLIGHT_DEADLINE_CODE = "AUTO_MAP_PREFLIGHT_DEADLINE_EXCEEDED"
 
@@ -137,7 +138,7 @@ class AutoMappingProxyClient:
     @staticmethod
     def _without_resolution_meta(meta):
         return {key: value for key, value in meta.items() if key not in {
-            _RESOLUTION_PLAN_KEY, "_automap_deadline", "auto_map_deadline_at", "automap_preserved_targets",
+            _RESOLUTION_PLAN_KEY, "_automap_frozen_packet", "_automap_packet_ref", "_automap_deadline", "auto_map_deadline_at", "automap_preserved_targets",
             "auto_mapping_review", "automap_baseline_preservation", "automap_resolution",
             "auto_map_parent_resolution_version", "auto_map_fast_path", "_automap_acceptance",
             "_automap_call_tracking", "_automap_fast_handoff", "auto_map_prepared_readonly", "automap_generation_policy", "automap_rules_policy",
@@ -175,6 +176,8 @@ class AutoMappingProxyClient:
         if fast_project_enabled(self._settings, req.context.project_id):
             meta['automap_generation_policy'] = 'draft-v3'
             meta['automap_rules_policy'] = 'rules-v2'
+            if not isinstance(req.meta.get('_automap_acceptance'), _BackendAcceptance):
+                meta['automap_packet_policy'] = 'frozen-packets-v1'
         return req.model_copy(update={"meta": meta})
 
     @staticmethod
@@ -251,7 +254,7 @@ class AutoMappingProxyClient:
             raise SnowflakeAgentError("Frozen Auto-map prepared handoff changed")
         if "preflight" in plan or "preflight_hash" in plan:
             if (not isinstance(plan.get("preflight"), dict)
-                    or plan["preflight"].get("version") != _PREFLIGHT_VERSION
+                    or plan["preflight"].get("version") not in {_PREFLIGHT_VERSION, "fast-target-preflight-v6-evidence-review-budget"}
                     or plan.get("preflight_hash") != self._resolution_digest(plan["preflight"])):
                 raise SnowflakeAgentError("Frozen Auto-map preflight changed; start a new job")
         return plan
@@ -268,8 +271,22 @@ class AutoMappingProxyClient:
         if mode is None:
             return req
         deadline_at = meta["_automap_acceptance"]["deadline_at"]
-        from app.core.automap_deterministic import resolve_authored_targets
-        resolution = resolve_authored_targets(req, project_attributes=project_attributes if project_attributes is not None else [])
+        from app.core.automap_deterministic import resolve_authored_targets, regeneration_targets
+        if req.meta.get('automap_packet_policy') == 'frozen-packets-v1' and mode in {'reeval_all', 'reeval_selected'}:
+            resolution = regeneration_targets(req)
+            if mode == 'reeval_selected':
+                # Compatibility callers may send all rows with a checked subset.
+                # Only untouched rows need the historical preservation proof.
+                selected = set(req.meta.get('auto_map_reevaluate_targets') or [])
+                untouched = [item for item in req.data.attributes if item.target_attribute not in selected]
+                if untouched:
+                    from dataclasses import replace
+                    previous = resolve_authored_targets(req.model_copy(update={'data':req.data.model_copy(update={'attributes':untouched})}),
+                        project_attributes=project_attributes if project_attributes is not None else [])
+                    by_name = {item.attribute.target_attribute:item for item in previous.targets}
+                    resolution = replace(resolution, targets=tuple(by_name.get(item.attribute.target_attribute,item) for item in resolution.targets))
+        else:
+            resolution = resolve_authored_targets(req, project_attributes=project_attributes if project_attributes is not None else [])
         selected = set(req.meta.get("auto_map_reevaluate_targets") or [])
         scope = set(req.meta.get("auto_map_target_scope") or [item.target_attribute for item in req.data.attributes])
         entries = []
@@ -278,7 +295,7 @@ class AutoMappingProxyClient:
             reevaluate = name in scope and (mode == "reeval_all" or (mode == "reeval_selected" and name in selected))
             # Presence is not validity: unfinished authored text still needs review.
             # Exclude empty UI/legacy labels, not explicit values (including "").
-            has_baseline = bool(resolution.mapping_sql or resolution.raw_mapping_sql or any(
+            has_baseline = bool(any(
                 any(column.strip() for column in row.source_columns) or (row.expression or "").strip()
                 or row.constant_value is not None or (row.attribute_name or "").strip()
                 or (row.natural_language_rule or "").strip()
@@ -303,7 +320,8 @@ class AutoMappingProxyClient:
         from app.core.automap_prepared_evidence import trusted
         artifact = trusted(req)
         if artifact is not None:
-            plan["prepared_automap"] = deepcopy(artifact)
+            from app.core.automap_stored_json import store_json
+            plan["prepared_automap"] = store_json(artifact)
         return req.model_copy(update={"meta": {**meta, _RESOLUTION_PLAN_KEY: plan}})
 
     def _restore_resolution(self, req):
@@ -885,7 +903,7 @@ class AutoMappingProxyClient:
             "pipeline_version": "v2" if self._settings.auto_map_pipeline_v2 else "legacy_adapter",
             "batch_strategy": self._batch_identity(req, list(req.data.attributes or []))
                 if (self._settings.automap_context_retrieval_v1 or self._trusted_resolution_plan(req)) and not prepare else None,
-            "prepared_automap": deepcopy(getattr(req.context._prepared_automap, 'body', None)),
+            "prepared_automap": store_json(getattr(req.context._prepared_automap, 'body', None)),
             "request_envelope": (
                 req.model_dump(mode="json")
                 if self._settings.auto_map_pipeline_v2
@@ -1038,6 +1056,7 @@ class AutoMappingProxyClient:
                     persisted_partials = list(record.get("partial_responses") or [])
                     if persisted_partials:
                         invoke_kwargs["resume_partials"] = persisted_partials
+                    req._automap_durable_receipt = True  # Enriched request and preflight receipts ACKed above.
                     response = self._invoke_with_headers(
                         req,
                         headers=headers,
@@ -1805,10 +1824,16 @@ class AutoMappingProxyClient:
             # never shadow mutable status, ownership, recovery or lease metadata.
             exact = {key: record[key] for key in
                      ("request_envelope", "partial_responses", "response") if key in record}
-            stored = {**record, "_automap_exact_json": {
-                "encoding": "automap-exact-json-v1",
-                "json": json.dumps(exact, separators=(",", ":"), default=str, allow_nan=False),
-            }}
+            modern = ((record.get('request_envelope') or {}).get('meta') or {}).get('automap_packet_policy') == 'frozen-packets-v1'
+            if modern:
+                from app.core.automap_stored_json import store_json, job_section_storage
+                stored = {**record, **job_section_storage(exact), '_automap_exact_json': {
+                    'encoding':'automap-exact-json-v2', 'payload':store_json(exact, force=True, preserve_order=True)}}
+            else:
+                stored = {**record, "_automap_exact_json": {
+                    "encoding": "automap-exact-json-v1",
+                    "json": json.dumps(exact, separators=(",", ":"), default=str, allow_nan=False),
+                }}
             payload = json.dumps(stored, separators=(",", ":"), default=str)
             sql = f"""
                 MERGE INTO {table} target
@@ -1852,7 +1877,8 @@ class AutoMappingProxyClient:
                     source.AGENT_SPEC_HASHES, source.JOB_STATE
                 )
             """
-            affected = active_session.sql(
+            from app.core.automap_storage_sql import collect_storage_sql
+            affected = collect_storage_sql(active_session,
                 sql,
                 params=[
                     str(record.get("job_id") or ""),
@@ -1865,7 +1891,7 @@ class AutoMappingProxyClient:
                     json.dumps(record.get("agent_spec_hashes") or {}, separators=(",", ":")),
                     payload,
                 ],
-            ).collect()
+            )
             if required and self._resolution_job(record):
                 values = []
                 for row in affected:
@@ -1904,7 +1930,14 @@ class AutoMappingProxyClient:
         if "_automap_exact_json" not in state:
             return state  # Legacy records retain all existing hash checks.
         wrapper = state.pop("_automap_exact_json")
-        if (not isinstance(wrapper, dict) or set(wrapper) != {"encoding", "json"}
+        modern = isinstance(wrapper, dict) and wrapper.get('encoding') == 'automap-exact-json-v2'
+        if modern:
+            if set(wrapper) != {'encoding','payload'}:
+                raise ValueError('Invalid Auto-map exact JSON encoding')
+            from app.core.automap_stored_json import load_stored, job_section_storage
+            exact_v2 = load_stored(wrapper['payload'])
+            state.update(job_section_storage({key:state[key] for key in ('request_envelope','partial_responses','response') if key in state}, restore=True))
+        elif (not isinstance(wrapper, dict) or set(wrapper) != {"encoding", "json"}
                 or wrapper["encoding"] != "automap-exact-json-v1"
                 or not isinstance(wrapper["json"], str)):
             raise ValueError("Invalid Auto-map exact JSON encoding")
@@ -1937,7 +1970,7 @@ class AutoMappingProxyClient:
                 return type(projected) in (int, float) and projected == exact
             return type(projected) is type(exact) and projected == exact
 
-        exact = json.loads(wrapper["json"], object_pairs_hook=unique_object,
+        exact = exact_v2 if modern else json.loads(wrapper["json"], object_pairs_hook=unique_object,
                            parse_constant=invalid_constant, parse_float=finite_float)
         sections = {"request_envelope": dict, "partial_responses": list, "response": dict}
         if not isinstance(exact, dict) or set(exact) != set(state).intersection(sections):
@@ -1967,7 +2000,8 @@ class AutoMappingProxyClient:
                 own_client = self._open_job_client(headers)
                 active_session = own_client.session
             table = self._settings.qualify_metadata_object_name("TBL_AUTO_MAP_JOBS")
-            rows = active_session.sql(
+            from app.core.automap_storage_sql import collect_storage_sql
+            rows = collect_storage_sql(active_session,
                 f"""
                 SELECT JOB_STATE
                 FROM {table}
@@ -1977,7 +2011,7 @@ class AutoMappingProxyClient:
                 LIMIT 1
                 """,
                 params=[job_id, owner],
-            ).collect()
+            )
             if not rows:
                 return None
             row = rows[0].as_dict() if hasattr(rows[0], "as_dict") else dict(rows[0])
@@ -2153,6 +2187,10 @@ class AutoMappingProxyClient:
                             "meta": {
                                 **req.meta,
                                 "auto_mapping_batch_index": index,
+                                **({"_automap_frozen_packet": preflight["batches"][index]["frozen_packet"],
+                                    "_automap_fast_handoff": {**req.meta["_automap_fast_handoff"],
+                                        "packet_digest": preflight["batches"][index]["frozen_packet"]["receipt_digest"]}}
+                                   if preflight and preflight["batches"][index].get("frozen_packet") and isinstance(req.meta.get("_automap_fast_handoff"), dict) else {}),
                                 # Each batch runs its own complex-transformation
                                 # stage; nothing resumes a deferred one, so a
                                 # deferral left CAST/CONCAT/lookup rows as Direct.
@@ -2878,7 +2916,7 @@ class AutoMappingProxyClient:
             "limits": {"chars": self._settings.agent_outbound_message_max_chars,
                 "bytes": self._settings.agent_outbound_message_max_bytes,
                 "batch_count": self._settings.automap_context_batch_count,
-                "preflight_version": _PREFLIGHT_VERSION,
+                "preflight_version": (plan.get("preflight") or {}).get("version", _PREFLIGHT_VERSION),
                 "revision": self._settings.automap_fast_canary_revision},
         })
         cached = plan.get("preflight")
@@ -2895,6 +2933,7 @@ class AutoMappingProxyClient:
                 batch = pending.pop()
                 batch_req = req.model_copy(update={"data": req.data.model_copy(update={"attributes": batch})})
                 entry = {"target_attributes": [item.target_attribute for item in batch]}
+                packet_started = time.perf_counter()
                 try:
                     check_deadline()
                     try:
@@ -2920,7 +2959,23 @@ class AutoMappingProxyClient:
                         continue
                     entry.update(status="locally_blocked", rejection=self._preflight_budget_diagnostic(exc), diagnostics={})
                 else:
-                    entry.update(status="ready", rejection=None, diagnostics=deepcopy(projected.diagnostics))
+                    sizing = projected.diagnostics.get("fast_preflight") or {}
+                    if sizing.get("requires_target_subdivision") or sizing.get("essential_contract_overflow") or sizing.get("input_sizing_ready") is False:
+                        if len(batch) > 1:
+                            midpoint = len(batch) // 2
+                            pending.extend((batch[midpoint:], batch[:midpoint]))
+                            continue
+                        entry.update(status="locally_blocked", rejection={
+                            "code": _PREFLIGHT_BUDGET_CODE, "stage": "target_batch_preflight",
+                            "reason": "essential_contract_overflow", "model_call_count":0,
+                            "complete_coverage":False}, diagnostics=deepcopy(projected.diagnostics))
+                    else:
+                        entry.update(status="ready", rejection=None, diagnostics=deepcopy(projected.diagnostics))
+                        if isinstance(getattr(projected, 'frozen_packet', None), dict):
+                            from app.core.automap_stored_json import store_json
+                            entry['frozen_packet'] = store_json(projected.frozen_packet, public_keys=(
+                                'version','receipt_digest','message_digest','input_digest','final_chars','final_bytes','limits'))
+                entry['phase_timings_ms'] = {'projection_sizing_and_receipt': round((time.perf_counter() - packet_started) * 1000, 2)}
                 entries.append(entry)
             cached = {"version": _PREFLIGHT_VERSION, "binding_hash": binding, "batches": entries}
             # Only the server-owned marker is mutated. Caller envelopes never
@@ -3326,6 +3381,10 @@ class AutoMappingProxyClient:
         headers: dict[str, str],
         batch_index: int,
     ) -> STTMBuilderResponse:
+        if (req._automap_durable_receipt and self._settings.automap_durable_runs_v2
+                and isinstance(req.meta.get('_automap_frozen_packet'), dict)):
+            from app.core.automap_frozen_packet import worker_reference
+            req = worker_reference(req)
         req, budget_diagnostics = self._budget_batch_request(req)
         payload = req.to_worker_payload()
         payload.get("meta", {}).pop(_RESOLUTION_PLAN_KEY, None)
@@ -3340,7 +3399,8 @@ class AutoMappingProxyClient:
             budget_diagnostics["compacted"],
         )
         last_error: Exception | None = None
-        attempts = 1 if req.meta.get("auto_map_fast_path") == "v1" else self._retry_attempts
+        attempts = 1 if (req.meta.get("auto_map_fast_path") == "v1"
+            or req.meta.get('_automap_packet_ref') is not None) else self._retry_attempts
         if self._base_url == "inprocess":
             # Local/integration compatibility adapter: exercise the private worker
             # ASGI application without opening a second listening socket. SPCS keeps
@@ -3356,7 +3416,12 @@ class AutoMappingProxyClient:
             )
             for attempt in range(1, attempts + 1):
                 self._remaining_worker_timeout(req)
-                with TestClient(worker_app) as client:
+                from contextlib import nullcontext
+                managed_client = getattr(self, '_local_worker_client', None)
+                # Acceptance/local hosts can own one worker application lifespan
+                # for all concurrent batches, like a continuously running SPCS
+                # worker. This handle is never accepted from request metadata.
+                with (nullcontext(managed_client) if managed_client is not None else TestClient(worker_app)) as client:
                     response = client.post(
                         "/api/v1/auto-mapping/invoke",
                         headers=self._fresh_worker_headers(headers),

@@ -31,6 +31,10 @@ export function savedMappingEvidence(row: Record<string, unknown>) {
     draftIssues: (Array.isArray(row.draft_issues) ? row.draft_issues : []) as MappingState['draftIssues'],
     reconciliationWarnings: strings('reconciliation_warnings', 'RECONCILIATION_WARNINGS'),
     descriptionEdited: row.description_edited === true,
+    aiGeneration: row.ai_generation && typeof row.ai_generation === "object"
+      && typeof (row.ai_generation as Record<string, unknown>).generationId === "string"
+      && ["applied", "replaced", "unchanged", "held", "unsupported"].includes(String((row.ai_generation as Record<string, unknown>).outcome))
+      ? row.ai_generation as MappingState["aiGeneration"] : null,
     aiCandidates: (Array.isArray(row.ai_candidates) ? row.ai_candidates : []) as AutoMapCandidate[],
     aiSuggestions: (Array.isArray(row.ai_suggestions) ? row.ai_suggestions : []) as AutoMapSuggestion[],
     selectedAiCandidateId: typeof row.selected_ai_candidate_id === "string" ? row.selected_ai_candidate_id : null,
