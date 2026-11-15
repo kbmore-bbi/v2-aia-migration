@@ -647,3 +647,13 @@ def test_source_and_transformation_packets_separate_display_names_from_execution
     packet=transformation_packet(raw,factor=False)
     assert packet['context']['execution_display_names']==names
     assert packet['context']['relation_graph']['nodes'][0]['alias']=='src'
+
+
+def test_model_proposed_join_is_prefilled_only_after_current_output_binding_checks():
+    req=join_request()
+    mapping,_=validate(option(suggestions=[{'kind':'relationship','message':'Use this model-proposed lookup.',
+        'join_recommendation':{'left_relation_id':'D.S.T','right_relation_id':'D.S.LOOKUP','join_type':'LEFT',
+        'conditions':[{'left_column':'src.NAME','right_column':'lookup.ID','operator':'=','connector':'AND'}]}}]),req=req)
+    rec=mapping.suggestions[0].join_recommendation
+    assert rec.join_type=='LEFT' and rec.conditions==[{'left_column':'NAME','right_column':'ID','operator':'=','connector':'AND'}]
+    assert mapping.suggestions[0].origin=='model' and not req.context.relation_graph.edges

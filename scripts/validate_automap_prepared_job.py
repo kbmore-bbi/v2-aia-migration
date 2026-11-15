@@ -28,7 +28,7 @@ def read_saved_job(session, independent, namespace, job_id):
             return collect_storage_sql(fresh,sql,[job_id])[0]['JOB_STATE']
 
 
-def run(*, settings, session, independent, payload, agent, caller, report, namespace, control_factory=None):
+def run(*, settings, session, independent, payload, agent, caller, report, namespace, control_factory=None, run_limit=None):
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
     from app import api
@@ -71,8 +71,13 @@ def run(*, settings, session, independent, payload, agent, caller, report, names
     if incident:
         # Sanitized published metadata only, inside this disposable namespace.
         from app.core.semantic_model import _merge_row
-        settings=settings.model_copy(update={'snowflake_semantic_model_table':namespace+'.TBL_SEMANTIC_MODELS'})
-        for item in payload['context']['semantic_context']:
+        registry=namespace+'.TBL_SEMANTIC_MODELS'
+        if report.get('semantic_coverage')=='none':
+            registry=namespace+'.TBL_EMPTY_ACCEPTANCE_SEMANTIC_MODELS'
+            session.sql(f'CREATE TABLE IF NOT EXISTS {registry} LIKE {namespace}.TBL_SEMANTIC_MODELS').collect()
+            assert session.sql(f'SELECT COUNT(*) AS N FROM {registry}').collect()[0]['N']==0
+        settings=settings.model_copy(update={'snowflake_semantic_model_table':registry})
+        for item in ([] if report.get('semantic_coverage')=='none' else payload['context']['semantic_context']):
             table=item['table']
             _merge_row(session,namespace+'.TBL_SEMANTIC_MODELS','TABLE',table['database'],table['schema'],table['table'],'',item['semantic_model'],'isolated-published-fixture')
         session.sql(f"INSERT INTO {namespace}.TBL_PROJECT_ATTRIBUTES (ATTRIBUTE_ID,PROJECT_ID,ATTRIBUTE_NAME,ATTRIBUTE_TYPE,ATTRIBUTE_VALUE,STATUS) SELECT 'firm-prefix','1','FirmPrefix','VARCHAR','TEST-','ACTIVE' WHERE NOT EXISTS (SELECT 1 FROM {namespace}.TBL_PROJECT_ATTRIBUTES WHERE ATTRIBUTE_ID='firm-prefix')").collect()
@@ -175,7 +180,11 @@ def run(*, settings, session, independent, payload, agent, caller, report, names
                 'semantic_registry_version':prepared[0].get('semantic_registry_version'),
                 'durable':all(r.get('cache_persisted') for r in prepared),
                 'readiness':prepared[0].get('automap_readiness')}
-            for index in range(3 if incident else 2):
+            scenario_count=3 if incident else 2
+            if run_limit is not None:
+                if type(run_limit) is not int or not 1<=run_limit<=scenario_count:raise ValueError('Invalid acceptance run limit')
+                scenario_count=run_limit
+            for index in range(scenario_count):
                 if index:
                     # Emulate another replica: clear memory; hydrate the durable handle.
                     invalidate_prepared_workspace_context_cache()

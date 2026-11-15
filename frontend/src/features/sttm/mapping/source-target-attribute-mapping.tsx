@@ -112,7 +112,6 @@ const DIRECT_LIKE_MAPPING_TYPES = new Set([
   MAPPING_TYPE_TRIM,
 ]);
 
-const AUTO_MAP_NOTICE_HIDE_MS = 8000;
 const AUTO_MAP_NOTICE_DOT_COLOR: Record<string, string> = {
   success: '#4ade80',
   warning: '#fbbf24',
@@ -383,13 +382,7 @@ const SourceTargetAttributeMapping = () => {
     return () => window.removeEventListener('sttm:review-row',focus);
   }, [reviewSearch, mappings.length]);
 
-  // The completion result stays in the Auto-map status block; only a clean
-  // success hides itself, results needing review wait to be dismissed.
-  useEffect(() => {
-    if (autoMapCompletionNotice?.severity !== 'success') return undefined;
-    const timer = window.setTimeout(dismissAutoMapCompletionNotice, AUTO_MAP_NOTICE_HIDE_MS);
-    return () => window.clearTimeout(timer);
-  }, [autoMapCompletionNotice, dismissAutoMapCompletionNotice]);
+  // Keep completion counts available until explicitly dismissed or the next run.
 
   const [columnFilters, setColumnFilters] = useState<MappingColumnFilters>(EMPTY_COLUMN_FILTERS);
   const [page, setPage] = useState(0);

@@ -1,0 +1,2320 @@
+{
+  "release": "v10",
+  "date": "2026-11-15",
+  "regressions": {
+    "backend_full_suite_passed": 5828,
+    "backend_skipped": 32,
+    "backend_seconds": 315.57,
+    "subsequent_focused_backend_passed": 108,
+    "frontend_passed": 555,
+    "typescript": "passed",
+    "baseline_3_reconstruction_typescript": "passed"
+  },
+  "native_discovery": {
+    "status": "passed",
+    "queries": [
+      "01c86e3c-0109-d32e-0004-c62a0be13a66",
+      "01c86e3c-0109-ca35-0004-c62a0be18532"
+    ],
+    "runs": [
+      {
+        "status": "succeeded",
+        "seconds": 0.871,
+        "metrics": {
+          "metadata_scans": 1,
+          "candidate_count": 1
+        }
+      },
+      {
+        "status": "succeeded",
+        "seconds": 1.541,
+        "metrics": {
+          "metadata_scans": 1,
+          "candidate_count": 1
+        }
+      },
+      {
+        "status": "succeeded",
+        "seconds": 0.0,
+        "metrics": {
+          "metadata_scans": 0,
+          "candidate_count": 1
+        }
+      }
+    ],
+    "account_scan_count": 0
+  },
+  "acceptance_path": "HTTP prepare -> HTTP durable job -> actual private worker endpoint -> native source/rule agents",
+  "execution_context_seeded": false,
+  "agent_spec_manifest": {
+    "manifest_version": "1.0",
+    "agents": {
+      "AGT_SOURCE_MAPPING": {
+        "file": "agent_spec_source_mapping.yaml",
+        "sha256": "f3266022a5153b48e6aa6f3e04712194c2f7aab94a26abb862a44879eb96a729"
+      },
+      "AGT_TRANSFORMATION_RULE": {
+        "file": "agent_spec_transformation_rule.yaml",
+        "sha256": "7adfa5e0bb221571b9f390d3e9ac393a46808e34ba37905ac41a41b158e7294c"
+      },
+      "AGT_STTM_BUILDER": {
+        "file": "agent_spec_sttm_builder.yaml",
+        "sha256": "71e6f0cb50e82466dddecacf337c3d2d017de56556adc75802b244829ec74219"
+      }
+    }
+  },
+  "native_warm_runs": [
+    {
+      "scenario": "existing",
+      "job_id": "4df2eef6-15b9-56c1-8acc-f3f6445201be",
+      "status": "completed",
+      "clicked_at": "2026-11-15T16:09:08.200656+00:00",
+      "elapsed_seconds": 222.01,
+      "preparation_ms": 16420.99,
+      "mapping_count": 37,
+      "confidence_scores": {
+        "ID": 0.95,
+        "DISPLAY_NAME": 0.79,
+        "FIRM_VALUE": 0.95,
+        "VALUE_CASE": 0.9,
+        "OWNERNAME": 0.79,
+        "ID_COPY_01": 0.79,
+        "ID_COPY_02": 0.79,
+        "ID_COPY_03": 0.79,
+        "ID_COPY_04": 0.79,
+        "ID_COPY_05": 0.79,
+        "ID_COPY_06": 0.79,
+        "ID_COPY_07": 0.79,
+        "ID_COPY_08": 0.79,
+        "ID_COPY_09": 0.79,
+        "ID_COPY_10": 0.79,
+        "ID_COPY_11": 0.79,
+        "ID_COPY_12": 0.79,
+        "ID_COPY_13": 0.79,
+        "ID_COPY_14": 0.79,
+        "ID_COPY_15": 0.79,
+        "ID_COPY_16": 0.79,
+        "ID_COPY_17": 0.79,
+        "ID_COPY_18": 0.79,
+        "ID_COPY_19": 0.79,
+        "ID_COPY_20": 0.79,
+        "ID_COPY_21": 0.79,
+        "ID_COPY_22": 0.79,
+        "ID_COPY_23": 0.79,
+        "ID_COPY_24": 0.79,
+        "ID_COPY_25": 0.79,
+        "ID_COPY_26": 0.79,
+        "ID_COPY_27": 0.79,
+        "ID_COPY_28": 0.79,
+        "ID_COPY_29": 0.79,
+        "ID_COPY_30": 0.79,
+        "ID_COPY_31": 0.79,
+        "ID_COPY_32": 0.79
+      },
+      "rules": {
+        "ID": {
+          "stage": "direct",
+          "sql": null
+        },
+        "DISPLAY_NAME": {
+          "stage": "rule_complete",
+          "sql": "$FirmPrefix || COALESCE(TRIM(src.NAME), 'Unknown')"
+        },
+        "FIRM_VALUE": {
+          "stage": "value",
+          "sql": null
+        },
+        "VALUE_CASE": {
+          "stage": "rule_complete",
+          "sql": "CASE WHEN $FirmPrefix = 'TEST-' THEN 'Test firm' ELSE 'Other firm' END"
+        },
+        "OWNERNAME": {
+          "stage": "value",
+          "sql": null
+        },
+        "ID_COPY_01": {
+          "stage": "direct",
+          "sql": null
+        },
+        "ID_COPY_02": {
+          "stage": "direct",
+          "sql": null
+        },
+        "ID_COPY_03": {
+          "stage": "direct",
+          "sql": null
+        },
+        "ID_COPY_04": {
+          "stage": "direct",
+          "sql": null
+        },
+        "ID_COPY_05": {
+          "stage": "direct",
+          "sql": null
+        },
+        "ID_COPY_06": {
+          "stage": "direct",
+          "sql": null
+        },
+        "ID_COPY_07": {
+          "stage": "direct",
+          "sql": null
+        },
+        "ID_COPY_08": {
+          "stage": "direct",
+          "sql": null
+        },
+        "ID_COPY_09": {
+          "stage": "direct",
+          "sql": null
+        },
+        "ID_COPY_10": {
+          "stage": "direct",
+          "sql": null
+        },
+        "ID_COPY_11": {
+          "stage": "direct",
+          "sql": null
+        },
+        "ID_COPY_12": {
+          "stage": "direct",
+          "sql": null
+        },
+        "ID_COPY_13": {
+          "stage": "direct",
+          "sql": null
+        },
+        "ID_COPY_14": {
+          "stage": "direct",
+          "sql": null
+        },
+        "ID_COPY_15": {
+          "stage": "direct",
+          "sql": null
+        },
+        "ID_COPY_16": {
+          "stage": "direct",
+          "sql": null
+        },
+        "ID_COPY_17": {
+          "stage": "direct",
+          "sql": null
+        },
+        "ID_COPY_18": {
+          "stage": "direct",
+          "sql": null
+        },
+        "ID_COPY_19": {
+          "stage": "direct",
+          "sql": null
+        },
+        "ID_COPY_20": {
+          "stage": "direct",
+          "sql": null
+        },
+        "ID_COPY_21": {
+          "stage": "direct",
+          "sql": null
+        },
+        "ID_COPY_22": {
+          "stage": "direct",
+          "sql": null
+        },
+        "ID_COPY_23": {
+          "stage": "direct",
+          "sql": null
+        },
+        "ID_COPY_24": {
+          "stage": "direct",
+          "sql": null
+        },
+        "ID_COPY_25": {
+          "stage": "direct",
+          "sql": null
+        },
+        "ID_COPY_26": {
+          "stage": "direct",
+          "sql": null
+        },
+        "ID_COPY_27": {
+          "stage": "direct",
+          "sql": null
+        },
+        "ID_COPY_28": {
+          "stage": "direct",
+          "sql": null
+        },
+        "ID_COPY_29": {
+          "stage": "direct",
+          "sql": null
+        },
+        "ID_COPY_30": {
+          "stage": "direct",
+          "sql": null
+        },
+        "ID_COPY_31": {
+          "stage": "direct",
+          "sql": null
+        },
+        "ID_COPY_32": {
+          "stage": "direct",
+          "sql": null
+        }
+      },
+      "ui_completion": {
+        "requested": 37,
+        "processed": 37,
+        "supportedProposals": 37,
+        "newMappings": 0,
+        "replaced": 0,
+        "unchanged": 37,
+        "heldForEdits": 0,
+        "withoutSupportedProposal": 0,
+        "newProposals": 0,
+        "replacementProposals": 37,
+        "preservedDefinitions": 37,
+        "unresolved": 0
+      },
+      "sample_output_rows": [
+        {
+          "ID": 1,
+          "DISPLAY_NAME": "TEST-Alice",
+          "FIRM_VALUE": "TEST-",
+          "VALUE_CASE": "Test firm",
+          "OWNERNAME": null,
+          "ID_COPY_01": 1,
+          "ID_COPY_02": 1,
+          "ID_COPY_03": 1,
+          "ID_COPY_04": 1,
+          "ID_COPY_05": 1,
+          "ID_COPY_06": 1,
+          "ID_COPY_07": 1,
+          "ID_COPY_08": 1,
+          "ID_COPY_09": 1,
+          "ID_COPY_10": 1,
+          "ID_COPY_11": 1,
+          "ID_COPY_12": 1,
+          "ID_COPY_13": 1,
+          "ID_COPY_14": 1,
+          "ID_COPY_15": 1,
+          "ID_COPY_16": 1,
+          "ID_COPY_17": 1,
+          "ID_COPY_18": 1,
+          "ID_COPY_19": 1,
+          "ID_COPY_20": 1,
+          "ID_COPY_21": 1,
+          "ID_COPY_22": 1,
+          "ID_COPY_23": 1,
+          "ID_COPY_24": 1,
+          "ID_COPY_25": 1,
+          "ID_COPY_26": 1,
+          "ID_COPY_27": 1,
+          "ID_COPY_28": 1,
+          "ID_COPY_29": 1,
+          "ID_COPY_30": 1,
+          "ID_COPY_31": 1,
+          "ID_COPY_32": 1
+        },
+        {
+          "ID": 2,
+          "DISPLAY_NAME": "TEST-Bob",
+          "FIRM_VALUE": "TEST-",
+          "VALUE_CASE": "Test firm",
+          "OWNERNAME": null,
+          "ID_COPY_01": 2,
+          "ID_COPY_02": 2,
+          "ID_COPY_03": 2,
+          "ID_COPY_04": 2,
+          "ID_COPY_05": 2,
+          "ID_COPY_06": 2,
+          "ID_COPY_07": 2,
+          "ID_COPY_08": 2,
+          "ID_COPY_09": 2,
+          "ID_COPY_10": 2,
+          "ID_COPY_11": 2,
+          "ID_COPY_12": 2,
+          "ID_COPY_13": 2,
+          "ID_COPY_14": 2,
+          "ID_COPY_15": 2,
+          "ID_COPY_16": 2,
+          "ID_COPY_17": 2,
+          "ID_COPY_18": 2,
+          "ID_COPY_19": 2,
+          "ID_COPY_20": 2,
+          "ID_COPY_21": 2,
+          "ID_COPY_22": 2,
+          "ID_COPY_23": 2,
+          "ID_COPY_24": 2,
+          "ID_COPY_25": 2,
+          "ID_COPY_26": 2,
+          "ID_COPY_27": 2,
+          "ID_COPY_28": 2,
+          "ID_COPY_29": 2,
+          "ID_COPY_30": 2,
+          "ID_COPY_31": 2,
+          "ID_COPY_32": 2
+        },
+        {
+          "ID": 3,
+          "DISPLAY_NAME": "TEST-Unknown",
+          "FIRM_VALUE": "TEST-",
+          "VALUE_CASE": "Test firm",
+          "OWNERNAME": null,
+          "ID_COPY_01": 3,
+          "ID_COPY_02": 3,
+          "ID_COPY_03": 3,
+          "ID_COPY_04": 3,
+          "ID_COPY_05": 3,
+          "ID_COPY_06": 3,
+          "ID_COPY_07": 3,
+          "ID_COPY_08": 3,
+          "ID_COPY_09": 3,
+          "ID_COPY_10": 3,
+          "ID_COPY_11": 3,
+          "ID_COPY_12": 3,
+          "ID_COPY_13": 3,
+          "ID_COPY_14": 3,
+          "ID_COPY_15": 3,
+          "ID_COPY_16": 3,
+          "ID_COPY_17": 3,
+          "ID_COPY_18": 3,
+          "ID_COPY_19": 3,
+          "ID_COPY_20": 3,
+          "ID_COPY_21": 3,
+          "ID_COPY_22": 3,
+          "ID_COPY_23": 3,
+          "ID_COPY_24": 3,
+          "ID_COPY_25": 3,
+          "ID_COPY_26": 3,
+          "ID_COPY_27": 3,
+          "ID_COPY_28": 3,
+          "ID_COPY_29": 3,
+          "ID_COPY_30": 3,
+          "ID_COPY_31": 3,
+          "ID_COPY_32": 3
+        }
+      ],
+      "expected_output_rows": [
+        {
+          "ID": 1,
+          "DISPLAY_NAME": "TEST-Alice",
+          "FIRM_VALUE": "TEST-",
+          "VALUE_CASE": "Test firm",
+          "OWNERNAME": null,
+          "ID_COPY_01": 1,
+          "ID_COPY_02": 1,
+          "ID_COPY_03": 1,
+          "ID_COPY_04": 1,
+          "ID_COPY_05": 1,
+          "ID_COPY_06": 1,
+          "ID_COPY_07": 1,
+          "ID_COPY_08": 1,
+          "ID_COPY_09": 1,
+          "ID_COPY_10": 1,
+          "ID_COPY_11": 1,
+          "ID_COPY_12": 1,
+          "ID_COPY_13": 1,
+          "ID_COPY_14": 1,
+          "ID_COPY_15": 1,
+          "ID_COPY_16": 1,
+          "ID_COPY_17": 1,
+          "ID_COPY_18": 1,
+          "ID_COPY_19": 1,
+          "ID_COPY_20": 1,
+          "ID_COPY_21": 1,
+          "ID_COPY_22": 1,
+          "ID_COPY_23": 1,
+          "ID_COPY_24": 1,
+          "ID_COPY_25": 1,
+          "ID_COPY_26": 1,
+          "ID_COPY_27": 1,
+          "ID_COPY_28": 1,
+          "ID_COPY_29": 1,
+          "ID_COPY_30": 1,
+          "ID_COPY_31": 1,
+          "ID_COPY_32": 1
+        },
+        {
+          "ID": 2,
+          "DISPLAY_NAME": "TEST-Bob",
+          "FIRM_VALUE": "TEST-",
+          "VALUE_CASE": "Test firm",
+          "OWNERNAME": null,
+          "ID_COPY_01": 2,
+          "ID_COPY_02": 2,
+          "ID_COPY_03": 2,
+          "ID_COPY_04": 2,
+          "ID_COPY_05": 2,
+          "ID_COPY_06": 2,
+          "ID_COPY_07": 2,
+          "ID_COPY_08": 2,
+          "ID_COPY_09": 2,
+          "ID_COPY_10": 2,
+          "ID_COPY_11": 2,
+          "ID_COPY_12": 2,
+          "ID_COPY_13": 2,
+          "ID_COPY_14": 2,
+          "ID_COPY_15": 2,
+          "ID_COPY_16": 2,
+          "ID_COPY_17": 2,
+          "ID_COPY_18": 2,
+          "ID_COPY_19": 2,
+          "ID_COPY_20": 2,
+          "ID_COPY_21": 2,
+          "ID_COPY_22": 2,
+          "ID_COPY_23": 2,
+          "ID_COPY_24": 2,
+          "ID_COPY_25": 2,
+          "ID_COPY_26": 2,
+          "ID_COPY_27": 2,
+          "ID_COPY_28": 2,
+          "ID_COPY_29": 2,
+          "ID_COPY_30": 2,
+          "ID_COPY_31": 2,
+          "ID_COPY_32": 2
+        },
+        {
+          "ID": 3,
+          "DISPLAY_NAME": "TEST-Unknown",
+          "FIRM_VALUE": "TEST-",
+          "VALUE_CASE": "Test firm",
+          "OWNERNAME": null,
+          "ID_COPY_01": 3,
+          "ID_COPY_02": 3,
+          "ID_COPY_03": 3,
+          "ID_COPY_04": 3,
+          "ID_COPY_05": 3,
+          "ID_COPY_06": 3,
+          "ID_COPY_07": 3,
+          "ID_COPY_08": 3,
+          "ID_COPY_09": 3,
+          "ID_COPY_10": 3,
+          "ID_COPY_11": 3,
+          "ID_COPY_12": 3,
+          "ID_COPY_13": 3,
+          "ID_COPY_14": 3,
+          "ID_COPY_15": 3,
+          "ID_COPY_16": 3,
+          "ID_COPY_17": 3,
+          "ID_COPY_18": 3,
+          "ID_COPY_19": 3,
+          "ID_COPY_20": 3,
+          "ID_COPY_21": 3,
+          "ID_COPY_22": 3,
+          "ID_COPY_23": 3,
+          "ID_COPY_24": 3,
+          "ID_COPY_25": 3,
+          "ID_COPY_26": 3,
+          "ID_COPY_27": 3,
+          "ID_COPY_28": 3,
+          "ID_COPY_29": 3,
+          "ID_COPY_30": 3,
+          "ID_COPY_31": 3,
+          "ID_COPY_32": 3
+        }
+      ],
+      "composed_preview_sql": "SELECT\n  src.ID AS ID,\n  'TEST-' || COALESCE(TRIM(src.NAME), 'Unknown') AS DISPLAY_NAME,\n  'TEST-' AS FIRM_VALUE,\n  CASE WHEN 'TEST-' = 'TEST-' THEN 'Test firm' ELSE 'Other firm' END AS VALUE_CASE,\n  NULL AS OWNERNAME,\n  src.\"ID\" AS ID_COPY_01,\n  src.\"ID\" AS ID_COPY_02,\n  src.\"ID\" AS ID_COPY_03,\n  src.\"ID\" AS ID_COPY_04,\n  src.\"ID\" AS ID_COPY_05,\n  src.\"ID\" AS ID_COPY_06,\n  src.\"ID\" AS ID_COPY_07,\n  src.\"ID\" AS ID_COPY_08,\n  src.\"ID\" AS ID_COPY_09,\n  src.\"ID\" AS ID_COPY_10,\n  src.\"ID\" AS ID_COPY_11,\n  src.\"ID\" AS ID_COPY_12,\n  src.\"ID\" AS ID_COPY_13,\n  src.\"ID\" AS ID_COPY_14,\n  src.\"ID\" AS ID_COPY_15,\n  src.\"ID\" AS ID_COPY_16,\n  src.\"ID\" AS ID_COPY_17,\n  src.\"ID\" AS ID_COPY_18,\n  src.\"ID\" AS ID_COPY_19,\n  src.\"ID\" AS ID_COPY_20,\n  src.\"ID\" AS ID_COPY_21,\n  src.\"ID\" AS ID_COPY_22,\n  src.\"ID\" AS ID_COPY_23,\n  src.\"ID\" AS ID_COPY_24,\n  src.\"ID\" AS ID_COPY_25,\n  src.\"ID\" AS ID_COPY_26,\n  src.\"ID\" AS ID_COPY_27,\n  src.\"ID\" AS ID_COPY_28,\n  src.\"ID\" AS ID_COPY_29,\n  src.\"ID\" AS ID_COPY_30,\n  src.\"ID\" AS ID_COPY_31,\n  src.ID AS ID_COPY_32\nFROM FFP_HDP_CRM_MIG_DB_DEV.SCH_AUTOMAP_ACCEPTANCE_4F2B2C0BCEA9.MIXED_SOURCE AS src\nLEFT JOIN FFP_HDP_CRM_MIG_DB_DEV.SCH_AUTOMAP_ACCEPTANCE_4F2B2C0BCEA9.SOURCE_001 AS source_001\n  ON src.ID = source_001.ID\nLEFT JOIN FFP_HDP_CRM_MIG_DB_DEV.SCH_AUTOMAP_ACCEPTANCE_4F2B2C0BCEA9.SOURCE_002 AS source_002\n  ON src.ID = source_002.ID\nLEFT JOIN FFP_HDP_CRM_MIG_DB_DEV.SCH_AUTOMAP_ACCEPTANCE_4F2B2C0BCEA9.SOURCE_003 AS source_003\n  ON src.ID = source_003.ID\nLEFT JOIN FFP_HDP_CRM_MIG_DB_DEV.SCH_AUTOMAP_ACCEPTANCE_4F2B2C0BCEA9.SOURCE_004 AS source_004\n  ON src.ID = source_004.ID\nLEFT JOIN FFP_HDP_CRM_MIG_DB_DEV.SCH_AUTOMAP_ACCEPTANCE_4F2B2C0BCEA9.SOURCE_005 AS source_005\n  ON src.ID = source_005.ID",
+      "sql_output_matches_expected": true,
+      "fir_recipe_cited": true,
+      "handoff_verified": {
+        "execution_context": true,
+        "snapshot": true,
+        "preparation_hash": true,
+        "cache_source": "prepared_workspace"
+      },
+      "dispatch": {
+        "attribute_count": 37,
+        "batch_count": 5,
+        "batch_size": 8,
+        "batch_sizes": [
+          8,
+          8,
+          8,
+          8,
+          5
+        ],
+        "batching_mode": "fast_pending_targets_v2",
+        "max_in_flight": 12,
+        "resumed_batch_indices": [],
+        "failed_batches": [],
+        "pending_attribute_count": 37,
+        "preserved_attribute_count": 0
+      },
+      "stages": [
+        {
+          "stage": "queued",
+          "seconds": 19.83
+        },
+        {
+          "stage": "preparing",
+          "seconds": 34.82
+        },
+        {
+          "stage": "source_mapping",
+          "seconds": 52.23
+        },
+        {
+          "stage": "transformation",
+          "seconds": 158.22
+        },
+        {
+          "stage": "completed",
+          "seconds": 222.01
+        }
+      ],
+      "source_post_attempts": 6,
+      "transformation_post_attempts": 2,
+      "first_source_post_seconds": 67.67,
+      "last_initial_source_post_seconds": 70.39,
+      "max_submission_characters": 99862,
+      "max_submission_utf8_bytes": 99862,
+      "source_preparation_seeded": false
+    },
+    {
+      "scenario": "blank_with_uploaded_sql",
+      "job_id": "a91acfc4-0af6-575f-ba0a-e9fffcd4d9cc",
+      "status": "completed",
+      "clicked_at": "2026-11-15T16:13:26.915836+00:00",
+      "elapsed_seconds": 215.01,
+      "preparation_ms": 10523.53,
+      "mapping_count": 37,
+      "confidence_scores": {
+        "ID": 0.9,
+        "DISPLAY_NAME": 0.79,
+        "FIRM_VALUE": 0.95,
+        "VALUE_CASE": 0.93,
+        "OWNERNAME": 0.79,
+        "ID_COPY_01": 0.79,
+        "ID_COPY_02": 0.79,
+        "ID_COPY_03": 0.79,
+        "ID_COPY_04": 0.79,
+        "ID_COPY_05": 0.79,
+        "ID_COPY_06": 0.79,
+        "ID_COPY_07": 0.79,
+        "ID_COPY_08": 0.79,
+        "ID_COPY_09": 0.79,
+        "ID_COPY_10": 0.79,
+        "ID_COPY_11": 0.79,
+        "ID_COPY_12": 0.79,
+        "ID_COPY_13": 0.79,
+        "ID_COPY_14": 0.79,
+        "ID_COPY_15": 0.79,
+        "ID_COPY_16": 0.79,
+        "ID_COPY_17": 0.79,
+        "ID_COPY_18": 0.79,
+        "ID_COPY_19": 0.79,
+        "ID_COPY_20": 0.79,
+        "ID_COPY_21": 0.79,
+        "ID_COPY_22": 0.79,
+        "ID_COPY_23": 0.79,
+        "ID_COPY_24": 0.79,
+        "ID_COPY_25": 0.79,
+        "ID_COPY_26": 0.79,
+        "ID_COPY_27": 0.79,
+        "ID_COPY_28": 0.79,
+        "ID_COPY_29": 0.79,
+        "ID_COPY_30": 0.79,
+        "ID_COPY_31": 0.79,
+        "ID_COPY_32": 0.79
+      },
+      "rules": {
+        "ID": {
+          "stage": "direct",
+          "sql": null
+        },
+        "DISPLAY_NAME": {
+          "stage": "rule_complete",
+          "sql": "$FirmPrefix || COALESCE(TRIM(src.\"NAME\"), 'Unknown')"
+        },
+        "FIRM_VALUE": {
+          "stage": "value",
+          "sql": null
+        },
+        "VALUE_CASE": {
+          "stage": "rule_complete",
+          "sql": "CASE WHEN $FirmPrefix = 'TEST-' THEN 'Test firm' ELSE 'Other firm' END"
+        },
+        "OWNERNAME": {
+          "stage": "value",
+          "sql": null
+        },
+        "ID_COPY_01": {
+          "stage": "direct",
+          "sql": null
+        },
+        "ID_COPY_02": {
+          "stage": "direct",
+          "sql": null
+        },
+        "ID_COPY_03": {
+          "stage": "direct",
+          "sql": null
+        },
+        "ID_COPY_04": {
+          "stage": "direct",
+          "sql": null
+        },
+        "ID_COPY_05": {
+          "stage": "direct",
+          "sql": null
+        },
+        "ID_COPY_06": {
+          "stage": "direct",
+          "sql": null
+        },
+        "ID_COPY_07": {
+          "stage": "direct",
+          "sql": null
+        },
+        "ID_COPY_08": {
+          "stage": "direct",
+          "sql": null
+        },
+        "ID_COPY_09": {
+          "stage": "direct",
+          "sql": null
+        },
+        "ID_COPY_10": {
+          "stage": "direct",
+          "sql": null
+        },
+        "ID_COPY_11": {
+          "stage": "direct",
+          "sql": null
+        },
+        "ID_COPY_12": {
+          "stage": "direct",
+          "sql": null
+        },
+        "ID_COPY_13": {
+          "stage": "direct",
+          "sql": null
+        },
+        "ID_COPY_14": {
+          "stage": "direct",
+          "sql": null
+        },
+        "ID_COPY_15": {
+          "stage": "direct",
+          "sql": null
+        },
+        "ID_COPY_16": {
+          "stage": "direct",
+          "sql": null
+        },
+        "ID_COPY_17": {
+          "stage": "direct",
+          "sql": null
+        },
+        "ID_COPY_18": {
+          "stage": "direct",
+          "sql": null
+        },
+        "ID_COPY_19": {
+          "stage": "direct",
+          "sql": null
+        },
+        "ID_COPY_20": {
+          "stage": "direct",
+          "sql": null
+        },
+        "ID_COPY_21": {
+          "stage": "direct",
+          "sql": null
+        },
+        "ID_COPY_22": {
+          "stage": "direct",
+          "sql": null
+        },
+        "ID_COPY_23": {
+          "stage": "direct",
+          "sql": null
+        },
+        "ID_COPY_24": {
+          "stage": "direct",
+          "sql": null
+        },
+        "ID_COPY_25": {
+          "stage": "direct",
+          "sql": null
+        },
+        "ID_COPY_26": {
+          "stage": "direct",
+          "sql": null
+        },
+        "ID_COPY_27": {
+          "stage": "direct",
+          "sql": null
+        },
+        "ID_COPY_28": {
+          "stage": "direct",
+          "sql": null
+        },
+        "ID_COPY_29": {
+          "stage": "direct",
+          "sql": null
+        },
+        "ID_COPY_30": {
+          "stage": "direct",
+          "sql": null
+        },
+        "ID_COPY_31": {
+          "stage": "direct",
+          "sql": null
+        },
+        "ID_COPY_32": {
+          "stage": "direct",
+          "sql": null
+        }
+      },
+      "ui_completion": {
+        "requested": 37,
+        "processed": 37,
+        "supportedProposals": 37,
+        "newMappings": 37,
+        "replaced": 0,
+        "unchanged": 0,
+        "heldForEdits": 0,
+        "withoutSupportedProposal": 0,
+        "newProposals": 37,
+        "replacementProposals": 0,
+        "preservedDefinitions": 0,
+        "unresolved": 0
+      },
+      "sample_output_rows": [
+        {
+          "ID": 1,
+          "DISPLAY_NAME": "TEST-Alice",
+          "FIRM_VALUE": "TEST-",
+          "VALUE_CASE": "Test firm",
+          "OWNERNAME": null,
+          "ID_COPY_01": 1,
+          "ID_COPY_02": 1,
+          "ID_COPY_03": 1,
+          "ID_COPY_04": 1,
+          "ID_COPY_05": 1,
+          "ID_COPY_06": 1,
+          "ID_COPY_07": 1,
+          "ID_COPY_08": 1,
+          "ID_COPY_09": 1,
+          "ID_COPY_10": 1,
+          "ID_COPY_11": 1,
+          "ID_COPY_12": 1,
+          "ID_COPY_13": 1,
+          "ID_COPY_14": 1,
+          "ID_COPY_15": 1,
+          "ID_COPY_16": 1,
+          "ID_COPY_17": 1,
+          "ID_COPY_18": 1,
+          "ID_COPY_19": 1,
+          "ID_COPY_20": 1,
+          "ID_COPY_21": 1,
+          "ID_COPY_22": 1,
+          "ID_COPY_23": 1,
+          "ID_COPY_24": 1,
+          "ID_COPY_25": 1,
+          "ID_COPY_26": 1,
+          "ID_COPY_27": 1,
+          "ID_COPY_28": 1,
+          "ID_COPY_29": 1,
+          "ID_COPY_30": 1,
+          "ID_COPY_31": 1,
+          "ID_COPY_32": 1
+        },
+        {
+          "ID": 2,
+          "DISPLAY_NAME": "TEST-Bob",
+          "FIRM_VALUE": "TEST-",
+          "VALUE_CASE": "Test firm",
+          "OWNERNAME": null,
+          "ID_COPY_01": 2,
+          "ID_COPY_02": 2,
+          "ID_COPY_03": 2,
+          "ID_COPY_04": 2,
+          "ID_COPY_05": 2,
+          "ID_COPY_06": 2,
+          "ID_COPY_07": 2,
+          "ID_COPY_08": 2,
+          "ID_COPY_09": 2,
+          "ID_COPY_10": 2,
+          "ID_COPY_11": 2,
+          "ID_COPY_12": 2,
+          "ID_COPY_13": 2,
+          "ID_COPY_14": 2,
+          "ID_COPY_15": 2,
+          "ID_COPY_16": 2,
+          "ID_COPY_17": 2,
+          "ID_COPY_18": 2,
+          "ID_COPY_19": 2,
+          "ID_COPY_20": 2,
+          "ID_COPY_21": 2,
+          "ID_COPY_22": 2,
+          "ID_COPY_23": 2,
+          "ID_COPY_24": 2,
+          "ID_COPY_25": 2,
+          "ID_COPY_26": 2,
+          "ID_COPY_27": 2,
+          "ID_COPY_28": 2,
+          "ID_COPY_29": 2,
+          "ID_COPY_30": 2,
+          "ID_COPY_31": 2,
+          "ID_COPY_32": 2
+        },
+        {
+          "ID": 3,
+          "DISPLAY_NAME": "TEST-Unknown",
+          "FIRM_VALUE": "TEST-",
+          "VALUE_CASE": "Test firm",
+          "OWNERNAME": null,
+          "ID_COPY_01": 3,
+          "ID_COPY_02": 3,
+          "ID_COPY_03": 3,
+          "ID_COPY_04": 3,
+          "ID_COPY_05": 3,
+          "ID_COPY_06": 3,
+          "ID_COPY_07": 3,
+          "ID_COPY_08": 3,
+          "ID_COPY_09": 3,
+          "ID_COPY_10": 3,
+          "ID_COPY_11": 3,
+          "ID_COPY_12": 3,
+          "ID_COPY_13": 3,
+          "ID_COPY_14": 3,
+          "ID_COPY_15": 3,
+          "ID_COPY_16": 3,
+          "ID_COPY_17": 3,
+          "ID_COPY_18": 3,
+          "ID_COPY_19": 3,
+          "ID_COPY_20": 3,
+          "ID_COPY_21": 3,
+          "ID_COPY_22": 3,
+          "ID_COPY_23": 3,
+          "ID_COPY_24": 3,
+          "ID_COPY_25": 3,
+          "ID_COPY_26": 3,
+          "ID_COPY_27": 3,
+          "ID_COPY_28": 3,
+          "ID_COPY_29": 3,
+          "ID_COPY_30": 3,
+          "ID_COPY_31": 3,
+          "ID_COPY_32": 3
+        }
+      ],
+      "expected_output_rows": [
+        {
+          "ID": 1,
+          "DISPLAY_NAME": "TEST-Alice",
+          "FIRM_VALUE": "TEST-",
+          "VALUE_CASE": "Test firm",
+          "OWNERNAME": null,
+          "ID_COPY_01": 1,
+          "ID_COPY_02": 1,
+          "ID_COPY_03": 1,
+          "ID_COPY_04": 1,
+          "ID_COPY_05": 1,
+          "ID_COPY_06": 1,
+          "ID_COPY_07": 1,
+          "ID_COPY_08": 1,
+          "ID_COPY_09": 1,
+          "ID_COPY_10": 1,
+          "ID_COPY_11": 1,
+          "ID_COPY_12": 1,
+          "ID_COPY_13": 1,
+          "ID_COPY_14": 1,
+          "ID_COPY_15": 1,
+          "ID_COPY_16": 1,
+          "ID_COPY_17": 1,
+          "ID_COPY_18": 1,
+          "ID_COPY_19": 1,
+          "ID_COPY_20": 1,
+          "ID_COPY_21": 1,
+          "ID_COPY_22": 1,
+          "ID_COPY_23": 1,
+          "ID_COPY_24": 1,
+          "ID_COPY_25": 1,
+          "ID_COPY_26": 1,
+          "ID_COPY_27": 1,
+          "ID_COPY_28": 1,
+          "ID_COPY_29": 1,
+          "ID_COPY_30": 1,
+          "ID_COPY_31": 1,
+          "ID_COPY_32": 1
+        },
+        {
+          "ID": 2,
+          "DISPLAY_NAME": "TEST-Bob",
+          "FIRM_VALUE": "TEST-",
+          "VALUE_CASE": "Test firm",
+          "OWNERNAME": null,
+          "ID_COPY_01": 2,
+          "ID_COPY_02": 2,
+          "ID_COPY_03": 2,
+          "ID_COPY_04": 2,
+          "ID_COPY_05": 2,
+          "ID_COPY_06": 2,
+          "ID_COPY_07": 2,
+          "ID_COPY_08": 2,
+          "ID_COPY_09": 2,
+          "ID_COPY_10": 2,
+          "ID_COPY_11": 2,
+          "ID_COPY_12": 2,
+          "ID_COPY_13": 2,
+          "ID_COPY_14": 2,
+          "ID_COPY_15": 2,
+          "ID_COPY_16": 2,
+          "ID_COPY_17": 2,
+          "ID_COPY_18": 2,
+          "ID_COPY_19": 2,
+          "ID_COPY_20": 2,
+          "ID_COPY_21": 2,
+          "ID_COPY_22": 2,
+          "ID_COPY_23": 2,
+          "ID_COPY_24": 2,
+          "ID_COPY_25": 2,
+          "ID_COPY_26": 2,
+          "ID_COPY_27": 2,
+          "ID_COPY_28": 2,
+          "ID_COPY_29": 2,
+          "ID_COPY_30": 2,
+          "ID_COPY_31": 2,
+          "ID_COPY_32": 2
+        },
+        {
+          "ID": 3,
+          "DISPLAY_NAME": "TEST-Unknown",
+          "FIRM_VALUE": "TEST-",
+          "VALUE_CASE": "Test firm",
+          "OWNERNAME": null,
+          "ID_COPY_01": 3,
+          "ID_COPY_02": 3,
+          "ID_COPY_03": 3,
+          "ID_COPY_04": 3,
+          "ID_COPY_05": 3,
+          "ID_COPY_06": 3,
+          "ID_COPY_07": 3,
+          "ID_COPY_08": 3,
+          "ID_COPY_09": 3,
+          "ID_COPY_10": 3,
+          "ID_COPY_11": 3,
+          "ID_COPY_12": 3,
+          "ID_COPY_13": 3,
+          "ID_COPY_14": 3,
+          "ID_COPY_15": 3,
+          "ID_COPY_16": 3,
+          "ID_COPY_17": 3,
+          "ID_COPY_18": 3,
+          "ID_COPY_19": 3,
+          "ID_COPY_20": 3,
+          "ID_COPY_21": 3,
+          "ID_COPY_22": 3,
+          "ID_COPY_23": 3,
+          "ID_COPY_24": 3,
+          "ID_COPY_25": 3,
+          "ID_COPY_26": 3,
+          "ID_COPY_27": 3,
+          "ID_COPY_28": 3,
+          "ID_COPY_29": 3,
+          "ID_COPY_30": 3,
+          "ID_COPY_31": 3,
+          "ID_COPY_32": 3
+        }
+      ],
+      "composed_preview_sql": "SELECT\n  src.ID AS ID,\n  'TEST-' || COALESCE(TRIM(src.\"NAME\"), 'Unknown') AS DISPLAY_NAME,\n  'TEST-' AS FIRM_VALUE,\n  CASE WHEN 'TEST-' = 'TEST-' THEN 'Test firm' ELSE 'Other firm' END AS VALUE_CASE,\n  NULL AS OWNERNAME,\n  src.\"ID\" AS ID_COPY_01,\n  src.ID AS ID_COPY_02,\n  src.\"ID\" AS ID_COPY_03,\n  src.ID AS ID_COPY_04,\n  src.\"ID\" AS ID_COPY_05,\n  src.ID AS ID_COPY_06,\n  src.\"ID\" AS ID_COPY_07,\n  src.\"ID\" AS ID_COPY_08,\n  src.ID AS ID_COPY_09,\n  src.\"ID\" AS ID_COPY_10,\n  src.ID AS ID_COPY_11,\n  src.\"ID\" AS ID_COPY_12,\n  src.\"ID\" AS ID_COPY_13,\n  src.ID AS ID_COPY_14,\n  src.\"ID\" AS ID_COPY_15,\n  src.ID AS ID_COPY_16,\n  src.\"ID\" AS ID_COPY_17,\n  src.\"ID\" AS ID_COPY_18,\n  src.ID AS ID_COPY_19,\n  src.\"ID\" AS ID_COPY_20,\n  src.ID AS ID_COPY_21,\n  src.\"ID\" AS ID_COPY_22,\n  src.\"ID\" AS ID_COPY_23,\n  src.ID AS ID_COPY_24,\n  src.\"ID\" AS ID_COPY_25,\n  src.ID AS ID_COPY_26,\n  src.\"ID\" AS ID_COPY_27,\n  src.\"ID\" AS ID_COPY_28,\n  src.ID AS ID_COPY_29,\n  src.\"ID\" AS ID_COPY_30,\n  src.ID AS ID_COPY_31,\n  src.\"ID\" AS ID_COPY_32\nFROM FFP_HDP_CRM_MIG_DB_DEV.SCH_AUTOMAP_ACCEPTANCE_4F2B2C0BCEA9.MIXED_SOURCE AS src\nLEFT JOIN FFP_HDP_CRM_MIG_DB_DEV.SCH_AUTOMAP_ACCEPTANCE_4F2B2C0BCEA9.SOURCE_001 AS source_001\n  ON src.ID = source_001.ID\nLEFT JOIN FFP_HDP_CRM_MIG_DB_DEV.SCH_AUTOMAP_ACCEPTANCE_4F2B2C0BCEA9.SOURCE_002 AS source_002\n  ON src.ID = source_002.ID\nLEFT JOIN FFP_HDP_CRM_MIG_DB_DEV.SCH_AUTOMAP_ACCEPTANCE_4F2B2C0BCEA9.SOURCE_003 AS source_003\n  ON src.ID = source_003.ID\nLEFT JOIN FFP_HDP_CRM_MIG_DB_DEV.SCH_AUTOMAP_ACCEPTANCE_4F2B2C0BCEA9.SOURCE_004 AS source_004\n  ON src.ID = source_004.ID\nLEFT JOIN FFP_HDP_CRM_MIG_DB_DEV.SCH_AUTOMAP_ACCEPTANCE_4F2B2C0BCEA9.SOURCE_005 AS source_005\n  ON src.ID = source_005.ID",
+      "sql_output_matches_expected": true,
+      "fir_recipe_cited": true,
+      "handoff_verified": {
+        "execution_context": true,
+        "snapshot": true,
+        "preparation_hash": true,
+        "cache_source": "prepared_workspace"
+      },
+      "dispatch": {
+        "attribute_count": 37,
+        "batch_count": 5,
+        "batch_size": 8,
+        "batch_sizes": [
+          7,
+          7,
+          7,
+          8,
+          8
+        ],
+        "batching_mode": "fast_pending_targets_v2",
+        "max_in_flight": 12,
+        "resumed_batch_indices": [],
+        "failed_batches": [],
+        "pending_attribute_count": 37,
+        "preserved_attribute_count": 0
+      },
+      "stages": [
+        {
+          "stage": "queued",
+          "seconds": 18.02
+        },
+        {
+          "stage": "preparing",
+          "seconds": 23.27
+        },
+        {
+          "stage": "source_mapping",
+          "seconds": 45.08
+        },
+        {
+          "stage": "transformation",
+          "seconds": 155.93
+        },
+        {
+          "stage": "completed",
+          "seconds": 215.0
+        }
+      ],
+      "source_post_attempts": 7,
+      "transformation_post_attempts": 2,
+      "first_source_post_seconds": 63.89,
+      "last_initial_source_post_seconds": 65.77,
+      "max_submission_characters": 104425,
+      "max_submission_utf8_bytes": 104425,
+      "source_preparation_seeded": false
+    },
+    {
+      "scenario": "mixed",
+      "job_id": "d7ea54a0-c645-54d3-9e71-479d40a40c66",
+      "status": "completed",
+      "clicked_at": "2026-11-15T16:17:23.656242+00:00",
+      "elapsed_seconds": 207.45,
+      "preparation_ms": 9682.18,
+      "mapping_count": 37,
+      "confidence_scores": {
+        "ID": 0.79,
+        "DISPLAY_NAME": 0.79,
+        "FIRM_VALUE": 0.95,
+        "VALUE_CASE": 0.9,
+        "OWNERNAME": 0.79,
+        "ID_COPY_01": 0.79,
+        "ID_COPY_02": 0.79,
+        "ID_COPY_03": 0.79,
+        "ID_COPY_04": 0.79,
+        "ID_COPY_05": 0.79,
+        "ID_COPY_06": 0.79,
+        "ID_COPY_07": 0.79,
+        "ID_COPY_08": 0.79,
+        "ID_COPY_09": 0.79,
+        "ID_COPY_10": 0.79,
+        "ID_COPY_11": 0.79,
+        "ID_COPY_12": 0.79,
+        "ID_COPY_13": 0.79,
+        "ID_COPY_14": 0.79,
+        "ID_COPY_15": 0.79,
+        "ID_COPY_16": 0.79,
+        "ID_COPY_17": 0.79,
+        "ID_COPY_18": 0.79,
+        "ID_COPY_19": 0.79,
+        "ID_COPY_20": 0.79,
+        "ID_COPY_21": 0.79,
+        "ID_COPY_22": 0.79,
+        "ID_COPY_23": 0.79,
+        "ID_COPY_24": 0.79,
+        "ID_COPY_25": 0.79,
+        "ID_COPY_26": 0.79,
+        "ID_COPY_27": 0.79,
+        "ID_COPY_28": 0.79,
+        "ID_COPY_29": 0.79,
+        "ID_COPY_30": 0.79,
+        "ID_COPY_31": 0.79,
+        "ID_COPY_32": 0.79
+      },
+      "rules": {
+        "ID": {
+          "stage": "direct",
+          "sql": null
+        },
+        "DISPLAY_NAME": {
+          "stage": "rule_complete",
+          "sql": "$FirmPrefix || COALESCE(TRIM(src.\"NAME\"), 'Unknown')"
+        },
+        "FIRM_VALUE": {
+          "stage": "value",
+          "sql": null
+        },
+        "VALUE_CASE": {
+          "stage": "rule_complete",
+          "sql": "CASE WHEN $FirmPrefix = 'TEST-' THEN 'Test firm' ELSE 'Other firm' END"
+        },
+        "OWNERNAME": {
+          "stage": "value",
+          "sql": null
+        },
+        "ID_COPY_01": {
+          "stage": "direct",
+          "sql": null
+        },
+        "ID_COPY_02": {
+          "stage": "direct",
+          "sql": null
+        },
+        "ID_COPY_03": {
+          "stage": "direct",
+          "sql": null
+        },
+        "ID_COPY_04": {
+          "stage": "direct",
+          "sql": null
+        },
+        "ID_COPY_05": {
+          "stage": "direct",
+          "sql": null
+        },
+        "ID_COPY_06": {
+          "stage": "direct",
+          "sql": null
+        },
+        "ID_COPY_07": {
+          "stage": "direct",
+          "sql": null
+        },
+        "ID_COPY_08": {
+          "stage": "direct",
+          "sql": null
+        },
+        "ID_COPY_09": {
+          "stage": "direct",
+          "sql": null
+        },
+        "ID_COPY_10": {
+          "stage": "direct",
+          "sql": null
+        },
+        "ID_COPY_11": {
+          "stage": "direct",
+          "sql": null
+        },
+        "ID_COPY_12": {
+          "stage": "direct",
+          "sql": null
+        },
+        "ID_COPY_13": {
+          "stage": "direct",
+          "sql": null
+        },
+        "ID_COPY_14": {
+          "stage": "direct",
+          "sql": null
+        },
+        "ID_COPY_15": {
+          "stage": "direct",
+          "sql": null
+        },
+        "ID_COPY_16": {
+          "stage": "direct",
+          "sql": null
+        },
+        "ID_COPY_17": {
+          "stage": "direct",
+          "sql": null
+        },
+        "ID_COPY_18": {
+          "stage": "direct",
+          "sql": null
+        },
+        "ID_COPY_19": {
+          "stage": "direct",
+          "sql": null
+        },
+        "ID_COPY_20": {
+          "stage": "direct",
+          "sql": null
+        },
+        "ID_COPY_21": {
+          "stage": "direct",
+          "sql": null
+        },
+        "ID_COPY_22": {
+          "stage": "direct",
+          "sql": null
+        },
+        "ID_COPY_23": {
+          "stage": "direct",
+          "sql": null
+        },
+        "ID_COPY_24": {
+          "stage": "direct",
+          "sql": null
+        },
+        "ID_COPY_25": {
+          "stage": "direct",
+          "sql": null
+        },
+        "ID_COPY_26": {
+          "stage": "direct",
+          "sql": null
+        },
+        "ID_COPY_27": {
+          "stage": "direct",
+          "sql": null
+        },
+        "ID_COPY_28": {
+          "stage": "direct",
+          "sql": null
+        },
+        "ID_COPY_29": {
+          "stage": "direct",
+          "sql": null
+        },
+        "ID_COPY_30": {
+          "stage": "direct",
+          "sql": null
+        },
+        "ID_COPY_31": {
+          "stage": "direct",
+          "sql": null
+        },
+        "ID_COPY_32": {
+          "stage": "direct",
+          "sql": null
+        }
+      },
+      "ui_completion": {
+        "requested": 37,
+        "processed": 37,
+        "supportedProposals": 37,
+        "newMappings": 35,
+        "replaced": 0,
+        "unchanged": 2,
+        "heldForEdits": 0,
+        "withoutSupportedProposal": 0,
+        "newProposals": 35,
+        "replacementProposals": 2,
+        "preservedDefinitions": 2,
+        "unresolved": 0
+      },
+      "sample_output_rows": [
+        {
+          "ID": 1,
+          "DISPLAY_NAME": "TEST-Alice",
+          "FIRM_VALUE": "TEST-",
+          "VALUE_CASE": "Test firm",
+          "OWNERNAME": null,
+          "ID_COPY_01": 1,
+          "ID_COPY_02": 1,
+          "ID_COPY_03": 1,
+          "ID_COPY_04": 1,
+          "ID_COPY_05": 1,
+          "ID_COPY_06": 1,
+          "ID_COPY_07": 1,
+          "ID_COPY_08": 1,
+          "ID_COPY_09": 1,
+          "ID_COPY_10": 1,
+          "ID_COPY_11": 1,
+          "ID_COPY_12": 1,
+          "ID_COPY_13": 1,
+          "ID_COPY_14": 1,
+          "ID_COPY_15": 1,
+          "ID_COPY_16": 1,
+          "ID_COPY_17": 1,
+          "ID_COPY_18": 1,
+          "ID_COPY_19": 1,
+          "ID_COPY_20": 1,
+          "ID_COPY_21": 1,
+          "ID_COPY_22": 1,
+          "ID_COPY_23": 1,
+          "ID_COPY_24": 1,
+          "ID_COPY_25": 1,
+          "ID_COPY_26": 1,
+          "ID_COPY_27": 1,
+          "ID_COPY_28": 1,
+          "ID_COPY_29": 1,
+          "ID_COPY_30": 1,
+          "ID_COPY_31": 1,
+          "ID_COPY_32": 1
+        },
+        {
+          "ID": 2,
+          "DISPLAY_NAME": "TEST-Bob",
+          "FIRM_VALUE": "TEST-",
+          "VALUE_CASE": "Test firm",
+          "OWNERNAME": null,
+          "ID_COPY_01": 2,
+          "ID_COPY_02": 2,
+          "ID_COPY_03": 2,
+          "ID_COPY_04": 2,
+          "ID_COPY_05": 2,
+          "ID_COPY_06": 2,
+          "ID_COPY_07": 2,
+          "ID_COPY_08": 2,
+          "ID_COPY_09": 2,
+          "ID_COPY_10": 2,
+          "ID_COPY_11": 2,
+          "ID_COPY_12": 2,
+          "ID_COPY_13": 2,
+          "ID_COPY_14": 2,
+          "ID_COPY_15": 2,
+          "ID_COPY_16": 2,
+          "ID_COPY_17": 2,
+          "ID_COPY_18": 2,
+          "ID_COPY_19": 2,
+          "ID_COPY_20": 2,
+          "ID_COPY_21": 2,
+          "ID_COPY_22": 2,
+          "ID_COPY_23": 2,
+          "ID_COPY_24": 2,
+          "ID_COPY_25": 2,
+          "ID_COPY_26": 2,
+          "ID_COPY_27": 2,
+          "ID_COPY_28": 2,
+          "ID_COPY_29": 2,
+          "ID_COPY_30": 2,
+          "ID_COPY_31": 2,
+          "ID_COPY_32": 2
+        },
+        {
+          "ID": 3,
+          "DISPLAY_NAME": "TEST-Unknown",
+          "FIRM_VALUE": "TEST-",
+          "VALUE_CASE": "Test firm",
+          "OWNERNAME": null,
+          "ID_COPY_01": 3,
+          "ID_COPY_02": 3,
+          "ID_COPY_03": 3,
+          "ID_COPY_04": 3,
+          "ID_COPY_05": 3,
+          "ID_COPY_06": 3,
+          "ID_COPY_07": 3,
+          "ID_COPY_08": 3,
+          "ID_COPY_09": 3,
+          "ID_COPY_10": 3,
+          "ID_COPY_11": 3,
+          "ID_COPY_12": 3,
+          "ID_COPY_13": 3,
+          "ID_COPY_14": 3,
+          "ID_COPY_15": 3,
+          "ID_COPY_16": 3,
+          "ID_COPY_17": 3,
+          "ID_COPY_18": 3,
+          "ID_COPY_19": 3,
+          "ID_COPY_20": 3,
+          "ID_COPY_21": 3,
+          "ID_COPY_22": 3,
+          "ID_COPY_23": 3,
+          "ID_COPY_24": 3,
+          "ID_COPY_25": 3,
+          "ID_COPY_26": 3,
+          "ID_COPY_27": 3,
+          "ID_COPY_28": 3,
+          "ID_COPY_29": 3,
+          "ID_COPY_30": 3,
+          "ID_COPY_31": 3,
+          "ID_COPY_32": 3
+        }
+      ],
+      "expected_output_rows": [
+        {
+          "ID": 1,
+          "DISPLAY_NAME": "TEST-Alice",
+          "FIRM_VALUE": "TEST-",
+          "VALUE_CASE": "Test firm",
+          "OWNERNAME": null,
+          "ID_COPY_01": 1,
+          "ID_COPY_02": 1,
+          "ID_COPY_03": 1,
+          "ID_COPY_04": 1,
+          "ID_COPY_05": 1,
+          "ID_COPY_06": 1,
+          "ID_COPY_07": 1,
+          "ID_COPY_08": 1,
+          "ID_COPY_09": 1,
+          "ID_COPY_10": 1,
+          "ID_COPY_11": 1,
+          "ID_COPY_12": 1,
+          "ID_COPY_13": 1,
+          "ID_COPY_14": 1,
+          "ID_COPY_15": 1,
+          "ID_COPY_16": 1,
+          "ID_COPY_17": 1,
+          "ID_COPY_18": 1,
+          "ID_COPY_19": 1,
+          "ID_COPY_20": 1,
+          "ID_COPY_21": 1,
+          "ID_COPY_22": 1,
+          "ID_COPY_23": 1,
+          "ID_COPY_24": 1,
+          "ID_COPY_25": 1,
+          "ID_COPY_26": 1,
+          "ID_COPY_27": 1,
+          "ID_COPY_28": 1,
+          "ID_COPY_29": 1,
+          "ID_COPY_30": 1,
+          "ID_COPY_31": 1,
+          "ID_COPY_32": 1
+        },
+        {
+          "ID": 2,
+          "DISPLAY_NAME": "TEST-Bob",
+          "FIRM_VALUE": "TEST-",
+          "VALUE_CASE": "Test firm",
+          "OWNERNAME": null,
+          "ID_COPY_01": 2,
+          "ID_COPY_02": 2,
+          "ID_COPY_03": 2,
+          "ID_COPY_04": 2,
+          "ID_COPY_05": 2,
+          "ID_COPY_06": 2,
+          "ID_COPY_07": 2,
+          "ID_COPY_08": 2,
+          "ID_COPY_09": 2,
+          "ID_COPY_10": 2,
+          "ID_COPY_11": 2,
+          "ID_COPY_12": 2,
+          "ID_COPY_13": 2,
+          "ID_COPY_14": 2,
+          "ID_COPY_15": 2,
+          "ID_COPY_16": 2,
+          "ID_COPY_17": 2,
+          "ID_COPY_18": 2,
+          "ID_COPY_19": 2,
+          "ID_COPY_20": 2,
+          "ID_COPY_21": 2,
+          "ID_COPY_22": 2,
+          "ID_COPY_23": 2,
+          "ID_COPY_24": 2,
+          "ID_COPY_25": 2,
+          "ID_COPY_26": 2,
+          "ID_COPY_27": 2,
+          "ID_COPY_28": 2,
+          "ID_COPY_29": 2,
+          "ID_COPY_30": 2,
+          "ID_COPY_31": 2,
+          "ID_COPY_32": 2
+        },
+        {
+          "ID": 3,
+          "DISPLAY_NAME": "TEST-Unknown",
+          "FIRM_VALUE": "TEST-",
+          "VALUE_CASE": "Test firm",
+          "OWNERNAME": null,
+          "ID_COPY_01": 3,
+          "ID_COPY_02": 3,
+          "ID_COPY_03": 3,
+          "ID_COPY_04": 3,
+          "ID_COPY_05": 3,
+          "ID_COPY_06": 3,
+          "ID_COPY_07": 3,
+          "ID_COPY_08": 3,
+          "ID_COPY_09": 3,
+          "ID_COPY_10": 3,
+          "ID_COPY_11": 3,
+          "ID_COPY_12": 3,
+          "ID_COPY_13": 3,
+          "ID_COPY_14": 3,
+          "ID_COPY_15": 3,
+          "ID_COPY_16": 3,
+          "ID_COPY_17": 3,
+          "ID_COPY_18": 3,
+          "ID_COPY_19": 3,
+          "ID_COPY_20": 3,
+          "ID_COPY_21": 3,
+          "ID_COPY_22": 3,
+          "ID_COPY_23": 3,
+          "ID_COPY_24": 3,
+          "ID_COPY_25": 3,
+          "ID_COPY_26": 3,
+          "ID_COPY_27": 3,
+          "ID_COPY_28": 3,
+          "ID_COPY_29": 3,
+          "ID_COPY_30": 3,
+          "ID_COPY_31": 3,
+          "ID_COPY_32": 3
+        }
+      ],
+      "composed_preview_sql": "SELECT\n  src.\"ID\" AS ID,\n  'TEST-' || COALESCE(TRIM(src.\"NAME\"), 'Unknown') AS DISPLAY_NAME,\n  'TEST-' AS FIRM_VALUE,\n  CASE WHEN 'TEST-' = 'TEST-' THEN 'Test firm' ELSE 'Other firm' END AS VALUE_CASE,\n  NULL AS OWNERNAME,\n  src.\"ID\" AS ID_COPY_01,\n  src.\"ID\" AS ID_COPY_02,\n  src.\"ID\" AS ID_COPY_03,\n  src.ID AS ID_COPY_04,\n  src.\"ID\" AS ID_COPY_05,\n  src.ID AS ID_COPY_06,\n  src.\"ID\" AS ID_COPY_07,\n  src.\"ID\" AS ID_COPY_08,\n  src.ID AS ID_COPY_09,\n  src.\"ID\" AS ID_COPY_10,\n  src.ID AS ID_COPY_11,\n  src.\"ID\" AS ID_COPY_12,\n  src.\"ID\" AS ID_COPY_13,\n  src.ID AS ID_COPY_14,\n  src.\"ID\" AS ID_COPY_15,\n  src.ID AS ID_COPY_16,\n  src.\"ID\" AS ID_COPY_17,\n  src.\"ID\" AS ID_COPY_18,\n  src.ID AS ID_COPY_19,\n  src.\"ID\" AS ID_COPY_20,\n  src.ID AS ID_COPY_21,\n  src.\"ID\" AS ID_COPY_22,\n  src.\"ID\" AS ID_COPY_23,\n  src.ID AS ID_COPY_24,\n  src.\"ID\" AS ID_COPY_25,\n  src.ID AS ID_COPY_26,\n  src.\"ID\" AS ID_COPY_27,\n  src.\"ID\" AS ID_COPY_28,\n  src.ID AS ID_COPY_29,\n  src.\"ID\" AS ID_COPY_30,\n  src.ID AS ID_COPY_31,\n  src.\"ID\" AS ID_COPY_32\nFROM FFP_HDP_CRM_MIG_DB_DEV.SCH_AUTOMAP_ACCEPTANCE_4F2B2C0BCEA9.MIXED_SOURCE AS src\nLEFT JOIN FFP_HDP_CRM_MIG_DB_DEV.SCH_AUTOMAP_ACCEPTANCE_4F2B2C0BCEA9.SOURCE_001 AS source_001\n  ON src.ID = source_001.ID\nLEFT JOIN FFP_HDP_CRM_MIG_DB_DEV.SCH_AUTOMAP_ACCEPTANCE_4F2B2C0BCEA9.SOURCE_002 AS source_002\n  ON src.ID = source_002.ID\nLEFT JOIN FFP_HDP_CRM_MIG_DB_DEV.SCH_AUTOMAP_ACCEPTANCE_4F2B2C0BCEA9.SOURCE_003 AS source_003\n  ON src.ID = source_003.ID\nLEFT JOIN FFP_HDP_CRM_MIG_DB_DEV.SCH_AUTOMAP_ACCEPTANCE_4F2B2C0BCEA9.SOURCE_004 AS source_004\n  ON src.ID = source_004.ID\nLEFT JOIN FFP_HDP_CRM_MIG_DB_DEV.SCH_AUTOMAP_ACCEPTANCE_4F2B2C0BCEA9.SOURCE_005 AS source_005\n  ON src.ID = source_005.ID",
+      "sql_output_matches_expected": true,
+      "fir_recipe_cited": true,
+      "handoff_verified": {
+        "execution_context": true,
+        "snapshot": true,
+        "preparation_hash": true,
+        "cache_source": "prepared_workspace"
+      },
+      "dispatch": {
+        "attribute_count": 37,
+        "batch_count": 5,
+        "batch_size": 8,
+        "batch_sizes": [
+          8,
+          7,
+          7,
+          7,
+          8
+        ],
+        "batching_mode": "fast_pending_targets_v2",
+        "max_in_flight": 12,
+        "resumed_batch_indices": [],
+        "failed_batches": [],
+        "pending_attribute_count": 37,
+        "preserved_attribute_count": 0
+      },
+      "stages": [
+        {
+          "stage": "queued",
+          "seconds": 16.03
+        },
+        {
+          "stage": "preparing",
+          "seconds": 23.61
+        },
+        {
+          "stage": "source_mapping",
+          "seconds": 37.28
+        },
+        {
+          "stage": "transformation",
+          "seconds": 171.96
+        },
+        {
+          "stage": "completed",
+          "seconds": 207.45
+        }
+      ],
+      "source_post_attempts": 6,
+      "transformation_post_attempts": 2,
+      "first_source_post_seconds": 57.6,
+      "last_initial_source_post_seconds": 59.25,
+      "max_submission_characters": 105705,
+      "max_submission_utf8_bytes": 105705,
+      "source_preparation_seeded": false
+    }
+  ],
+  "native_missing_all_yaml": {
+    "semantic_registry": "empty isolated registry",
+    "coverage": {
+      "version": "prepared-automap-v2",
+      "status": "ready",
+      "revision": "2f1b9adc844d3085c03f6d617ae54cd0596cac03382994142b596aeaf2fe0634",
+      "target_count": 37,
+      "coverage": {
+        "DISPLAY_NAME": "degraded",
+        "FIRM_VALUE": "degraded",
+        "ID": "degraded",
+        "ID_COPY_01": "degraded",
+        "ID_COPY_02": "degraded",
+        "ID_COPY_03": "degraded",
+        "ID_COPY_04": "degraded",
+        "ID_COPY_05": "degraded",
+        "ID_COPY_06": "degraded",
+        "ID_COPY_07": "degraded",
+        "ID_COPY_08": "degraded",
+        "ID_COPY_09": "degraded",
+        "ID_COPY_10": "degraded",
+        "ID_COPY_11": "degraded",
+        "ID_COPY_12": "degraded",
+        "ID_COPY_13": "degraded",
+        "ID_COPY_14": "degraded",
+        "ID_COPY_15": "degraded",
+        "ID_COPY_16": "degraded",
+        "ID_COPY_17": "degraded",
+        "ID_COPY_18": "degraded",
+        "ID_COPY_19": "degraded",
+        "ID_COPY_20": "degraded",
+        "ID_COPY_21": "degraded",
+        "ID_COPY_22": "degraded",
+        "ID_COPY_23": "degraded",
+        "ID_COPY_24": "degraded",
+        "ID_COPY_25": "degraded",
+        "ID_COPY_26": "degraded",
+        "ID_COPY_27": "degraded",
+        "ID_COPY_28": "degraded",
+        "ID_COPY_29": "degraded",
+        "ID_COPY_30": "degraded",
+        "ID_COPY_31": "degraded",
+        "ID_COPY_32": "degraded",
+        "OWNERNAME": "degraded",
+        "VALUE_CASE": "degraded"
+      },
+      "stage_timings_ms": {
+        "automap": 9049.47
+      }
+    },
+    "runs": [
+      {
+        "scenario": "existing",
+        "job_id": "a5cba4be-4bc9-5a6c-b9f9-e4db9bddaf8a",
+        "status": "completed",
+        "clicked_at": "2026-11-15T16:29:23.232992+00:00",
+        "elapsed_seconds": 201.63,
+        "preparation_ms": 9665.09,
+        "mapping_count": 37,
+        "confidence_scores": {
+          "ID": 0.95,
+          "DISPLAY_NAME": 0.8,
+          "FIRM_VALUE": 0.79,
+          "VALUE_CASE": 0.9,
+          "OWNERNAME": 0.79,
+          "ID_COPY_01": 0.79,
+          "ID_COPY_02": 0.79,
+          "ID_COPY_03": 0.79,
+          "ID_COPY_04": 0.79,
+          "ID_COPY_05": 0.79,
+          "ID_COPY_06": 0.79,
+          "ID_COPY_07": 0.79,
+          "ID_COPY_08": 0.79,
+          "ID_COPY_09": 0.79,
+          "ID_COPY_10": 0.79,
+          "ID_COPY_11": 0.79,
+          "ID_COPY_12": 0.79,
+          "ID_COPY_13": 0.79,
+          "ID_COPY_14": 0.79,
+          "ID_COPY_15": 0.79,
+          "ID_COPY_16": 0.79,
+          "ID_COPY_17": 0.79,
+          "ID_COPY_18": 0.79,
+          "ID_COPY_19": 0.79,
+          "ID_COPY_20": 0.79,
+          "ID_COPY_21": 0.79,
+          "ID_COPY_22": 0.79,
+          "ID_COPY_23": 0.79,
+          "ID_COPY_24": 0.79,
+          "ID_COPY_25": 0.79,
+          "ID_COPY_26": 0.79,
+          "ID_COPY_27": 0.79,
+          "ID_COPY_28": 0.79,
+          "ID_COPY_29": 0.79,
+          "ID_COPY_30": 0.79,
+          "ID_COPY_31": 0.79,
+          "ID_COPY_32": 0.79
+        },
+        "rules": {
+          "ID": {
+            "stage": "direct",
+            "sql": null
+          },
+          "DISPLAY_NAME": {
+            "stage": "rule_complete",
+            "sql": "$FirmPrefix || COALESCE(TRIM(src.\"NAME\"), 'Unknown')"
+          },
+          "FIRM_VALUE": {
+            "stage": "value",
+            "sql": null
+          },
+          "VALUE_CASE": {
+            "stage": "rule_complete",
+            "sql": "CASE WHEN $FirmPrefix = 'TEST-' THEN 'Test firm' ELSE 'Other firm' END"
+          },
+          "OWNERNAME": {
+            "stage": "value",
+            "sql": null
+          },
+          "ID_COPY_01": {
+            "stage": "direct",
+            "sql": null
+          },
+          "ID_COPY_02": {
+            "stage": "direct",
+            "sql": null
+          },
+          "ID_COPY_03": {
+            "stage": "direct",
+            "sql": null
+          },
+          "ID_COPY_04": {
+            "stage": "direct",
+            "sql": null
+          },
+          "ID_COPY_05": {
+            "stage": "direct",
+            "sql": null
+          },
+          "ID_COPY_06": {
+            "stage": "direct",
+            "sql": null
+          },
+          "ID_COPY_07": {
+            "stage": "direct",
+            "sql": null
+          },
+          "ID_COPY_08": {
+            "stage": "direct",
+            "sql": null
+          },
+          "ID_COPY_09": {
+            "stage": "direct",
+            "sql": null
+          },
+          "ID_COPY_10": {
+            "stage": "direct",
+            "sql": null
+          },
+          "ID_COPY_11": {
+            "stage": "direct",
+            "sql": null
+          },
+          "ID_COPY_12": {
+            "stage": "direct",
+            "sql": null
+          },
+          "ID_COPY_13": {
+            "stage": "direct",
+            "sql": null
+          },
+          "ID_COPY_14": {
+            "stage": "direct",
+            "sql": null
+          },
+          "ID_COPY_15": {
+            "stage": "direct",
+            "sql": null
+          },
+          "ID_COPY_16": {
+            "stage": "direct",
+            "sql": null
+          },
+          "ID_COPY_17": {
+            "stage": "direct",
+            "sql": null
+          },
+          "ID_COPY_18": {
+            "stage": "direct",
+            "sql": null
+          },
+          "ID_COPY_19": {
+            "stage": "direct",
+            "sql": null
+          },
+          "ID_COPY_20": {
+            "stage": "direct",
+            "sql": null
+          },
+          "ID_COPY_21": {
+            "stage": "direct",
+            "sql": null
+          },
+          "ID_COPY_22": {
+            "stage": "direct",
+            "sql": null
+          },
+          "ID_COPY_23": {
+            "stage": "direct",
+            "sql": null
+          },
+          "ID_COPY_24": {
+            "stage": "direct",
+            "sql": null
+          },
+          "ID_COPY_25": {
+            "stage": "direct",
+            "sql": null
+          },
+          "ID_COPY_26": {
+            "stage": "direct",
+            "sql": null
+          },
+          "ID_COPY_27": {
+            "stage": "direct",
+            "sql": null
+          },
+          "ID_COPY_28": {
+            "stage": "direct",
+            "sql": null
+          },
+          "ID_COPY_29": {
+            "stage": "direct",
+            "sql": null
+          },
+          "ID_COPY_30": {
+            "stage": "direct",
+            "sql": null
+          },
+          "ID_COPY_31": {
+            "stage": "direct",
+            "sql": null
+          },
+          "ID_COPY_32": {
+            "stage": "direct",
+            "sql": null
+          }
+        },
+        "ui_completion": {
+          "requested": 37,
+          "processed": 37,
+          "supportedProposals": 37,
+          "newMappings": 0,
+          "replaced": 0,
+          "unchanged": 37,
+          "heldForEdits": 0,
+          "withoutSupportedProposal": 0,
+          "newProposals": 0,
+          "replacementProposals": 37,
+          "preservedDefinitions": 37,
+          "unresolved": 0
+        },
+        "sample_output_rows": [
+          {
+            "ID": 1,
+            "DISPLAY_NAME": "TEST-Alice",
+            "FIRM_VALUE": "TEST-",
+            "VALUE_CASE": "Test firm",
+            "OWNERNAME": null,
+            "ID_COPY_01": 1,
+            "ID_COPY_02": 1,
+            "ID_COPY_03": 1,
+            "ID_COPY_04": 1,
+            "ID_COPY_05": 1,
+            "ID_COPY_06": 1,
+            "ID_COPY_07": 1,
+            "ID_COPY_08": 1,
+            "ID_COPY_09": 1,
+            "ID_COPY_10": 1,
+            "ID_COPY_11": 1,
+            "ID_COPY_12": 1,
+            "ID_COPY_13": 1,
+            "ID_COPY_14": 1,
+            "ID_COPY_15": 1,
+            "ID_COPY_16": 1,
+            "ID_COPY_17": 1,
+            "ID_COPY_18": 1,
+            "ID_COPY_19": 1,
+            "ID_COPY_20": 1,
+            "ID_COPY_21": 1,
+            "ID_COPY_22": 1,
+            "ID_COPY_23": 1,
+            "ID_COPY_24": 1,
+            "ID_COPY_25": 1,
+            "ID_COPY_26": 1,
+            "ID_COPY_27": 1,
+            "ID_COPY_28": 1,
+            "ID_COPY_29": 1,
+            "ID_COPY_30": 1,
+            "ID_COPY_31": 1,
+            "ID_COPY_32": 1
+          },
+          {
+            "ID": 2,
+            "DISPLAY_NAME": "TEST-Bob",
+            "FIRM_VALUE": "TEST-",
+            "VALUE_CASE": "Test firm",
+            "OWNERNAME": null,
+            "ID_COPY_01": 2,
+            "ID_COPY_02": 2,
+            "ID_COPY_03": 2,
+            "ID_COPY_04": 2,
+            "ID_COPY_05": 2,
+            "ID_COPY_06": 2,
+            "ID_COPY_07": 2,
+            "ID_COPY_08": 2,
+            "ID_COPY_09": 2,
+            "ID_COPY_10": 2,
+            "ID_COPY_11": 2,
+            "ID_COPY_12": 2,
+            "ID_COPY_13": 2,
+            "ID_COPY_14": 2,
+            "ID_COPY_15": 2,
+            "ID_COPY_16": 2,
+            "ID_COPY_17": 2,
+            "ID_COPY_18": 2,
+            "ID_COPY_19": 2,
+            "ID_COPY_20": 2,
+            "ID_COPY_21": 2,
+            "ID_COPY_22": 2,
+            "ID_COPY_23": 2,
+            "ID_COPY_24": 2,
+            "ID_COPY_25": 2,
+            "ID_COPY_26": 2,
+            "ID_COPY_27": 2,
+            "ID_COPY_28": 2,
+            "ID_COPY_29": 2,
+            "ID_COPY_30": 2,
+            "ID_COPY_31": 2,
+            "ID_COPY_32": 2
+          },
+          {
+            "ID": 3,
+            "DISPLAY_NAME": "TEST-Unknown",
+            "FIRM_VALUE": "TEST-",
+            "VALUE_CASE": "Test firm",
+            "OWNERNAME": null,
+            "ID_COPY_01": 3,
+            "ID_COPY_02": 3,
+            "ID_COPY_03": 3,
+            "ID_COPY_04": 3,
+            "ID_COPY_05": 3,
+            "ID_COPY_06": 3,
+            "ID_COPY_07": 3,
+            "ID_COPY_08": 3,
+            "ID_COPY_09": 3,
+            "ID_COPY_10": 3,
+            "ID_COPY_11": 3,
+            "ID_COPY_12": 3,
+            "ID_COPY_13": 3,
+            "ID_COPY_14": 3,
+            "ID_COPY_15": 3,
+            "ID_COPY_16": 3,
+            "ID_COPY_17": 3,
+            "ID_COPY_18": 3,
+            "ID_COPY_19": 3,
+            "ID_COPY_20": 3,
+            "ID_COPY_21": 3,
+            "ID_COPY_22": 3,
+            "ID_COPY_23": 3,
+            "ID_COPY_24": 3,
+            "ID_COPY_25": 3,
+            "ID_COPY_26": 3,
+            "ID_COPY_27": 3,
+            "ID_COPY_28": 3,
+            "ID_COPY_29": 3,
+            "ID_COPY_30": 3,
+            "ID_COPY_31": 3,
+            "ID_COPY_32": 3
+          }
+        ],
+        "expected_output_rows": [
+          {
+            "ID": 1,
+            "DISPLAY_NAME": "TEST-Alice",
+            "FIRM_VALUE": "TEST-",
+            "VALUE_CASE": "Test firm",
+            "OWNERNAME": null,
+            "ID_COPY_01": 1,
+            "ID_COPY_02": 1,
+            "ID_COPY_03": 1,
+            "ID_COPY_04": 1,
+            "ID_COPY_05": 1,
+            "ID_COPY_06": 1,
+            "ID_COPY_07": 1,
+            "ID_COPY_08": 1,
+            "ID_COPY_09": 1,
+            "ID_COPY_10": 1,
+            "ID_COPY_11": 1,
+            "ID_COPY_12": 1,
+            "ID_COPY_13": 1,
+            "ID_COPY_14": 1,
+            "ID_COPY_15": 1,
+            "ID_COPY_16": 1,
+            "ID_COPY_17": 1,
+            "ID_COPY_18": 1,
+            "ID_COPY_19": 1,
+            "ID_COPY_20": 1,
+            "ID_COPY_21": 1,
+            "ID_COPY_22": 1,
+            "ID_COPY_23": 1,
+            "ID_COPY_24": 1,
+            "ID_COPY_25": 1,
+            "ID_COPY_26": 1,
+            "ID_COPY_27": 1,
+            "ID_COPY_28": 1,
+            "ID_COPY_29": 1,
+            "ID_COPY_30": 1,
+            "ID_COPY_31": 1,
+            "ID_COPY_32": 1
+          },
+          {
+            "ID": 2,
+            "DISPLAY_NAME": "TEST-Bob",
+            "FIRM_VALUE": "TEST-",
+            "VALUE_CASE": "Test firm",
+            "OWNERNAME": null,
+            "ID_COPY_01": 2,
+            "ID_COPY_02": 2,
+            "ID_COPY_03": 2,
+            "ID_COPY_04": 2,
+            "ID_COPY_05": 2,
+            "ID_COPY_06": 2,
+            "ID_COPY_07": 2,
+            "ID_COPY_08": 2,
+            "ID_COPY_09": 2,
+            "ID_COPY_10": 2,
+            "ID_COPY_11": 2,
+            "ID_COPY_12": 2,
+            "ID_COPY_13": 2,
+            "ID_COPY_14": 2,
+            "ID_COPY_15": 2,
+            "ID_COPY_16": 2,
+            "ID_COPY_17": 2,
+            "ID_COPY_18": 2,
+            "ID_COPY_19": 2,
+            "ID_COPY_20": 2,
+            "ID_COPY_21": 2,
+            "ID_COPY_22": 2,
+            "ID_COPY_23": 2,
+            "ID_COPY_24": 2,
+            "ID_COPY_25": 2,
+            "ID_COPY_26": 2,
+            "ID_COPY_27": 2,
+            "ID_COPY_28": 2,
+            "ID_COPY_29": 2,
+            "ID_COPY_30": 2,
+            "ID_COPY_31": 2,
+            "ID_COPY_32": 2
+          },
+          {
+            "ID": 3,
+            "DISPLAY_NAME": "TEST-Unknown",
+            "FIRM_VALUE": "TEST-",
+            "VALUE_CASE": "Test firm",
+            "OWNERNAME": null,
+            "ID_COPY_01": 3,
+            "ID_COPY_02": 3,
+            "ID_COPY_03": 3,
+            "ID_COPY_04": 3,
+            "ID_COPY_05": 3,
+            "ID_COPY_06": 3,
+            "ID_COPY_07": 3,
+            "ID_COPY_08": 3,
+            "ID_COPY_09": 3,
+            "ID_COPY_10": 3,
+            "ID_COPY_11": 3,
+            "ID_COPY_12": 3,
+            "ID_COPY_13": 3,
+            "ID_COPY_14": 3,
+            "ID_COPY_15": 3,
+            "ID_COPY_16": 3,
+            "ID_COPY_17": 3,
+            "ID_COPY_18": 3,
+            "ID_COPY_19": 3,
+            "ID_COPY_20": 3,
+            "ID_COPY_21": 3,
+            "ID_COPY_22": 3,
+            "ID_COPY_23": 3,
+            "ID_COPY_24": 3,
+            "ID_COPY_25": 3,
+            "ID_COPY_26": 3,
+            "ID_COPY_27": 3,
+            "ID_COPY_28": 3,
+            "ID_COPY_29": 3,
+            "ID_COPY_30": 3,
+            "ID_COPY_31": 3,
+            "ID_COPY_32": 3
+          }
+        ],
+        "composed_preview_sql": "SELECT\n  src.\"ID\" AS ID,\n  'TEST-' || COALESCE(TRIM(src.\"NAME\"), 'Unknown') AS DISPLAY_NAME,\n  'TEST-' AS FIRM_VALUE,\n  CASE WHEN 'TEST-' = 'TEST-' THEN 'Test firm' ELSE 'Other firm' END AS VALUE_CASE,\n  NULL AS OWNERNAME,\n  src.ID AS ID_COPY_01,\n  src.ID AS ID_COPY_02,\n  src.ID AS ID_COPY_03,\n  src.ID AS ID_COPY_04,\n  src.ID AS ID_COPY_05,\n  src.ID AS ID_COPY_06,\n  src.ID AS ID_COPY_07,\n  src.ID AS ID_COPY_08,\n  src.ID AS ID_COPY_09,\n  src.ID AS ID_COPY_10,\n  src.ID AS ID_COPY_11,\n  src.ID AS ID_COPY_12,\n  src.ID AS ID_COPY_13,\n  src.ID AS ID_COPY_14,\n  src.ID AS ID_COPY_15,\n  src.ID AS ID_COPY_16,\n  src.ID AS ID_COPY_17,\n  src.ID AS ID_COPY_18,\n  src.ID AS ID_COPY_19,\n  src.ID AS ID_COPY_20,\n  src.ID AS ID_COPY_21,\n  src.ID AS ID_COPY_22,\n  src.ID AS ID_COPY_23,\n  src.ID AS ID_COPY_24,\n  src.ID AS ID_COPY_25,\n  src.ID AS ID_COPY_26,\n  src.ID AS ID_COPY_27,\n  src.ID AS ID_COPY_28,\n  src.ID AS ID_COPY_29,\n  src.ID AS ID_COPY_30,\n  src.ID AS ID_COPY_31,\n  src.\"ID\" AS ID_COPY_32\nFROM FFP_HDP_CRM_MIG_DB_DEV.SCH_AUTOMAP_ACCEPTANCE_4F2B2C0BCEA9.MIXED_SOURCE AS src\nLEFT JOIN FFP_HDP_CRM_MIG_DB_DEV.SCH_AUTOMAP_ACCEPTANCE_4F2B2C0BCEA9.SOURCE_001 AS source_001\n  ON src.ID = source_001.ID\nLEFT JOIN FFP_HDP_CRM_MIG_DB_DEV.SCH_AUTOMAP_ACCEPTANCE_4F2B2C0BCEA9.SOURCE_002 AS source_002\n  ON src.ID = source_002.ID\nLEFT JOIN FFP_HDP_CRM_MIG_DB_DEV.SCH_AUTOMAP_ACCEPTANCE_4F2B2C0BCEA9.SOURCE_003 AS source_003\n  ON src.ID = source_003.ID\nLEFT JOIN FFP_HDP_CRM_MIG_DB_DEV.SCH_AUTOMAP_ACCEPTANCE_4F2B2C0BCEA9.SOURCE_004 AS source_004\n  ON src.ID = source_004.ID\nLEFT JOIN FFP_HDP_CRM_MIG_DB_DEV.SCH_AUTOMAP_ACCEPTANCE_4F2B2C0BCEA9.SOURCE_005 AS source_005\n  ON src.ID = source_005.ID",
+        "sql_output_matches_expected": true,
+        "fir_recipe_cited": true,
+        "handoff_verified": {
+          "execution_context": true,
+          "snapshot": true,
+          "preparation_hash": true,
+          "cache_source": "prepared_workspace"
+        },
+        "dispatch": {
+          "attribute_count": 37,
+          "batch_count": 5,
+          "batch_size": 8,
+          "batch_sizes": [
+            8,
+            8,
+            8,
+            8,
+            5
+          ],
+          "batching_mode": "fast_pending_targets_v2",
+          "max_in_flight": 12,
+          "resumed_batch_indices": [],
+          "failed_batches": [],
+          "pending_attribute_count": 37,
+          "preserved_attribute_count": 0
+        },
+        "stages": [
+          {
+            "stage": "queued",
+            "seconds": 15.91
+          },
+          {
+            "stage": "preparing",
+            "seconds": 22.01
+          },
+          {
+            "stage": "source_mapping",
+            "seconds": 35.25
+          },
+          {
+            "stage": "transformation",
+            "seconds": 159.15
+          },
+          {
+            "stage": "completed",
+            "seconds": 201.63
+          }
+        ],
+        "source_post_attempts": 6,
+        "transformation_post_attempts": 2,
+        "first_source_post_seconds": 58.96,
+        "last_initial_source_post_seconds": 70.01,
+        "max_submission_characters": 96778,
+        "max_submission_utf8_bytes": 96778,
+        "source_preparation_seeded": false
+      }
+    ]
+  },
+  "earlier_failed_native_attempt": {
+    "status": "failed",
+    "runs": [
+      {
+        "status": "completed",
+        "seconds": 222.51,
+        "returned_target_records": 37,
+        "dispatch": {
+          "attribute_count": 37,
+          "batch_count": 5,
+          "batch_size": 8,
+          "batch_sizes": [
+            8,
+            8,
+            8,
+            8,
+            5
+          ],
+          "batching_mode": "fast_pending_targets_v2",
+          "max_in_flight": 12,
+          "resumed_batch_indices": [],
+          "failed_batches": [],
+          "pending_attribute_count": 37,
+          "preserved_attribute_count": 0
+        }
+      },
+      {
+        "status": "partial_failure",
+        "seconds": 211.09,
+        "returned_target_records": 37,
+        "dispatch": {
+          "attribute_count": 37,
+          "batch_count": 5,
+          "batch_size": 8,
+          "batch_sizes": [
+            7,
+            7,
+            7,
+            8,
+            8
+          ],
+          "batching_mode": "fast_pending_targets_v2",
+          "max_in_flight": 12,
+          "resumed_batch_indices": [],
+          "failed_batches": [
+            1,
+            2,
+            4
+          ],
+          "incomplete_worker_batches": [
+            1,
+            2,
+            4
+          ],
+          "pending_attribute_count": 37,
+          "preserved_attribute_count": 0
+        }
+      }
+    ],
+    "query_diagnostics": [
+      {
+        "TEST_SCHEMA": "SCH_AUTOMAP_ACCEPTANCE_33DE06F67B61",
+        "ERROR_CODE": 630,
+        "QUERY_ID": "01c86e3d-0109-cecb-0004-c62a0be1d02a",
+        "QUERY_TYPE": "UPDATE",
+        "EXECUTION_TIME": 57,
+        "TRANSACTION_BLOCKED_TIME": 0
+      },
+      {
+        "TEST_SCHEMA": "SCH_AUTOMAP_ACCEPTANCE_33DE06F67B61",
+        "ERROR_CODE": 630,
+        "QUERY_ID": "01c86e3d-0109-cecb-0004-c62a0be1d022",
+        "QUERY_TYPE": "UPDATE",
+        "EXECUTION_TIME": 38,
+        "TRANSACTION_BLOCKED_TIME": 0
+      },
+      {
+        "TEST_SCHEMA": "SCH_AUTOMAP_ACCEPTANCE_33DE06F67B61",
+        "ERROR_CODE": 630,
+        "QUERY_ID": "01c86e3d-0109-cd34-0004-c62a0be0ecaa",
+        "QUERY_TYPE": "UPDATE",
+        "EXECUTION_TIME": 48,
+        "TRANSACTION_BLOCKED_TIME": 0
+      },
+      {
+        "TEST_SCHEMA": "SCH_AUTOMAP_ACCEPTANCE_33DE06F67B61",
+        "ERROR_CODE": 630,
+        "QUERY_ID": "01c86e3d-0109-cecb-0004-c62a0be1d01a",
+        "QUERY_TYPE": "SELECT",
+        "EXECUTION_TIME": 1,
+        "TRANSACTION_BLOCKED_TIME": 0
+      },
+      {
+        "TEST_SCHEMA": "SCH_AUTOMAP_ACCEPTANCE_33DE06F67B61",
+        "ERROR_CODE": 630,
+        "QUERY_ID": "01c86e3d-0109-cecb-0004-c62a0be1d00e",
+        "QUERY_TYPE": "SELECT",
+        "EXECUTION_TIME": 3,
+        "TRANSACTION_BLOCKED_TIME": 0
+      },
+      {
+        "TEST_SCHEMA": "SCH_AUTOMAP_ACCEPTANCE_33DE06F67B61",
+        "ERROR_CODE": 630,
+        "QUERY_ID": "01c86e3d-0109-ca35-0004-c62a0be18616",
+        "QUERY_TYPE": "SELECT",
+        "EXECUTION_TIME": 0,
+        "TRANSACTION_BLOCKED_TIME": 0
+      },
+      {
+        "TEST_SCHEMA": "SCH_AUTOMAP_ACCEPTANCE_33DE06F67B61",
+        "ERROR_CODE": 2143,
+        "QUERY_ID": "01c86e38-0109-d768-0004-c62a0be14732",
+        "QUERY_TYPE": "SELECT",
+        "EXECUTION_TIME": 0,
+        "TRANSACTION_BLOCKED_TIME": 0
+      },
+      {
+        "TEST_SCHEMA": "SCH_AUTOMAP_ACCEPTANCE_33DE06F67B61",
+        "ERROR_CODE": 2141,
+        "QUERY_ID": "01c86e38-0109-ca35-0004-c62a0be1824e",
+        "QUERY_TYPE": "SELECT",
+        "EXECUTION_TIME": 0,
+        "TRANSACTION_BLOCKED_TIME": 0
+      },
+      {
+        "TEST_SCHEMA": "SCH_AUTOMAP_ACCEPTANCE_33DE06F67B61",
+        "ERROR_CODE": 2141,
+        "QUERY_ID": "01c86e38-0109-d32e-0004-c62a0be137b2",
+        "QUERY_TYPE": "SELECT",
+        "EXECUTION_TIME": 0,
+        "TRANSACTION_BLOCKED_TIME": 0
+      },
+      {
+        "TEST_SCHEMA": "SCH_AUTOMAP_ACCEPTANCE_E1FE27FAAF83",
+        "ERROR_CODE": 2003,
+        "QUERY_ID": "01c86e34-0109-d3a3-0004-c62a0be0da8a",
+        "QUERY_TYPE": "SELECT",
+        "EXECUTION_TIME": 0,
+        "TRANSACTION_BLOCKED_TIME": 0
+      }
+    ],
+    "replayed_uncertain_model_calls": false
+  },
+  "browser_checks": {
+    "data_source": "isolated synthetic localhost API; no synthetic content is shipped",
+    "production_source_frontend": true,
+    "project_pencil_opens_default_chat": "passed",
+    "deep_long_summary_start_reachable": "passed",
+    "deep_jump_to_latest": "passed",
+    "quick_scroll_position_during_stream_growth": "passed, remained at scrollTop 0",
+    "quick_jump_control_visible": "passed",
+    "final_quick_jump_click": "not executed: approval-review usage limit",
+    "right_sidebar_fullscreen_complete_browser_matrix": "not_completed; shared scrolling logic covered by regression tests"
+  },
+  "limitations": [
+    "All three final warm scenarios passed functionally but exceeded 200 seconds: 222.01, 215.01 and 207.45 seconds. Missing-all-YAML native acceptance took 201.63 seconds.",
+    "An earlier cold fixture blank scenario failed with execution-state errors, native SQL 630 and uncertain claim/rollback outcomes. Its uncertain calls were not replayed; fresh generations were used in the retained scratch fixture.",
+    "First model POST still exceeds the 20-second startup target. Timing and control-state failures must not be represented as guaranteed success.",
+    "No isolated multi-replica SPCS deployment acceptance or live client OAuth rotation acceptance was performed. OAuth rotation/revocation/ownership and reconnect behavior are verified by regression tests.",
+    "The native incident fixture uses a physical source driver plus an additional CTE node; existing CTE-driven and SQL-upload regressions remain included.",
+    "The scratch namespace lacks normal Cortex Search services; authorized persisted FIR retrieval operated with explicit degraded coverage.",
+    "Browser approval review hit its usage limit on the final Quick jump click; the previous Deep jump action and Quick scroll retention were verified."
+  ],
+  "configuration": {
+    "new_environment_variables": [],
+    "new_metadata_tables": [],
+    "new_capacity_or_timeout_increase": false,
+    "deploy_together": [
+      "frontend",
+      "API",
+      "Auto-map workers",
+      "Deep Agent worker"
+    ],
+    "update_existing_agent_hash_settings_after_spec_deployment": true
+  }
+}

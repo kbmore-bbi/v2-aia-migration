@@ -430,6 +430,10 @@ export class MigrationAgentSessionClient {
     this.pendingPlanOffer = null;
   }
 
+  get isConnected(): boolean {
+    return !this.closed && this.onMessage !== null;
+  }
+
   startNewConversation(): void {
     this.streamGeneration += 1;
     this.streamAbort?.abort();

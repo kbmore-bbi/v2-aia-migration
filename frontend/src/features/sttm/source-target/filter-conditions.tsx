@@ -1066,7 +1066,7 @@ export function FilterConditions({
       setSyncApplied(false);
       return;
     }
-    if (isSyncingPreview) return;
+    if (isSyncingPreview || isLoadingProjectAttributes) return;
     const restored = !isLoadingProjectAttributes && !projectAttributesError && !hasPreviewChanges && sourceValidation?.contextSignature === sourceValidationSignature && sourceValidation.valid && sourceValidation.synced;
     if (restored) {
       setValidatedGateKey(previewGateKey);

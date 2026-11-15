@@ -4353,68 +4353,21 @@ class WorkbenchWorkflowHandlers:
         # lookup precise without requiring the model to guess identifier syntax.
         return all(token in identifier_tokens for token in query_tokens)
 
-    def search_catalog(self, search_term: str, limit: int = 10) -> ToolResult:
+    def search_catalog(self, search_term: str, limit: int = 10, *, database=None, schema=None, context=None) -> ToolResult:
         self._tool("snowflake.search_catalog")
-        with self._domain_lock:
-            rows = self._session.sql("SHOW TERSE TABLES IN ACCOUNT").collect()
-        candidates: list[dict[str, str]] = []
-        for raw in rows:
-            row = raw.as_dict() if hasattr(raw, "as_dict") else dict(raw)
-            database = str(row.get("database_name") or row.get("DATABASE_NAME") or "")
-            schema = str(row.get("schema_name") or row.get("SCHEMA_NAME") or "")
-            name = str(row.get("name") or row.get("NAME") or "")
-            fqn = ".".join(value for value in (database, schema, name) if value)
-            if len(fqn.split(".")) != 3 or not self._catalog_matches(search_term, fqn):
-                continue
-            candidates.append({"table": fqn, "database": database, "schema": schema, "name": name})
-            if len(candidates) >= limit:
-                break
-        return ToolResult(
-            status="succeeded",
-            summary=f"Found {len(candidates)} caller-visible table candidate(s).",
-            data={"query": search_term, "candidates": candidates},
-            evidence_refs=[f"catalog_search:{search_term}"],
-            metrics={"candidate_count": len(candidates)},
-        )
+        from app.agent_tools.catalog_discovery import discover
+        result=discover(self,[search_term],max(1,min(int(limit),25)),database=database,schema=schema,context=context)
+        if result.status == 'succeeded':
+            result.data['candidates']=result.data['matches'].get(search_term,[])
+            result.data['query']=search_term
+        return result
 
-    def search_catalog_batch(self, search_terms: list[str], limit_per_term: int = 8) -> ToolResult:
-        """Resolve several naming variants with one caller-scoped metadata scan."""
-        terms = list(dict.fromkeys(
-            " ".join(str(term).strip().split())
-            for term in search_terms
-            if str(term).strip()
-        ))[:8]
-        if not terms:
-            return ToolResult(status="failed", summary="At least one catalog search term is required.", error_code="validation_error")
-        bounded_limit = max(1, min(int(limit_per_term), 15))
+    def search_catalog_batch(self, search_terms: list[str], limit_per_term: int = 8, *, database=None, schema=None, context=None) -> ToolResult:
         self._tool("snowflake.search_catalog_batch")
-        with self._domain_lock:
-            rows = self._session.sql("SHOW TERSE TABLES IN ACCOUNT").collect()
-        matches: dict[str, list[dict[str, str]]] = {term: [] for term in terms}
-        for raw in rows:
-            row = raw.as_dict() if hasattr(raw, "as_dict") else dict(raw)
-            database = str(row.get("database_name") or row.get("DATABASE_NAME") or "")
-            schema = str(row.get("schema_name") or row.get("SCHEMA_NAME") or "")
-            name = str(row.get("name") or row.get("NAME") or "")
-            fqn = ".".join(value for value in (database, schema, name) if value)
-            if len(fqn.split(".")) != 3:
-                continue
-            candidate = {"table": fqn, "database": database, "schema": schema, "name": name}
-            for term in terms:
-                if len(matches[term]) < bounded_limit and self._catalog_matches(term, fqn):
-                    matches[term].append(candidate)
-        unique_tables = {
-            candidate["table"]
-            for values in matches.values()
-            for candidate in values
-        }
-        return ToolResult(
-            status="succeeded",
-            summary=f"Resolved {len(terms)} naming variant(s) to {len(unique_tables)} caller-visible table candidate(s) in one catalog scan.",
-            data={"terms": terms, "matches": matches, "candidates": sorted(unique_tables)},
-            evidence_refs=[f"catalog_search:{term}" for term in terms],
-            metrics={"term_count": len(terms), "candidate_count": len(unique_tables), "metadata_scans": 1},
-        )
+        from app.agent_tools.catalog_discovery import discover
+        terms=list(dict.fromkeys(str(term).strip() for term in search_terms if str(term).strip()))[:8]
+        if not terms:return ToolResult(status='failed',summary='At least one catalog search term is required.',error_code='validation_error')
+        return discover(self,terms,max(1,min(int(limit_per_term),15)),database=database,schema=schema,context=context)
 
     def profile_table(self, state: dict[str, Any], table_fqn: str) -> ToolResult:
         ref = self._table_ref(table_fqn)

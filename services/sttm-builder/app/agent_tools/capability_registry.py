@@ -1,4 +1,5 @@
 from __future__ import annotations
+from app.core.exceptions import DelegatedSessionRequired, DelegatedCredentialsRotated
 
 import hashlib
 import json
@@ -228,7 +229,7 @@ class CapabilityRegistry:
     CONTRACTS = (
         ToolContract(name="inspect_workbench_context", description="Read the authenticated run and UI context.", risk=ToolRisk.READ),
         ToolContract(name="search_catalog", description="Search caller-visible Snowflake table metadata.", risk=ToolRisk.READ, required_scopes=["catalog:read"], durable_reuse=True),
-        ToolContract(name="search_catalog_batch", description="Resolve several source/target naming variants in one caller-visible Snowflake metadata scan.", risk=ToolRisk.READ, required_scopes=["catalog:read"], durable_reuse=True),
+        ToolContract(name="search_catalog_batch", description="Resolve source/target naming variants with bounded, caller-visible database/schema metadata queries.", risk=ToolRisk.READ, required_scopes=["catalog:read"], durable_reuse=True),
         ToolContract(name="inspect_table_contract", description="Read a schema-qualified table contract.", risk=ToolRisk.READ, required_scopes=["catalog:read"]),
         ToolContract(name="inspect_table_contracts_batch", description="Read a bounded set of independently verified table contracts in one supervisor turn.", risk=ToolRisk.READ, required_scopes=["catalog:read"]),
         ToolContract(name="profile_table", description="Collect bounded profile metrics inside an approved schema.", risk=ToolRisk.READ, required_scopes=["data:profile"], data_sensitivity="business", timeout_seconds=90, cost_class="medium"),
@@ -273,7 +274,7 @@ class CapabilityRegistry:
     BUSINESS_METADATA: dict[str, dict[str, Any]] = {
         "inspect_workbench_context": {"business_label": "Read current Workbench context", "purpose": "Read authenticated project, page, and authorization scope.", "owning_agent": "supervisor", "prerequisites": ["authenticated user context"], "when_to_use": "First step for migration work.", "when_not_to_use": "Not needed for ordinary conversational answers.", "expected_output": "Authorized scope and current workspace references"},
         "search_catalog": {"business_label": "Discover Snowflake objects", "purpose": "Find caller-visible source and target candidates.", "owning_agent": "catalog discovery", "prerequisites": ["authenticated Snowflake session"], "when_to_use": "When concrete table names are unknown.", "when_not_to_use": "After viable candidates have already been verified.", "expected_output": "Ranked schema-qualified table candidates"},
-        "search_catalog_batch": {"business_label": "Resolve source and target candidates", "purpose": "Test bounded business-name variants using one Snowflake metadata scan.", "owning_agent": "catalog discovery", "prerequisites": ["authenticated Snowflake session", "unknown concrete table names"], "when_to_use": "Once when no source or target is selected and several naming variants are plausible.", "when_not_to_use": "After concrete candidates have been verified.", "expected_output": "Candidates grouped by naming variant with one-scan metrics"},
+        "search_catalog_batch": {"business_label": "Resolve source and target candidates", "purpose": "Test bounded business-name variants inside their declared database/schema scopes.", "owning_agent": "catalog discovery", "prerequisites": ["authenticated Snowflake session", "unknown concrete table names"], "when_to_use": "Once when no source or target is selected and several naming variants are plausible.", "when_not_to_use": "After concrete candidates have been verified.", "expected_output": "Candidates grouped by naming variant with one-scan metrics"},
         "inspect_table_contract": {"business_label": "Verify table contract", "purpose": "Inspect columns, data types, nullability, and keys.", "owning_agent": "catalog discovery", "prerequisites": ["schema-qualified candidate"], "when_to_use": "After catalog discovery.", "when_not_to_use": "For filesystem paths or unknown object names.", "expected_output": "Verified table contract"},
         "inspect_table_contracts_batch": {"business_label": "Verify table contracts", "purpose": "Inspect several independent source contracts in one bounded read.", "owning_agent": "catalog discovery", "prerequisites": ["caller-visible schema-qualified candidates"], "when_to_use": "When several source candidates need comparison.", "when_not_to_use": "For tables outside the authenticated catalog or source scope.", "expected_output": "Current contracts and per-table verification results"},
         "retrieve_fir_evidence": {"business_label": "Retrieve governed mapping evidence", "purpose": "Load FIR precedent evidence for target columns.", "owning_agent": "evidence retrieval", "prerequisites": ["verified target contract"], "when_to_use": "Before proposing source mappings.", "when_not_to_use": "For unrelated conversational questions.", "expected_output": "Cited governed evidence"},
@@ -757,14 +758,14 @@ class CapabilityRegistry:
             self.validate_prepared_plan()
         return result
 
-    def _search_catalog(self, search_term: str, limit: int) -> ToolResult:
+    def _search_catalog(self, search_term: str, limit: int, database=None, schema=None) -> ToolResult:
         """Bound broad discovery once the run already has viable candidates.
 
         The supervisor still chooses its own search terms. This host-side ceiling
         prevents a model loop from repeatedly scanning account metadata after it
         has enough evidence to inspect and rank concrete tables.
         """
-        key = " ".join(search_term.strip().casefold().split())
+        key = json.dumps([search_term.strip(),database,schema],sort_keys=True)
         with self._catalog_lock:
             cached = self._catalog_searches.get(key)
             if cached is not None:
@@ -785,7 +786,7 @@ class CapabilityRegistry:
                 )
 
         raw_result = (
-            self._workbench.search_catalog(search_term, limit)
+            self._workbench.search_catalog(search_term, limit, database=database, schema=schema, context=self._context_provider())
             if self._workbench
             else ToolResult(
                 status="failed",
@@ -809,28 +810,17 @@ class CapabilityRegistry:
     @staticmethod
     def _within_authorized_table_scope(candidate: str, context: dict[str, Any]) -> bool:
         """Catalog/RAG evidence must never expand the run's table authority."""
-        normalized = str(candidate).strip('"').upper()
-        if normalized.count(".") != 2:
-            return False
-        explicitly_authorized = {
-            str(value).strip('"').upper()
-            for value in [
-                *(context.get("authorized_source_scope") or []),
-                *(context.get("authorized_target_scope") or []),
-            ]
-        }
-        if normalized in explicitly_authorized:
-            return True
-        authorized_schemas = {
-            str(value).strip('"').upper()
-            for value in context.get("authorized_schemas") or []
-        }
-        # Some internal callers/tests use a pre-authorized Snowflake session
-        # without declaring an additional run scope. Preserve that established
-        # behavior; when a run scope is declared, enforce it strictly.
-        if not authorized_schemas:
-            return True
-        return ".".join(normalized.split(".")[:2]) in authorized_schemas
+        from app.agent_tools.catalog_discovery import identifier_parts
+        normalized=tuple(identifier_parts(candidate))
+        if len(normalized)!=3:return False
+        explicitly_authorized={tuple(identifier_parts(value)) for value in [
+            *(context.get('authorized_source_scope') or []),*(context.get('authorized_target_scope') or [])]}
+        if normalized in explicitly_authorized:return True
+        schemas={tuple(identifier_parts(value)) for value in context.get('authorized_schemas') or []}
+        if schemas:return normalized[:2] in schemas
+        # Without a declared schema restriction, retain the existing caller-
+        # scoped discovery contract; the selected tables are not an allowlist.
+        return True
 
     @staticmethod
     def _result_preview(data: dict[str, Any], *, limit: int = 12_000) -> dict[str, Any] | str:
@@ -955,13 +945,18 @@ class CapabilityRegistry:
                 summary=f"{name.replace('_', ' ').capitalize()} stopped at the run's execution budget.",
                 error_code="budget_exhausted",
             )
+        except (DelegatedSessionRequired, DelegatedCredentialsRotated):
+            raise
         except PermissionError as exc:
             result = ToolResult(status="denied", summary=str(exc), error_code="authorization_denied")
         except Exception as exc:
+            from app.agent_tools.catalog_discovery import sql_diagnostics
+            diagnostics=sql_diagnostics(exc)
             result = ToolResult(
                 status="failed",
                 summary=f"{name.replace('_', ' ').capitalize()} failed safely.",
-                error_code=str(getattr(exc, "error_code", type(exc).__name__)),
+                error_code=diagnostics.get('native_code') or str(getattr(exc, "error_code", type(exc).__name__)),
+                data={'diagnostics':diagnostics,'operation':name} if diagnostics else {},
             )
         if event_type != "tool.cancelled" and result.status != "succeeded":
             event_type = "tool.failed"
@@ -1034,18 +1029,18 @@ class CapabilityRegistry:
                 lambda: ToolResult(status="succeeded", summary="Read the authenticated Workbench context.", data=self._context_provider()),
             )
 
-        def search_catalog(search_term: str, limit: int = 10) -> dict[str, Any]:
-            """Search caller-visible Snowflake table metadata for source or target candidates."""
+        def search_catalog(search_term: str, limit: int = 10, database: str | None = None, schema: str | None = None) -> dict[str, Any]:
+            """Search scoped caller-visible metadata. Supply database/schema or an exact qualified name; no account-wide scan."""
             bounded_limit = max(1, min(limit, 25))
             return self._execute(
                 "search_catalog",
-                lambda: self._search_catalog(search_term, bounded_limit),
-                safe_input={"search_term": search_term, "limit": bounded_limit},
+                lambda: self._search_catalog(search_term, bounded_limit, database, schema),
+                safe_input={"search_term": search_term, "limit": bounded_limit, "database":database, "schema":schema},
                 cache_read=True,
             )
 
-        def search_catalog_batch(search_terms: list[str], limit_per_term: int = 8) -> dict[str, Any]:
-            """Resolve up to eight source/target naming variants with one metadata scan."""
+        def search_catalog_batch(search_terms: list[str], limit_per_term: int = 8, database: str | None = None, schema: str | None = None) -> dict[str, Any]:
+            """Resolve up to eight naming variants using bounded scoped metadata queries; shared queries are cached."""
             terms = list(dict.fromkeys(
                 " ".join(str(term).strip().split())
                 for term in search_terms
@@ -1054,7 +1049,7 @@ class CapabilityRegistry:
             bounded_limit = max(1, min(limit_per_term, 15))
             def discover() -> ToolResult:
                 result = ToolResult.from_untrusted(
-                    self._workbench.search_catalog_batch(terms, bounded_limit) if self._workbench else ToolResult(status="failed", summary="Catalog discovery is unavailable.", error_code="capability_unavailable"),
+                    self._workbench.search_catalog_batch(terms, bounded_limit, database=database, schema=schema, context=self._context_provider()) if self._workbench else ToolResult(status="failed", summary="Catalog discovery is unavailable.", error_code="capability_unavailable"),
                     operation="search_catalog_batch",
                 )
                 with self._catalog_lock:
@@ -1068,7 +1063,7 @@ class CapabilityRegistry:
             return self._execute(
                 "search_catalog_batch",
                 discover,
-                safe_input={"search_terms": terms, "limit_per_term": bounded_limit},
+                safe_input={"search_terms": terms, "limit_per_term": bounded_limit, "database":database, "schema":schema},
                 cache_read=True,
             )
 

@@ -84,10 +84,10 @@ function text(value) {
   const panel = tree('deep-agent-panel.tsx');
   const connect = find(panel, node => ts.isVariableDeclaration(node) && node.name.getText(panel) === 'connectAndSendMigrationAgentMessage');
   let backendOptions, backendMessage;
-  const client = { setOptions: value => { backendOptions = value; }, sendMessage: message => { backendMessage = message; } };
+  const client = { isConnected:true, setOptions: value => { backendOptions = value; }, sendMessage: message => { backendMessage = message; } };
   const send = evaluate(connect.initializer.arguments[0].getText(panel), {
     migrationAgentClientRef: { current: client }, buildWorkspaceSnapshot: () => ({}), migrationAttachments: [],
-    migrationAgentMessages: [], shouldAutoScrollRef: {}, animateMigrationAgentMessagesRef: {},
+    migrationAgentMessages: [], syncMessageScroll: () => {}, handleMigrationAgentMessage:()=>{},handleMigrationAgentDisconnect:()=>{}, animateMigrationAgentMessagesRef: {},
     setMigrationAgentMessages() {}, setMigrationAgentState() {}, migrationAgentState: { isConnected: true },
     migrationEffort: 'medium', migrationModelName: null, migrationRunMode: 'auto',
   });
@@ -95,5 +95,10 @@ function text(value) {
   assert.equal(backendMessage, 'Map every target');
   assert.equal(backendOptions.effort, 'light'); assert.equal(backendOptions.runMode, 'plan');
   assert.equal(backendOptions.modelName, 'account-configured-model');
+  client.isConnected=false;
+  let reconnects=0;
+  client.connect=async()=>{reconnects++;client.isConnected=true;};
+  await send('Reconnect after lifecycle cleanup',options);
+  assert.equal(reconnects,1,'closed transport reconnects even when React connected state is stale');
   console.log('Deep Agent controls, mode/model payloads, attachments, cancellation and project-scope handoff passed.');
 })().catch(error => { console.error(error); process.exitCode = 1; });

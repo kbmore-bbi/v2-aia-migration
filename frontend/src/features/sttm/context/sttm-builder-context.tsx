@@ -511,6 +511,7 @@ export function SttmBuilderProvider({
   // workspace, and outlives the mapping page if the user navigates away.
   const [autoMapCompletionNotice, setAutoMapCompletionNotice] =
     useState<AutoMapCompletionNotice | null>(null);
+  const latestAutoMapRequestRef=useRef<string|null>(null);
   const showAutoMapCompletionNotice = useCallback(
     (severity: AutoMapCompletionNotice["severity"], message: string, reviewCount = 0) => {
       setAutoMapCompletionNotice({ id: Date.now(), severity, message, reviewCount });
@@ -1875,7 +1876,13 @@ export function SttmBuilderProvider({
             candidateAction: "run_auto_map",
           }),
         );
-        void dispatch(runAutoMapThunk(options)).then((action) => {
+        setAutoMapCompletionNotice(null);
+        const activeRequest=dispatch(runAutoMapThunk(options));
+        latestAutoMapRequestRef.current=activeRequest.requestId;
+        void activeRequest.then((action) => {
+          const current=store.getState().sttmBuilder;
+          if(latestAutoMapRequestRef.current!==action.meta.requestId
+            || current.activeProjectId!==state.activeProjectId || current.activeSttmId!==state.activeSttmId)return;
           if (runAutoMapThunk.rejected.match(action)) {
             showAutoMapCompletionNotice(
               "error",
@@ -1895,6 +1902,7 @@ export function SttmBuilderProvider({
             reviewCount,
           );
         }).finally(() => {
+          if(latestAutoMapRequestRef.current!==activeRequest.requestId)return;
           void dispatch(
             evaluateFirRecommendations({
               checkpoint: "on_auto_map_review",

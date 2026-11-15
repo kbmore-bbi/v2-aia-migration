@@ -1360,7 +1360,7 @@ def test_catalog_discovery_stops_repeating_after_viable_candidates() -> None:
     class _Catalog:
         calls = 0
 
-        def search_catalog(self, search_term: str, _limit: int) -> ToolResult:
+        def search_catalog(self, search_term: str, _limit: int, **scope) -> ToolResult:
             self.calls += 1
             return ToolResult(
                 status="succeeded",
@@ -1431,7 +1431,7 @@ def test_batch_catalog_discovery_resolves_synonyms_with_one_workbench_call() -> 
     class _BatchCatalog:
         calls = 0
 
-        def search_catalog_batch(self, terms: list[str], _limit: int) -> ToolResult:
+        def search_catalog_batch(self, terms: list[str], _limit: int, **scope) -> ToolResult:
             self.calls += 1
             return ToolResult(
                 status="succeeded", summary="Resolved candidates.",
@@ -1456,7 +1456,7 @@ def test_batch_catalog_discovery_resolves_synonyms_with_one_workbench_call() -> 
 
 def test_catalog_evidence_cannot_expand_declared_schema_scope() -> None:
     class _Catalog:
-        def search_catalog_batch(self, terms: list[str], _limit: int) -> ToolResult:
+        def search_catalog_batch(self, terms: list[str], _limit: int, **scope) -> ToolResult:
             return ToolResult(
                 status="succeeded",
                 summary="Resolved candidates.",
@@ -2731,7 +2731,7 @@ def test_read_only_sql_tool_uses_only_tables_discovered_in_the_run() -> None:
     calls: list[tuple[str, int, set[str]]] = []
 
     class _SqlWorkbench:
-        def search_catalog(self, _search_term: str, _limit: int) -> ToolResult:
+        def search_catalog(self, _search_term: str, _limit: int, **scope) -> ToolResult:
             return ToolResult(
                 status="succeeded",
                 summary="Found one table.",

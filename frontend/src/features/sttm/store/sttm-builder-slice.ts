@@ -1763,6 +1763,7 @@ export type SttmBuilderState = {
     valuesRevision?: string;
     manualEditsDuringRun?: string[];
     deliveryTrace?: Array<{stage: string; at: number; checkpoint: string}>;
+    processedTargetNames?: string[];
   } | null;
   sourceQueryModifiers?: Record<string, string>;
   sourceDatabases: DatabaseNode[];
@@ -2150,6 +2151,7 @@ export type PersistedSttmBuilderSession = {
 };
 
 const autoMapBatchesInitialized = createAction<{
+  requestId?: string;
   totalCount: number;
 }>("sttmBuilder/autoMapBatchesInitialized");
 
@@ -2173,6 +2175,7 @@ const autoMapBatchApplied = createAction<{
 }>("sttmBuilder/autoMapBatchApplied");
 
 const autoMapBatchFailed = createAction<{
+  requestId?: string;
   completedMappingIds: string[];
   processedCount: number;
   totalCount: number;
@@ -3546,6 +3549,7 @@ export const runAutoMap = createAsyncThunk(
       );
       dispatch(
         autoMapBatchesInitialized({
+          requestId,
           totalCount: targetAttributes.length,
         }),
       );
@@ -3727,16 +3731,8 @@ export const runAutoMap = createAsyncThunk(
         let consecutivePollFailures = 0;
         const deadline = Date.now() + 20 * 60 * 1000;
         while (job.status === "queued" || job.status === "running") {
-          const allTargetsMapped =
-            job.attribute_count > 0
-            && job.completed_attribute_count >= job.attribute_count;
-          dispatch(
-            autoMapStreamStatus({
-              text: allTargetsMapped
-                ? `Auto-map ${job.stage ?? "finalizing"}: responses received for ${job.attribute_count} targets across ${job.batch_count} adaptive batches. Validating mapping outcomes.`
-                : `Auto-map ${({preparing:'Preparing evidence', admission_wait:'Waiting for execution capacity', operation_claim:'Saving execution state', thread_persist:'Saving execution state', model_run:'Model running'} as Record<string,string>)[job.stage ?? ''] ?? job.stage ?? job.status}: ${job.completed_attribute_count}/${job.attribute_count} targets processed (not mapped) across ${job.batch_count} adaptive batches.`,
-            }),
-          );
+          dispatch(autoMapStreamStatus({requestId,stage:job.stage??job.status,
+            text:'',batchCount:job.batch_count}));
           for (const partial of job.partial_responses ?? []) {
             const receiptKey = JSON.stringify([partial.batch_index, partial.response.meta?.auto_map_native_checkpoint_token ?? null,
               partial.response.meta?.auto_map_native_provisional ?? false]);
@@ -3837,7 +3833,7 @@ export const runAutoMap = createAsyncThunk(
             ) &&
             typeof event.data.message === "string"
           ) {
-            dispatch(autoMapStreamStatus({ text: event.data.message }));
+            dispatch(autoMapStreamStatus({requestId,text:"",stage:"model_run"}));
           } else if (event.event === "error" || event.event === "response.failed") {
             throw new Error(event.data.message || "Auto-map streaming request failed.");
           } else if (event.event === "final" || event.event === "response.completed") {
@@ -4789,10 +4785,17 @@ export const sttmBuilderSlice = createSlice({
     },
     autoMapStreamStatus: (
       state,
-      action: PayloadAction<{ text: string }>
+      action: PayloadAction<{ text: string; requestId?:string; stage?:string; batchCount?:number }>
     ) => {
-      const text = action.payload.text.trim();
-      state.autoMapStatusMessage = text || null;
+      if(action.payload.requestId && !isCurrentAutoMapRun(state,action.payload.requestId))return;
+      const run=state.autoMapRun;
+      if(!run || !state.mappingLoading)return;
+      const total=run.targetNames?.length??0;
+      const done=run.processedTargetNames?.length??0;
+      const stage=({queued:'Preparing batches',preparing:'Preparing evidence',source_mapping:'Source agent running',
+        transformation:'Transformation agent running',model_run:'Model running',finalizing:'Saving results'} as Record<string,string>)[action.payload.stage??'']
+        ?? (action.payload.stage?'Processing mappings':'Preparing mappings');
+      state.autoMapStatusMessage = `${stage} · ${done}/${total} targets processed${action.payload.batchCount ? ` · ${action.payload.batchCount} source batches` : ''}`;
     },
     applySemanticRefresh: (
       state,
@@ -6411,14 +6414,15 @@ export const sttmBuilderSlice = createSlice({
     // ── runAutoMap ──
     builder
       .addCase(autoMapBatchesInitialized, (state, action) => {
+        if(action.payload.requestId && !isCurrentAutoMapRun(state,action.payload.requestId))return;
         state.autoMapProcessingIds = [];
-        state.autoMapStatusMessage = `Auto-mapping 0/${action.payload.totalCount} target columns...`;
+        state.autoMapStatusMessage = `Preparing batches · 0/${state.autoMapRun?.targetNames?.length??action.payload.totalCount} targets processed`;
       })
       .addCase(autoMapBatchStarted, (state, action) => {
         if (action.payload.requestId && !isCurrentAutoMapRun(state, action.payload.requestId)) return;
         if (state.autoMapRun && action.payload.targetBindings) state.autoMapRun.targetBindings = action.payload.targetBindings;
         if (state.autoMapRun && action.payload.targetNames) {
-          state.autoMapRun.targetNames = action.payload.targetNames;
+          if(!state.autoMapRun.targetNames?.length)state.autoMapRun.targetNames = action.payload.targetNames;
           for (const mapping of state.mappings) if (!action.payload.targetNames.some(name => normalizeTargetKey(name) === normalizeTargetKey(mapping.targetColumn))) restoreAutoMapStatus(state, mapping);
         }
         if (action.payload.requestId && !isCurrentAutoMapRun(state, action.payload.requestId)) return;
@@ -6429,11 +6433,7 @@ export const sttmBuilderSlice = createSlice({
             mapping.status = "PROCESSING";
           }
         }
-        const nextCount = Math.min(
-          action.payload.processedCount + action.payload.processingIds.length,
-          action.payload.totalCount,
-        );
-        state.autoMapStatusMessage = `Auto-mapping ${action.payload.processedCount + 1}-${nextCount} of ${action.payload.totalCount} target columns...`;
+        state.autoMapStatusMessage = `Model running · ${state.autoMapRun?.processedTargetNames?.length??0}/${state.autoMapRun?.targetNames?.length??action.payload.totalCount} targets processed`;
       })
       .addCase(autoMapBatchApplied, (state, action) => {
         if (action.payload.requestId && !isCurrentAutoMapRun(state, action.payload.requestId)) return;
@@ -6450,12 +6450,20 @@ export const sttmBuilderSlice = createSlice({
         // Enable grouping as soon as auto-map results land, even if the thunk
         // later rejects during post-processing.
         state.autoMapGroupingEnabled = true;
-        state.autoMapStatusMessage =
-          action.payload.processedCount < action.payload.totalCount
-            ? `Processed ${action.payload.processedCount}/${action.payload.totalCount} target columns...`
-            : `Processed ${action.payload.totalCount}/${action.payload.totalCount} target columns; checking outcomes.`;
+        const run=state.autoMapRun;
+        if(run){
+          const done=new Set(run.processedTargetNames??[]);
+          for(const id of action.payload.completedMappingIds){
+            const row=state.mappings.find(item=>item.id===id);
+            const target=run.targetNames?.find(name=>normalizeTargetKey(name)===normalizeTargetKey(row?.targetColumn??''));
+            if(target)done.add(target);
+          }
+          run.processedTargetNames=[...done];
+          state.autoMapStatusMessage=`Processing mappings · ${done.size}/${run.targetNames?.length??0} targets processed`;
+        }
       })
       .addCase(autoMapBatchFailed, (state, action) => {
+        if(action.payload.requestId && !isCurrentAutoMapRun(state,action.payload.requestId))return;
         state.autoMapProcessingIds = state.autoMapProcessingIds.filter(
           (id) => !action.payload.completedMappingIds.includes(id),
         );
@@ -6465,10 +6473,7 @@ export const sttmBuilderSlice = createSlice({
           }
         }
         state.errorState.autoMap = action.payload.errorMessage;
-        state.autoMapStatusMessage =
-          action.payload.processedCount < action.payload.totalCount
-            ? `Processed ${action.payload.processedCount}/${action.payload.totalCount} target columns...`
-            : action.payload.errorMessage;
+        state.autoMapStatusMessage = `Some targets could not complete · ${state.autoMapRun?.processedTargetNames?.length??0}/${state.autoMapRun?.targetNames?.length??action.payload.totalCount} targets processed. Completed proposals are retained.`;
       })
       .addCase(acceptPendingAiMappingReviews.rejected, (state, action) => {
         state.errorState.autoMap = typeof action.payload === "string" ? action.payload : "Could not verify project Values; proposals were retained.";

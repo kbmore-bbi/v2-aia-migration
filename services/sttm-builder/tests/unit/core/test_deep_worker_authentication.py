@@ -89,7 +89,8 @@ def test_boundary_checks_pause_on_revocation_and_do_not_refresh_or_fall_back(mon
     with pytest.raises(DelegatedSessionRequired):guard()
     refresh.assert_not_called()
     state['active']=True;state['token']='rotated'
-    with pytest.raises(DelegatedSessionRequired):guard()
+    from app.core.exceptions import DelegatedCredentialsRotated
+    with pytest.raises(DelegatedCredentialsRotated):guard()
     refresh.assert_not_called()
 
 
@@ -114,3 +115,31 @@ def test_mid_run_authentication_checkpoint_is_not_sent_as_business_resume_input(
     assert len(seen)==1 and seen[0].is_resume
     assert seen[0].resume_value is None and seen[0].thread_id=='retained-checkpoint'
     assert 'resume_after_sign_in' not in str(seen[0].workflow_input)
+
+
+def test_rotated_credentials_requeue_same_checkpoint_without_business_question():
+    from datetime import datetime,UTC
+    from app.core.exceptions import DelegatedCredentialsRotated
+    from app.agent_runtime.interface import RuntimeResult
+    repo=InMemoryAgentRunRepository();service=AgentRunService(repo)
+    run=service.create_run(RunCreateRequest(prompt='Inspect current selected tables'),actor())
+    run.started_at=datetime.now(UTC);run.checkpoint_thread_id='same-checkpoint';run.model_calls_used=2;run.tool_calls_used=3
+    repo.save_run(run)
+    cleaned=[]
+    class RotatingRuntime:
+        def invoke(self, invocation):raise DelegatedCredentialsRotated('new caller token')
+        def usage_snapshot(self):return (2,3)
+        def budget_snapshot(self):return {'elapsed_seconds':12,'category_snowflake_queries':3}
+    worker=AgentWorker(repo,None,worker_id='worker',runtime_factory=lambda current:(RotatingRuntime(),lambda:cleaned.append(True)))
+    assert worker.run_once()
+    saved=repo.get_run(run.run_id)
+    assert saved.status is RunStatus.QUEUED and saved.checkpoint_thread_id=='same-checkpoint'
+    assert saved.model_calls_used==2 and saved.tool_calls_used==3 and saved.elapsed_seconds_used==12
+    assert cleaned==[True] and not repo.list_review_items(run.run_id)
+    seen=[]
+    class FreshRuntime:
+        def invoke(self, invocation):
+            seen.append(invocation)
+            return RuntimeResult(status='COMPLETED',safe_summary='Done',assistant_message='Done',workflow_state={'status':'COMPLETED'})
+    assert AgentWorker(repo,None,worker_id='next',runtime_factory=lambda current:(FreshRuntime(),lambda:None)).run_once()
+    assert seen[0].is_resume and seen[0].thread_id=='same-checkpoint' and seen[0].resume_value is None

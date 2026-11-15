@@ -472,6 +472,7 @@ class DeepAgentsRuntime(AgentRuntime):
         self._active_invocation: RuntimeInvocation | None = None
         self._workflow_result: dict[str, Any] | None = None
         self._completed_tool_actions = 0
+        self._verified_tool_outcomes = []
         self._host_terminalization = host_terminalization
 
         def registry_trace(
@@ -482,7 +483,11 @@ class DeepAgentsRuntime(AgentRuntime):
         ) -> None:
             if event_type in {"tool.completed", "tool.failed", "tool.cancelled"}:
                 with self._progress_lock:
-                    self._completed_tool_actions += 1
+                    if event_type == 'tool.completed' and status == 'succeeded':
+                        self._completed_tool_actions += 1
+                    self._verified_tool_outcomes.append({'event':event_type,'status':status,'summary':summary,
+                        'evidence_refs':data.get('evidence_refs',[])})
+                    self._verified_tool_outcomes=self._verified_tool_outcomes[-32:]
             self._trace(event_type, status, summary, data)
 
         registry = CapabilityRegistry(
@@ -1033,6 +1038,8 @@ class DeepAgentsRuntime(AgentRuntime):
         payload = {
             "user_request": str(getattr(invocation, "prompt", "") or "")[:1200],
             **update,
+            'verified_tool_outcomes':list(getattr(self,'_verified_tool_outcomes',[])),
+            'progress_rule':'Only succeeded tool outcomes establish completed discovery. Failed/cancelled calls establish no tables, requirements or drafts. Describe attempted work and the actual gap when discovery failed.',
         }
         response = self._model.invoke([
             {"role": "system", "content": NARRATION_PROMPT},

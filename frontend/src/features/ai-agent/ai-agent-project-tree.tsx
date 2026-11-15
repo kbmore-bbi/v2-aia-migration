@@ -87,6 +87,7 @@ type AiAgentProjectTreeProps = {
   onSelectSession: (projectId: string, session: StoredChatSession) => void;
   onNewProject: () => void;
   onNewChat: () => void;
+  onNewChatUnderProject: (projectId:string) => void;
   onEditProject?: (projectId: string) => void;
 };
 
@@ -98,6 +99,7 @@ function ProjectRow({
   activeSessionId,
   onToggle,
   onTogglePin,
+  onNewChat,
   onViewProjectChats,
   onSelectSession,
   onEditProject,
@@ -109,6 +111,7 @@ function ProjectRow({
   activeSessionId: string | null;
   onToggle: () => void;
   onTogglePin: () => void;
+  onNewChat: () => void;
   onViewProjectChats: () => void;
   onSelectSession: (session: StoredChatSession) => void;
   onEditProject?: () => void;
@@ -193,11 +196,11 @@ function ProjectRow({
         >
           <AiaIconButton
             size="small"
-            aria-label={`View chats in ${node.label}`}
-            title="View chats"
+            aria-label={`New chat in ${node.label}`}
+            title="New chat"
             onClick={(event) => {
               event.stopPropagation();
-              onViewProjectChats();
+              onNewChat();
             }}
             sx={{
               color: "#64748B",
@@ -434,6 +437,7 @@ export function AiAgentProjectTree({
   onSelectSession,
   onNewProject,
   onNewChat,
+  onNewChatUnderProject,
   onEditProject,
 }: AiAgentProjectTreeProps) {
   const [showAllProjects, setShowAllProjects] = useState(false);
@@ -535,6 +539,7 @@ export function AiAgentProjectTree({
         activeSessionId={activeSessionId}
         onToggle={() => toggleExpanded(node.projectId)}
         onTogglePin={() => togglePinned(node.projectId)}
+        onNewChat={()=>onNewChatUnderProject(node.projectId)}
         onViewProjectChats={() => onViewProjectChats(node.projectId)}
         onSelectSession={(session) => onSelectSession(node.projectId, session)}
         onEditProject={

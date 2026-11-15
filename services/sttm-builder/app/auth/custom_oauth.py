@@ -835,8 +835,10 @@ def delegated_session_guard(session_id, owner, role, token, settings, *, interva
             if (current is None or not current.is_active
                     or current.snowflake_user.casefold() != owner.casefold()
                     or current.snowflake_role != role
-                    or current.access_token_expires_at <= _utcnow()
-                    or not hmac.compare_digest(decrypt_access_token(current, settings).encode(), token.encode())):
+                    or current.access_token_expires_at <= _utcnow()):
                 raise DelegatedSessionRequired("The application session changed or expired. Resume after signing in if prompted.")
+            if not hmac.compare_digest(decrypt_access_token(current, settings).encode(), token.encode()):
+                from app.core.exceptions import DelegatedCredentialsRotated
+                raise DelegatedCredentialsRotated("Caller credentials rotated; continue from the retained checkpoint.")
             checked_at = now
     return check

@@ -200,7 +200,7 @@ export function AiAgentPageComposer({
             <AiaStack direction="row" spacing={0.75} sx={{ alignItems: "center", flexWrap: "wrap" }}>
               <AiaSelect
                 value={assistantMode}
-                options={api.deepAvailable === true
+                options={api.deepAvailable === true || assistantMode === 'deep'
                   ? [{ label: "Quick Assistant", value: "quick" }, { label: "Deep Agent", value: "deep" }]
                   : [{ label: "Quick Assistant", value: "quick" }]}
                 menuItemSx={{ fontSize: 12.5, py: 0.8, "& .MuiListItemText-primary": { fontSize: 12.5, lineHeight: 1.4 } }}

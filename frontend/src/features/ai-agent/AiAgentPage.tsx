@@ -350,13 +350,24 @@ function AiAgentPageContent() {
     setDraft("");
   };
 
+  const [newChatRevision,setNewChatRevision] = useState(0);
+  const [pendingNewChatProject,setPendingNewChatProject] = useState<string|null>(null);
+  useEffect(()=>{
+    if(pendingNewChatProject===null || selectedProjectId!==pendingNewChatProject)return;
+    handleNewChat();
+    setNewChatRevision(value=>value+1);
+    setPendingNewChatProject(null);
+  },[pendingNewChatProject,selectedProjectId,handleNewChat]);
   const handleNewChatUnderProject = (projectId: string) => {
     pendingSessionRef.current = null;
     setBrowsingProjectId(null);
     if (projectId !== selectedProjectId) {
+      // Save/clear the old conversation while its original project scope is
+      // still installed. The effect initializes the blank chat after switching.
+      handleNewChat();
       applyProjectSelection(projectId);
     }
-    handleNewChat();
+    setPendingNewChatProject(projectId);
     setDraft("");
   };
 
@@ -580,6 +591,7 @@ function AiAgentPageContent() {
               onSelectSession={handleSelectSessionUnderProject}
               onNewProject={() => setIsNewProjectOpen(true)}
               onNewChat={() => handleNewChatUnderProject(selectedProjectId)}
+              onNewChatUnderProject={handleNewChatUnderProject}
               onEditProject={(projectId) => {
                 router.push(`/projects/${encodeURIComponent(projectId)}`);
               }}
@@ -691,6 +703,7 @@ function AiAgentPageContent() {
                 }}
               >
                 <AIAgentPanel
+                  key={`${selectedProjectId}:${newChatRevision}`}
                   variant="sidebar"
                   expanded
                   pageMode

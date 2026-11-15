@@ -3,7 +3,8 @@
 import { AiaAvatar, AiaBox, AiaButton, AiaCircularProgress, AiaIconButton, AiaInput, AiaPaper, AiaStack, AiaTooltip } from '@/components/ui';
 import { AiaText } from '@/components/ui/aia-text';
 import { useRegisterAiAgentSend, type AiAgentSendOptions } from "./use-ai-agent-send";
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { updateAssistantScroll, type AssistantScrollEvent, type AssistantScrollState } from "./assistant-scroll";
 import { AssistantMarkdown } from "@/features/ai-agent/assistant-markdown";
 import {
   AutoAwesomeRoundedIcon,
@@ -1170,7 +1171,28 @@ export default function AIAgentPanel({
   const [pendingSignalResponses, setPendingSignalResponses] = useState<Record<string, { optionSelected?: string | null; rating?: number | null; comment: string }>>({});
   const [signalActionBusyId, setSignalActionBusyId] = useState<string | null>(null);
   const messagesRef = useRef<HTMLDivElement | null>(null);
-  const shouldAutoScrollRef = useRef(true);
+  const messageContentRef = useRef<HTMLDivElement | null>(null);
+  const scrollStatesRef = useRef(new Map<string, AssistantScrollState>());
+  const [showJumpToLatest, setShowJumpToLatest] = useState(false);
+  const scrollScope = JSON.stringify([activeProjectId, activeSttmId, variant, pageMode]);
+  const syncMessageScroll = useCallback((event: AssistantScrollEvent = 'layout') => {
+    const node = messagesRef.current;
+    if (!node) return;
+    const next = updateAssistantScroll(scrollStatesRef.current.get(scrollScope), {
+      scrollTop:node.scrollTop,scrollHeight:node.scrollHeight,clientHeight:node.clientHeight,
+    },event);
+    scrollStatesRef.current.set(scrollScope,next.state);
+    if(Math.abs(node.scrollTop-next.scrollTop)>1)node.scrollTop=next.scrollTop;
+    setShowJumpToLatest(next.showJump);
+  },[scrollScope]);
+  useLayoutEffect(()=>{syncMessageScroll();});
+  useEffect(()=>{
+    const node=messagesRef.current,content=messageContentRef.current;
+    if(!node||!content||typeof ResizeObserver==='undefined')return;
+    const observer=new ResizeObserver(()=>syncMessageScroll());
+    observer.observe(node);observer.observe(content);
+    return()=>observer.disconnect();
+  },[syncMessageScroll]);
   const shownRecommendationIdsRef = useRef<Set<string>>(new Set());
   useEffect(() => {
     let cancelled = false;
@@ -1314,10 +1336,8 @@ export default function AIAgentPanel({
     )));
   }, []);
   const followMigrationAgentMessageAnimation = useCallback(() => {
-    const node = messagesRef.current;
-    if (!node || !shouldAutoScrollRef.current) return;
-    node.scrollTop = node.scrollHeight;
-  }, []);
+    syncMessageScroll();
+  }, [syncMessageScroll]);
 
   // Check Migration Agent availability on mount
   useEffect(() => {
@@ -1663,9 +1683,7 @@ export default function AIAgentPanel({
   };
 
   useEffect(() => {
-    const node = messagesRef.current;
-    if (!node || !shouldAutoScrollRef.current) return;
-    node.scrollTop = node.scrollHeight;
+    syncMessageScroll();
   }, [chatLoading, chatMessages, migrationAgentMessages, migrationAgentState.streamingText, migrationAgentState.traceEvents.length]);
 
   // Build workspace snapshot for Migration Agent
@@ -2343,7 +2361,7 @@ export default function AIAgentPanel({
       .filter((item) => item.kind !== 'progress')
       .slice(-40)
       .map(({ role, content }) => ({ role, content }));
-    shouldAutoScrollRef.current = true;
+    syncMessageScroll('jump');
     animateMigrationAgentMessagesRef.current = true;
 
     // Add user message to chat
@@ -2364,7 +2382,7 @@ export default function AIAgentPanel({
         statusMessage: readingAttachment ? 'Reading uploaded evidence…' : 'Sending request…',
         error: null,
       }));
-      if (!migrationAgentState.isConnected) {
+      if (!migrationAgentState.isConnected || !migrationAgentClientRef.current.isConnected) {
         setMigrationAgentState((prev) => ({ ...prev, isRunning: true, isConnecting: true, error: null, statusMessage: 'Checking Migration Agent service...' }));
         setMigrationAgentState((prev) => ({ ...prev, statusMessage: 'Connecting…' }));
         await migrationAgentClientRef.current.connect(snapshot, handleMigrationAgentMessage, handleMigrationAgentDisconnect);
@@ -3146,25 +3164,21 @@ export default function AIAgentPanel({
 
       <AiaBox
         ref={messagesRef}
-        onScroll={(event) => {
-          const node = event.currentTarget;
-          shouldAutoScrollRef.current = node.scrollHeight - node.scrollTop - node.clientHeight < 48;
-        }}
+        onScroll={() => syncMessageScroll('scroll')}
         sx={{
-          p: 2,
           flex: "1 1 0",
           minHeight: 0,
-          maxHeight: "100%",
-          display: "flex",
-          flexDirection: "column",
-          gap: 2,
-          overflowY: "scroll",
+          overflowAnchor: 'none',
+          overflowY: "auto",
           overflowX: "hidden",
           overscrollBehavior: "contain",
           scrollbarGutter: "stable",
           touchAction: "pan-y",
           WebkitOverflowScrolling: "touch",
           backgroundColor: "#ffffff",
+        }}
+      >
+        <AiaBox ref={messageContentRef} sx={{p:2,minHeight:'100%',boxSizing:'border-box',display:'flex',flexDirection:'column',gap:2,
           ...(showWelcomeHero && (!migrationAgentState.isActive || (
             migrationAgentMessages.length === 0 && !migrationAgentState.isRunning
           ))
@@ -4215,8 +4229,12 @@ export default function AIAgentPanel({
         ) : null}
           </>
         ) : null}
+        </AiaBox>
       </AiaBox>
-
+      {showJumpToLatest ? <AiaBox sx={{px:2,py:.75,flexShrink:0,borderTop:'1px solid #e2e8f0'}}>
+        <AiaButton size="small" variant="outlined" onClick={()=>syncMessageScroll('jump')} startIcon={<KeyboardArrowDownIcon/>}
+          sx={{width:'100%',textTransform:'none'}}>Jump to latest</AiaButton>
+      </AiaBox> : null}
       <AiaBox sx={{ p: 1, backgroundColor: "#ffffff", borderTop: "1px solid #e2e8f0" }}>
         {migrationAgentState.isActive && planDocument ? (
           <AiaButton size="small" variant="outlined" onClick={() => openReviewArtifact('plan')} sx={{ mb: 0.75, mr: 0.75, textTransform: "none", borderRadius: "999px" }}>

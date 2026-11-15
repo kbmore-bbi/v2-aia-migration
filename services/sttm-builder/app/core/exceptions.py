@@ -71,6 +71,11 @@ class DelegatedSessionRequired(AuthenticationError):
     error_code = "authentication_required"
 
 
+class DelegatedCredentialsRotated(AuthenticationError):
+    """The same active caller has newer credentials; resume at a safe boundary."""
+    error_code = "delegated_credentials_rotated"
+
+
 class OAuthTokenExchangeError(AuthenticationError):
     """Snowflake rejected an OAuth authorization-code or refresh exchange."""
 

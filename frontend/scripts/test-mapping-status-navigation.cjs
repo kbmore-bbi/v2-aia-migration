@@ -432,7 +432,7 @@ test('the join editor Save followed by its normal Close retains saved navigation
 test('opening the real recommendation hook only stores a scoped navigation intent, without dispatching source selection',()=>{
  const initial=state();initial.sources.push({...table('lookup'),isSelected:false});const before=JSON.stringify(initial);const writes=[];
  const file=path.join(root,'features/sttm/mapping/use-row-join-review.ts');const loaded=new Module(file,module);
- loaded.require=name=>name==='next/navigation'?{useRouter:()=>({push:url=>writes.push(url)})}:name.endsWith('sttm-builder-context')?{useSttmBuilderContext:()=>({...initial,fullData:{sources:[]},selectJoinReviewSources:()=>{throw new Error('Provisional selection was persisted');}})}:navigation;
+ loaded.require=name=>name.endsWith('mapping-review-model')?review:name==='next/navigation'?{useRouter:()=>({push:url=>writes.push(url)})}:name.endsWith('sttm-builder-context')?{useSttmBuilderContext:()=>({...initial,fullData:{sources:[]},selectJoinReviewSources:()=>{throw new Error('Provisional selection was persisted');}})}:navigation;
  loaded._compile(ts.transpileModule(fs.readFileSync(file,'utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2020}}).outputText,file);
  const previous=global.window;global.window={location:{pathname:'/sttm/builder/mapping/mapping'},sessionStorage:{setItem:(key,value)=>writes.push(JSON.parse(value))}};
  try{loaded.exports.useRowJoinReview()(initial.mappings[0],{suggestion_id:'join-1',kind:'relationship',message:'Use known lookup',join_recommendation:{left_relation_id:'source',right_relation_id:'lookup'}});}finally{global.window=previous;}
@@ -461,7 +461,7 @@ test('the selection gate restores a saved valid context on navigation and cancel
  assert.equal(run({sourceValidationSignature:'edited'}).gates.at(-1).validated,false);
  assert.equal(run({sourceValidation:{contextSignature:'current',valid:false,synced:false}}).gates.at(-1).validated,false);
  assert.equal(run({sourceValidation:null}).gates.at(-1).validated,false);
- assert.equal(run({isLoadingProjectAttributes:true}).gates.at(-1).validated,false);
+ assert.equal(run({isLoadingProjectAttributes:true}).gates.length,0,'background hydration preserves the existing gate');
  assert.equal(run({previewGateKey:'reopened-preview'}).gates.at(-1).validated,true);
  assert.equal(run({}).gates.at(-1).validated,true,'cancel to the original context restores eligibility');
 });

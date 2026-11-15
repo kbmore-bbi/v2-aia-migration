@@ -801,10 +801,13 @@ class AgentWorker:
             # Log the original failure before any recovery I/O can fail and
             # replace its traceback. This includes failures before the first
             # model call or checkpoint write.
-            from app.core.exceptions import DelegatedSessionRequired
+            from app.core.exceptions import DelegatedSessionRequired, DelegatedCredentialsRotated
             authentication_required = _exception_chain_contains(exc, DelegatedSessionRequired)
+            credentials_rotated = _exception_chain_contains(exc, DelegatedCredentialsRotated)
             if authentication_required:
                 logger.info("Migration run awaiting application authentication run_id=%s", run.run_id)
+            elif credentials_rotated:
+                logger.info("Migration run refreshing caller clients run_id=%s",run.run_id)
             else:
                 logger.exception("Migration worker failed for run %s", run.run_id)
             if runtime is not None and hasattr(runtime, "flush_traces"):
@@ -839,6 +842,28 @@ class AgentWorker:
                     "cancelled",
                     "Migration run cancelled at a safe execution boundary.",
                 )
+                return True
+            if credentials_rotated:
+                # This signal is raised before the next tool/model operation.
+                # Cleanup below closes the old caller clients before lease release.
+                if runtime is not None and hasattr(runtime, "usage_snapshot"):
+                    run.model_calls_used, run.tool_calls_used = runtime.usage_snapshot()
+                if runtime is not None and hasattr(runtime, "budget_snapshot"):
+                    usage = runtime.budget_snapshot()
+                    run.elapsed_seconds_used = usage.get("elapsed_seconds", run.elapsed_seconds_used)
+                    run.category_usage = {key.removeprefix("category_"): value for key,value in usage.items() if key.startswith("category_")}
+                run.run_revision += 1
+                run.status = RunStatus.QUEUED
+                run.error_code = None
+                run.safe_error = None
+                run.completed_at = None
+                self.repository.save_run_owned(run)
+                if step is not None:
+                    step.status = StepStatus.BLOCKED
+                    step.safe_summary = "Refreshing caller connections at the retained checkpoint."
+                    self.repository.save_step(step)
+                self.service.emit(run, "run.credentials.rotated", "pending",
+                                  "Continuing with your refreshed application session.")
                 return True
             if authentication_required:
                 if runtime is not None and hasattr(runtime, "budget_snapshot"):

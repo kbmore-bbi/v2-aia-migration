@@ -416,7 +416,8 @@ test('review navigation scopes requests and prefills only supplied relationship 
  const explicit={...intent,recommendation:{...intent.recommendation,join_type:'LEFT',conditions:[{left_column:'FIRM_ID',right_column:'ID',operator:'='}]}};
  const known=navigation.joinReviewDraft(explicit,['a','b'],[]);assert.equal(known.joinType,'LEFT');assert.equal(known.conditions[0].leftColumn,'FIRM_ID');
  const original={id:'existing',leftTableId:'a',rightTableId:'b',joinType:'INNER',sqlPredicate:'a.ID = b.ID AND b.ACTIVE = 1',conditions:[]};
- assert.deepEqual(navigation.joinReviewDraft(explicit,['a','b'],[original]),original);
+ const proposed=navigation.joinReviewDraft(explicit,['a','b'],[original]);assert.notEqual(proposed.id,original.id);assert.equal(proposed.joinType,'LEFT');assert.equal(original.joinType,'INNER');
+ const matching={...known,id:'matching'};assert.equal(navigation.joinReviewDraft(explicit,['a','b'],[matching]).id,'matching');
  assert.match(navigation.rowReviewUrl('/sttm/builder/s','row / &'),/row%20%2F%20%26/);
 });
 

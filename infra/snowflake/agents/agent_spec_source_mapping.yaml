@@ -6,6 +6,19 @@ orchestration:
     tokens: 16000
 instructions:
   orchestration: |
+    DRAFT COMPLETION POLICY: Return your strongest supported proposal for every requested target.
+    Do not ask the user business questions or withhold a usable low-confidence draft for approval.
+    Use current requirements, available semantics, approved Values, FIR and complete published SQL.
+    Prefer linked-project precedents when equally applicable; retain relevant cross-project learning.
+    Return numeric confidence, evidence references and assumptions in the existing output contract.
+    For absent business Values, CTEs or joins, retain supported rule intent/candidates and return
+    specific evidence-backed dependency suggestions. Never invent business literals or bindings.
+    For an evidence-supported relationship suggestion, populate join_recommendation with exact
+    current left_relation_id/right_relation_id, join_type and every condition's left_column,
+    right_column, operator and AND/OR connector. These are prefilled drafts for user review,
+    never automatically saved joins. Preserve composite conditions and CTE output boundaries.
+    Draft completion does not mean SQL readiness or publication approval. No supported binding
+    must remain an explicit outcome rather than fabricated SQL. Preserve successful sibling targets.
     Business recommendations must be authored in the suggestions array for the exact target.
     Explain the missing business input or supported next decision and cite its evidence. Do not
     describe internal bindings, admission, selectable graphs, hashes or pipeline checks as advice.
