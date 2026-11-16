@@ -25,7 +25,9 @@ import {
   STATUS_FILTERS,
   buildMappingStatusSummary,
   filterMappings,
+  serialNumbersByCreation,
   sortMappings,
+  timestampOf,
   type AllMappingListItem,
   type MappingSortOption,
   type MappingStatusFilter,
@@ -132,6 +134,7 @@ function mappingItemFromSttm(
     },
     createdAt: formatCreatedAt(record.updated_at ?? record.created_at),
     relativeTime: relativeTime(record.updated_at ?? record.created_at),
+    lastActivityAt: timestampOf(record.updated_at ?? record.created_at),
     logicalTargetKey: typeof metadata.logical_target_table_key === "string" ? metadata.logical_target_table_key : undefined,
     sourceSystemKey: typeof metadata.source_system_key === "string" ? metadata.source_system_key : undefined,
   };
@@ -140,6 +143,14 @@ function mappingItemFromSttm(
 type ProjectDetailPageProps = {
   projectId: string;
 };
+
+function projectMappingRows(records: STTMRecord[], owner: ProjectRecord): AllMappingListItem[] {
+  const serials = serialNumbersByCreation(records);
+  return sortMappings(
+    records.map((record) => mappingItemFromSttm(record, owner, serials.get(record.sttm_id) ?? 0)),
+    "latest-first",
+  );
+}
 
 export default function ProjectDetailPage({ projectId }: ProjectDetailPageProps) {
   const router = useRouter();
@@ -152,9 +163,9 @@ export default function ProjectDetailPage({ projectId }: ProjectDetailPageProps)
     initialSummary?.projects.find(item => item.project_id === projectId) ?? null);
   const [mappingRows, setMappingRows] = useState<AllMappingListItem[]>(() => {
     const owner=initialSummary?.projects.find(item => item.project_id === projectId);
-    return owner ? (initialSummary?.sttms ?? []).filter(item => item.project_id === projectId)
-      .sort((a,b)=>new Date(b.updated_at ?? b.created_at ?? 0).getTime()-new Date(a.updated_at ?? a.created_at ?? 0).getTime())
-      .map((record,index)=>mappingItemFromSttm(record,owner,index+1)) : [];
+    return owner
+      ? projectMappingRows((initialSummary?.sttms ?? []).filter(item => item.project_id === projectId), owner)
+      : [];
   });
   const [isLoading, setIsLoading] = useState(!initialSummary);
   const [isOpening, setIsOpening] = useState(false);
@@ -188,14 +199,7 @@ export default function ProjectDetailPage({ projectId }: ProjectDetailPageProps)
       setProject(found);
 
       if (found) {
-        const rows = projectSttms
-          .sort((a, b) => {
-            const aTime = new Date(a.updated_at ?? a.created_at ?? 0).getTime();
-            const bTime = new Date(b.updated_at ?? b.created_at ?? 0).getTime();
-            return bTime - aTime;
-          })
-          .map((record, index) => mappingItemFromSttm(record, found, index + 1));
-        setMappingRows(rows);
+        setMappingRows(projectMappingRows(projectSttms, found));
       } else setMappingRows([]);
 
       setIsLoading(false);
@@ -421,7 +425,7 @@ export default function ProjectDetailPage({ projectId }: ProjectDetailPageProps)
               <AiaSearchbox
                 value={searchQuery}
                 onChange={setSearchQuery}
-                placeholder="Search mappings..."
+                placeholder="Search mappings or #no..."
                 fullWidth
                 sx={{
                   height: 34,

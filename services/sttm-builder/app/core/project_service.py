@@ -599,7 +599,9 @@ class ProjectService:
             self._sttm_table, user_id
         ).items():
             assignments.append(f"{column} = {expression}")
-        if self._has_column(self._sttm_table, "LAST_MODIFIED_DATETIME"):
+        # An unchanged save is not an edit, so it must not move the mapping to
+        # the top of the "latest first" mappings list.
+        if not preserve_status and self._has_column(self._sttm_table, "LAST_MODIFIED_DATETIME"):
             assignments.append("LAST_MODIFIED_DATETIME = CURRENT_TIMESTAMP()")
         bind("DRAFT_PAYLOAD", "PARSE_JSON(?)", snapshot_json)
         # The dashboard reads TARGET_TABLE from the STTM row. Keep it in step
@@ -2332,6 +2334,7 @@ class ProjectService:
                 semantic_bundle_id=semantic_bundle_id,
                 semantic_bundle_hash=semantic_bundle_hash,
                 has_unpublished_draft=bool(sttm.has_unpublished_draft),
+                content_changed=False,
                 post_save_job_id=(captured_job or {}).get("JOB_ID"),
                 post_save_job_status=(captured_job or {}).get("STATUS"),
             )
@@ -2390,6 +2393,7 @@ class ProjectService:
                 semantic_bundle_id=semantic_bundle_id,
                 semantic_bundle_hash=semantic_bundle_hash,
                 has_unpublished_draft=bool(sttm.has_unpublished_draft),
+                content_changed=False,
             )
         saved_source_count = self._replace_sources(sttm_id, snapshot, user_id=user_id)
         saved_mapping_row_count = self._replace_mapping_rows(

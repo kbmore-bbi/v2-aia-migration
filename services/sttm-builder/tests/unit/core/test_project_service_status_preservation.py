@@ -82,6 +82,23 @@ def test_autosave_updates_dashboard_target_from_selected_workspace(monkeypatch):
     assert "DB.CUR.ACCOUNT_DIM" in captured["params"]
 
 
+@pytest.mark.parametrize(("preserve_status", "bumped"), [(False, True), (True, False)])
+def test_only_real_edits_bump_last_modified(monkeypatch, preserve_status: bool, bumped: bool):
+    captured: dict[str, Any] = {}
+    service = ProjectService.__new__(ProjectService)
+    monkeypatch.setattr(ProjectService, "_sttm_table", property(lambda self: "DB.META.STTM"))
+    service._has_column = lambda table, column: True
+    service._actor_column_values = lambda table, user: {}
+    service._session = SimpleNamespace(sql=lambda statement, params=None: (
+        captured.update(statement=statement)
+        or SimpleNamespace(collect=lambda: [])))
+    service._update_sttm_draft_payload(
+        sttm_id="42", snapshot=_snapshot(), snapshot_id="snap", semantic_bundle_id=None,
+        semantic_bundle_hash=None, user_id="user", preserve_status=preserve_status,
+    )
+    assert ("LAST_MODIFIED_DATETIME = CURRENT_TIMESTAMP()" in captured["statement"]) is bumped
+
+
 def test_existing_dashboard_row_uses_saved_target_when_header_is_empty():
     service = ProjectService.__new__(ProjectService)
     record = service._sttm_from_row({
@@ -217,6 +234,7 @@ def test_reopening_a_completed_mapping_keeps_its_status() -> None:
 
     assert response.snapshot_id == "snap-2"
     assert response.has_unpublished_draft is False
+    assert response.content_changed is False
     assert calls["draft"] and calls["draft"][0]["preserve_status"] is True
     assert calls["sources"] == []
     assert calls["rows"] == []
@@ -234,6 +252,7 @@ def test_real_edit_still_marks_the_mapping_in_progress() -> None:
     )
 
     assert response.has_unpublished_draft is True
+    assert response.content_changed is True
     assert calls["draft"] and not calls["draft"][0].get("preserve_status", False)
     assert len(calls["sources"]) == 1
 
@@ -444,6 +463,7 @@ def test_unchanged_retry_returns_existing_projection_job_for_recovery():
     service._latest_snapshot = lambda _: {**saved, "snapshot_id": "snap-2"}
     service._async_jobs.for_snapshot.return_value = {"JOB_ID": "job", "STATUS": "queued"}
     retry = service.autosave_sttm("42", request, user_id="u")
+    assert retry.content_changed is False
     assert retry.post_save_job_id == "job"
     assert retry.post_save_job_status == "queued"
     assert len(calls["rows"]) == 1

@@ -29,7 +29,9 @@ import {
   buildMappingStatusSummary,
   filterMappings,
   resolveStatusFilterFromParam,
+  serialNumbersByCreation,
   sortMappings,
+  timestampOf,
   type AllMappingListItem,
   type MappingSortOption,
   type MappingStatusFilter,
@@ -141,6 +143,7 @@ function mappingItemFromSttm(
     },
     createdAt: formatCreatedAt(record.updated_at ?? record.created_at),
     relativeTime: relativeTime(record.updated_at ?? record.created_at),
+    lastActivityAt: timestampOf(record.updated_at ?? record.created_at),
     logicalTargetKey: typeof metadata.logical_target_table_key === "string" ? metadata.logical_target_table_key : undefined,
     sourceSystemKey: typeof metadata.source_system_key === "string" ? metadata.source_system_key : undefined,
   };
@@ -148,11 +151,15 @@ function mappingItemFromSttm(
 
 function summaryMappingRows({projects,sttms}: ProjectsSummary): AllMappingListItem[] {
   const projectById=new Map(projects.map(project=>[project.project_id,project]));
-  return sttms.map(record=>({record,project:projectById.get(record.project_id)}))
-    .filter((item): item is {record:STTMRecord;project:ProjectRecord}=>Boolean(item.project))
-    .sort((a,b)=>new Date(b.record.updated_at ?? b.record.created_at ?? 0).getTime()
-      -new Date(a.record.updated_at ?? a.record.created_at ?? 0).getTime())
-    .map(({record,project},index)=>mappingItemFromSttm(record,project,index+1));
+  const visible = sttms.map(record=>({record,project:projectById.get(record.project_id)}))
+    .filter((item): item is {record:STTMRecord;project:ProjectRecord}=>Boolean(item.project));
+  const serials = serialNumbersByCreation(visible.map(({ record }) => record));
+  return sortMappings(
+    visible.map(({ record, project }) =>
+      mappingItemFromSttm(record, project, serials.get(record.sttm_id) ?? 0),
+    ),
+    "latest-first",
+  );
 }
 
 export default function AllMappingsPage() {
@@ -447,7 +454,7 @@ export default function AllMappingsPage() {
                   setSearchQuery(value);
                   setPage(0);
                 }}
-                placeholder="Search mappings..."
+                placeholder="Search mappings or #no..."
                 fullWidth
                 sx={{
                   height: 34,

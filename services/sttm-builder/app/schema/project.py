@@ -264,6 +264,9 @@ class STTMAutosaveResponse(BaseModel):
     semantic_bundle_id: str | None = None
     semantic_bundle_hash: str | None = None
     has_unpublished_draft: bool = True
+    # False when the save matched the latest snapshot (e.g. reopening a mapping);
+    # such saves do not move the mapping in "latest first" lists.
+    content_changed: bool = True
     post_save_job_id: str | None = None
     post_save_job_status: str | None = None
 

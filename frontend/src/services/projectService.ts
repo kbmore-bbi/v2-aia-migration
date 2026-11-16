@@ -84,6 +84,8 @@ export type STTMAutosaveResult = {
   has_unpublished_draft: boolean;
   semantic_bundle_id?: string | null;
   semantic_bundle_hash?: string | null;
+  /** False when the save matched the latest snapshot (not an edit). */
+  content_changed?: boolean;
   post_save_job_id?: string | null;
   post_save_job_status?: string | null;
   [key: string]: unknown;
@@ -843,6 +845,9 @@ export async function autosaveSttm(
       expiresAt: Date.now() + PROJECT_METADATA_CACHE_TTL_MS,
     });
   }
+  // A real edit moves the mapping to the top of "Latest first" lists; a save that
+  // matched the latest snapshot (e.g. reopening a mapping) must not.
+  const contentChanged = result.content_changed !== false;
   if (!summaryCache) {
     getCachedProjectsSummary();
   }
@@ -868,6 +873,7 @@ export async function autosaveSttm(
             mapped_count:mappedCount ?? sttm.mapped_count,
             coverage_percent:mappingRows?.length ? Math.round(((mappedCount ?? 0)/mappingRows.length)*100)
               : mappingRows ? 0 : sttm.coverage_percent,
+            ...(contentChanged ? {updated_at:new Date().toISOString()} : {}),
           };
           return JSON.stringify(next) === JSON.stringify(sttm) ? sttm : {...next,last_snapshot_id:result.snapshot_id};
         }),
@@ -890,6 +896,9 @@ export async function autosaveSttm(
       projectsCache = {data:nextSummaryCache.data.projects, expiresAt:nextSummaryCache.expiresAt};
       writeSessionCache(PROJECT_SUMMARY_SESSION_CACHE_KEY, nextSummaryCache);
       writeSessionCache(PROJECTS_SESSION_CACHE_KEY, projectsCache);
+      // The local timestamp moves the row to the top now; only the server knows the
+      // real modified time, so mark the summary stale and let it refresh in the background.
+      if (contentChanged) invalidateProjectSummaries();
       notifyProjectMetadata();
     }
   }
