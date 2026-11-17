@@ -2,6 +2,7 @@
 from __future__ import annotations
 from app.agent_runtime.execution import BudgetExceededError
 from app.agent_runs.models import RunStatus
+import httpx
 
 PERMANENT_FAILURES = {'authorization_denied','authorization_error','validation_error',
     'missing_scope','permanent_tool_failure','schema_contract_error'}
@@ -15,6 +16,8 @@ def failure_code(exc: Exception) -> str:
     while current is not None and id(current) not in seen:
         if isinstance(current, BudgetExceededError):
             return 'budget_exhausted'
+        if isinstance(current, (TimeoutError, ConnectionError, httpx.TimeoutException, httpx.NetworkError)):
+            return 'transient_failure'
         seen.add(id(current))
         current = current.__cause__ or current.__context__
     sql_code = str(getattr(exc,'sql_error_code','') or getattr(exc,'errno',''))

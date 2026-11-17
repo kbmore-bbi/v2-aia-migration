@@ -235,7 +235,7 @@ const AiaSelect = ({
             key={opt.value}
             value={opt.value}
             sx={[
-              menuItemSx,
+              ...(Array.isArray(menuItemSx) ? menuItemSx : menuItemSx ? [menuItemSx] : []),
               hidden ? { display: 'none' } : null,
               opt.hint !== undefined ? { px: 0, py: 0 } : null,
             ]}

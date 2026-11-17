@@ -80,6 +80,8 @@ type ChatListItem = {
 
 type AiAgentProjectTreeProps = {
   projects: ProjectRecord[];
+  historyLoading?: boolean;
+  historyError?: string | null;
   sessionsByProjectId: Record<string, StoredChatSession[]>;
   selectedProjectId: string;
   activeSessionId: string | null;
@@ -430,6 +432,8 @@ function ProjectRow({
 
 export function AiAgentProjectTree({
   projects,
+  historyLoading = false,
+  historyError = null,
   sessionsByProjectId,
   selectedProjectId,
   activeSessionId,
@@ -766,7 +770,7 @@ export function AiAgentProjectTree({
           <AiaBox sx={{ px: 1 }}>
             {allChats.length === 0 ? (
               <AiaText sx={{ px: 1, py: 0.65, fontSize: 12, color: "#94A3B8" }}>
-                No chats yet
+                {historyLoading ? "Loading chats…" : historyError ?? "No chats yet"}
               </AiaText>
             ) : (
               allChats.map(({ projectId, session }) => {

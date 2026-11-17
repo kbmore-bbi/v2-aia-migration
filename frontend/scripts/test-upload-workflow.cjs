@@ -500,3 +500,19 @@ if (process.argv.includes('--stdin')) {
     retainedDependencies:snapshot.derived_sources.filter(cte=>!cte.is_selected).map(cte=>cte.name),
     sources:actual.sourceTableFqns.length,joins:actual.relationships.length}));
 }
+
+// A normal assistant-created CTE needs the same public-name binding as an
+// uploaded SQL CTE. Compiler instance aliases remain unique and authoritative.
+const assistantCte={...mixedCaseSource,id:'derived-native-123',sourceName:'PARSED_INCOME_CENTS',
+  queryScope:null,isSelected:true,outputColumns:[{name:'TOTAL_AMOUNT_CENTS_NUMERIC',data_type:'NUMBER'}]};
+const assistantGraph=buildCompilerRelationGraph({sourceTables:[],derivedSources:[assistantCte],relationships:[],mappings:[]});
+assert.equal(assistantGraph.nodes[0].original_cte_name,'PARSED_INCOME_CENTS');
+assert.equal(canonicalizeCteReferences('PARSED_INCOME_CENTS.TOTAL_AMOUNT_CENTS_NUMERIC / 100.0',assistantGraph),
+  `${assistantGraph.nodes[0].alias}.TOTAL_AMOUNT_CENTS_NUMERIC / 100.0`);
+
+const publicationState={action:'publish',page:'summary',surface:'MAPPING',sourceTables:[],derivedSources:[],mappings:[],relationships:[]};
+assert.equal(buildWorkbenchContextSnapshot({...publicationState,compiledMappingReady:true,
+  compiledMappingContextHash:'sha256:current',compiledMappingSql:'INSERT INTO D.S.T SELECT 1',
+  compiledMappingPreviewSql:'SELECT 1'}).publication_sql_source,'compiled');
+assert.equal(buildWorkbenchContextSnapshot({...publicationState,compiledMappingReady:false,
+  compiledMappingContextHash:'sha256:old'}).publication_sql_source,'authored');

@@ -105,6 +105,10 @@ class AgentRunRepository(ABC):
         """Ordered events of the given types, without transferring the rest."""
         return [event for event in self.list_events(run_id, limit=limit) if event.event_type in event_types]
 
+    def latest_event_by_type(self, run_id: str, event_type: str, *, turn_id: str | None = None) -> AgentRunEvent | None:
+        return next((event for event in reversed(self.list_events(run_id, limit=1_000_000))
+                     if event.event_type == event_type and event.turn_id == turn_id), None)
+
     @abstractmethod
     def save_step(self, step: AgentRunStep) -> AgentRunStep: ...
 
@@ -913,6 +917,15 @@ class SnowflakeAgentRunRepository(AgentRunRepository):
             [run_id, *types, limit],
         ).collect()
         return self._events_from_rows(rows)
+
+    def latest_event_by_type(self, run_id: str, event_type: str, *, turn_id: str | None = None) -> AgentRunEvent | None:
+        rows = self._session.sql(
+            f"SELECT * FROM {self._table('TBL_AGENT_RUN_EVENTS')} WHERE RUN_ID=? AND EVENT_TYPE=? "
+            "AND (TURN_ID=? OR (TURN_ID IS NULL AND ? IS NULL)) ORDER BY EVENT_SEQ DESC LIMIT 1",
+            [run_id, event_type, turn_id, turn_id],
+        ).collect()
+        events = self._events_from_rows(rows)
+        return events[0] if events else None
 
     def _events_from_rows(self, rows: list[Any]) -> list[AgentRunEvent]:
         events: list[AgentRunEvent] = []

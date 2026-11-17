@@ -139,6 +139,18 @@ class AgentRunService:
             for node in dag
             if node.mapping_key.endswith(":compile")
         ]
+        usable_drafts = {(str(result.get('sttm_id') or ''), str(row.get('target_column') or '').upper())
+                         for result in compile_results
+                         if (result.get('sql_validation') or {}).get('compile_valid') is True
+                         and (result.get('sql_validation') or {}).get('preview_valid') is True
+                         for row in result.get('mapping_rows') or [] if str(row.get('status') or '').lower() == 'draft'}
+        current_categories = {str(finding.get('category') or '') for result in compile_results
+                              for finding in result.get('review_items') or []}
+        completed_compiles = bool(compile_results) and all(
+            (result.get('sql_validation') or {}).get('compile_valid') is True
+            and (result.get('sql_validation') or {}).get('preview_valid') is True for result in compile_results)
+        technical_categories = {'transformation_specialist_unresolved', 'mapping_specialist_unresolved',
+                                'target_contract', 'key_validation', 'draft_save_failed'}
         latest: dict[tuple[str, str], tuple[str, list[dict], str, dict]] = {}
         for node in dag:
             if not node.mapping_key.endswith(":compile"):
@@ -156,10 +168,23 @@ class AgentRunService:
         seen: set[tuple[str, str, str]] = set()
         output: list[AgentReviewItem] = []
         for item in reversed(items):
+            # Prior failed-attempt findings stay in the audit trail. They are
+            # not outstanding user questions after current results supersede them.
+            if (item.status is ReviewItemStatus.OPEN and completed_compiles
+                    and item.category in technical_categories and item.category not in current_categories):
+                continue
             if item.category == "mapping_candidate_review":
+                batch_targets = list(item.details.get('target_columns') or [])
+                if (item.status is ReviewItemStatus.OPEN and batch_targets
+                        and all((str(item.sttm_id or ''), str(target).upper()) in usable_drafts for target in batch_targets)):
+                    continue
                 target = str(item.subject_keys[0] if item.subject_keys else
                              (re.match(r"^[A-Za-z0-9_]+", item.safe_summary) or [""])[0]).upper()
                 latest_key = (str(item.sttm_id or ""), target)
+                if item.status is ReviewItemStatus.OPEN and latest_key in usable_drafts:
+                    # Confidence and assumptions remain on the draft row. A
+                    # supported, checked draft does not require a separate answer.
+                    continue
                 if latest_key not in latest:
                     compatible = [
                         key for key, value in latest.items()
@@ -484,14 +509,19 @@ class AgentRunService:
         if run.cancel_requested_at or run.status not in {RunStatus.AWAITING_INPUT, RunStatus.AWAITING_CONFIRMATION}:
             raise RunConflictError("The run is no longer awaiting this decision")
         selected = None
-        if request.choice_id:
+        other = request.choice_id == '__other__' and item.category in {
+            'confidence_gate', 'confidence_gate_batch', 'source_research_choice', 'source_join_path', 'target_scope'
+        } and len(item.choices) >= 2
+        if other and not str(request.answer or '').strip():
+            raise RunConflictError('Describe the alternative so the agent can research it')
+        if request.choice_id and not other:
             selected = next(
                 (choice for choice in item.choices if choice.choice_id == request.choice_id),
                 None,
             )
             if selected is None:
                 raise RunConflictError("The selected option is not part of the current workflow interrupt")
-        if not item.allow_free_text and not selected:
+        if not item.allow_free_text and not selected and not other:
             raise RunConflictError("This workflow interrupt requires one of its stored options")
         resolved_answer = (
             json.dumps(
@@ -503,7 +533,8 @@ class AgentRunService:
                 sort_keys=True,
             )
             if selected
-            else str(request.answer or "").strip()
+            else json.dumps({'decision': 'other', 'feedback': str(request.answer or '').strip()}, sort_keys=True)
+            if other else str(request.answer or "").strip()
         )
         if item.category == "authentication_required":
             if (not actor.delegation_ref or not actor.snowflake_username
@@ -515,7 +546,7 @@ class AgentRunService:
             run.safe_error = None
         item.status = ReviewItemStatus.ANSWERED
         item.answer = resolved_answer
-        item.selected_choice_id = selected.choice_id if selected else None
+        item.selected_choice_id = '__other__' if other else selected.choice_id if selected else None
         item.answered_by = actor.user_id
         item.answered_at = datetime.now(UTC)
         if item.category in {"plan_approval", "source_research_choice", "source_join_path"}:

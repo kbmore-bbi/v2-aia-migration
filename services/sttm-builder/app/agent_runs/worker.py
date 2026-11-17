@@ -453,7 +453,8 @@ class AgentWorker:
             interrupts = result.get("__interrupt__") if isinstance(result, dict) else None
             # A read-only explanation cannot enqueue draft commands.
             read_only_qa = str(dict(run.request.page_context or {}).get("continuation_kind") or "") == "READ_ONLY_QA"
-            if hasattr(self.repository, "flush_command_outbox") and not read_only_qa:
+            if (hasattr(self.repository, "flush_command_outbox") and not read_only_qa
+                    and str(result.get("status") or "") != "COMPLETED"):
                 self.repository.flush_command_outbox(run.run_id)
 
             if interrupts:
@@ -541,6 +542,16 @@ class AgentWorker:
                     self.repository.save_step(step)
                     self.repository.save_run_owned(run)
                     self.service.emit(run, "assistant.final", "succeeded", step.safe_summary, data={"text": step.safe_summary})
+                # Receipts committed with the mutation. Outbox projection must not
+                # delay the answer; terminal recovery retries any interrupted flush.
+                if hasattr(self.repository, 'flush_command_outbox') and not read_only_qa:
+                    started = time.monotonic()
+                    try:
+                        self.repository.flush_command_outbox(run.run_id)
+                    except Exception:
+                        logger.exception('Terminal command outbox deferred for run %s', run.run_id)
+                    finally:
+                        logger.info('Deep finalization phase=outbox_after_answer run_id=%s duration_ms=%.1f', run.run_id, (time.monotonic()-started)*1000)
                 evaluate_after_release = run
                 return True
 

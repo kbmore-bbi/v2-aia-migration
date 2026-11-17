@@ -128,33 +128,22 @@ def test_partition_state_changes_become_structured_facts() -> None:
     assert _updates(events) == []
 
 
-def test_supervisor_model_writes_the_update_and_skip_or_cap_suppresses_it() -> None:
+def test_progress_uses_executor_receipts_without_an_extra_model_call() -> None:
     import threading
-    from app.agent_runtime.deepagents_runtime import NARRATION_PROMPT, DeepAgentsRuntime
-    from app.agent_runtime.execution import ExecutionBudget
-
-    replies = iter(["[PROGRESS] HOUSEHOLD is ready with 20 preview rows; CALLS is compiling.", "SKIP"])
-    prompts: list[list[dict]] = []
-
-    class _Model:
-        def invoke(self, messages):
-            prompts.append(messages)
-            return SimpleNamespace(content=next(replies))
-
+    from app.agent_runtime.deepagents_runtime import DeepAgentsRuntime
     runtime = object.__new__(DeepAgentsRuntime)
-    runtime._model = _Model()
-    runtime._budget = ExecutionBudget(model_limit=5, tool_limit=5)
+    class Model:
+        def invoke(self, messages):
+            raise AssertionError('Progress must not submit a model request')
+    runtime._model = Model()
     runtime._progress_lock = threading.Lock()
-    runtime._active_invocation = SimpleNamespace(prompt="Map all TMD targets")
-    runtime._workbench = SimpleNamespace(_settings=SimpleNamespace(migration_agent_progress_narration_limit=2))
-    runtime._narrations = 0
-    update = {"new_events": [{"target": "HOUSEHOLD", "phase": "done"}], "status": {}, "reason": "milestones"}
-    assert runtime._narrate_progress(update) == "HOUSEHOLD is ready with 20 preview rows; CALLS is compiling."
-    assert prompts[0][0]["content"] == NARRATION_PROMPT
-    assert "Give concise, truthful progress messages" in NARRATION_PROMPT
-    assert runtime._narrate_progress(update) is None  # SKIP
-    assert runtime._narrate_progress(update) is None  # over the cap: the model is not called
-    assert len(prompts) == 2
+    runtime._workbench = SimpleNamespace(_settings=SimpleNamespace(migration_agent_progress_narration_limit=3))
+    compiling = {"new_events": [{"target": "HOUSEHOLD", "phase": "compiling"}]}
+    assert runtime._narrate_progress(compiling) == 'HOUSEHOLD: compiling and validating the draft SQL.'
+    assert runtime._narrate_progress({**compiling, 'previous_update': 'HOUSEHOLD: compiling and validating the draft SQL.'}) is None
+    done = {'new_events': [{'target': 'HOUSEHOLD', 'phase': 'done', 'compile_valid': True, 'preview_valid': True, 'preview_rows': 3}]}
+    assert runtime._narrate_progress(done) == 'HOUSEHOLD: draft saved, SQL validated, 3 preview rows returned.'
+    assert runtime._narrate_progress(done) is None
 
 
 def test_heartbeat_during_research_uses_recent_activity_and_needs_something_verified() -> None:

@@ -122,3 +122,138 @@ def test_conversation_summary_precedes_the_replayed_turns() -> None:
         summary="## SESSION INTENT\nMap the ten TMD targets."))["messages"]
     assert messages[0]["content"].startswith("Summary of the earlier conversation:")
     assert [item["content"] for item in messages[1:3]] == ["Map TMD", "Done"]
+
+
+def test_plan_submission_focus_applies_once_without_extra_budget():
+    from langchain.agents.middleware.types import ModelRequest
+    middleware,budget,events=_middleware()
+    request=ModelRequest(model=None,messages=[],tools=[{'type':'function','function':{'name':'validate_migration_plan','parameters':{'type':'object'}}}])
+    budget.require_plan_submission_once()
+    selected=[]
+    middleware.wrap_model_call(request,lambda r:(selected.append(r.tool_choice) or _response()))
+    middleware.wrap_model_call(request,lambda r:(selected.append(r.tool_choice) or _response()))
+    assert selected==[{'type':'function','function':{'name':'validate_migration_plan'}},None]
+    assert len([kind for kind,data in events if kind=='plan.submission.focused'])==1
+    assert budget.structured_snapshot()['model_limit']==10
+
+
+def test_missing_submission_tool_stops_before_provider_dispatch():
+    from langchain.agents.middleware.types import ModelRequest
+    from app.agent_runtime.execution import UnfinishedPlanError
+    middleware,budget,_events=_middleware()
+    budget.require_plan_submission_once();dispatched=[]
+    with pytest.raises(UnfinishedPlanError):
+        middleware.wrap_model_call(ModelRequest(model=None,messages=[],tools=[]),lambda r:dispatched.append(r))
+    assert not dispatched
+
+
+def test_prepared_submission_projects_provider_schema_without_changing_execution_tool():
+    from copy import deepcopy
+    from langchain.agents.middleware.types import ModelRequest
+    from langchain_core.utils.function_calling import convert_to_openai_tool
+    from app.agent_tools.capability_registry import CapabilityRegistry
+
+    registry = CapabilityRegistry(context_provider=lambda: {}, workflow_executor=lambda *args: {},
+                                  workbench=None, budget=ExecutionBudget(model_limit=5, tool_limit=5))
+    tool = next(tool for tool in registry.tools() if tool.name == 'validate_migration_plan')
+    before = deepcopy(convert_to_openai_tool(tool))
+    budget = ExecutionBudget(model_limit=5, tool_limit=5)
+    middleware = SharedBudgetMiddleware(budget, plan_submission_ready=lambda: True)
+    request = ModelRequest(model=None, messages=[HumanMessage(content='Original business request')], tools=[tool])
+    budget.require_plan_submission_once()
+    selected = middleware._focus_requested_submission(request)
+    plan = selected.tools[0]['function']['parameters']['properties']['plan']
+    assert plan['required'] == ['prepared_plan_ref', 'changes']
+    assert plan['additionalProperties'] is False
+    assert plan['properties']['changes']['properties']['source_preparation']['properties']['value_bindings']
+    assert 'execution_steps' in plan['properties']['changes']['properties']
+    assert selected.messages[0] == request.messages[0]
+    assert 'array replaces that whole array' in selected.messages[-1].content
+    assert convert_to_openai_tool(tool) == before
+    assert request.tools == [tool]
+    assert budget.take_required_tool() is None
+
+
+def test_focused_plan_submission_survives_transport_retry():
+    import httpx
+    from langchain.agents.middleware.types import ModelRequest
+    middleware, budget, _ = _middleware()
+    request = ModelRequest(model=None, messages=[], tools=[{'type':'function','function':{'name':'validate_migration_plan'}}])
+    budget.require_plan_submission_once()
+    def timeout(_):
+        raise httpx.ReadTimeout('test')
+    with pytest.raises(httpx.ReadTimeout):
+        middleware.wrap_model_call(request, timeout)
+    choices=[]
+    middleware.wrap_model_call(request, lambda r: choices.append(r.tool_choice) or _response())
+    assert choices == [{'type':'function','function':{'name':'validate_migration_plan'}}]
+
+
+@pytest.mark.parametrize('ready',[True,False])
+def test_transport_retry_focus_requires_verified_preparation(ready):
+    import httpx
+    from langchain.agents.middleware.types import ModelRequest
+    budget=ExecutionBudget(model_limit=5,tool_limit=5)
+    middleware=SharedBudgetMiddleware(budget,plan_submission_ready=lambda:ready)
+    request=ModelRequest(model=None,messages=[],tools=[{'type':'function','function':{'name':'validate_migration_plan'}}])
+    def timeout(_):
+        raise httpx.ReadTimeout('test')
+    with pytest.raises(httpx.ReadTimeout):
+        middleware.wrap_model_call(request,timeout)
+    choices=[]
+    middleware.wrap_model_call(request,lambda r:choices.append(r.tool_choice) or _response())
+    assert choices==[{'type':'function','function':{'name':'validate_migration_plan'}} if ready else None]
+    assert budget.model_limit==5
+
+
+def test_large_tool_record_remains_complete_and_pageable():
+    import json
+    sql='WITH cte AS (SELECT "Quoted.Column" FROM DB.S.T) SELECT * FROM cte'
+    body={'prepared_plan_ref':'current-run-reference','records':[{'id':i,'sql':sql,'meaning':'évidence '*20} for i in range(1000)]}
+    message=ToolMessage(content=json.dumps(body),tool_call_id='evidence',artifact={'receipt':'kept'})
+    assert len(message.content)>80000
+    result=SharedBudgetMiddleware._readable_tool_record(message)
+    assert json.loads(result.content)==body
+    assert max(map(len,result.content.splitlines()))<80000
+    assert result.tool_call_id=='evidence' and result.artifact==message.artifact
+    assert 'prepared_plan_ref' in result.content.splitlines()[1]
+
+
+def test_model_timeout_diagnostics_are_safe_and_recoverable():
+    import httpx
+    from app.agent_runs.recovery import failure_code
+    middleware, _budget, events = _middleware()
+    private = "token=must-not-appear SQL=private"
+    timeout = httpx.ReadTimeout(private)
+    def fail(_request):
+        raise timeout
+    with pytest.raises(httpx.ReadTimeout):
+        middleware.wrap_model_call(_request(), fail)
+    data = next(data for kind, data in events if kind == 'model.failed')
+    assert data['failure'] == {'error_type': 'ReadTimeout', 'category': 'model_timeout'}
+    assert private not in str(data)
+    assert failure_code(timeout) == 'transient_failure'
+    wrapper = RuntimeError('wrapped')
+    wrapper.__cause__ = timeout
+    assert failure_code(wrapper) == 'transient_failure'
+
+
+def test_model_http_failure_reports_status_without_provider_body():
+    import httpx
+    from app.agent_runtime.execution import model_failure_diagnostics
+    response = httpx.Response(503, request=httpx.Request('POST', 'https://example.test/private'), text='private')
+    failure = httpx.HTTPStatusError('private', request=response.request, response=response)
+    assert model_failure_diagnostics(failure)['http_status'] == 503
+    assert 'private' not in str(model_failure_diagnostics(failure))
+
+
+def test_focused_submission_removes_unrelated_tools_from_the_provider_packet():
+    from langchain.agents.middleware.types import ModelRequest
+    middleware,budget,_=_middleware()
+    request=ModelRequest(model=None,messages=[],tools=[
+        {'type':'function','function':{'name':'validate_migration_plan'}},
+        {'type':'function','function':{'name':'verify_proposed_relationships'}}])
+    budget.require_plan_submission_once()
+    focused=middleware._focus_requested_submission(request)
+    assert [tool['function']['name']for tool in focused.tools]==['validate_migration_plan']
+    assert len(request.tools)==2

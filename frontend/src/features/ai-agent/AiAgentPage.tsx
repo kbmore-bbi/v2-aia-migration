@@ -96,6 +96,8 @@ function AiAgentPageContent() {
   const router = useRouter();
   const {
     sessions,
+    historyLoading,
+    historyError,
     activeSessionId,
     agentPageProjectId,
     setAgentPageProjectId,
@@ -119,9 +121,25 @@ function AiAgentPageContent() {
   const pendingSendRef = useRef<{ message: string; projectId: string; options?: import("./use-ai-agent-send").AiAgentSendOptions } | null>(null);
 
   const [projects, setProjects] = useState<ProjectRecord[]>([]);
-  const [sessionsByProjectId, setSessionsByProjectId] = useState<
+  const [storedSessionsByProjectId, setSessionsByProjectId] = useState<
     Record<string, StoredChatSession[]>
   >({});
+  // Project metadata and server history load independently. Derive the merged
+  // list so a late project response cannot overwrite hydrated server chats.
+  const sessionsByProjectId = useMemo(() => {
+    const byId = new Map<string, StoredChatSession>();
+    for (const rows of Object.values(storedSessionsByProjectId)) {
+      for (const item of rows) if (!item.backendConversationId) byId.set(item.id, item);
+    }
+    for (const item of sessions) byId.set(item.backendConversationId ?? item.id, item);
+    const grouped: Record<string, StoredChatSession[]> = {};
+    for (const item of byId.values()) {
+      const key = item.projectId ?? GENERAL_PROJECT_VALUE;
+      (grouped[key] ??= []).push(item);
+    }
+    for (const rows of Object.values(grouped)) rows.sort((a, b) => b.updatedAt - a.updatedAt);
+    return grouped;
+  }, [storedSessionsByProjectId, sessions]);
   const [sidebarWidth, setSidebarWidth] = useState(HISTORY_SIDEBAR_DEFAULT_WIDTH);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [isResizingSidebar, setIsResizingSidebar] = useState(false);
@@ -240,21 +258,6 @@ function AiAgentPageContent() {
     // Mount/unmount only: capture prior identity once, then clear agent override on leave.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [setAgentPageProjectId, setActiveProjectIdentity]);
-
-  useEffect(() => {
-    setSessionsByProjectId(current => {
-      const next = { ...current };
-      const grouped = new Map<string, StoredChatSession[]>();
-      for (const item of sessions) {
-        const key = item.projectId ?? GENERAL_PROJECT_VALUE;
-        const rows = grouped.get(key) ?? [];
-        rows.push(item);
-        grouped.set(key, rows);
-      }
-      for (const [key, rows] of grouped) next[key] = rows;
-      return next;
-    });
-  }, [sessions]);
 
   // After switching project for a history click, select the pending session once scope reloads.
   useEffect(() => {
@@ -584,6 +587,8 @@ function AiAgentPageContent() {
 
             <AiAgentProjectTree
               projects={projects}
+              historyLoading={historyLoading}
+              historyError={historyError}
               sessionsByProjectId={sessionsByProjectId}
               selectedProjectId={selectedProjectId}
               activeSessionId={activeSessionId}
@@ -690,8 +695,6 @@ function AiAgentPageContent() {
                   display: "flex",
                   flexDirection: "column",
                   width: "100%",
-                  maxWidth: AI_AGENT_PAGE_CONTENT_MAX_WIDTH,
-                  mx: "auto",
                   ...(showEmptyState
                     ? {
                         position: "absolute",

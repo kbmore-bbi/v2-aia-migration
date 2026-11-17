@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 from typing import Any
 
 import httpx
@@ -18,7 +19,16 @@ def _tool_result_text(message: ToolMessage, tool_names: dict[str, str]) -> str:
             content = json.dumps(content, default=str, separators=(",", ":"))
         except (TypeError, ValueError):
             content = str(content)
-    return f"[Verified result from {tool_name}]\n{content}"
+    successful = getattr(message, 'status', None) != 'error'
+    try:
+        body = json.loads(content)
+        if isinstance(body, dict) and body.get('status') in {'failed', 'denied', 'needs_input', 'cancelled'}:
+            successful = False
+    except (ValueError, TypeError):
+        pass
+    incomplete = content.endswith('formatting tools to split long lines.]')
+    label = 'Incomplete tool page; retrieve complete evidence before relying on omitted fields' if incomplete else ('Verified result' if successful else 'Unsuccessful tool result')
+    return f"[{label} from {tool_name}]\n{content}"
 
 
 def normalize_cortex_tool_history(messages: list[BaseMessage]) -> list[BaseMessage]:
@@ -39,8 +49,32 @@ def normalize_cortex_tool_history(messages: list[BaseMessage]) -> list[BaseMessa
                     tool_names[str(call_id)] = str(name)
 
     normalized: list[BaseMessage] = []
+    supplied_records: set[str] = set()
+    supplied_pages: set[tuple[str, str]] = set()
     for message in messages:
         if isinstance(message, ToolMessage):
+            content = message.content
+            tool_name = message.name or tool_names.get(message.tool_call_id) or 'workbench_tool'
+            if isinstance(content, str) and len(content) > 16000:
+                page_key = (tool_name, content)
+                if page_key in supplied_pages:
+                    normalized.append(HumanMessage(content='[Repeated tool page; use its earlier content and coverage limitations.]', name='workbench_tool_result'))
+                    continue
+                supplied_pages.add(page_key)
+            record = None
+            if isinstance(content, str):
+                # The virtual filesystem may return the same complete JSON
+                # record with a line-number prefix after tool-result offload.
+                candidate = re.sub(r'^\s*1\s+(?=[{\[])', '', content)
+                try:
+                    record = json.dumps(json.loads(candidate), sort_keys=True, separators=(',', ':'))
+                except (ValueError, TypeError):
+                    pass
+            if record is not None and record in supplied_records:
+                normalized.append(HumanMessage(content='[Repeated complete tool record; use its earlier supplied body and citations.]', name='workbench_tool_result'))
+                continue
+            if record is not None:
+                supplied_records.add(record)
             normalized.append(
                 HumanMessage(
                     content=_tool_result_text(message, tool_names),
@@ -64,6 +98,20 @@ def normalize_cortex_tool_history(messages: list[BaseMessage]) -> list[BaseMessa
 
 class SnowflakeCortexChatOpenAI(ChatOpenAI):
     """ChatOpenAI adapter with Cortex-compatible historical tool messages."""
+
+    def _stream(self, messages, stop=None, run_manager=None, **kwargs):
+        metrics={'text_characters':0,'argument_characters':0,'tool_chunks':0}
+        try:
+            for chunk in super()._stream(messages,stop=stop,run_manager=run_manager,**kwargs):
+                message=chunk.message
+                metrics['text_characters']+=len(message.text)
+                for call in getattr(message,'tool_call_chunks',[]) or []:
+                    metrics['tool_chunks']+=1
+                    metrics['argument_characters']+=len(call.get('args') or '')
+                yield chunk
+        except Exception as exc:
+            exc.model_stream_metrics=dict(metrics)
+            raise
 
     def _get_request_payload(
         self,

@@ -8,11 +8,11 @@ import threading
 import time
 from collections.abc import Callable, Iterable
 from copy import deepcopy
-from typing import Any
+from typing import Any, Annotated
 from uuid import uuid4
 
 from langchain_core.tools import StructuredTool
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, Field, ValidationError, WithJsonSchema
 
 from app.agent_runs.models import AssistantIntent, ToolContract, ToolResult, ToolRisk
 from app.agent_runs.contracts import (
@@ -31,6 +31,7 @@ from app.agent_runtime.execution import (
 )
 from app.agent_runtime.run_knowledge import CATALOG_CANDIDATE, DECISION, TOOL_RESULT, RunKnowledge
 from app.agent_tools.contract_reader import normalize_fqn
+from app.agent_tools.catalog_discovery import identifier_parts
 
 
 def _inline_contract_schema(model: type[BaseModel]) -> dict[str, Any]:
@@ -100,6 +101,7 @@ def _canonical_source_decision(value: str, source: dict[str, Any]) -> str:
 
 def _source_preparation_tool_schema() -> dict[str, Any]:
     schema = _inline_contract_schema(SourcePreparationSpecV1)
+    schema['properties']['driving_source']['description'] = 'The verified physical driving table FQN. For a driving CTE, retain its physical base here and set is_driving_source=true on its complete derived_sources definition.'
     schema["properties"]["derived_sources"]["items"] = {
         "type": "object", "properties": {
             "name": {"type": "string"}, "sql": {"type": "string"},
@@ -117,7 +119,7 @@ def _source_preparation_tool_schema() -> dict[str, Any]:
     return schema
 
 
-def _normalize_source_preparation(value: dict[str, Any], *, prompt: str = "") -> dict[str, Any]:
+def _normalize_source_preparation(value: dict[str, Any], *, prompt: str = "", prepared_driver: str | None = None) -> dict[str, Any]:
     source = dict(value)
     derived = []
     for raw in source.get("derived_sources") or []:
@@ -135,6 +137,20 @@ def _normalize_source_preparation(value: dict[str, Any], *, prompt: str = "") ->
                     break
         derived.append(item)
     source["derived_sources"] = derived
+    # A declared CTE is a selectable output, not an unverified physical table.
+    # Adapt this equivalent representation only for one complete definition and
+    # an unambiguous physical base. The normal scope/SQL checks still run below.
+    driver = normalize_fqn(source.get('driving_source'))
+    matches = [item for item in derived if normalize_fqn(item.get('name')) == driver and driver]
+    if len(matches) == 1 and str(matches[0].get('sql') or '').strip():
+        bases = {normalize_fqn(item) for item in matches[0].get('base_source_tables') or []}
+        bases = {base for base in bases if len(identifier_parts(base)) == 3}
+        preferred = normalize_fqn(prepared_driver)
+        physical = preferred if preferred in bases else next(iter(bases)) if len(bases) == 1 else None
+        other_drivers = [item for item in derived if item is not matches[0] and item.get('is_driving_source')]
+        if physical and not other_drivers:
+            source['driving_source'] = physical
+            matches[0]['is_driving_source'] = True
     bindings = []
     for raw in source.get("value_bindings") or []:
         binding = dict(raw)
@@ -163,10 +179,10 @@ def _normalize_source_preparation(value: dict[str, Any], *, prompt: str = "") ->
     return source
 
 
-class PlanValidationArguments(BaseModel):
-    plan: dict[str, Any] = Field(
-        description="Complete evidence-backed plan. Each SQL step must set query_kind and either sql or dynamic_sql.",
-        json_schema_extra={"properties": {
+def _plan_submission_json_schema() -> dict[str, Any]:
+    return {"type":"object", "additionalProperties":True, "properties": {
+            "prepared_plan_ref": {"type": "string", "description": "Exact current-run prepared_plan_ref returned by evidence preparation. Supply only changed plan fields; the host materializes the complete plan and validates it."},
+            "changes": {"type": "object", "additionalProperties": True, "description": "With prepared_plan_ref, put only chosen changes here. Nested source_preparation/auto_map changes may be partial; full contract validation runs after materialization."},
             "execution_steps": {"type": "array", "items": PlanExecutionStepV1.model_json_schema()},
             "normalized_intent": {"type": "string"},
             "source_preparation": _source_preparation_tool_schema(),
@@ -174,7 +190,14 @@ class PlanValidationArguments(BaseModel):
             "project_decision": _inline_contract_schema(ProjectDecisionV1),
             "decisions": {"type": "array", "items": _inline_contract_schema(PlanDecisionV1)},
             "evidence_ids_used": {"type": "array", "items": {"type": "string"}},
-        }},
+        }}
+
+
+class PlanValidationArguments(BaseModel):
+    # LangChain's tool-call subset model copies annotation metadata but drops
+    # Field.json_schema_extra. Keep the actual provider contract in metadata.
+    plan: Annotated[dict[str, Any], WithJsonSchema(_plan_submission_json_schema())] = Field(
+        description="Submit either prepared_plan_ref with changes, or a complete evidence-backed plan. Each SQL step must set query_kind and either sql or dynamic_sql.",
     )
 
 
@@ -227,6 +250,9 @@ class CapabilityRegistry:
     _execute_depth = threading.local()
 
     CONTRACTS = (
+        ToolContract(name="read_mapping_definition", description="Read SQL from a caller-visible project's saved mapping without migration preparation.", risk=ToolRisk.READ, required_scopes=["project:read", "sttm:read"]),
+        ToolContract(name="read_workbench_metadata_guide", description="Read known Workbench stores and the correct service routes without catalog scans.", risk=ToolRisk.READ),
+        ToolContract(name="create_project_setup", description="Create an explicitly requested project, optionally with configured target-only template mapping shells.", risk=ToolRisk.DRAFT_WRITE, required_scopes=["sttm:edit"]),
         ToolContract(name="inspect_workbench_context", description="Read the authenticated run and UI context.", risk=ToolRisk.READ),
         ToolContract(name="search_catalog", description="Search caller-visible Snowflake table metadata.", risk=ToolRisk.READ, required_scopes=["catalog:read"], durable_reuse=True),
         ToolContract(name="search_catalog_batch", description="Resolve source/target naming variants with bounded, caller-visible database/schema metadata queries.", risk=ToolRisk.READ, required_scopes=["catalog:read"], durable_reuse=True),
@@ -235,6 +261,7 @@ class CapabilityRegistry:
         ToolContract(name="profile_table", description="Collect bounded profile metrics inside an approved schema.", risk=ToolRisk.READ, required_scopes=["data:profile"], data_sensitivity="business", timeout_seconds=90, cost_class="medium"),
         ToolContract(name="execute_read_only_sql", description="Execute one bounded SELECT/CTE query against tables authorized or discovered in this run.", risk=ToolRisk.READ, required_scopes=["data:profile"], data_sensitivity="business", timeout_seconds=120, cost_class="medium"),
         ToolContract(name="retrieve_fir_evidence", description="Retrieve exact governed FIR evidence for a target contract.", risk=ToolRisk.READ, required_scopes=["fir:read"], durable_reuse=True),
+        ToolContract(name="verify_proposed_relationships", description="Verify proposed joins against selected current source contracts and bounded data samples.", risk=ToolRisk.READ, required_scopes=["data:profile"], timeout_seconds=120),
         ToolContract(name="prepare_migration_evidence", description="Prepare one compact target-contract, stored-semantic, FIR, and precedent evidence package.", risk=ToolRisk.READ, required_scopes=["catalog:read", "semantic:read", "fir:read", "project:read"], durable_reuse=True),
         ToolContract(name="prepare_multi_target_evidence", description="Prepare evidence for several targets, infer cross-mapping dependencies, and stage one combined plan.", risk=ToolRisk.READ, required_scopes=["catalog:read", "semantic:read", "fir:read", "project:read"], cost_class="high"),
         ToolContract(name="list_project_templates", description="Inspect configured target templates before choosing project scope.", risk=ToolRisk.READ, required_scopes=["project:read"], durable_reuse=True),
@@ -329,6 +356,7 @@ class CapabilityRegistry:
         self._evidence_failure: dict[str, Any] | None = None
         self._plan_validation_failure: dict[str, Any] | None = None
         self._inspected_contracts: set[str] = set()
+        self._verified_proposed_relationships: list[dict[str, Any]] = []
         self._precedent_targets: set[str] = set()
         self._automatic_evidence_targets: set[str] = set()
         self._plan_validator: Callable[[dict[str, Any]], dict[str, Any]] | None = None
@@ -353,7 +381,64 @@ class CapabilityRegistry:
             "validated_supervisor_plan": self._validated_supervisor_plan,
             "prepared_plan_candidate": self._prepared_plan_candidate,
             "prepared_plan_candidates": self._prepared_plan_candidates,
+            "prepared_plan_review": self._prepared_plan_review,
+            "verified_proposed_relationships": getattr(self, "_verified_proposed_relationships", []),
         }, provenance={"run_id": self._active_run_id})
+
+    def _prepared_plan_reference(self, candidate: dict[str,Any] | None = None) -> str | None:
+        candidate=self._prepared_plan_candidate if candidate is None else candidate
+        if not self._active_run_id or not candidate:
+            return None
+        # Snowflake VARIANT returns JSON 1.0 as 1. Preserve numeric identity
+        # across durable hydration without conflating numbers and strings.
+        def canonical(value):
+            if isinstance(value,float) and value.is_integer():
+                return int(value)
+            if isinstance(value,dict):
+                return {key:canonical(item) for key,item in value.items()}
+            if isinstance(value,list):
+                return [canonical(item) for item in value]
+            return value
+        payload=json.loads(json.dumps({'run_id':self._active_run_id,'plan':candidate},default=str))
+        return hashlib.sha256(json.dumps(canonical(payload),sort_keys=True,separators=(',',':')).encode()).hexdigest()
+
+    def _refresh_verified_join_review(self, candidate: dict[str, Any]) -> None:
+        """Resolve only stale join findings; never validate or execute a plan."""
+        from app.agent_tools.source_readiness import disconnected_plan_sources
+        review = getattr(self, '_prepared_plan_review', None)
+        if not review:
+            return
+        source = dict(candidate.get('source_preparation') or {})
+        if disconnected_plan_sources(source.get('driving_source'), list(source.get('supporting_sources') or []),
+                                     list(source.get('relationships') or [])):
+            return
+        updated = deepcopy(review)
+        updated['plan_candidate'] = deepcopy(candidate)
+        updated['unresolved'] = [item for item in updated.get('unresolved') or []
+            if not str(item).startswith('Current relationship evidence has no join path')]
+        self._prepared_plan_review = updated if updated['unresolved'] else None
+
+    def _materialize_plan_submission(self, plan: dict[str, Any]) -> dict[str, Any]:
+        submitted=deepcopy(plan)
+        reference=submitted.pop('prepared_plan_ref',None)
+        if reference is None:
+            return submitted
+        candidates=[self._prepared_plan_candidate, *getattr(self,'_prepared_plan_candidates',{}).values()]
+        base=next((candidate for candidate in candidates if isinstance(candidate,dict)
+                   and reference==self._prepared_plan_reference(candidate)),None)
+        if base is None:
+            raise ValueError('The prepared plan reference is stale or belongs to a different run')
+        changes=submitted.pop('changes',{})
+        if not isinstance(changes,dict) or set(changes)&set(submitted) or set(changes)&{'prepared_plan_ref','changes'}:
+            raise ValueError('Prepared plan changes must be an object without conflicting or reserved fields')
+        submitted.update(changes)
+        complete=deepcopy(base)
+        for key,value in submitted.items():
+            if key in {'source_preparation','auto_map'} and isinstance(value,dict):
+                complete[key]={**dict(complete.get(key) or {}),**value}
+            else:
+                complete[key]=value
+        return complete
 
     def _restore_plan_state(self, run_id: str) -> None:
         """Restore this run's validated plan after a re-queue; never another run's."""
@@ -367,6 +452,9 @@ class CapabilityRegistry:
             self._validated_supervisor_plan = dict(plan)
         if isinstance(stored.get("prepared_plan_candidate"), dict):
             self._prepared_plan_candidate = dict(stored["prepared_plan_candidate"])
+        if isinstance(stored.get("prepared_plan_review"), dict):
+            self._prepared_plan_review = dict(stored["prepared_plan_review"])
+        self._verified_proposed_relationships = [dict(item) for item in stored.get('verified_proposed_relationships') or [] if isinstance(item, dict)]
         if isinstance(stored.get("prepared_plan_candidates"), dict):
             self._prepared_plan_candidates = {str(key): dict(value) for key, value in stored["prepared_plan_candidates"].items()
                                               if isinstance(value, dict)}
@@ -588,7 +676,7 @@ class CapabilityRegistry:
         with self._catalog_lock:
             known = sorted(str(value) for value in self._catalog_candidates)
         if not target_tables:
-            named = [str(value).strip('"').upper() for value in context.get("prompt_named_targets") or []]
+            named = [normalize_fqn(value) for value in context.get("prompt_named_targets") or []]
             for name in named:
                 # A name may be a leaf, SCHEMA.TABLE or a full FQN; match on its trailing parts.
                 matches = [table for table in known if table == name or table.endswith("." + name)]
@@ -625,7 +713,7 @@ class CapabilityRegistry:
             for key in ("source_tables", "table_fqns"):
                 if isinstance(payload.get(key), list):
                     tables.extend(str(value) for value in payload[key])
-        return sorted({normalize_fqn(value) for value in tables if str(value).count(".") == 2})
+        return sorted({normalize_fqn(value) for value in tables if len(identifier_parts(value)) == 3})
 
     def begin_run(self, trusted_context: dict[str, Any]) -> None:
         """Reset run-local caches and restore only server-verified catalog scope."""
@@ -643,6 +731,7 @@ class CapabilityRegistry:
             self._catalog_searches.clear()
             self._catalog_candidates.clear()
             self._inspected_contracts.clear()
+            self._verified_proposed_relationships = []
             self._precedent_targets.clear()
             self._automatic_evidence_targets.clear()
             prior = dict(trusted_context.get("page_context") or {}).get(
@@ -657,7 +746,7 @@ class CapabilityRegistry:
                     for child in value:
                         collect(child, key)
                 elif key in {"table", "table_fqn", "source_table", "target_table", "candidates"}:
-                    candidate = str(value).strip('"').upper()
+                    candidate = normalize_fqn(value)
                     if self._within_authorized_table_scope(candidate, trusted_context):
                         self._catalog_candidates.add(candidate)
 
@@ -765,6 +854,7 @@ class CapabilityRegistry:
         prevents a model loop from repeatedly scanning account metadata after it
         has enough evidence to inspect and rank concrete tables.
         """
+        from app.agent_tools.catalog_discovery import identifier_parts
         key = json.dumps([search_term.strip(),database,schema],sort_keys=True)
         with self._catalog_lock:
             cached = self._catalog_searches.get(key)
@@ -772,15 +862,15 @@ class CapabilityRegistry:
                 return cached.model_copy(deep=True)
             if (
                 len(self._catalog_searches) >= self._catalog_search_limit
-                and len(self._catalog_candidates) >= 2
+                and len(identifier_parts(search_term)) != 3
             ):
                 return ToolResult(
                     status="succeeded",
-                    summary="Catalog discovery is complete; rank the verified candidates already returned.",
+                    summary="Broad discovery allowance reached. Inspect returned candidates or use exact qualified names. Unchecked scopes remain unknown.",
                     data={
                         "searches_used": len(self._catalog_searches),
                         "candidate_count": len(self._catalog_candidates),
-                        "discovery_complete": True,
+                        "discovery_complete": False,
                     },
                     metrics={"searches_used": len(self._catalog_searches)},
                 )
@@ -800,11 +890,11 @@ class CapabilityRegistry:
             context = self._context_provider()
             for candidate in result.data.get("candidates") or []:
                 if (
-                    isinstance(candidate, dict)
-                    and candidate.get("table")
-                    and self._within_authorized_table_scope(str(candidate["table"]), context)
+                    isinstance(candidate, (str, dict))
+                    and (candidate if isinstance(candidate, str) else candidate.get("table"))
+                    and self._within_authorized_table_scope(str(candidate if isinstance(candidate, str) else candidate["table"]), context)
                 ):
-                    self._catalog_candidates.add(str(candidate["table"]).upper())
+                    self._catalog_candidates.add(normalize_fqn(candidate if isinstance(candidate, str) else candidate["table"]))
         return result
 
     @staticmethod
@@ -1012,7 +1102,7 @@ class CapabilityRegistry:
                 return None
             with self._catalog_lock:
                 known_targets = {
-                    str(value).strip('"').upper()
+                    normalize_fqn(value)
                     for value in context.get("authorized_target_scope") or []
                 } | self._precedent_targets
                 ready = sorted(self._inspected_contracts & known_targets)
@@ -1028,6 +1118,31 @@ class CapabilityRegistry:
                 "inspect_workbench_context",
                 lambda: ToolResult(status="succeeded", summary="Read the authenticated Workbench context.", data=self._context_provider()),
             )
+
+        def read_workbench_metadata_guide(topic: str = '') -> dict[str, Any]:
+            """Known store roles and configured names; documentation, not live data or SQL access."""
+            from app.agent_tools.workbench_knowledge import metadata_guide
+            return self._execute('read_workbench_metadata_guide', lambda: ToolResult(status='succeeded',
+                summary='Read the Workbench metadata guide without catalog discovery.',
+                data=metadata_guide(self._workbench._settings, topic)), safe_input={'topic':topic}, cache_read=True)
+
+        def create_project_setup(project_name: str, template_id: str | None = None,
+                                 source_system_key: str | None = None, target_database: str | None = None,
+                                 target_schema: str | None = None) -> dict[str, Any]:
+            """Create only the named project and configured target shells. Inspect templates once if needed.
+            Not for source Auto-map, CTEs, joins, plan-only requests or publishing.
+            """
+            def run() -> ToolResult:
+                context = self._context_provider()
+                if not self._workbench or (context.get('effective_run_mode') or context.get('run_mode')) == 'plan':
+                    return ToolResult(status='denied', summary='Direct project setup is unavailable in this mode.', error_code='project_setup_not_authorized')
+                result = self._workbench.create_project_setup(context, project_name, template_id,
+                    source_system_key, target_database, target_schema)
+                if result.status == 'succeeded':
+                    self._project_setup_result = result.model_dump(mode='json')
+                    self._project_setup_run_id = context.get('run_id')
+                return result
+            return self._execute('create_project_setup', run, safe_input={'project_name':project_name,'template_id':template_id})
 
         def search_catalog(search_term: str, limit: int = 10, database: str | None = None, schema: str | None = None) -> dict[str, Any]:
             """Search scoped caller-visible metadata. Supply database/schema or an exact qualified name; no account-wide scan."""
@@ -1048,14 +1163,24 @@ class CapabilityRegistry:
             ))[:8]
             bounded_limit = max(1, min(limit_per_term, 15))
             def discover() -> ToolResult:
+                from app.agent_tools.catalog_discovery import identifier_parts
+                key = json.dumps([terms, database, schema], sort_keys=True)
+                with self._catalog_lock:
+                    if key in self._catalog_searches:
+                        return self._catalog_searches[key].model_copy(deep=True)
+                    if len(self._catalog_searches) >= self._catalog_search_limit and not all(len(identifier_parts(term)) == 3 for term in terms):
+                        return ToolResult(status="succeeded", summary="Broad discovery allowance reached. Inspect the verified candidates or supply exact qualified names; unchecked scopes remain unknown.",
+                                          data={"discovery_complete":False, "discovery_allowance_exhausted":True,
+                                                "candidates":sorted(self._catalog_candidates)})
                 result = ToolResult.from_untrusted(
                     self._workbench.search_catalog_batch(terms, bounded_limit, database=database, schema=schema, context=self._context_provider()) if self._workbench else ToolResult(status="failed", summary="Catalog discovery is unavailable.", error_code="capability_unavailable"),
                     operation="search_catalog_batch",
                 )
                 with self._catalog_lock:
+                    self._catalog_searches[key] = result.model_copy(deep=True)
                     context = self._context_provider()
                     self._catalog_candidates.update(
-                        str(value).upper()
+                        normalize_fqn(value)
                         for value in result.data.get("candidates") or []
                         if self._within_authorized_table_scope(str(value), context)
                     )
@@ -1078,7 +1203,7 @@ class CapabilityRegistry:
             context = self._context_provider()
             if result.get("status") == "succeeded" and self._within_authorized_table_scope(table_fqn, context):
                 with self._catalog_lock:
-                    verified = str(table_fqn).strip('"').upper()
+                    verified = normalize_fqn(table_fqn)
                     self._inspected_contracts.add(verified)
                     self._catalog_candidates.add(verified)
                 prepared = prepare_verified_target_evidence()
@@ -1092,25 +1217,21 @@ class CapabilityRegistry:
 
         def inspect_table_contracts_batch(table_fqns: list[str]) -> dict[str, Any]:
             """Compare independent caller-visible source contracts in one turn."""
-            tables = list(dict.fromkeys(str(value).strip('"').upper() for value in table_fqns if str(value).strip()))
+            tables = list(dict.fromkeys(normalize_fqn(value) for value in table_fqns if str(value).strip()))
             limit = int(getattr(getattr(self._workbench, "_settings", None),
                                 "migration_agent_contract_batch_limit", 8))
             if not tables or len(tables) > limit:
                 return ToolResult(status="failed", summary=f"Select between 1 and {limit} tables for contract inspection.",
                                   error_code="contract_batch_limit").model_dump(mode="json")
             context = self._context_provider()
-            with self._catalog_lock:
-                known = set(self._catalog_candidates)
-                known.update(str(value).strip('"').upper() for value in
-                             (context.get("authorized_source_scope") or []) + (context.get("authorized_target_scope") or []))
-                known.update(str(value).strip('"').upper() for value in
-                             dict(self._prepared_plan_review or {}).get("historical_source_candidates") or [])
+            # DESC is itself exact catalog verification, just like the single-table
+            # tool. A prior search is unnecessary for a qualified caller-scoped name.
             unknown = [table for table in tables
-                       if table not in known or not self._within_authorized_table_scope(table, context)]
+                       if len(identifier_parts(table)) != 3 or not self._within_authorized_table_scope(table, context)]
             if unknown:
                 return ToolResult(status="needs_input",
-                                  summary=("Inspect only current caller-visible table candidates. Find these tables "
-                                           "with search_catalog_batch first."),
+                                  summary=("Inspect exact fully qualified tables inside the current caller/run scope. "
+                                           "Use search_catalog_batch for incomplete names."),
                                   data={"unknown_tables": unknown},
                                   error_code="unverified_evidence_selection").model_dump(mode="json")
 
@@ -1147,7 +1268,7 @@ class CapabilityRegistry:
             if result.get("status") == "succeeded":
                 with self._catalog_lock:
                     for item in dict(result.get("data") or {}).get("contracts") or []:
-                        table = str(item.get("table") or "").upper()
+                        table = normalize_fqn(item.get("table"))
                         self._inspected_contracts.add(table)
                         self._catalog_candidates.add(table)
                 prepared = prepare_verified_target_evidence()
@@ -1173,13 +1294,13 @@ class CapabilityRegistry:
             bounded_rows = max(1, min(max_rows, configured_limit, 1000))
             context = self._context_provider()
             allowed_tables = {
-                str(value).strip('"').upper()
+                normalize_fqn(value)
                 for value in [
                     *(context.get("authorized_source_scope") or []),
                     *(context.get("authorized_target_scope") or []),
                     *self._catalog_candidates,
                 ]
-                if str(value).count(".") == 2
+                if len(identifier_parts(value)) == 3
             }
             safe_query = sql.strip()
             return self._execute(
@@ -1200,6 +1321,77 @@ class CapabilityRegistry:
                 },
             )
 
+        def verify_proposed_relationships(relationships: list[dict[str, Any]]) -> dict[str, Any]:
+            """Check up to eight proposed single-equality joins on selected sources.
+
+            This is a read-only verification, not confirmation of business meaning.
+            Use returned verified relationships and the new prepared_plan_ref in
+            the plan. Unsupported composite/cast joins need an explicit CTE design.
+            """
+            from app.agent_tools.source_readiness import disconnected_plan_sources
+
+            candidate = deepcopy(self._prepared_plan_candidate or {})
+            source = dict(candidate.get('source_preparation') or {})
+            context = self._context_provider()
+            selected = {normalize_fqn(value) for value in [source.get('driving_source'),
+                        *(source.get('supporting_sources') or [])] if value}
+            if not candidate:
+                # Research may verify a proposed path before choosing the final
+                # source graph. Inspect every exact object first; this grants no
+                # authority to stage a plan or read any other table.
+                selected = {normalize_fqn(join.get(side) or '') for join in relationships
+                            for side in ('left_table', 'right_table')}
+                if not selected <= self._inspected_contracts:
+                    return ToolResult(status='needs_input', summary='Inspect the exact table contracts before verifying these joins.',
+                                      error_code='join_contract_inspection_required').model_dump(mode='json')
+            # Match the existing read-only SQL capability's exact-object scope.
+            # Catalog discovery alone cannot broaden a restricted caller scope;
+            # preparation already checked these selected objects, and Snowflake
+            # executes the bounded aggregate using the initiating caller role.
+            verified_tables = {normalize_fqn(value) for value in [
+                *self._catalog_candidates, *(context.get('authorized_source_scope') or [])]}
+            if (not selected or not relationships or len(relationships) > 8 or not self._workbench
+                    or not selected <= verified_tables
+                    or any(not self._within_authorized_table_scope(table, context) for table in selected)):
+                return ToolResult(status='denied', summary='Join verification requires verified selected sources within the current caller scope.',
+                                  error_code='join_verification_scope_invalid').model_dump(mode='json')
+            for join in relationships:
+                tables = {normalize_fqn(join.get(side) or '') for side in ('left_table', 'right_table')}
+                conditions = join.get('conditions') or []
+                if (not tables <= selected or len(conditions) != 1 or join.get('literal_filters')
+                        or str(conditions[0].get('operator') or '=') != '='
+                        or str(join.get('join_type') or 'LEFT').upper() != 'LEFT'):
+                    return ToolResult(status='needs_input', summary='This verification supports selected-source LEFT equality joins; use a reviewed CTE for other join contracts.',
+                                      error_code='join_verification_contract_unsupported').model_dump(mode='json')
+            result = self._execute('verify_proposed_relationships',
+                lambda: self._workbench.verify_proposed_relationships(sorted(selected), relationships),
+                safe_input={'source_tables': sorted(selected), 'proposed_count': len(relationships)})
+            if result.get('status') == 'succeeded':
+                verified = list(dict(result.get('data') or {}).get('relationships') or [])
+                self._verified_proposed_relationships = list({json.dumps(join, sort_keys=True): join for join in
+                    [*self._verified_proposed_relationships, *verified]}.values())
+                if not candidate:
+                    self._persist_plan_state()
+                    result['data'] = {**dict(result.get('data') or {}),
+                        'next_action': 'prepare_migration_evidence_with_the_chosen_sources'}
+                    return result
+                source['relationships'] = list({json.dumps(join, sort_keys=True): join for join in
+                    [*list(source.get('relationships') or []), *verified]}.values())
+                missing = disconnected_plan_sources(source.get('driving_source'),
+                    list(source.get('supporting_sources') or []), source['relationships'])
+                if not missing:
+                    source['unresolved_items'] = [item for item in source.get('unresolved_items') or []
+                        if not str(item).startswith('Current relationship evidence has no join path')]
+                candidate['source_preparation'] = source
+                self._prepared_plan_candidate = candidate
+                self._validated_supervisor_plan = None
+                self._refresh_verified_join_review(candidate)
+                self._persist_plan_state()
+                result['data'] = {**dict(result.get('data') or {}),
+                                  'prepared_plan_ref': self._prepared_plan_reference(),
+                                  'disconnected_sources': missing}
+            return result
+
         def retrieve_fir_evidence(target_table: str, target_columns: list[str]) -> dict[str, Any]:
             """Retrieve exact governed FIR evidence for target columns before proposing mappings."""
             return self._execute(
@@ -1219,23 +1411,23 @@ class CapabilityRegistry:
             # Only the first source is meaningful by position (it defines the
             # row grain); a canonical order for the rest lets an identical
             # selection reuse the stored evidence instead of rebuilding it.
-            listed = list(dict.fromkeys(str(value).strip().strip('"').upper() for value in source_tables or []
+            listed = list(dict.fromkeys(normalize_fqn(value) for value in source_tables or []
                                         if str(value).strip()))
             source_tables = listed[:1] + sorted(listed[1:])
             selected = [*source_tables, target_table]
             known_tables = {
-                str(value).strip('"').upper()
+                normalize_fqn(value)
                 for value in [
                     *(context.get("authorized_source_scope") or []),
                     *(context.get("authorized_target_scope") or []),
                     *self._catalog_candidates,
                 ]
-                if str(value).count(".") == 2
+                if len(identifier_parts(value)) == 3
                 and self._within_authorized_table_scope(str(value), context)
             }
             unknown = sorted({
                 value for value in selected
-                if str(value).strip('"').upper() not in known_tables
+                if normalize_fqn(value) not in known_tables
             })
             if unknown:
                 return ToolResult(
@@ -1277,6 +1469,19 @@ class CapabilityRegistry:
             if isinstance(data, dict):
                 candidate = data.get("plan_candidate")
                 if isinstance(candidate, dict):
+                    chosen = dict(candidate.get('source_preparation') or {})
+                    tables = {normalize_fqn(value) for value in [chosen.get('driving_source'),
+                              *(chosen.get('supporting_sources') or [])] if value}
+                    applicable = [join for join in getattr(self, "_verified_proposed_relationships", [])
+                        if {normalize_fqn(join.get(side) or '') for side in ('left_table', 'right_table')} <= tables]
+                    if applicable:
+                        from app.agent_tools.source_readiness import disconnected_plan_sources
+                        chosen['relationships'] = list({json.dumps(join, sort_keys=True): join for join in
+                            [*list(chosen.get('relationships') or []), *applicable]}.values())
+                        if not disconnected_plan_sources(chosen.get('driving_source'), list(chosen.get('supporting_sources') or []), chosen['relationships']):
+                            chosen['unresolved_items'] = [item for item in chosen.get('unresolved_items') or []
+                                if not str(item).startswith('Current relationship evidence has no join path')]
+                        candidate['source_preparation'] = chosen
                     self._prepared_plan_candidate = dict(candidate)
                     self._prepared_plan_candidates[str(target_table).strip('"').upper()] = dict(candidate)
                     self._validated_supervisor_plan = None
@@ -1286,7 +1491,7 @@ class CapabilityRegistry:
                 # subsequent plan validator can accept the complete source graph.
                 with self._catalog_lock:
                     for value in data.get("source_tables") or []:
-                        table = str(value).strip('"').upper()
+                        table = normalize_fqn(value)
                         if table.count(".") == 2:
                             self._catalog_candidates.add(table)
                     for bridge in dict(data.get("current_relationships") or {}).get("expansion_candidates") or []:
@@ -1356,6 +1561,13 @@ class CapabilityRegistry:
                             "historical_relationship_candidates": list(data.get("historical_relationship_candidates") or []),
                             "precedents": list(data.get("exact_target_precedents") or []),
                         }
+                if isinstance(candidate, dict):
+                    self._persist_plan_state()
+                    result['data']={
+                        'prepared_plan_ref':self._prepared_plan_reference(),
+                        'plan_submission_hint':'Submit plan={prepared_plan_ref: this reference, changes: your chosen changes} to validate_migration_plan. Nested changes may be partial; the materialized full plan still undergoes all checks.',
+                        **{key:value for key,value in data.items() if key not in {'prepared_plan_ref','plan_submission_hint'}},
+                    }
             return result
 
         def prepare_multi_target_evidence(
@@ -1379,7 +1591,7 @@ class CapabilityRegistry:
             from app.migration_workflow.dependency_inference import infer_mapping_dependencies
 
             limit = int(getattr(getattr(self._workbench, "_settings", None), "migration_agent_multi_target_limit", 10))
-            targets = list(dict.fromkeys(str(value).strip().strip('"').upper() for value in target_tables or [] if str(value).strip()))
+            targets = list(dict.fromkeys(normalize_fqn(value) for value in target_tables or [] if str(value).strip()))
             explicit_sources = {
                 str(key).strip().strip('"').upper(): [str(value) for value in values or [] if str(value).strip()]
                 for key, values in dict(sources_by_target or {}).items()
@@ -1427,10 +1639,10 @@ class CapabilityRegistry:
             schemas = {
                 str(item["research"].get("schema") or "").upper() for item in chosen if item["research"]
             } | {
-                str(value).strip('"').upper().rsplit(".", 1)[0]
-                for item in chosen for value in item["sources"] if str(value).count(".") == 2
+                normalize_fqn(value).rsplit(".", 1)[0]
+                for item in chosen for value in item["sources"] if len(identifier_parts(value)) == 3
             } | {
-                str(value).strip('"').upper().rsplit(".", 1)[0] if str(value).count(".") == 2 else str(value).strip('"').upper()
+                normalize_fqn(value).rsplit(".", 1)[0] if len(identifier_parts(value)) == 3 else normalize_fqn(value)
                 for value in [*(source_tables or []), *(context.get("authorized_source_scope") or []),
                               *(context.get("authorized_schemas") or [])] if str(value).count(".") in (1, 2)
             }
@@ -1781,6 +1993,14 @@ class CapabilityRegistry:
                     }
             return result
 
+        def read_mapping_definition(project_id: str, sttm_id: str) -> dict[str, Any]:
+            """Read a known project's mapping SQL for explanations/follow-ups, without a migration plan.
+            Supply IDs from project context or the user's current workspace. Historical status remains explicit.
+            """
+            return self._execute('read_mapping_definition', lambda: self._workbench.read_mapping_definition(project_id, sttm_id)
+                if self._workbench else ToolResult(status='failed', summary='Mapping reads are unavailable.', error_code='capability_unavailable'),
+                safe_input={'project_id':project_id,'sttm_id':sttm_id}, cache_read=True)
+
         def inspect_precedent_mapping(sttm_id: str) -> dict[str, Any]:
             """Inspect active source, join and CTE lineage of a precedent found in this run.
 
@@ -1837,7 +2057,11 @@ class CapabilityRegistry:
             "dynamic_sql": true, "runs_before_approval": false,
             "runs_after_approval": true}. Phase alone does not set query_kind.
             """
-            plan_input = dict(plan or {})
+            try:
+                plan_input = self._materialize_plan_submission(dict(plan or {}))
+            except ValueError as exc:
+                return ToolResult(status='needs_input',summary=str(exc),error_code='prepared_plan_changed',
+                                  data={'prepared_plan_ref':self._prepared_plan_reference()}).model_dump(mode='json')
             normalized_intent = str(plan_input.get("normalized_intent") or "").strip()
             source_preparation = dict(plan_input.get("source_preparation") or {})
             auto_map = dict(plan_input.get("auto_map") or {})
@@ -1891,7 +2115,8 @@ class CapabilityRegistry:
                 if canonical not in normalized_source and alias in normalized_source:
                     normalized_source[canonical] = normalized_source.pop(alias)
 
-            normalized_source = _normalize_source_preparation(normalized_source, prompt=str(context.get("prompt") or ""))
+            normalized_source = _normalize_source_preparation(normalized_source, prompt=str(context.get("prompt") or ""),
+                prepared_driver=dict((self._prepared_plan_candidate or {}).get('source_preparation') or {}).get('driving_source'))
             normalized_auto_map = dict(auto_map or {})
             if not raw_specs and (name := str(plan_input.get("mapping_name") or normalized_auto_map.get("mapping_name") or "").strip()):
                 normalized_auto_map["requested_mappings"] = [name]
@@ -2009,13 +2234,13 @@ class CapabilityRegistry:
                     error_code="planned_sql_required",
                 ).model_dump(mode="json")
             known_tables = {
-                str(value).strip('"').upper()
+                normalize_fqn(value)
                 for value in [
                     *(context.get("authorized_source_scope") or []),
                     *(context.get("authorized_target_scope") or []),
                     *self._catalog_candidates,
                 ]
-                if str(value).count(".") == 2
+                if len(identifier_parts(value)) == 3
             }
             referenced = [
                 value for value in [
@@ -2024,7 +2249,7 @@ class CapabilityRegistry:
                     source_spec.target_table,
                 ] if value
             ]
-            unknown = sorted({value for value in referenced if value.strip('"').upper() not in known_tables})
+            unknown = sorted({value for value in referenced if normalize_fqn(value) not in known_tables})
             if unknown:
                 return ToolResult(
                     status="needs_input",
@@ -2047,12 +2272,12 @@ class CapabilityRegistry:
             prepared_source = dict((self._prepared_plan_candidate or {}).get("source_preparation") or {})
             if prepared_source:
                 prepared_tables = {
-                    str(value).strip('"').upper()
+                    normalize_fqn(value)
                     for value in [prepared_source.get("driving_source"), *(prepared_source.get("supporting_sources") or [])]
                     if value
                 }
                 planned_tables = {
-                    str(value).strip('"').upper()
+                    normalize_fqn(value)
                     for value in [source_spec.driving_source, *source_spec.supporting_sources]
                     if value
                 }
@@ -2065,29 +2290,27 @@ class CapabilityRegistry:
                     ).model_dump(mode="json")
 
                 def join_identity(value: dict[str, Any]) -> tuple[Any, ...]:
-                    def fqn(raw: Any) -> str:
-                        if isinstance(raw, dict):
-                            raw = ".".join(str(raw.get(key) or "") for key in ("database", "schema", "table"))
-                        return str(raw or "").strip('"').upper()
-                    return (
-                        fqn(value.get("left_table")), fqn(value.get("right_table")),
-                        str(value.get("join_type") or "INNER").upper(),
-                        tuple(sorted((str(item.get("left_column") or "").upper(),
-                                      str(item.get("right_column") or "").upper(),
-                                      str(item.get("operator") or "=").upper())
-                                     for item in value.get("conditions") or [] if isinstance(item, dict))),
-                    )
+                    return self._join_identity(value)
 
                 prepared_joins = {join_identity(item) for item in prepared_source.get("relationships") or []
                                   if isinstance(item, dict)}
                 unsupported_joins = [item for item in source_spec.relationships
                                      if join_identity(item) not in prepared_joins]
+                if unsupported_joins and callable(getattr(self._workbench, 'verify_proposed_relationships', None)):
+                    # Verify a model-authored path in the same bounded read-only
+                    # capability. Do not force an extra model turn merely to
+                    # certify that its joins were already supplied to the host.
+                    checked = verify_proposed_relationships(unsupported_joins)
+                    if checked.get('status') == 'succeeded':
+                        verified_source = dict((self._prepared_plan_candidate or {}).get('source_preparation') or {})
+                        verified_keys = {join_identity(item) for item in verified_source.get('relationships') or []}
+                        unsupported_joins = [item for item in unsupported_joins if join_identity(item) not in verified_keys]
                 if unsupported_joins:
                     return ToolResult(
                         status="needs_input",
                         summary="The plan includes joins that were not verified in the current semantic evidence package.",
                         data={"unverified_join_count": len(unsupported_joins),
-                              "next_action": "verify_relationships_or_request_business_review"},
+                              "next_action": "verify_proposed_relationships_then_submit_current_reference"},
                         error_code="unverified_plan_relationship",
                     ).model_dump(mode="json")
             if source_spec.unresolved_items:
@@ -2125,21 +2348,23 @@ class CapabilityRegistry:
                           "unexpected": sorted(target_columns - prepared_targets)},
                     error_code="target_contract_mismatch",
                 ).model_dump(mode="json")
-            selected_tables = {str(value).upper() for value in [source_spec.driving_source, *source_spec.supporting_sources] if value}
-            selected_leaves = {value.split(".")[-1] for value in selected_tables}
+            selected_tables = {normalize_fqn(value) for value in [source_spec.driving_source, *source_spec.supporting_sources] if value}
+            from app.agent_tools.source_readiness import declared_derived_bindings, proposal_reference_in_scope
+            try:
+                derived_bindings = declared_derived_bindings(source_spec.derived_sources,
+                    {normalize_fqn(value) for value in [source_spec.driving_source, *source_spec.supporting_sources] if value},
+                    set(getattr(getattr(self._workbench, '_settings', None), 'migration_agent_sql_allowed_functions', []) or []))
+            except (ValueError, PermissionError) as error:
+                return ToolResult(status='needs_input', summary='The planned CTE output contract needs correction.',
+                    data={'validation_errors': [str(error)], 'next_action': 'repair_derived_source_definition'},
+                    error_code='derived_output_contract_invalid').model_dump(mode='json')
             covered_columns: set[str] = set()
             for item in auto_map_spec.mapping_evidence:
                 if not isinstance(item, dict):
                     continue
                 target_column = str(item.get("target_column") or "").upper()
-                columns = [str(value).upper() for value in item.get("source_columns") or []]
-                source_tables = {
-                    value.rsplit(".", 1)[0] for value in columns if "." in value
-                }
-                in_scope = all(
-                    value in selected_tables or value.split(".")[-1] in selected_leaves
-                    for value in source_tables
-                )
+                columns = [str(value) for value in item.get("source_columns") or []]
+                in_scope = all(proposal_reference_in_scope(reference, selected_tables, derived_bindings) for reference in columns)
                 is_constant = str(item.get("mapping_mode") or "").lower() in {"constant", "attribute"}
                 has_value = item.get("constant_value") is not None or any(
                     target_column in {value.upper() for value in binding.target_columns}
@@ -2159,10 +2384,15 @@ class CapabilityRegistry:
                           "expected_candidate_format": {"target_column": "TARGET_COLUMN", "source_columns": ["DATABASE.SCHEMA.TABLE.COLUMN"], "mapping_mode": "direct"}},
                     error_code="mapping_plan_incomplete",
                 ).model_dump(mode="json")
+            # A repaired plan supersedes its earlier missing-column inventory.
+            # Do not keep showing all targets as evidence gaps after their
+            # current, scoped candidates have actually been supplied.
+            auto_map_spec.evidence_gaps = sorted(
+                {gap for gap in auto_map_spec.evidence_gaps if gap.upper() not in covered_columns}
+                | set(missing_coverage))
+            auto_map_spec.expected_coverage = len(covered_columns) / len(target_columns) if target_columns else 0.0
             if missing_coverage:
-                auto_map_spec.evidence_gaps = sorted(set(auto_map_spec.evidence_gaps) | set(missing_coverage))
                 auto_map_spec.mapping_classifications.update({column: "unresolved" for column in missing_coverage})
-                auto_map_spec.expected_coverage = len(covered_columns) / len(target_columns)
             verified_precedent = False
             if source_spec.precedent_reference:
                 candidate_source = (self._prepared_plan_candidate or {}).get("source_preparation") or {}
@@ -2246,6 +2476,16 @@ class CapabilityRegistry:
                     ).model_dump(mode="json")
             for decision_model in decision_specs:
                 decision = decision_model.model_dump(mode="json")
+                from app.agent_runs.question_policy import question_issues
+                thresholds = getattr(self._workbench, 'decision_thresholds', None)
+                minimums = thresholds() if callable(thresholds) else (.75, .15)
+                issues = question_issues(decision, *minimums)
+                if issues:
+                    return ToolResult(status='needs_input',
+                        summary='Research and repair the proposed question before presenting it to the user.',
+                        data={'decision_subject': decision['subject'], 'validation_errors': issues,
+                              'next_action': 'research_evidence_backed_options_or_record_dependency'},
+                        error_code='question_options_incomplete').model_dump(mode='json')
                 values = [
                     str(decision.get("selected_value") or ""),
                     *[
@@ -2257,13 +2497,14 @@ class CapabilityRegistry:
                 if str(decision.get("subject") or "") in {"source", "target"}:
                     unverified_options = [
                         value for value in values
-                        if value and value.strip('"').upper() not in known_tables
+                        if value and normalize_fqn(value) not in known_tables
                     ]
                     if unverified_options:
                         return ToolResult(
                             status="needs_input",
-                            summary="A confidence-gated choice contains an unverified table candidate.",
-                            data={"unknown_tables": unverified_options},
+                            summary="A source or target decision must select an exact verified table. Use subject population for row-retention decisions, and omit decisions when no business ambiguity exists.",
+                            data={"decision_subject": decision.get('subject'), "unknown_tables": unverified_options,
+                                  "verified_tables": sorted(known_tables), "next_action": "repair_decision_subject_or_table_identity"},
                             error_code="unverified_choice",
                         ).model_dump(mode="json")
             from app.agent_runs.contracts import MappingExecutionSpec
@@ -2272,7 +2513,7 @@ class CapabilityRegistry:
             dependencies = [Dependency.model_validate(item).model_dump(mode="json") for item in plan_input.get("dependencies", [])]
             for spec in mapping_specs:
                 tables = [spec["target_table"], spec["source_preparation"].get("driving_source"), *spec["source_preparation"].get("supporting_sources", [])]
-                if any(str(table).strip('"').upper() not in known_tables for table in tables if table):
+                if any(normalize_fqn(table) not in known_tables for table in tables if table):
                     return ToolResult(status="denied", summary="Mapping scope contains undiscovered tables", error_code="unverified_mapping_scope").model_dump(mode="json")
             if mapping_specs:
                 spec_issues = self._mapping_spec_issues(mapping_specs, dependencies)
@@ -2335,17 +2576,17 @@ class CapabilityRegistry:
                 *([str(target_table)] if target_table else []),
             ]
             known_tables = {
-                str(value).strip('"').upper()
+                normalize_fqn(value)
                 for value in [
                     *(context.get("authorized_source_scope") or []),
                     *(context.get("authorized_target_scope") or []),
                     *self._catalog_candidates,
                 ]
-                if str(value).count(".") == 2
+                if len(identifier_parts(value)) == 3
             }
             unknown = sorted({
                 value for value in selected
-                if value.strip('"').upper() not in known_tables
+                if normalize_fqn(value) not in known_tables
             })
             if unknown:
                 return ToolResult(
@@ -2442,17 +2683,17 @@ class CapabilityRegistry:
                 *([str(target_table)] if target_table else []),
             ]
             known_tables = {
-                str(value).strip('"').upper()
+                normalize_fqn(value)
                 for value in [
                     *(context.get("authorized_source_scope") or []),
                     *(context.get("authorized_target_scope") or []),
                     *self._catalog_candidates,
                 ]
-                if str(value).count(".") == 2
+                if len(identifier_parts(value)) == 3
             }
             unknown = sorted({
                 value for value in selected
-                if value.strip('"').upper() not in known_tables
+                if normalize_fqn(value) not in known_tables
             })
             if unknown:
                 return ToolResult(
@@ -2462,10 +2703,10 @@ class CapabilityRegistry:
                     error_code="unverified_semantic_selection",
                 ).model_dump(mode="json")
             prepared_source = dict((self._prepared_plan_candidate or {}).get("source_preparation") or {})
-            prepared_tables = {str(value).strip('"').upper() for value in [
+            prepared_tables = {normalize_fqn(value) for value in [
                 prepared_source.get("driving_source"), *(prepared_source.get("supporting_sources") or [])
             ] if value}
-            requested_tables = {str(value).strip('"').upper() for value in source_tables or []}
+            requested_tables = {normalize_fqn(value) for value in source_tables or []}
             prepared_relationships = (
                 list(prepared_source.get("relationships") or [])
                 if requested_tables and requested_tables == prepared_tables
@@ -2604,8 +2845,8 @@ class CapabilityRegistry:
         self._plan_validator = validate_migration_plan
         self._prepare_evidence = prepare_migration_evidence
         functions = [
-            inspect_workbench_context, search_catalog, search_catalog_batch, inspect_table_contract,
-            inspect_table_contracts_batch, profile_table, execute_read_only_sql, retrieve_fir_evidence,
+            read_mapping_definition, create_project_setup, read_workbench_metadata_guide, inspect_workbench_context, search_catalog, search_catalog_batch, inspect_table_contract,
+            inspect_table_contracts_batch, profile_table, execute_read_only_sql, retrieve_fir_evidence, verify_proposed_relationships,
             prepare_migration_evidence, prepare_multi_target_evidence, list_projects, search_precedents,
             list_project_templates, get_project_context, inspect_precedent_mapping, validate_migration_plan,
             read_stored_semantic_context, workbench_rag, search_run_attachments, sql_analyst,
@@ -2668,17 +2909,16 @@ class CapabilityRegistry:
 
     @staticmethod
     def _join_identity(value: dict[str, Any]) -> tuple[Any, ...]:
-        def fqn(raw: Any) -> str:
-            if isinstance(raw, dict):
-                raw = ".".join(str(raw.get(key) or "") for key in ("database", "schema", "table"))
-            return str(raw or "").strip('"').upper()
         return (
-            fqn(value.get("left_table")), fqn(value.get("right_table")),
-            str(value.get("join_type") or "INNER").upper(),
-            tuple(sorted((str(item.get("left_column") or "").upper(),
-                          str(item.get("right_column") or "").upper(),
-                          str(item.get("operator") or "=").upper())
-                         for item in value.get("conditions") or [] if isinstance(item, dict))),
+            normalize_fqn(value.get('left_table')), normalize_fqn(value.get('right_table')),
+            str(value.get('join_type') or 'INNER').upper().removesuffix(' JOIN'),
+            tuple(sorted((normalize_fqn(item.get('left_column')), normalize_fqn(item.get('right_column')),
+                          str(item.get('operator') or '=').upper())
+                         for item in value.get('conditions') or [] if isinstance(item, dict))),
+            tuple(sorted((str(item.get('side') or 'left'), normalize_fqn(item.get('column')),
+                          str(item.get('operator') or '='), str(item.get('value')))
+                         for item in value.get('literal_filters') or [] if isinstance(item, dict))),
+            normalize_fqn(value.get('normalized_lookup_alternative') or ''),
         )
 
     def _mapping_spec_issues(
@@ -2720,9 +2960,9 @@ class CapabilityRegistry:
                       unresolved=list(source.get("unresolved_items") or [])[:6])
                 continue
             prepared_source = dict(prepared.get("source_preparation") or {})
-            planned_tables = {str(value).strip('"').upper() for value in [driving, *supporting] if value}
+            planned_tables = {normalize_fqn(value) for value in [driving, *supporting] if value}
             prepared_tables = {
-                str(value).strip('"').upper()
+                normalize_fqn(value)
                 for value in [prepared_source.get("driving_source"), *(prepared_source.get("supporting_sources") or [])]
                 if value
             }

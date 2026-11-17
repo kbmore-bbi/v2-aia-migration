@@ -525,6 +525,40 @@ class WorkbenchWorkflowHandlers:
             return f"Deep Agent draft - {len(targets)} targets"
         return (chosen or f"Migration Agent {str(state['run_id'])[-8:]}")[:255]
 
+    def create_project_setup(self, state: dict[str, Any], project_name: str,
+                             template_id: str | None = None, source_system_key: str | None = None,
+                             target_database: str | None = None, target_schema: str | None = None) -> ToolResult:
+        """Small explicit project action through existing services and durable receipts."""
+        from app.agent_tools.workbench_knowledge import project_setup_request
+        from app.schema.project import ProjectCreateFromTemplateRequest
+        prompt = str(state.get('prompt') or '')
+        if (not project_setup_request(prompt) or (state.get('effective_run_mode') or state.get('run_mode')) == 'plan'
+                or not project_name.strip() or project_name.casefold() not in prompt.casefold()):
+            return ToolResult(status='denied', summary='Project setup requires an explicit project name and action request; planning creates nothing.', error_code='project_setup_not_authorized')
+        payload = ProjectCreateRequest(project_name=project_name.strip(),
+            metadata={'created_by_migration_run': state['run_id'], 'draft_only': True})
+        if template_id and not source_system_key:
+            return ToolResult(status='failed', summary='Select a configured source system for the template.', error_code='source_system_required')
+        if template_id:
+            request = ProjectCreateFromTemplateRequest(**payload.model_dump(), template_id=template_id,
+                source_system_key=source_system_key, target_database=target_database, target_schema=target_schema,
+                bootstrap_mode='AUTO', idempotency_key=f"deep-project-setup:{state['run_id']}")
+            # Existing template service validates configured targets and owns idempotent shell creation.
+            with self._domain_lock:
+                created = self._projects.create_project_from_template(request, user_id=self._actor(state).user_id,
+                    display_name=self._actor(state).snowflake_username)
+            data = created.model_dump(mode='json')
+        else:
+            if target_database or target_schema or source_system_key:
+                return ToolResult(status='failed', summary='Choose a configured project template for automatic target mappings.', error_code='template_required')
+            with self._domain_lock:
+                receipt = self._commands.execute(self._command(state, 'project.create_draft',
+                    f"project_setup:{state['run_id']}", payload.model_dump()),
+                    lambda: self._projects.create_project(payload, user_id=self._actor(state).user_id,
+                        display_name=self._actor(state).snowflake_username))
+            data = {'project': receipt.result}
+        return ToolResult(status='succeeded', summary='Created the requested project. Configured template mappings are target-only shells, not generated source mappings.', data=data)
+
     def create_project(self, state: dict[str, Any]) -> dict[str, Any]:
         plan = (
             MigrationPlanArtifactV1.model_validate(state["migration_plan"])
@@ -1964,6 +1998,46 @@ class WorkbenchWorkflowHandlers:
 
     def _setting(self, name: str, default: Any) -> Any:
         return getattr(self._settings, name, default) if self._settings is not None else default
+
+    def verify_proposed_relationships(self, source_tables: list[str], relationships: list[dict[str, Any]]) -> ToolResult:
+        """Verify only the requested current edges; never scan unrelated schemas."""
+        from app.agent_tools import relationship_graph as graph
+        from app.agent_tools.catalog_discovery import identifier_parts
+
+        contracts = self._describe_tables(source_tables)
+        edges = []
+        for join in relationships:
+            left, right = normalize_fqn(join.get('left_table')), normalize_fqn(join.get('right_table'))
+            conditions = join.get('conditions') or []
+            if left not in contracts or right not in contracts or len(conditions) != 1:
+                return ToolResult(status='needs_input', summary='A proposed join does not resolve uniquely to current columns.',
+                                  error_code='join_column_invalid')
+            names = []
+            for table, field in ((left, 'left_column'), (right, 'right_column')):
+                raw = str(conditions[0].get(field) or '')
+                parts = identifier_parts(raw)
+                name = parts[0] if len(parts) == 1 else ''
+                if name not in set(contracts[table].get('columns') or []):
+                    return ToolResult(status='needs_input', summary='A proposed join column is absent from the current contract.',
+                                      error_code='join_column_invalid')
+                names.append(name)
+            # Check the proposed RIGHT lookup key, without reorienting a LEFT
+            # join according to primary-key naming heuristics. Reorientation
+            # changes its population and can check the wrong side's fan-out.
+            edges.append(graph.RelationshipEdge(left, names[0], right, names[1]))
+        self._tool('snowflake.relationship_verify')
+        with self._domain_lock:
+            queries = graph.verify_edges(self._session.sql, edges,
+                sample_limit=int(self._setting('migration_agent_relationship_sample_values', 5000)),
+                min_child_values=int(self._setting('migration_agent_relationship_min_child_values', 1)),
+                batch_size=int(self._setting('migration_agent_relationship_verify_batch', 25)))
+        required_coverage = float(self._setting('migration_agent_relationship_min_auto_coverage', 0.9))
+        ready = all(edge.verified and float((edge.verification or {}).get('coverage') or 0) >= required_coverage
+                    and bool((edge.verification or {}).get('parent_key_unique')) for edge in edges)
+        return ToolResult(status='succeeded' if ready else 'needs_input',
+            summary='Verified the proposed join contracts.' if ready else 'The proposed joins need cardinality or coverage review.',
+            data={'relationships': [edge.to_relationship() for edge in edges], 'queries': queries},
+            error_code=None if ready else 'join_verification_incomplete')
 
     def discover_relationship_graph(
         self,
@@ -4700,6 +4774,27 @@ class WorkbenchWorkflowHandlers:
                 cache[str(project_id)] = result
         return result
 
+    def read_mapping_definition(self, project_id: str, sttm_id: str) -> ToolResult:
+        """Read a mapping in a caller-visible project without migration preparation."""
+        project = self.get_project_context(project_id)
+        if project.status != 'succeeded':
+            return project
+        allowed = {str(row.get('sttm_id') or '') for row in project.data.get('mappings') or []}
+        if sttm_id not in allowed:
+            return ToolResult(status='denied', summary='The mapping is not in the requested accessible project.', error_code='mapping_project_mismatch')
+        detail = self._precedent_detail(sttm_id, 'project.read_mapping_definition')
+        if detail is None:
+            return ToolResult(status='failed', summary='The saved mapping is unavailable.', error_code='mapping_not_found')
+        snapshot = dict(detail.latest_snapshot or {})
+        sql = str(snapshot.get('mapping_sql') or snapshot.get('raw_mapping_sql') or '')
+        fits = len(sql) <= 48000 and len(sql.encode('utf-8')) <= 48000
+        return ToolResult(status='succeeded', summary='Read the saved mapping definition; no migration preparation or SQL execution occurred.',
+            data={'project_id':project_id,'sttm_id':sttm_id,'status':detail.sttm.status,
+                  'target_table':detail.sttm.target_table,'mapping_sql':sql if fits else None,
+                  'sql_deferred':not fits,'coverage':'Saved definition; not proof of current execution validity.',
+                  'next_action':'Use target-specific evidence retrieval for oversized SQL.' if not fits else None},
+            evidence_refs=[f'saved_mapping:{sttm_id}'])
+
     def get_project_context(self, project_id: str) -> ToolResult:
         self._tool("project.get_context")
         with self._domain_lock:
@@ -7027,6 +7122,7 @@ class WorkbenchWorkflowHandlers:
             rows.append({
                 "target_column": decision.target_column,
                 "source_columns": merged_source_columns,
+                "rule_stage_complete": bool(transformed and transformed.decision == "mapped" and transformed.expression),
                 "expression": (
                     transformed.expression
                     if transformed and transformed.expression
@@ -7093,23 +7189,11 @@ class WorkbenchWorkflowHandlers:
                 batched.append((row, review))
             else:
                 kept.append(review)
-        if len(batched) < 2:
-            return reviews
-        batched.sort(key=lambda pair: float(pair[0].get("confidence") or 0))
-        lines = [f"{row['target_column']} <- {', '.join(value.rsplit('.', 2)[-2] + '.' + value.rsplit('.', 1)[-1] for value in row.get('source_columns') or []) or row.get('expression') or 'constant'}"
-                 f" ({float(row.get('confidence') or 0):.0%})" for row, _ in batched]
-        kept.append({
-            "category": "mapping_candidate_review",
-            "blocking": False,
-            "safe_summary": (f"{len(batched)} {target_table.rsplit('.', 1)[-1]} columns were mapped by the mapping agent "
-                             "without independent corroboration. Confirm them together: " + "; ".join(lines)),
-            "details": {"target_columns": [row["target_column"] for row, _ in batched],
-                        "columns": [{"target_column": row["target_column"], "confidence": row.get("confidence"),
-                                     "source_columns": row.get("source_columns") or [], "expression": row.get("expression"),
-                                     "reasons": dict(row.get("confidence_evidence") or {}).get("reasons") or []}
-                                    for row, _ in batched]},
-        })
+        # Supported drafts carry their confidence, evidence and assumptions
+        # in the mapping results. Lack of independent corroboration is not a
+        # separate approval step and must not create a confirmation question.
         return kept
+
 
     def _score_column_confidence(
         self,
@@ -7582,7 +7666,26 @@ class WorkbenchWorkflowHandlers:
         # Retry unfinished decisions while preserving completed expressions.
         # The full compiler/preview still runs against current contracts.
         rows = [dict(reusable.get(str(row["target_column"]), row)) for row in rows]
-        result = self.execute_mapping(local, {**mapping, "finalize_rows": rows})
+        try:
+            result = self.execute_mapping(local, {**mapping, "finalize_rows": rows})
+        except Exception as error:
+            if isinstance(error, PermissionError) or getattr(error, 'error_code', '') in {
+                'budget_exhausted', 'execution_cancelled', 'worker_lease_lost'}:
+                raise
+            # A preparation/specialist failure must not replace completed
+            # source receipts with an empty result or a fabricated 0/0 total.
+            if not isinstance(getattr(error, 'partial_result', None), dict):
+                error.partial_result = {
+                    'mapping_key': mapping['mapping_key'], 'mapping_name': mapping['mapping_name'],
+                    'target_table': mapping['target_table'], 'sttm_id': mapping['sttm_id'],
+                    'status': 'NEEDS_REVIEW', 'mapping_rows': rows,
+                    'target_columns': [row['target_column'] for row in rows],
+                    'mapped_target_columns': [row['target_column'] for row in rows if row.get('status') == 'draft'],
+                    'unresolved_target_columns': [row['target_column'] for row in rows if row.get('status') != 'draft'],
+                    'safe_summary': str(error), 'preparation_error_type': type(error).__name__,
+                    'sql_validation': {'compile_valid': False, 'preview_valid': False},
+                }
+            raise
         return with_contracts({**result, "partition_state": "COMPLETED" if result.get("status") == "READY_FOR_REVIEW" else "NEEDS_REVIEW"}, ["compiled", "validated"])
 
     def _accepted_precedent_rows(
@@ -7799,7 +7902,15 @@ class WorkbenchWorkflowHandlers:
                 (state.get("mapping_context_package") or {}).get("workspace", {}).get("mapping_rows") or []
             ),
             learning_cards=learning_cards,
-            target_mapping_patterns=list(specialist_learning.get("target_mapping_patterns") or []),
+            target_mapping_patterns=[
+                *list(specialist_learning.get("target_mapping_patterns") or []),
+                *[{**item, "pattern_id": f"current-plan:{mapping['mapping_key']}:{item.get('target_column')}",
+                   "evidence_source": "current_plan", "mandatory": True}
+                  for spec in [next((item for item in (state.get("migration_plan") or {}).get("mapping_specs") or []
+                                     if item.get("mapping_key") == mapping.get("mapping_key")), None)
+                               or {"auto_map": (state.get("migration_plan") or {}).get("auto_map") or {}}]
+                  for item in (spec.get("auto_map") or {}).get("mapping_evidence") or []
+                  if str(item.get("target_column") or "").upper() in {column.upper() for column in target_columns}]],
             fir_recommendations=list(specialist_learning.get("fir_recommendations") or []),
             project_value_placeholders=firm_value_hints(firm_context["choices"], firm_context["held"]),
             token_budget=policy.retrieval_token_budget, tool_budget=min(policy.tool_call_budget, 100),
@@ -7811,9 +7922,14 @@ class WorkbenchWorkflowHandlers:
             rows = mapping["finalize_rows"]
             source_response = SpecialistResponse(safe_summary="Reused durable column partition decisions.")
             transform_response = SpecialistResponse()
+            planned_custom = {str(item.get('target_column') or '').upper()
+                for item in request.target_mapping_patterns if item.get('evidence_source') == 'current_plan'
+                and str(item.get('transformation') or item.get('expression') or '').strip().lower()
+                    not in {'', 'direct', 'source', 'value', 'none'}}
             complex_targets = [row["target_column"] for row in rows
-                               if row.get("mapping_classification") in {"derived", "many_to_one"}
-                               and not row.get("expression") and not accepted]
+                               if (row.get("mapping_classification") in {"derived", "many_to_one"}
+                                   or str(row['target_column']).upper() in planned_custom)
+                               and not row.get("rule_stage_complete") and not accepted]
             if complex_targets:
                 from app.agent_tools.specialists import (
                     MalformedAgentResultError, SpecialistDecision,

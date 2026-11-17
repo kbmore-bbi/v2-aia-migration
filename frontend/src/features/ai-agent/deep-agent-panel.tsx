@@ -5,6 +5,7 @@ import { AiaText } from '@/components/ui/aia-text';
 import { useRegisterAiAgentSend, type AiAgentSendOptions } from "./use-ai-agent-send";
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { updateAssistantScroll, type AssistantScrollEvent, type AssistantScrollState } from "./assistant-scroll";
+import { AI_AGENT_PAGE_CONTENT_MAX_WIDTH } from './ai-chat-layout-constants';
 import { AssistantMarkdown } from "@/features/ai-agent/assistant-markdown";
 import {
   AutoAwesomeRoundedIcon,
@@ -253,7 +254,7 @@ function planTodosFromEvent(event: MigrationAgentTraceEvent | undefined): Migrat
 }
 
 function latestPlanEvent(events: MigrationAgentTraceEvent[]): MigrationAgentTraceEvent | undefined {
-  return [...events].reverse().find((event) => event.kind === "plan" || Array.isArray(event.details.todos));
+  return [...events].reverse().find((event) => Array.isArray(event.details.todos) && event.details.todos.length > 0);
 }
 
 function activeExecutionLabel(events: MigrationAgentTraceEvent[], fallback: string | null): string {
@@ -477,7 +478,7 @@ function MigrationPlanApprovalSummary({ plan }: { plan: Record<string, unknown> 
     >
       <AiaBox sx={{ px: 1.25, py: 0.8, borderBottom: "1px solid #fef3c7", backgroundColor: "#fffbeb" }}>
         <AiaText sx={{ fontSize: 11.5, fontWeight: 800, color: "#78350f" }}>
-          Plan revision {String(plan.revision ?? 1)} · {String(plan.plan_hash ?? "pending hash").slice(0, 14)}
+          Plan revision {String(plan.revision ?? 1)}
         </AiaText>
       </AiaBox>
       <AiaBox sx={{ px: 1.25, py: 0.8 }}>
@@ -597,11 +598,13 @@ function MigrationPlanStatusChip({
   event,
   running,
   needsReview,
+  hasDraft,
   activeLabel,
 }: {
   event: MigrationAgentTraceEvent;
   running: boolean;
   needsReview: boolean;
+  hasDraft: boolean;
   activeLabel: string;
 }) {
   const todos = planTodosFromEvent(event);
@@ -672,7 +675,7 @@ function MigrationPlanStatusChip({
             Step {currentStep} / {todos.length}
           </AiaText>
           <AiaText noWrap sx={{ minWidth: 0, maxWidth: 190, fontSize: 11, color: "#64748b" }}>
-            · {running ? activeLabel : needsReview ? "Draft results" : allComplete ? "Complete" : "Stopped"}
+            · {running ? activeLabel : needsReview ? (hasDraft ? "Draft results" : "Research findings") : allComplete ? "Complete" : "Stopped"}
           </AiaText>
         </AiaStack>
       </AiaButton>
@@ -758,6 +761,19 @@ function MigrationRunStatusChip({ label }: { label: string }) {
   );
 }
 
+function TraceDetailValue({ value, depth = 0 }: { value: unknown; depth?: number }) {
+  if (value == null) return <AiaText sx={{ fontSize: 11, color: '#64748b' }}>Not supplied</AiaText>;
+  if (typeof value !== 'object') return <AiaText sx={{ fontSize: 11, color: '#475569', whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{String(value)}</AiaText>;
+  const entries = Object.entries(value);
+  if (depth >= 4) return <AiaText sx={{ fontSize: 11, color: '#64748b' }}>{entries.length} detail fields</AiaText>;
+  return <AiaStack spacing={0.5} sx={{ minWidth: 0 }}>
+    {entries.map(([key, item]) => <AiaBox key={key} sx={{ minWidth: 0, pl: depth ? 1 : 0 }}>
+      {!Array.isArray(value) ? <AiaText sx={{ fontSize: 10.5, fontWeight: 600, color: '#64748b' }}>{key.replace(/_/g, ' ').replace(/([a-z])([A-Z])/g, '$1 $2')}</AiaText> : null}
+      <TraceDetailValue value={item} depth={depth + 1} />
+    </AiaBox>)}
+  </AiaStack>;
+}
+
 function MigrationTraceTree({
   events,
   parentTraceId = null,
@@ -777,7 +793,7 @@ function MigrationTraceTree({
     <AiaStack spacing={0.5} sx={{ pl: depth ? 1.5 : 0 }}>
       {nodes.map((event) => {
         const children = events.some((candidate) => candidate.parentTraceId === event.traceId);
-        const detailEntries = Object.entries(event.details).filter(([key, value]) => key !== "todos" && value !== undefined && value !== null);
+        const detailEntries = Object.entries(event.details).filter(([key, value]) => key !== "todos" && !/(?:hash|digest)$/i.test(key) && value !== undefined && value !== null);
         const expandable = children || detailEntries.length > 0;
         return (
           <AiaBox
@@ -811,8 +827,8 @@ function MigrationTraceTree({
               <AiaText sx={{ ml: 2, fontSize: 11, color: "#6b7280" }}>{event.summary}</AiaText>
             </AiaBox>
             {detailEntries.length > 0 && (
-              <AiaBox sx={{ ml: 2, my: 0.5, p: 1, maxHeight: 220, borderRadius: 1, backgroundColor: "#1f2937", color: "#e5e7eb", fontFamily: "monospace", fontSize: 10, whiteSpace: "pre-wrap", overflow: "auto", overscrollBehavior: "contain" }}>
-                {detailEntries.map(([key, value]) => `${key}: ${typeof value === "string" ? value : JSON.stringify(value, null, 2)}`).join("\n")}
+              <AiaBox sx={{ ml: 2, my: 0.5, p: 1, maxHeight: 300, borderRadius: 1, backgroundColor: '#f8fafc', overflow: 'auto', overscrollBehavior: 'contain' }}>
+                <TraceDetailValue value={Object.fromEntries(detailEntries)} />
               </AiaBox>
             )}
             {children && <MigrationTraceTree events={events} parentTraceId={event.traceId} depth={depth + 1} />}
@@ -907,7 +923,7 @@ function TypewriterMessageContent({
   }, [animate, content, messageId, onComplete, onProgress]);
 
   const typing = animate && visibleLength < content.length;
-  return <MessageContent content={`${content.slice(0, visibleLength)}${typing ? "▌" : ""}`} />;
+  return <MessageContent content={`${animate ? content.slice(0, visibleLength) : content}${typing ? "▌" : ""}`} />;
 }
 
 function buildSignalUnderstandingText(signal: {
@@ -1271,9 +1287,27 @@ export default function AIAgentPanel({
   const [artifactVersion, setArtifactVersion] = useState(0);
   const requestedArtifactRef = useRef<AgentArtifactTab | null>(null);
   const researchReport = useMemo(() => [...migrationAgentMessages].reverse().find(
-    (message) => message.role === 'assistant' && message.kind === 'final'
-      && message.content.includes('## Migration plan research'),
-  )?.content ?? '', [migrationAgentMessages]);
+    (message) => message.role === 'assistant' && message.kind === 'final',
+  )?.content?.replace(/Questions to resolve/g, 'Remaining research')
+    .replace(/The plan needs at least one in-scope mapping candidate\. Set allow_partial_coverage to present the remaining columns explicitly for review\./g, 'The agent has not finished preparing supported column mappings. The researched tables are saved.') ?? '', [migrationAgentMessages]);
+  const workingPlanEvent = useMemo(() => latestPlanEvent(migrationAgentState.traceEvents), [migrationAgentState.traceEvents]);
+  const workingPlanTodos = planTodosFromEvent(workingPlanEvent);
+  const displayedPlan = planDocument ?? (workingPlanTodos.length ? { working_plan: true } : null);
+  const workingPlanOpenedRef = useRef(false);
+  useEffect(() => {
+    if (!migrationAgentState.traceEvents.length) workingPlanOpenedRef.current = false;
+    if (pageMode && workingPlanTodos.length && !workingPlanOpenedRef.current) {
+      workingPlanOpenedRef.current = true;
+      setArtifactTab('plan');
+      setPlanSidebarOpen(true);
+    }
+  }, [pageMode, workingPlanTodos.length, migrationAgentState.traceEvents.length]);
+  useEffect(() => {
+    if (pageMode && researchReport && !planDocument && !workingPlanTodos.length) {
+      setArtifactTab('research');
+      setPlanSidebarOpen(true);
+    }
+  }, [pageMode, researchReport, planDocument, workingPlanTodos.length]);
   const finalSqlArtifacts = useMemo(() => [...migrationAgentMessages].reverse()
     .filter((message) => message.role === 'assistant' && message.kind === 'final')
     .map((message) => separateSqlPreview(message.content).artifacts)
@@ -1803,6 +1837,14 @@ export default function AIAgentPanel({
 
       case 'session.restored': {
         animateMigrationAgentMessagesRef.current = false;
+        const restoredPlanEvent = message.data?.current_plan;
+        if (restoredPlanEvent && typeof restoredPlanEvent === 'object') {
+          const plan = (restoredPlanEvent as Record<string, unknown>).plan;
+          if (plan && typeof plan === 'object' && 'plan_hash' in plan) {
+            setPlanDocument(plan as Record<string, unknown>);
+            if (pageMode) { setPlanSidebarOpen(true); setArtifactTab('plan'); }
+          }
+        }
         if (Array.isArray(message.data?.attachments)) {
           setMigrationAttachments((message.data.attachments as Array<{ id: string; name: string }>).filter(
             (attachment) => Boolean(attachment.id && attachment.name),
@@ -2268,6 +2310,9 @@ export default function AIAgentPanel({
 
   useEffect(() => {
     const restore = (event: Event) => {
+      // The dedicated page owns restoration while the hidden shell sidebar
+      // remains mounted. Only one presentation should fetch and replay a run.
+      if (!pageMode && window.location.pathname === '/ai-agent') return;
       const detail = (event as CustomEvent<{ conversationId?: string }>).detail;
       if (!detail?.conversationId) return;
       const client = migrationAgentClientRef.current ?? new MigrationAgentSessionClient();
@@ -2299,7 +2344,7 @@ export default function AIAgentPanel({
     };
     window.addEventListener('aia:restore-assistant-conversation', restore);
     return () => window.removeEventListener('aia:restore-assistant-conversation', restore);
-  }, [buildWorkspaceSnapshot, handleMigrationAgentDisconnect, handleMigrationAgentMessage, resetChatSession]);
+  }, [pageMode, buildWorkspaceSnapshot, handleMigrationAgentDisconnect, handleMigrationAgentMessage, resetChatSession]);
 
   useEffect(() => {
     if (!pageMode) return;
@@ -2317,7 +2362,7 @@ export default function AIAgentPanel({
     const requested = requestedArtifactRef.current;
     if (!requested) return;
     if ((requested === 'research' && researchReport)
-      || (requested === 'plan' && planDocument)
+      || (requested === 'plan' && displayedPlan)
       || (requested === 'review' && migrationAgentState.reviewItems.some((item) => item.status === 'OPEN'))
       || (requested === 'sql' && visibleSqlArtifact?.sql)
       || (requested === 'results' && visibleSqlArtifact?.previewRows.length)) {
@@ -3164,6 +3209,9 @@ export default function AIAgentPanel({
 
       <AiaBox
         ref={messagesRef}
+        role="log"
+        aria-label="Assistant conversation"
+        aria-live="off"
         onScroll={() => syncMessageScroll('scroll')}
         sx={{
           flex: "1 1 0",
@@ -3178,7 +3226,7 @@ export default function AIAgentPanel({
           backgroundColor: "#ffffff",
         }}
       >
-        <AiaBox ref={messageContentRef} sx={{p:2,minHeight:'100%',boxSizing:'border-box',display:'flex',flexDirection:'column',gap:2,
+        <AiaBox ref={messageContentRef} sx={{p:2,width:'100%',maxWidth:pageMode?AI_AGENT_PAGE_CONTENT_MAX_WIDTH:undefined,mx:pageMode?'auto':undefined,minHeight:'100%',boxSizing:'border-box',display:'flex',flexDirection:'column',gap:2,
           ...(showWelcomeHero && (!migrationAgentState.isActive || (
             migrationAgentMessages.length === 0 && !migrationAgentState.isRunning
           ))
@@ -3471,7 +3519,7 @@ export default function AIAgentPanel({
                           : migrationAgentState.error
                             ? "Execution failed"
                             : migrationAgentState.traceEvents.some((event) => event.status === "needs_review")
-                              ? "Draft results saved"
+                              ? (reviewDraftId ? "Draft results saved" : "Research finished with findings")
                             : "Execution complete"}
                       </AiaText>
                       <AiaText noWrap sx={{ fontSize: 10.5, color: "#64748b" }}>
@@ -3570,7 +3618,7 @@ export default function AIAgentPanel({
                           {isAssistant ? (
                             <TypewriterMessageContent
                               content={message.kind === 'final' ? separateSqlPreview(message.content).message : message.content}
-                              animate={message.animate === true}
+                              animate={migrationAgentState.isRunning && message.animate === true}
                               messageId={message.id}
                               onComplete={completeMigrationAgentMessageAnimation}
                               onProgress={followMigrationAgentMessageAnimation}
@@ -3626,7 +3674,7 @@ export default function AIAgentPanel({
                 sx={{ p: 1.5, borderRadius: 2, border: "1px solid #cbd5e1", backgroundColor: "#ffffff", minWidth: 0 }}
               >
                 <AiaText sx={{ fontSize: 13, fontWeight: 800, color: "#0f172a" }}>
-                  Draft implementation review
+                  {reviewDraftId ? "Draft results and follow-up" : "Findings and follow-up"}
                 </AiaText>
                 {migrationAgentState.reviewArtifact && (
                   <AiaBox sx={{ mt: 0.7 }}>
@@ -3657,6 +3705,10 @@ export default function AIAgentPanel({
                     </AiaBox> : null}
                   </AiaBox>
                 )}
+                {pageMode && openReviewItems.some((item) => item.choices.length || item.allowFreeText) ? <AiaBox sx={{mt:1.2}}>
+                  <AgentReviewList items={openReviewItems.filter((item) => item.choices.length || item.allowFreeText)}
+                    busy={reviewDecisionBusy} error={reviewDecisionError} onAnswer={answerReviewItem} />
+                </AiaBox> : null}
                 {openReviewItems.length ? <AiaStack direction="row" spacing={0.75} sx={{ mt: 1.2, alignItems: 'center', flexWrap: 'wrap', rowGap: 0.5 }}>
                   <AiaButton size="small" variant="outlined" onClick={() => openReviewArtifact('review')} sx={{ textTransform: 'none' }}>
                     Open {openReviewItems.length} review item{openReviewItems.length === 1 ? '' : 's'}
@@ -3731,31 +3783,18 @@ export default function AIAgentPanel({
                         onClick={() => handlePermissionChoice(String(option.id), option.label)}
                       />
                     ))}
-                    {migrationAgentState.pendingPermission.allow_free_text && (
+                    {['confidence_gate', 'confidence_gate_batch', 'source_research_choice', 'source_join_path', 'target_scope'].includes(migrationAgentState.pendingPermission.category ?? '')
+                      && (migrationAgentState.pendingPermission.questions?.[0]?.options ?? []).length >= 2 && (
                       <AiaStack spacing={0.75} sx={{ mt: 0.5, minWidth: 0 }}>
-                        {(migrationAgentState.pendingPermission.questions?.[0]?.options ?? []).length === 0 && (
-                          <AiaText sx={{ fontSize: 12, color: "#64748b" }}>
-                            No verified path was found. You can provide the business join rule.
-                          </AiaText>
-                        )}
-                        <QuestionChoiceButton label="Other" description="Enter a different answer or join rule" onClick={() => setOtherAnswerOpen((open) => !open)} />
-                        {otherAnswerOpen && (
-                          <AiaStack spacing={0.75} sx={{ minWidth: 0 }}>
-                            <AiaInput
-                              value={otherAnswer}
-                              onChange={setOtherAnswer}
-                              multiline
-                              minRows={2}
-                              placeholder={migrationAgentState.pendingPermission.answer_hint || "Type your answer"}
-                              sx={{ "& .MuiInputBase-input": { fontSize: 13, lineHeight: 1.5 } }}
-                            />
-                            <AiaButton size="small" variant="outlined" disabled={!otherAnswer.trim()}
-                              onClick={() => { if (handleSend(otherAnswer)) { setOtherAnswer(""); setOtherAnswerOpen(false); } }}
-                              sx={{ alignSelf: "flex-start", textTransform: "none", fontSize: 13 }}>
-                              Submit answer
-                            </AiaButton>
-                          </AiaStack>
-                        )}
+                        <QuestionChoiceButton label="Other" description="Describe a different option for the agent to verify and include in a revised plan" onClick={() => setOtherAnswerOpen((open) => !open)} />
+                        {otherAnswerOpen && <AiaStack spacing={0.75} sx={{ minWidth: 0 }}>
+                          <AiaInput value={otherAnswer} onChange={setOtherAnswer} multiline minRows={2}
+                            placeholder="Describe the option you want the agent to check"
+                            sx={{ "& .MuiInputBase-input": { fontSize: 13, lineHeight: 1.5 } }} />
+                          <AiaButton size="small" variant="outlined" disabled={!otherAnswer.trim() || reviewDecisionBusy}
+                            onClick={() => { answerReviewItem(migrationAgentState.pendingPermission!.permission_id, '__other__', otherAnswer.trim()); setOtherAnswer(''); setOtherAnswerOpen(false); }}
+                            sx={{ alignSelf: 'flex-start', textTransform: 'none', fontSize: 13 }}>Update plan</AiaButton>
+                        </AiaStack>}
                       </AiaStack>
                     )}
                     <AiaButton
@@ -4231,7 +4270,7 @@ export default function AIAgentPanel({
         ) : null}
         </AiaBox>
       </AiaBox>
-      {showJumpToLatest ? <AiaBox sx={{px:2,py:.75,flexShrink:0,borderTop:'1px solid #e2e8f0'}}>
+      {showJumpToLatest ? <AiaBox sx={{px:2,py:.75,flexShrink:0,width:'100%',maxWidth:pageMode?AI_AGENT_PAGE_CONTENT_MAX_WIDTH:undefined,mx:pageMode?'auto':undefined,borderTop:'1px solid #e2e8f0'}}>
         <AiaButton size="small" variant="outlined" onClick={()=>syncMessageScroll('jump')} startIcon={<KeyboardArrowDownIcon/>}
           sx={{width:'100%',textTransform:'none'}}>Jump to latest</AiaButton>
       </AiaBox> : null}
@@ -4251,6 +4290,7 @@ export default function AIAgentPanel({
         {migrationAgentState.isActive && migrationPlanEvent ? (
           <MigrationPlanStatusChip
             event={migrationPlanEvent}
+            hasDraft={Boolean(reviewDraftId)}
             running={migrationAgentState.isRunning}
             needsReview={migrationAgentState.traceEvents.some((event) => event.status === "needs_review")}
             activeLabel={migrationActiveLabel}
@@ -4362,14 +4402,17 @@ export default function AIAgentPanel({
         </AiaBox>
       ) : null}
     </AiaPaper>
-    {planSidebarOpen && (planDocument || visibleSqlArtifact || researchReport || openReviewItems.length || reviewTable || learned.length) ? <AgentArtifactPane
+    {planSidebarOpen && (displayedPlan || visibleSqlArtifact || researchReport || openReviewItems.length || reviewTable || learned.length) ? <AgentArtifactPane
       key={artifactVersion}
       pageMode={pageMode}
       tab={artifactTab}
       onTabChange={setArtifactTab}
       onClose={() => setPlanSidebarOpen(false)}
-      plan={planDocument}
-      planContent={planDocument ? <MigrationPlanApprovalSummary plan={planDocument} /> : null}
+      plan={displayedPlan}
+      planContent={planDocument ? <MigrationPlanApprovalSummary plan={planDocument} /> : workingPlanEvent ? <>
+        <AiaText sx={{px:1.25,pt:1,fontSize:12,color:'#64748b'}}>The agent’s working plan. Steps update as research and execution progress.</AiaText>
+        <MigrationPlanRows event={workingPlanEvent} running={migrationAgentState.isRunning} />
+      </> : null}
       hasResearch={Boolean(researchReport)}
       researchText={researchReport}
       researchContent={researchReport ? <MessageContent content={researchReport} /> : null}
@@ -4390,15 +4433,15 @@ export default function AIAgentPanel({
       onSqlRevision={(sql, note, mappingName) => { handleSend(`Revise the generated SQL for ${mappingName || 'the current mapping'} to use the following edited SQL. Compile it and run a bounded preview before returning the new SQL and results. ${note ? `Review note: ${note}\n\n` : ''}\`\`\`sql\n${sql}\n\`\`\``); }}
       onSqlReject={(reason, mappingName) => { handleSend(`I reject the generated SQL for ${mappingName || 'the current mapping'} because: ${reason}. Revise the SQL, compile it, and return a bounded sample preview for review.`); }}
       reviewCount={reviewTable ? Math.max(reviewTable.summary.actionable, reviewTable.rows.length ? 1 : 0) : openReviewItems.length}
-      reviewContent={pageMode ? <AiaBox component="details">
-        <AiaBox component="summary" sx={{ cursor: 'pointer', fontSize: 12 }}>Technical diagnostics</AiaBox>
-        <AiaBox component="pre" sx={{ mt: 1, fontSize: 11, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>
-          {JSON.stringify({ diagnostics: openReviewItems, mappingEvidence: reviewTable, learned }, null, 2)}
-        </AiaBox>
-        {reviewDraftId ? <AiaBox component="a" href={`/sttm/builder/${encodeURIComponent(reviewDraftId)}/mapping`}
-          sx={{ display: 'inline-block', mt: 1, fontSize: 12, fontWeight: 600, color: '#1d4ed8' }}>Open saved mapping draft</AiaBox> : null}
-      </AiaBox> : <>
-        {reviewTable?.rows.length ? <AiaBox>
+      reviewContent={<>
+        {pageMode ? <AiaStack spacing={1.25}>
+          {openReviewItems.map((item) => <AiaBox key={item.id} sx={{p:1.25,border:'1px solid #e2e8f0',borderRadius:1.5}}>
+            <AiaText sx={{fontSize:13,lineHeight:1.6,color:'#334155'}}>{item.summary.replace(/The plan needs at least one in-scope mapping candidate\. Set allow_partial_coverage to present the remaining columns explicitly for review\./g, 'The agent has not finished preparing supported column mappings. The researched tables are saved.')}</AiaText>
+            {item.question && item.question !== item.summary ? <AiaText sx={{mt:0.5,fontSize:12,color:'#64748b'}}>{item.question}</AiaText> : null}
+            {item.choices.length >= 2 ? <AiaText sx={{mt:0.75,fontSize:12,color:'#64748b'}}>You can respond in the main conversation.</AiaText> : null}
+          </AiaBox>)}
+        </AiaStack> : null}
+        {!pageMode && reviewTable?.rows.some((row) => row.mapping_key || row.sttm_id) ? <AiaBox>
           <AgentReviewTable table={reviewTable} busy={reviewDecisionBusy || migrationAgentState.isRunning}
             error={reviewDecisionError} selectedReviewItemId={selectedReviewItemId}
             decisionContent={selectedReviewItemId ? <AgentReviewList
@@ -4410,7 +4453,7 @@ export default function AIAgentPanel({
               }} /> : null}
             onAccept={acceptReviewRows} onOpenDecision={openReviewCard} />
         </AiaBox> : null}
-        {!reviewTable?.rows.length ? <AgentReviewList items={openReviewItems} busy={reviewDecisionBusy || migrationAgentState.isRunning}
+        {!pageMode && !reviewTable?.rows.some((row) => row.mapping_key || row.sttm_id) ? <AgentReviewList items={openReviewItems} busy={reviewDecisionBusy || migrationAgentState.isRunning}
           error={reviewDecisionError} onAnswer={answerReviewItem} /> : null}
         {reviewDraftId ? <AiaBox component="a" href={`/sttm/builder/${encodeURIComponent(reviewDraftId)}/mapping`}
           sx={{ display: 'inline-block', mt: 1, fontSize: 12, fontWeight: 600, color: '#1d4ed8' }}>Open saved mapping draft</AiaBox> : null}

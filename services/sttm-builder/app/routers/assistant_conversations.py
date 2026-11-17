@@ -9,6 +9,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 
 from app.agent_runs.document_qa import answer_uploaded_document
 from app.agent_runs.recovery import can_resume
+from app.agent_runs.prior_evidence import _prior_run_evidence, _PRIOR_EVIDENCE_EVENT_TYPES
 from app.agent_runs.models import (
     AgentActor,
     AssistantIntent,
@@ -99,50 +100,6 @@ def _diagnostic_message(run: Any, events: list[Any]) -> str:
         "This failure requires correction before recovery; retrying it unchanged will not resolve it."
     )
     return f"The run stopped with `{code}`. {detail}\n\n{next_step}"
-
-
-_PRIOR_EVIDENCE_EVENT_TYPES = frozenset({"tool.completed", "tool.reused", "workspace.synced", "run.ready_for_review"})
-
-
-def _prior_run_evidence(events: list[Any], *, limit: int = 16) -> list[dict[str, Any]]:
-    """Carry sanitized durable evidence into a follow-up without replaying tools."""
-    evidence: list[dict[str, Any]] = []
-    verified_tables: set[str] = set()
-
-    def collect_tables(value: Any, key: str = "") -> None:
-        if isinstance(value, dict):
-            for child_key, child in value.items():
-                collect_tables(child, str(child_key).casefold())
-        elif isinstance(value, list):
-            for child in value:
-                collect_tables(child, key)
-        elif key in {"table", "table_fqn", "source_table", "target_table", "candidates"}:
-            candidate = str(value).strip('"').upper()
-            if candidate.count(".") == 2:
-                verified_tables.add(candidate)
-
-    for event in events:
-        if event.event_type not in _PRIOR_EVIDENCE_EVENT_TYPES:
-            continue
-        data = dict(event.data or {})
-        collect_tables(data.get("result_preview"))
-        evidence.append({
-            "event_type": event.event_type,
-            "capability": data.get("label") or data.get("tool") or event.safe_summary,
-            "sanitized_input": data.get("sanitized_input") or {},
-            "result_preview": data.get("result_preview"),
-            "evidence_refs": list(event.evidence_refs or []),
-            "artifact_refs": list(event.artifact_refs or []),
-        })
-    retained = evidence[-limit:]
-    if verified_tables:
-        retained.append({
-            "event_type": "verified.catalog_scope",
-            "capability": "Server-verified catalog scope from the preceding run",
-            "result_preview": {"candidates": sorted(verified_tables)},
-            "sanitized_input": {}, "evidence_refs": [], "artifact_refs": [],
-        })
-    return retained
 
 
 @router.post("", status_code=201, response_model=ApiResponseEnvelope[AssistantConversation])
@@ -247,8 +204,9 @@ def get_conversation(request: Request, conversation_id: str,
             item = rows[0].as_dict() if hasattr(rows[0], "as_dict") else dict(rows[0])
             attachments.append({"id": str(item["ATTACHMENT_ID"]), "name": str(item["FILENAME"])})
     latest = linked_runs[-1] if linked_runs else None
-    events = runs.list_events(latest.run_id) if latest else []
-    plan_event = next((event for event in reversed(events) if event.event_type == "plan.updated" and event.turn_id == latest.turn_id), None) if latest else None
+    # Restore the current plan directly. Replaying all tool bodies here was
+    # slow and missed the plan completely once it fell beyond the event page.
+    plan_event = runs.latest_event_by_type(latest.run_id, 'plan.updated', turn_id=latest.turn_id) if latest else None
     turns = conversations.list_turns(conversation_id)
     # The Deep-run backfill predates normalized turns. Reconstruct only the
     # compact user/error transcript for those conversations at read time; do

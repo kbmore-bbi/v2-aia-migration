@@ -7,7 +7,6 @@ import { TOUR_TARGETS } from '@/features/tour/constants/tour-targets';
 import { SqlPreviewHeader } from './sql-preview-header';
 import { SqlPreviewSqlBlock } from './sql-preview-sql-block';
 import { SQL_PREVIEW_WORKSPACE_BG } from './sql-preview-styles';
-import { readablePreviewSql } from '@/features/sttm/mapping/relation-alias';
 
 export type MappingSqlPreviewProps = {
   autoCompile?: boolean;
@@ -224,7 +223,7 @@ export function MappingSqlPreview({
           ) : null}
 
           <SqlPreviewSqlBlock
-            sql={editing ? editableSql ?? generatedSql : readablePreviewSql(generatedSql, displayRelations)}
+            sql={editing ? editableSql ?? generatedSql : generatedSql}
             readOnly={!editing}
             onChange={onEditableSqlChange}
             suggestions={suggestions}

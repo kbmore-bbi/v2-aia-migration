@@ -152,6 +152,7 @@ test('explicit regeneration replaces human-authored and confirmed definitions wi
  for(const row of [h.imported(),{...h.imported(),aiReviewStatus:'confirmed'},{...h.imported(),manuallySaved:true}]) {
   const state=stateFor(structuredClone(row));begin(state);deliver(state,[candidate()]);
   assert.equal(state.mappings[0].sourceColumn,'src.Name');assert.equal(state.mappings[0].expression,null);
+  assert.equal(state.mappings[0].manuallySaved,false,'fresh AI regeneration must not inherit the manual 100% display flag');
   assert.equal(state.mappings[0].aiUndoSnapshot.expression,row.expression);assert.equal(state.mappings[0].aiReviewStatus,'unreviewed');
   assert.equal(state.mappings[0].aiCandidates.length,1);assert.equal(state.pendingAiMappingReviews.length,0);
  }
@@ -612,13 +613,13 @@ test('row join suggestion opens the matching bell recommendation instead of the 
 });
 
 
-test('Auto-map rows sort by descending estimated confidence regardless of mapping status',()=>{
+test('Auto-map rows retain the separate Unmapped band and sort confidence within each band',()=>{
  const groups=h.loadPure(path.resolve(__dirname,'../src/features/sttm/mapping/mapping-confidence-groups.ts'));
  const rows=[{id:'low',confidenceScore:.1,status:'UNMAPPED'},{id:'high',confidenceScore:.98,status:'MAPPED'},
   {id:'mid',confidenceScore:85,status:'UNMAPPED'},{id:'unknown',confidenceScore:null,status:'UNMAPPED'},
   {id:'zero',confidenceScore:0,status:'MAPPED'}].map((r,i)=>({...r,targetOrdinal:i,targetColumn:r.id}));
  const before=JSON.stringify(rows);
- assert.deepEqual(groups.sortMappingsByConfidenceGroups(rows).map(r=>r.id),['high','mid','low','zero','unknown']);
+ assert.deepEqual(groups.sortMappingsByConfidenceGroups(rows).map(r=>r.id),['high','zero','mid','low','unknown']);
  assert.equal(JSON.stringify(rows),before);
 });
 test('business Suggestions contain only explicit model recommendations, retaining technical diagnostics',()=>{

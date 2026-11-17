@@ -24,13 +24,19 @@ class TableContractUnavailable(LookupError):
 
 
 def normalize_fqn(value: Any) -> str:
-    return ".".join(part.strip().strip('"').upper() for part in str(value or "").split("."))
+    from app.agent_tools.catalog_discovery import identifier_parts
+    parts = identifier_parts(value)
+    if not parts:
+        return ""
+    return ".".join(part if _IDENTIFIER.fullmatch(part) and part == part.upper()
+                    else '"' + part.replace('"', '""') + '"' for part in parts)
 
 
 def split_fqn(value: Any) -> tuple[str, str, str]:
-    parts = [part.strip().strip('"') for part in str(value or "").split(".")]
-    if len(parts) != 3 or not all(_IDENTIFIER.fullmatch(part) for part in parts):
-        raise ValueError(f"Unsafe table identifier: {value}")
+    from app.agent_tools.catalog_discovery import identifier_parts
+    parts = identifier_parts(value)
+    if len(parts) != 3:
+        raise ValueError("Expected one exact fully qualified table identifier")
     return parts[0], parts[1], parts[2]
 
 

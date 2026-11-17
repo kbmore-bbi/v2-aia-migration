@@ -187,8 +187,8 @@ export function AgentArtifactPane({
       </AiaStack>
       <Tabs value={selectedTab} onChange={(_, next: AgentArtifactTab) => onTabChange(next)} variant="scrollable" scrollButtons="auto" aria-label="Result artifacts" sx={{ minHeight: 42, borderBottom: '1px solid #e2e8f0', '& .MuiTab-root': { minHeight: 42, textTransform: 'none', fontSize: 12, fontWeight: 700 } }}>
         {hasResearch ? <Tab value="research" label="Research and gaps" /> : null}
-        {plan ? <Tab value="plan" label={`Plan · revision ${String(plan.revision ?? 1)}`} /> : null}
-        {reviewCount ? <Tab value="review" label={`Technical details · ${reviewCount}`} /> : null}
+        {plan ? <Tab value="plan" label={plan.working_plan ? "Working plan" : `Plan · revision ${String(plan.revision ?? 1)}`} /> : null}
+        {reviewCount ? <Tab value="review" label={`Findings and next steps · ${reviewCount}`} /> : null}
         {availableSqlArtifacts.length ? <Tab value="sql" label={availableSqlArtifacts.some((artifact) => artifact.status) ? 'Targets and SQL' : 'SQL preview'} /> : null}
         {activeSqlArtifact?.previewRows.length ? <Tab value="results" label={`Sample results · ${activeSqlArtifact.previewRowCount}`} /> : null}
       </Tabs>

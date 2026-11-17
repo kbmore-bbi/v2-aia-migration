@@ -43,9 +43,10 @@ function evaluate(text,context){return vm.runInNewContext(ts.transpileModule(`($
  assert.equal(savedEntry.expiresAt,now+5*60*1000,'autosave also records an absolute freshness deadline');
  const priorSummary=service.getCachedProjectsSummary();const aggregate=deferred();getHandler=()=>aggregate.promise;
  const aggregateRead=service.getAllProjectsSummary(true);
+ const aggregateRejection=assert.rejects(aggregateRead,/Session changed/);
  postHandler=()=>({snapshot_id:'two-newer',has_unpublished_draft:true});
  await service.autosaveSttm('two',{workspace_snapshot:{mapping_rows:[],source_tables:[]}});
- aggregate.resolve(priorSummary);await aggregateRead;
+ aggregate.resolve(priorSummary);await aggregateRejection;
  const afterSaveCalls=calls.length;
  assert.equal((await service.getSttm('two')).sttm.last_snapshot_id,'two-newer');
  assert.equal(calls.length,afterSaveCalls,'late summary metadata cannot discard a newer mapping-only save');

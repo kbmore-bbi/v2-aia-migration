@@ -23,6 +23,18 @@ def test_plan_tool_exposes_sql_step_contract_to_the_model():
     assert "phase" in step["required"]
 
 
+def test_actual_provider_tool_schema_retains_the_nested_plan_contract():
+    from langchain_core.utils.function_calling import convert_to_openai_tool
+    registry=CapabilityRegistry(context_provider=lambda:{},workflow_executor=lambda *_:{},workbench=None,
+                                budget=ExecutionBudget(model_limit=5,tool_limit=5))
+    tool=next(tool for tool in registry.tools() if tool.name=='validate_migration_plan')
+    actual=convert_to_openai_tool(tool)['function']['parameters']['properties']['plan']['properties']
+    assert 'prepared_plan_ref' in actual and 'changes' in actual
+    assert 'mapping_evidence' in actual['auto_map']['properties']
+    assert 'mapping' in actual['execution_steps']['items']['properties']['query_kind']['enum']
+    assert 'value_bindings' in actual['source_preparation']['properties']
+
+
 def test_three_rejected_plan_corrections_stop_before_another_model_turn():
     traces = []
     runtime = DeepAgentsRuntime(
@@ -114,6 +126,30 @@ def test_verified_source_does_not_trigger_research_nudge_during_plan_assembly():
     assert agent.stream_lengths
     assert all(length == 7 for length in agent.stream_lengths)
     assert "plan.source_research_nudged" not in traces
+
+
+def test_idle_inner_model_decisions_trigger_bounded_plan_submission():
+    runtime = DeepAgentsRuntime(model=Model(responses=[AIMessage(content='unused')]),
+        migration_graph=build_migration_graph(), budget=ExecutionBudget(model_limit=16,tool_limit=30))
+    lengths=[]
+    class Agent:
+        def stream(self, _input, **kwargs):
+            if lengths:
+                assert runtime._budget.take_required_tool() == 'validate_migration_plan'
+                runtime._workflow_result={'status':'READY_FOR_REVIEW','assistant_message':'Verified test boundary'}
+                yield 'values', {'messages':[AIMessage(content='Verified test boundary')], 'todos':[]}
+                return
+            runtime._registry._prepared_plan_review={'plan_candidate':{'source_preparation':{'driving_source':'DB.S.SOURCE'}}}
+            lengths.append(0)
+            for i in range(20):
+                lengths[0]+=1
+                yield 'values', {'messages':[AIMessage(id=f'decision-{i}',content='Assembling plan',
+                    tool_calls=[{'name':'write_todos','id':f'todo-{i}','args':{'todos':[]}}])],
+                    'todos':[{'content':'Submit plan','status':'in_progress'}]}
+    runtime._agent=Agent()
+    runtime.invoke(RuntimeInvocation(run_id='inner-stall',thread_id='inner-stall',prompt='Create a draft mapping',
+        effort=EffortLevel.MEDIUM,workflow_input={'run_mode':'plan','intent':'NEW_MIGRATION_TASK'}))
+    assert lengths==[3]
 
 
 def test_plan_tool_exposes_decisions_and_nested_source_value_contracts():
@@ -379,3 +415,36 @@ def test_native_driving_cte_alias_does_not_override_canonical_flag():
     assert result['derived_sources'][0]['is_driving_source'] is True
     assert result['derived_sources'][1]['is_driving_source'] is True
     assert result['derived_sources'][2]['is_driving_source'] is False
+
+
+def test_idle_decisions_without_provider_message_ids_are_still_bounded():
+    runtime=DeepAgentsRuntime(model=Model(responses=[AIMessage(content='unused')]),
+        migration_graph=build_migration_graph(),budget=ExecutionBudget(model_limit=16,tool_limit=30))
+    lengths=[]
+    class Agent:
+        def stream(self,_input,**kwargs):
+            if lengths:
+                assert runtime._budget.take_required_tool()=='validate_migration_plan'
+                runtime._workflow_result={'status':'READY_FOR_REVIEW','assistant_message':'Verified test boundary'}
+                yield 'values',{'messages':[AIMessage(content='Done')],'todos':[]}
+                return
+            runtime._registry._prepared_plan_review={'plan_candidate':{'source_preparation':{'driving_source':'DB.S.SOURCE'}}}
+            lengths.append(0)
+            for index in range(12):
+                runtime._budget.consume_model('test.supervisor')
+                lengths[0]+=1
+                yield 'values',{'messages':[AIMessage(content='Still updating the same plan')],
+                                'todos':[{'content':'Submit plan','status':'in_progress'}]}
+    runtime._agent=Agent()
+    runtime.invoke(RuntimeInvocation(run_id='no-message-id',thread_id='no-message-id',prompt='Prepare the mapping plan',
+        effort=EffortLevel.MEDIUM,workflow_input={'run_mode':'plan','intent':'NEW_MIGRATION_TASK'}))
+    assert lengths==[3]
+
+
+def test_user_plan_edit_restores_legacy_text_and_structured_feedback():
+    from app.agent_runtime.deepagents_runtime import _revision_request
+    assert _revision_request("Keep verified sources and change population") == {
+        "category": "user_plan_edit", "feedback": "Keep verified sources and change population"}
+    current = {"category": "user_alternative", "feedback": "Use the second verified join"}
+    assert _revision_request(current) == current
+    assert _revision_request(None) == {}

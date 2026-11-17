@@ -273,6 +273,8 @@ class WorkbenchContextSnapshotV1(BaseModel):
     mapping_sql: str | None = None
     mapping_preview_sql: str | None = None
     mapping_sql_variant: str | None = None
+    publication_sql_source: Literal["compiled", "authored"] | None = None
+    published_mapping_sql: str | None = None
     compiled_mapping_sql: str | None = None
     compiled_mapping_preview_sql: str | None = None
     compiled_mapping_script_sql: str | None = None

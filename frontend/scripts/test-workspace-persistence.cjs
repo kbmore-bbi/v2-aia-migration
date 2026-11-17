@@ -216,6 +216,7 @@ test('manual-save dialog remains retryable after persistence failure', async () 
   const state = {
     hasUnsavedManualEdits:false, saveConfirmOpen:true, isSavingManualEdits:false,
     dirtyMappingIds:[],savingMappingCount:1,setSavingMappingCount:()=>{},
+    pendingManualEditSnapshots:{},setSavingRankSnapshots:()=>{},
     setIsSavingManualEdits:value=>busy.push(value), commitPendingManualMappingEdits:()=>{},
     flushWorkspace:async()=>{throw new Error('failed');}, clearUndoStack:()=>{},
     setSaveConfirmOpen:value=>{closed=!value;}, setCancelConfirmOpen:()=>{}, console:{warn:()=>{}},
@@ -522,6 +523,7 @@ function immediateFlushHarness() {
   const dialog = callback('handleConfirmSaveManualEdits', {
     hasUnsavedManualEdits:true,saveConfirmOpen:true,isSavingManualEdits:false,
     dirtyMappingIds:["a"],savingMappingCount:0,setSavingMappingCount:()=>{},
+    pendingManualEditSnapshots:beforeCommit.pendingManualEditSnapshots,setSavingRankSnapshots:()=>{},
     commitPendingManualMappingEdits:()=>store.dispatch(slice.actions.commitPendingManualMappingEdits()),
     flushWorkspace:state.flushWorkspace,setIsSavingManualEdits:()=>{},
     setSaveConfirmOpen:value=>{closed=!value;},setCancelConfirmOpen:()=>{},

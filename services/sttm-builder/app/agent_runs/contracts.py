@@ -96,7 +96,7 @@ class PlanDecisionV1(BaseModel):
     """Evidence-backed supervisor selection used by the host confidence gate."""
 
     subject: Literal[
-        "project", "source", "target", "join", "derived_source", "value_binding", "value_binding_import", "grain"
+        "project", "source", "target", "join", "derived_source", "value_binding", "value_binding_import", "grain", "population"
     ]
     selected_value: str
     selected_label: str | None = None
@@ -106,7 +106,16 @@ class PlanDecisionV1(BaseModel):
     score_margin: float = Field(default=1.0, ge=0, le=1)
     rationale: str
     evidence_ids: list[str] = Field(default_factory=list)
-    alternatives: list[dict[str, Any]] = Field(default_factory=list, max_length=3)
+    alternatives: list[dict[str, Any]] = Field(default_factory=list, max_length=3,
+        description="Concrete researched alternatives. An uncertain business question needs at least two options including the selected proposal, each with evidence and its effect; exactly one must be recommended.",
+        json_schema_extra={"items": {"type": "object", "additionalProperties": True,
+            "required": ["value", "label", "description", "evidence_ids"],
+            "properties": {
+                "value": {"type": "string"}, "label": {"type": "string"},
+                "description": {"type": "string", "description": "Why the evidence supports this option and what choosing it changes."},
+                "evidence_ids": {"type": "array", "minItems": 1, "items": {"type": "string"}},
+                "recommended": {"type": "boolean"},
+            }}})
     question: str | None = None
     allow_free_text: bool = False
     decision_key: str | None = None

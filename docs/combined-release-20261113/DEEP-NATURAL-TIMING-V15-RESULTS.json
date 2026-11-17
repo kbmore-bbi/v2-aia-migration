@@ -1,0 +1,48 @@
+{
+  "project": {
+    "run_id": "run_ad00364c27804fd1a97e19cb9d001816",
+    "conversation_id": "conv_83d411b40d74b7a4ad3def776d577110",
+    "status": "COMPLETED",
+    "timing": {
+      "wall_seconds": 135.154,
+      "waiting_on_user_seconds": 0,
+      "active_seconds": 135.154,
+      "recorded_elapsed_seconds": 118.0
+    },
+    "model_calls": 2,
+    "tool_calls": 1
+  },
+  "semantics": {
+    "run_id": "run_841b58d107b945d5b2201fefe15b05a5",
+    "conversation_id": "conv_7cde351e8910b6a78c29b77aaab06784",
+    "status": "COMPLETED",
+    "timing": {
+      "wall_seconds": 82.287,
+      "waiting_on_user_seconds": 0,
+      "active_seconds": 82.287,
+      "recorded_elapsed_seconds": 70.0
+    },
+    "model_calls": 3,
+    "tool_calls": 5
+  },
+  "followup": {
+    "run_id": "run_0ab8b985976842baa09407f98045141e",
+    "conversation_id": "conv_7cde351e8910b6a78c29b77aaab06784",
+    "status": "COMPLETED",
+    "timing": {
+      "wall_seconds": 70.777,
+      "waiting_on_user_seconds": 0,
+      "active_seconds": 70.777,
+      "recorded_elapsed_seconds": 56.0
+    },
+    "model_calls": 3,
+    "tool_calls": 2
+  },
+  "findings": [
+    "Project 3801 created with no discovery/FIR/plan calls; finalization still slow",
+    "Semantic request completed but no usable semantic registry context was returned",
+    "First follow-up was misrouted as failed-run diagnosis; corrected and router regression passed",
+    "Retested follow-up correctly used conversation history but historical SQL tool denied access without a migration-preparation context; formula explanation acceptance failed",
+    "No final-image SPCS timing acceptance"
+  ]
+}

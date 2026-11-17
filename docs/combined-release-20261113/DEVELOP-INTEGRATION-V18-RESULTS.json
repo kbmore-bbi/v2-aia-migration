@@ -1,0 +1,37 @@
+{
+  "release": "v18",
+  "develop_base": "9568db84153f714bcfe5648ad2b8bd29b3ea2ace",
+  "our_source_commit": "308047d",
+  "team_commits": {
+    "Kalyani": [
+      "ffdaf2d"
+    ],
+    "Abhishek": [
+      "ece4392"
+    ],
+    "Ajith": [
+      "b533939",
+      "4ea4e6e",
+      "9568db8"
+    ]
+  },
+  "merge_conflicts": 0,
+  "tests": {
+    "backend_core_passed": 4851,
+    "backend_core_skipped": 31,
+    "frontend_passed": 562,
+    "current_typescript": "passed",
+    "reconstructed_baseline_3_typescript": "passed",
+    "routing_focused_passed": 17
+  },
+  "integration_corrections": [
+    "Flatten optional MenuItem sx without undefined for current MUI types",
+    "Update extraction harnesses for imported timestamp helper and held confidence rank snapshots",
+    "Expect separate Unmapped confidence band and reject stale aggregate reads after mutation",
+    "Handle generic test run objects without inventing a failure diagnosis for completed runs"
+  ],
+  "environments_or_credentials_changed": false,
+  "uat_updated": false,
+  "push_verification": "Commit and remote head verified in delivery chat/manifest",
+  "limits": "Existing release native/SPCS limitations remain unchanged; this is code integration and regression verification."
+}

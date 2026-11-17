@@ -702,3 +702,51 @@ def test_source_permission_error_is_specific_and_excludes_native_sql_text():
     assert 'cannot read' in str(error.value) and 'safe-query-id' in str(error.value)
     assert 'private SQL' not in str(error.value)
     service.autosave_sttm.assert_not_called()
+
+
+def test_publication_stores_exact_displayed_select_preserving_uploaded_sql_as_provenance():
+    service, statements, snapshot = publication_fixture()
+    snapshot.update(publication_sql_source='compiled',
+        raw_mapping_sql='SELECT broken_old_uploaded_query FROM D.S.A',
+        compiled_mapping_sql=snapshot['mapping_sql'],
+        compiled_mapping_preview_sql='select a.NAME AS NAME from D.S.A a',
+        compiled_mapping_ready=True)
+    displayed=snapshot['compiled_mapping_preview_sql']
+    service.publish_sttm('42', STTMPublishRequest(workspace_snapshot=snapshot), user_id='u')
+    capture=service._async_jobs.enqueue.call_args.kwargs['payload']['snapshot']
+    assert capture['published_mapping_sql']==displayed
+    assert capture['raw_mapping_sql']==snapshot['raw_mapping_sql']
+    assert capture['_publication_validation']['display_sql']==displayed
+    version=next((sql,params) for sql,params in statements if 'INSERT INTO' in sql and 'RAW_MAPPING_SQL' in sql)
+    assert displayed in version[1]
+
+
+def test_publication_rejects_changed_displayed_sql_even_if_execution_insert_is_valid():
+    from app.core.exceptions import AppValidationError
+    service, _, snapshot = publication_fixture()
+    snapshot.update(publication_sql_source='compiled',compiled_mapping_sql=snapshot['mapping_sql'],
+        compiled_mapping_preview_sql="SELECT 'wrong value' AS NAME FROM D.S.A a")
+    with pytest.raises(AppValidationError,match='Displayed SQL'):
+        service.publish_sttm('42',STTMPublishRequest(workspace_snapshot=snapshot),user_id='u')
+    service.autosave_sttm.assert_not_called()
+
+
+def test_publication_display_script_keeps_firm_value_declarations_and_quoted_literals():
+    from app.core.mapping_sql import MappingSqlService
+    from app.schema.mapping_sql import MappingSqlCompileRequest
+    service, _, snapshot = publication_fixture()
+    service.list_project_attributes.return_value=[SimpleNamespace(attribute_name='Firm',attribute_value="O'Brien",attribute_type='VARCHAR')]
+    snapshot['mapping_rows'][0].update(mapping_mode='attribute',attribute_name='Firm',constant_value='$Firm',source_columns=[])
+    snapshot['relation_graph']['value_bindings']=[{'binding_id':'value:name','value':'$Firm','attribute_name':'Firm','data_type':'VARCHAR',
+        'resolved_value':"O'Brien",'resolution_status':'resolved','is_placeholder':True}]
+    compiled=MappingSqlService(session=None,analyst_client=None).compile(MappingSqlCompileRequest(
+        relation_graph=snapshot['relation_graph'],target_table=snapshot['target_table'],validate_with_explain=False,
+        mappings=[{**snapshot['mapping_rows'][0],'status':'MAPPED'}]))
+    assert compiled.script_sql and "O''Brien" in compiled.script_sql
+    snapshot.update(publication_sql_source='compiled',compiled_mapping_sql=compiled.generated_sql,
+        compiled_mapping_script_sql=compiled.script_sql,compiled_mapping_preview_sql=compiled.preview_sql,
+        mapping_sql=compiled.generated_sql,mapping_preview_sql=compiled.preview_sql)
+    service.publish_sttm('42',STTMPublishRequest(workspace_snapshot=snapshot),user_id='u')
+    captured=service._async_jobs.enqueue.call_args.kwargs['payload']['snapshot']
+    assert captured['published_mapping_sql']==compiled.script_sql
+    assert 'SET Firm' in captured['published_mapping_sql']

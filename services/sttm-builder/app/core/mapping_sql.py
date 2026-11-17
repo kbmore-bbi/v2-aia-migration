@@ -1008,11 +1008,13 @@ class MappingSqlService:
         ))
         if not compiled.valid or not compiled.ready or compiled.unresolved_placeholders:
             raise ValueError("The current publication mapping is not compiler-ready.")
-        artifact = str(snapshot.get("raw_mapping_sql") or snapshot.get("mapping_sql")
+        use_compiled = snapshot.get('publication_sql_source') == 'compiled'
+        artifact = str((snapshot.get('compiled_mapping_sql') if use_compiled else None)
+                       or snapshot.get("raw_mapping_sql") or snapshot.get("mapping_sql")
                        or snapshot.get("compiled_mapping_sql") or "").strip()
         if not artifact:
             raise ValueError("Publication SQL is missing; compile the current mapping first.")
-        if snapshot.get("raw_mapping_sql") and snapshot.get("mapping_sql"):
+        if not use_compiled and snapshot.get("raw_mapping_sql") and snapshot.get("mapping_sql"):
             if self._artifact_tree(snapshot["raw_mapping_sql"]) != self._artifact_tree(snapshot["mapping_sql"]):
                 raise ValueError("Raw and current publication SQL disagree.")
         resolved = self._resolve_publication_sources(self.resolve_sql_placeholders(artifact, graph), allowed_names)
@@ -1035,11 +1037,27 @@ class MappingSqlService:
         preview = snapshot.get("mapping_preview_sql")
         if preview and self._artifact_tree(self._resolve_publication_sources(self.resolve_sql_placeholders(preview, graph), allowed_names)) != self._artifact_tree(query_sql):
             raise ValueError("Publication preview SQL does not match the published SQL.")
+        # The UI displays the extraction script (SET Values + SELECT), while
+        # generated_sql is the optional execution INSERT. Capture the exact
+        # displayed script only after checking every statement against this
+        # server-compiled graph. Raw uploaded SQL remains separate provenance.
+        expected_display = compiled.script_sql or compiled.preview_sql
+        display_sql = str(snapshot.get('compiled_mapping_script_sql')
+                          or snapshot.get('compiled_mapping_preview_sql') or '').strip()
+        if display_sql:
+            expected_statements = [item for item in parse(expected_display, read='snowflake') if item is not None]
+            actual_statements = [item for item in parse(display_sql, read='snowflake') if item is not None]
+            if (len(expected_statements) != len(actual_statements)
+                    or any(self._artifact_tree(actual.sql(dialect='snowflake')) != self._artifact_tree(expected.sql(dialect='snowflake'))
+                           for actual, expected in zip(actual_statements, expected_statements))):
+                raise ValueError('Displayed SQL is stale or differs from the current mapping. Recompile before publishing.')
+        else:
+            display_sql = expected_display
         self._compile_preview_sql(query_sql)
         # Publication stores definitions in metadata. EXPLAIN INSERT requires
         # target-write privileges even though it inserts no rows. Validate only
         # the exact SELECT here; target DML privileges belong to execution.
-        return {"sql": resolved, "preview_sql": query_sql,
+        return {"sql": resolved, "preview_sql": query_sql, "display_sql": display_sql,
                 "validation_kind": "read_only_definition", "execution_permissions_validated": False,
                 "context_hash": hashlib.sha256(json.dumps({"graph": graph.model_dump(mode="json"),
                     "mappings": [item.model_dump(mode="json") for item in mappings], "filters": filters,

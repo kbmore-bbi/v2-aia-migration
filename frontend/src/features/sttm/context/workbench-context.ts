@@ -434,6 +434,8 @@ export function buildWorkbenchContextSnapshot(
       : null,
     mapping_preview_sql: input.mappingPreviewSql ?? null,
     mapping_sql_variant: input.mappingSqlVariant ?? null,
+    publication_sql_source: input.compiledMappingReady && input.compiledMappingContextHash
+      ? "compiled" : "authored",
     compiled_mapping_sql: input.compiledMappingSql ?? null,
     compiled_mapping_script_sql: input.compiledMappingScriptSql ?? null,
     compiled_mapping_ready: input.compiledMappingReady ?? false,

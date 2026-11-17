@@ -3,6 +3,8 @@ from __future__ import annotations
 import hashlib
 from sqlglot import exp, parse
 from sqlglot.optimizer.scope import traverse_scope
+from app.agent_tools.catalog_discovery import identifier_parts
+from app.agent_tools.contract_reader import normalize_fqn
 
 
 def sql_hash(sql: str) -> str:
@@ -37,7 +39,7 @@ def validate_relations(sql: str, allowed_tables: set[str], *, allowed_functions:
         if isinstance(node, exp.Dot) and isinstance(node.expression, exp.Func):
             raise PermissionError("Qualified function calls are outside the read-only preview contract")
     # No external/table functions or stage reads can be smuggled through a SELECT.
-    allowed={value.replace('"','').upper() for value in allowed_tables}
+    allowed={tuple(identifier_parts(value)) for value in allowed_tables if len(identifier_parts(value)) == 3}
     physical=set()
     for scope in traverse_scope(query):
         for _,source in scope.selected_sources.values():
@@ -45,8 +47,9 @@ def validate_relations(sql: str, allowed_tables: set[str], *, allowed_functions:
                 continue  # resolved CTE/subquery scope
             if not isinstance(source.this,exp.Identifier) or not source.catalog or not source.db:
                 raise PermissionError('Physical relations must be fully qualified authorized tables')
-            fqn='.'.join([source.catalog,source.db,source.name]).upper()
-            if fqn not in allowed:
+            key=tuple(part.name if part.args.get('quoted') else part.name.upper() for part in source.parts)
+            fqn=normalize_fqn('.'.join(part.sql(dialect='snowflake') for part in source.parts))
+            if key not in allowed:
                 raise PermissionError(f'Relation must be authorized or discovered in the selected source scope: {fqn}')
             physical.add(fqn)
     if any(isinstance(n, (exp.TableFromRows, exp.UDTF)) for n in query.walk()):

@@ -484,7 +484,7 @@ class AgentReviewItem(BaseModel):
     question: str | None = None
     choices: list[ReviewChoice] = Field(default_factory=list)
     recommended_choice_id: str | None = None
-    allow_free_text: bool = True
+    allow_free_text: bool = False
     interrupt_id: str | None = None
     action_digest: str | None = None
     artifact_revision: str | None = None

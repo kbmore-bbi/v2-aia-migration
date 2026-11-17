@@ -1,0 +1,70 @@
+{
+  "release": "v16",
+  "regressions": {
+    "focused_final_suite_passed": 144,
+    "failed": 0,
+    "additional_saved_reader_and_outbox_suite_passed": 100
+  },
+  "native": {
+    "project_before": {
+      "run_id": "run_ad00364c27804fd1a97e19cb9d001816",
+      "conversation_id": "conv_83d411b40d74b7a4ad3def776d577110",
+      "status": "COMPLETED",
+      "timing": {
+        "wall_seconds": 135.154,
+        "waiting_on_user_seconds": 0,
+        "active_seconds": 135.154,
+        "recorded_elapsed_seconds": 118.0
+      },
+      "model_calls": 2,
+      "domain_operations": 1
+    },
+    "outbox_only": {
+      "run_id": "run_b5745653cf62459c9bc9b74a95a10c8b",
+      "conversation_id": "conv_b36df6483fec10e8784cf5497e77fa13",
+      "status": "COMPLETED",
+      "timing": {
+        "wall_seconds": 117.073,
+        "waiting_on_user_seconds": 0,
+        "active_seconds": 117.073,
+        "recorded_elapsed_seconds": 95.0
+      },
+      "model_calls": 2,
+      "domain_operations": 1
+    },
+    "project_final": {
+      "run_id": "run_ec06862a44bf4bc1beb93e7a404fe945",
+      "conversation_id": "conv_318f6ff7cc1551d359746748cb006ad5",
+      "status": "COMPLETED",
+      "timing": {
+        "wall_seconds": 77.775,
+        "waiting_on_user_seconds": 0,
+        "active_seconds": 77.775,
+        "recorded_elapsed_seconds": 60.0
+      },
+      "model_calls": 2,
+      "domain_operations": 1
+    },
+    "mapping_read": {
+      "run_id": "run_7e66189269804188b006f583ee6b248e",
+      "conversation_id": "conv_7cde351e8910b6a78c29b77aaab06784",
+      "status": "COMPLETED",
+      "timing": {
+        "wall_seconds": 155.21,
+        "waiting_on_user_seconds": 0,
+        "active_seconds": 155.21,
+        "recorded_elapsed_seconds": 44.0
+      },
+      "model_calls": 2,
+      "domain_operations": 3
+    }
+  },
+  "limits": [
+    "One final native project sample; not a universal timing guarantee",
+    "Saved mapping question includes a worker-restart queue gap; active work must be separated from wall time",
+    "Final-answer persistence still takes approximately 23 seconds in this sample",
+    "Final-image SPCS acceptance not run"
+  ],
+  "new_env_variables": [],
+  "new_tables": []
+}
