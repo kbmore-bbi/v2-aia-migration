@@ -125,6 +125,84 @@ def test_batch_upsert_inserts_all_missing_values_with_one_merge() -> None:
     assert "FLATTEN(INPUT => PARSE_JSON(?))" in merge_calls[0][0]
 
 
+def test_create_project_attribute_rejects_an_existing_value() -> None:
+    service = _service([])
+
+    def sql(query, params=None):
+        service._session.calls.append((query, params))
+        if "TRIM(ATTRIBUTE_VALUE)" in query:
+            return _Query([_Row({"ATTRIBUTE_NAME": "TransactionFirmID"})])
+        return _Query([])
+
+    service._session.sql = sql
+
+    with pytest.raises(AppValidationError, match="already stored as TransactionFirmID"):
+        service.create_project_attribute(
+            "project-1",
+            ProjectAttributeCreateRequest(
+                attribute_name="BackupOwnerID",
+                attribute_type="VARCHAR",
+                attribute_value=" 001G00000 ",
+            ),
+            user_id="USER",
+        )
+
+    assert not any("INSERT INTO" in query for query, _params in service._session.calls)
+
+
+def test_batch_upsert_rejects_a_new_name_with_an_existing_value() -> None:
+    service = _service([])
+
+    def sql(query, params=None):
+        service._session.calls.append((query, params))
+        if "TRIM(ATTRIBUTE_VALUE) AS ATTRIBUTE_VALUE" in query:
+            return _Query([_Row({"ATTRIBUTE_NAME": "TransactionFirmID", "ATTRIBUTE_VALUE": "001"})])
+        return _Query([])
+
+    service._session.sql = sql
+
+    with pytest.raises(AppValidationError, match="already stored as TransactionFirmID"):
+        service.upsert_project_attributes(
+            "project-1",
+            ProjectAttributeBatchUpsertRequest(
+                attributes=[
+                    ProjectAttributeCreateRequest(
+                        attribute_name="BackupOwnerID",
+                        attribute_type="VARCHAR",
+                        attribute_value="001",
+                    )
+                ]
+            ),
+            user_id="USER",
+        )
+
+    assert not any("MERGE INTO" in query for query, _params in service._session.calls)
+
+
+def test_batch_upsert_rejects_two_new_names_with_the_same_value() -> None:
+    service = _service([])
+
+    with pytest.raises(AppValidationError, match="already stored as BackupOwnerID, TransactionFirmID"):
+        service.upsert_project_attributes(
+            "project-1",
+            ProjectAttributeBatchUpsertRequest(
+                attributes=[
+                    ProjectAttributeCreateRequest(
+                        attribute_name="TransactionFirmID",
+                        attribute_type="VARCHAR",
+                        attribute_value="001",
+                    ),
+                    ProjectAttributeCreateRequest(
+                        attribute_name="BackupOwnerID",
+                        attribute_type="VARCHAR",
+                        attribute_value="001",
+                    ),
+                ]
+            ),
+            user_id="USER",
+        )
+
+
 def test_batch_upsert_existing_lookup_binds_normalized_name_list() -> None:
     service = _service([])
 

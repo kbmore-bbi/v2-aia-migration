@@ -1402,6 +1402,96 @@ class ProjectService:
         ).collect()
         return [self._project_attribute_from_row(row.as_dict()) for row in rows]
 
+    @staticmethod
+    def _duplicate_stored_value_message(names: list[str]) -> str:
+        ordered: list[str] = []
+        seen: set[str] = set()
+        for name in sorted(names, key=lambda item: item.upper()):
+            token = name.strip()
+            if not token or token.upper() in seen:
+                continue
+            seen.add(token.upper())
+            ordered.append(token)
+        return f"This value is already stored as {', '.join(ordered)}."
+
+    def _raise_if_value_already_stored(
+        self,
+        project_id: str,
+        attribute_value: str,
+        *,
+        exclude_attribute_id: str | None = None,
+    ) -> None:
+        trimmed = attribute_value.strip()
+        if not trimmed:
+            return
+        exclude_sql = ""
+        if exclude_attribute_id:
+            exclude_sql = f" AND ATTRIBUTE_ID <> {self._quote_literal(exclude_attribute_id)}"
+        rows = self._session.sql(
+            f"""
+            SELECT ATTRIBUTE_NAME
+            FROM {self._project_attributes_table}
+            WHERE TO_VARCHAR(PROJECT_ID) = {self._quote_literal(project_id)}
+              AND TRIM(ATTRIBUTE_VALUE) = {self._quote_literal(trimmed)}
+              AND COALESCE(STATUS, 'ACTIVE') = 'ACTIVE'
+              {exclude_sql}
+            """
+        ).collect()
+        names = [
+            str(row.as_dict().get("ATTRIBUTE_NAME") or "")
+            for row in rows
+        ]
+        if not any(name.strip() for name in names):
+            return
+        message = self._duplicate_stored_value_message(names)
+        raise AppValidationError(
+            message=message,
+            details=[{"field": "attribute_value", "message": message}],
+        )
+
+    def _reject_new_attribute_values(self, project_id: str, pending: list[dict[str, str]]) -> None:
+        by_value: dict[str, list[str]] = {}
+        for item in pending:
+            trimmed = item["attribute_value"].strip()
+            if not trimmed:
+                continue
+            by_value.setdefault(trimmed, []).append(item["attribute_name"])
+        for names in by_value.values():
+            if len({name.strip().upper() for name in names if name.strip()}) > 1:
+                message = self._duplicate_stored_value_message(names)
+                raise AppValidationError(
+                    message=message,
+                    details=[{"field": "attribute_value", "message": message}],
+                )
+        if not by_value:
+            return
+        rows = self._session.sql(
+            f"""
+            SELECT ATTRIBUTE_NAME, TRIM(ATTRIBUTE_VALUE) AS ATTRIBUTE_VALUE
+            FROM {self._project_attributes_table}
+            WHERE TO_VARCHAR(PROJECT_ID) = {self._quote_literal(project_id)}
+              AND TRIM(ATTRIBUTE_VALUE) IN (
+                  SELECT TRIM(value::STRING)
+                  FROM TABLE(FLATTEN(INPUT => PARSE_JSON(?)))
+              )
+              AND COALESCE(STATUS, 'ACTIVE') = 'ACTIVE'
+            """,
+            [json.dumps(list(by_value))],
+        ).collect()
+        found: dict[str, list[str]] = {}
+        for row in rows:
+            values = row.as_dict()
+            stored = str(values.get("ATTRIBUTE_VALUE") or "").strip()
+            name = str(values.get("ATTRIBUTE_NAME") or "").strip()
+            if stored in by_value and name:
+                found.setdefault(stored, []).append(name)
+        for names in found.values():
+            message = self._duplicate_stored_value_message(names)
+            raise AppValidationError(
+                message=message,
+                details=[{"field": "attribute_value", "message": message}],
+            )
+
     def create_project_attribute(
         self,
         project_id: str,
@@ -1433,6 +1523,7 @@ class ProjectService:
                 message=f"Project value {name} already exists.",
                 details=[{"field": "attribute_name", "message": "Name must be unique within the project."}],
             )
+        self._raise_if_value_already_stored(project_id, payload.attribute_value)
         attribute_id = str(uuid.uuid4())
         self._session.sql(
             f"""
@@ -1575,6 +1666,7 @@ class ProjectService:
             )
         pending = [value for key, value in normalized.items() if key not in existing]
         if pending:
+            self._reject_new_attribute_values(project_id, pending)
             self._session.sql(
                 f"""
                 MERGE INTO {self._project_attributes_table} target
@@ -1683,6 +1775,13 @@ class ProjectService:
             raise AppValidationError(
                 message=f"Project value {name} already exists.",
                 details=[{"field": "attribute_name", "message": "Name must be unique within the project."}],
+            )
+        next_value = current.attribute_value if payload.attribute_value is None else payload.attribute_value
+        if (payload.status or current.status) == "ACTIVE":
+            self._raise_if_value_already_stored(
+                project_id,
+                next_value,
+                exclude_attribute_id=attribute_id,
             )
         self._session.sql(
             f"""

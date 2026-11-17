@@ -38,7 +38,7 @@ export function useProjectAttributes(projectId: string | null | undefined) {
     setIsLoading(true);
     setError(null);
     try {
-      const records = await listProjectAttributes(normalizedProjectId);
+      const records = await listProjectAttributes(normalizedProjectId, undefined, { bypassCache: true });
       if (currentProject.current?.trim() !== normalizedProjectId || sequence !== requestSequence.current) return;
       lastSuccessfulRead.current = Date.now();
       dispatch(setValidationValuesSignature({projectId:normalizedProjectId,signature:firmValuesSignature(records)}));

@@ -16,7 +16,10 @@ import {
   generateMappingDescription,
   parseSourceColumns,
 } from './mapping-utils';
-import { toProjectAttributeSelectOptions, filterAttributesForProject } from './project-attribute-utils';
+import { firmValueConflictMessage, type NewAttributeFormValues } from '@/features/attributes/attributes-data';
+import NewAttributeModal from '@/features/attributes/new-attribute-modal';
+import { createProjectAttribute, type ProjectAttributeRecord } from '@/services/projectService';
+import { toProjectAttributeSelectOptions, belongsToProject, filterAttributesForProject, notifyProjectAttributesChanged, readFirmValueEdits, resolveMappedFirmValue } from './project-attribute-utils';
 import { useProjectAttributes } from './use-project-attributes';
 import { AiaCheckbox } from '@/components/ui/aia-checkbox';
 import { AiaInput } from '@/components/ui/aia-input';
@@ -472,10 +475,16 @@ const SourceTargetAttributeMapping = () => {
   const sortedMappings = mappings;
   const { sources: sourceRelations } = useSttmBuilderContext();
   const sourceColumnOptions = buildSourceColumnOptions(sourceAttributeGroups, derivedSources, sourceRelations);
-  const projectAttributesForActiveProject = useMemo(
-    () => filterAttributesForProject(projectAttributes, activeProjectId),
-    [projectAttributes, activeProjectId],
-  );
+  const [firmValueCreateRowId, setFirmValueCreateRowId] = useState<string | null>(null);
+  const [createdFirmValues, setCreatedFirmValues] = useState<ProjectAttributeRecord[]>([]);
+  const projectAttributesForActiveProject = useMemo(() => {
+    const loaded = filterAttributesForProject(projectAttributes, activeProjectId);
+    const seen = new Set(loaded.map((item) => item.attribute_name.trim().toUpperCase()));
+    const extras = createdFirmValues.filter(
+      (item) => belongsToProject(item, activeProjectId) && !seen.has(item.attribute_name.trim().toUpperCase()),
+    );
+    return [...loaded, ...extras].sort((left, right) => left.attribute_name.localeCompare(right.attribute_name));
+  }, [activeProjectId, createdFirmValues, projectAttributes]);
   const attributeOptions = useMemo(
     () => toProjectAttributeSelectOptions(projectAttributesForActiveProject),
     [projectAttributesForActiveProject],
@@ -498,6 +507,51 @@ const SourceTargetAttributeMapping = () => {
 
   const mappingsRef = useRef(mappings);
   mappingsRef.current = mappings;
+
+  useEffect(() => {
+    if (isLoadingProjectAttributes || !activeProjectId) {
+      return;
+    }
+    const notes = readFirmValueEdits(activeProjectId);
+    for (const row of mappingsRef.current) {
+      if (row.mappingMode !== 'attribute') {
+        continue;
+      }
+      const name = row.attributeName?.trim();
+      if (!name) {
+        continue;
+      }
+      const attribute = resolveMappedFirmValue(name, projectAttributesForActiveProject, notes);
+      if (!attribute) {
+        continue;
+      }
+      const nextName = attribute.attribute_name;
+      const nextValue = attribute.attribute_value ?? '';
+      const nextType = attribute.attribute_type || null;
+      const updates: Partial<typeof row> = {};
+      if (row.attributeName !== nextName) {
+        updates.attributeName = nextName;
+      }
+      if ((row.constantValue ?? '') !== nextValue) {
+        updates.constantValue = nextValue;
+      }
+      if ((row.sourceType ?? null) !== nextType) {
+        updates.sourceType = nextType;
+      }
+      if (updates.attributeName && !row.descriptionEdited) {
+        updates.description = `Assign the firm value ${nextName} to ${row.targetColumn}.`;
+      }
+      if (Object.keys(updates).length > 0) {
+        updateMapping(row.id, updates);
+      }
+    }
+  }, [
+    activeProjectId,
+    isLoadingProjectAttributes,
+    mappings,
+    projectAttributesForActiveProject,
+    updateMapping,
+  ]);
 
   const handleMappingTypeChange = useCallback((id: string, mappingType: string) => {
     const row = mappingsRef.current.find((mapping) => mapping.id === id);
@@ -898,6 +952,59 @@ const SourceTargetAttributeMapping = () => {
     }
     return result;
   }, [activeProjectId, activeSttmId, applicableRecommendations]);
+
+  const handleCreateFirmValue = async (values: NewAttributeFormValues) => {
+    if (!activeProjectId || !firmValueCreateRowId) {
+      throw new Error("Project context is required.");
+    }
+    const conflict = firmValueConflictMessage(
+      projectAttributesForActiveProject.map((item) => ({
+        id: item.attribute_id,
+        attributeName: item.attribute_name,
+        attributeValue: item.attribute_value,
+      })),
+      {
+        attributeName: values.attributeName,
+        attributeValue: values.attributeValue,
+      },
+    );
+    if (conflict) {
+      throw new Error(conflict);
+    }
+    const record = await createProjectAttribute(activeProjectId, {
+      attribute_name: values.attributeName,
+      attribute_type: values.attributeType,
+      attribute_value: values.attributeValue,
+    });
+    setCreatedFirmValues((current) => [...current, record]);
+    notifyProjectAttributesChanged(activeProjectId);
+    await reloadProjectAttributes();
+    const row = mappingsRef.current.find((mapping) => mapping.id === firmValueCreateRowId);
+    if (!row || resolveMappingTypeSelectValue(row) !== MAPPING_TYPE_ATTRIBUTE) {
+      return;
+    }
+    updateMappingWithUndo(
+      row.id,
+      withPreservedAutoMapConfidence(row, {
+        mappingMode: "attribute",
+        attributeName: record.attribute_name,
+        constantValue: record.attribute_value,
+        sourceColumn: null,
+        sourceColumns: [],
+        sourceType: record.attribute_type,
+        expression: null,
+        rule: "Direct",
+        status: "MAPPED",
+        confidenceReason: "A firm value was assigned manually.",
+        usedInferenceIds: [],
+        usedRecommendationIds: [],
+        usedLearningIds: [],
+        description: row.descriptionEdited
+          ? row.description
+          : `Assign the firm value ${record.attribute_name.trim()} to ${row.targetColumn}.`,
+      }),
+    );
+  };
 
   const updateColumnFilter = (key: keyof MappingColumnFilters, value: string) => {
     setPage(0);
@@ -1406,6 +1513,11 @@ const SourceTargetAttributeMapping = () => {
                     options={sourceColumnOptions}
                     attributeName={row.attributeName}
                     attributeOptions={attributeOptions}
+                    onCreateAttribute={
+                      activeProjectId
+                        ? () => setFirmValueCreateRowId(row.id)
+                        : undefined
+                    }
                     isLoadingAttributeOptions={isLoadingProjectAttributes}
                     onAttributeMenuOpen={() => {
                       void reloadProjectAttributes();
@@ -1879,6 +1991,13 @@ const SourceTargetAttributeMapping = () => {
         onConfirm={() => {
           void handleConfirmSaveManualEdits();
         }}
+      />
+
+      <NewAttributeModal
+        open={Boolean(firmValueCreateRowId)}
+        projectName={activeProjectName?.trim() || ""}
+        onClose={() => setFirmValueCreateRowId(null)}
+        onSubmit={handleCreateFirmValue}
       />
 
       <MappingChangeConfirmDialog

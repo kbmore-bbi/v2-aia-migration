@@ -2,6 +2,14 @@ import type { ProjectAttributeRecord } from '@/services/projectService';
 
 export const STTM_PROJECT_ATTRIBUTES_CHANGED_EVENT = 'sttm:project-attributes-changed';
 
+const FIRM_VALUE_EDIT_STORAGE_KEY = 'sttm-firm-value-edits';
+
+export type FirmValueEditNote = {
+  projectId: string;
+  previousName: string;
+  nextName: string;
+};
+
 export function notifyProjectAttributesChanged(projectId: string) {
   if (typeof window === 'undefined') {
     return;
@@ -11,6 +19,78 @@ export function notifyProjectAttributesChanged(projectId: string) {
       detail: { projectId },
     }),
   );
+}
+
+export function rememberFirmValueEdit(note: FirmValueEditNote) {
+  if (typeof window === 'undefined') {
+    return;
+  }
+  const previousName = note.previousName.trim();
+  const nextName = note.nextName.trim();
+  if (!previousName || !nextName) {
+    return;
+  }
+  const notes = readFirmValueEdits().filter(
+    (item) =>
+      item.projectId !== note.projectId
+      || item.previousName.trim().toUpperCase() !== previousName.toUpperCase(),
+  );
+  notes.push({ projectId: note.projectId, previousName, nextName });
+  window.sessionStorage.setItem(
+    FIRM_VALUE_EDIT_STORAGE_KEY,
+    JSON.stringify(notes.slice(-50)),
+  );
+}
+
+export function readFirmValueEdits(projectId?: string): FirmValueEditNote[] {
+  if (typeof window === 'undefined') {
+    return [];
+  }
+  try {
+    const parsed = JSON.parse(window.sessionStorage.getItem(FIRM_VALUE_EDIT_STORAGE_KEY) || '[]');
+    if (!Array.isArray(parsed)) {
+      return [];
+    }
+    return parsed.filter((item): item is FirmValueEditNote => {
+      if (!item || typeof item !== 'object') {
+        return false;
+      }
+      const note = item as FirmValueEditNote;
+      return Boolean(
+        note.projectId
+        && note.previousName
+        && note.nextName
+        && (!projectId || note.projectId === projectId),
+      );
+    });
+  } catch {
+    return [];
+  }
+}
+
+export function resolveMappedFirmValue(
+  attributeName: string,
+  attributes: ProjectAttributeRecord[],
+  notes: FirmValueEditNote[],
+): ProjectAttributeRecord | null {
+  const byName = new Map(
+    attributes.map((attribute) => [attribute.attribute_name.trim().toUpperCase(), attribute]),
+  );
+  let current = attributeName.trim();
+  const seen = new Set<string>();
+  while (current && !seen.has(current.toUpperCase())) {
+    seen.add(current.toUpperCase());
+    const live = byName.get(current.toUpperCase());
+    if (live) {
+      return live;
+    }
+    const note = notes.find((item) => item.previousName.trim().toUpperCase() === current.toUpperCase());
+    if (!note) {
+      return null;
+    }
+    current = note.nextName.trim();
+  }
+  return byName.get(current.toUpperCase()) ?? null;
 }
 
 function readField(
@@ -117,6 +197,7 @@ export function toProjectAttributeSelectOptions(
   return attributes.map((attribute) => ({
     label: attribute.attribute_name,
     value: attribute.attribute_name,
+    hint: attribute.attribute_value ?? '',
   }));
 }
 

@@ -28,7 +28,7 @@ type NewAttributeModalProps = {
   mode?: "create" | "edit";
   initialValues?: HardcodedAttribute | null;
   onClose: () => void;
-  onSubmit: (values: NewAttributeFormValues) => void;
+  onSubmit: (values: NewAttributeFormValues) => void | Promise<void>;
 };
 
 const fieldLabelSx = {
@@ -109,6 +109,8 @@ export default function NewAttributeModal({
   const [attributeType, setAttributeType] = useState<AttributeType | "">("");
   const [attributeValue, setAttributeValue] = useState("");
   const [attributeNameTouched, setAttributeNameTouched] = useState(false);
+  const [submitError, setSubmitError] = useState<string | null>(null);
+  const [isSubmitting, setIsSubmitting] = useState(false);
 
   useEffect(() => {
     if (!open) {
@@ -119,12 +121,16 @@ export default function NewAttributeModal({
       setAttributeType(initialValues.attributeType);
       setAttributeValue(initialValues.attributeValue);
       setAttributeNameTouched(false);
+      setSubmitError(null);
+      setIsSubmitting(false);
       return;
     }
     setAttributeName("");
     setAttributeType("");
     setAttributeValue("");
     setAttributeNameTouched(false);
+    setSubmitError(null);
+    setIsSubmitting(false);
   }, [open, isEdit, initialValues]);
 
   const attributeNameError = useMemo(
@@ -151,18 +157,30 @@ export default function NewAttributeModal({
     onClose();
   };
 
-  const handleSubmit = () => {
+  const handleSubmit = async () => {
     setAttributeNameTouched(true);
-    if (!canSubmit || !attributeType) {
+    if (!canSubmit || !attributeType || isSubmitting) {
       return;
     }
-    onSubmit({
-      attributeName: attributeName.trim(),
-      attributeType,
-      projectName: projectName.trim(),
-      attributeValue: attributeValue.trim(),
-    });
-    onClose();
+    setSubmitError(null);
+    setIsSubmitting(true);
+    try {
+      await onSubmit({
+        attributeName: attributeName.trim(),
+        attributeType,
+        projectName: projectName.trim(),
+        attributeValue: attributeValue.trim(),
+      });
+      onClose();
+    } catch (error) {
+      setSubmitError(
+        error instanceof Error && error.message
+          ? error.message
+          : "Unable to save the firm value.",
+      );
+    } finally {
+      setIsSubmitting(false);
+    }
   };
 
   if (!open) {
@@ -316,7 +334,10 @@ export default function NewAttributeModal({
           </AiaBox>
         </AiaBox>
 
-        <AiaBox
+          {submitError ? (
+            <AiaText sx={{ ...fieldErrorSx, px: 2.5, pt: 1.5 }}>{submitError}</AiaText>
+          ) : null}
+          <AiaBox
           sx={{
             display: "flex",
             justifyContent: "flex-end",
@@ -349,8 +370,10 @@ export default function NewAttributeModal({
           </AiaButton>
           <AiaButton
             variant="contained"
-            disabled={!canSubmit}
-            onClick={handleSubmit}
+            disabled={!canSubmit || isSubmitting}
+            onClick={() => {
+              void handleSubmit();
+            }}
             sx={{
               minWidth: 96,
               height: 38,
@@ -359,11 +382,11 @@ export default function NewAttributeModal({
               fontSize: 13,
               fontWeight: 700,
               boxShadow: "none",
-              bgcolor: canSubmit ? "#111827" : "#E5E7EB",
-              color: canSubmit ? "#FFFFFF" : "#94A3B8",
-              border: canSubmit ? "1px solid #111827" : "1px solid #E5E7EB",
+              bgcolor: canSubmit && !isSubmitting ? "#111827" : "#E5E7EB",
+              color: canSubmit && !isSubmitting ? "#FFFFFF" : "#94A3B8",
+              border: canSubmit && !isSubmitting ? "1px solid #111827" : "1px solid #E5E7EB",
               "&:hover": {
-                bgcolor: canSubmit ? "#1F2937" : "#E5E7EB",
+                bgcolor: canSubmit && !isSubmitting ? "#1F2937" : "#E5E7EB",
                 boxShadow: "none",
               },
             }}

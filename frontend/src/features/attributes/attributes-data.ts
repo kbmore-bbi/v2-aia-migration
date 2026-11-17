@@ -27,6 +27,43 @@ export function isValidAttributeName(name: string): boolean {
   return getAttributeNameValidationError(name) === null;
 }
 
+export type FirmValueIdentity = {
+  id?: string;
+  attributeName: string;
+  attributeValue: string;
+};
+
+/** Message when an active firm value in the same project already uses this name or value. */
+export function firmValueConflictMessage(
+  existing: FirmValueIdentity[],
+  candidate: { attributeName: string; attributeValue: string; ignoreId?: string },
+): string | null {
+  const name = candidate.attributeName.trim();
+  const value = candidate.attributeValue.trim();
+  const others = existing.filter((item) => item.id !== candidate.ignoreId);
+  const sameName = others.find(
+    (item) => item.attributeName.trim().toUpperCase() === name.toUpperCase(),
+  );
+  if (sameName) {
+    return `Project value ${name} already exists.`;
+  }
+  if (!value) {
+    return null;
+  }
+  const names = Array.from(
+    new Set(
+      others
+        .filter((item) => item.attributeValue.trim() === value)
+        .map((item) => item.attributeName.trim())
+        .filter(Boolean),
+    ),
+  ).sort((left, right) => left.toUpperCase().localeCompare(right.toUpperCase()));
+  if (!names.length) {
+    return null;
+  }
+  return `This value is already stored as ${names.join(", ")}.`;
+}
+
 export const ATTRIBUTE_TYPE_OPTIONS = [
   { value: "VARCHAR", label: "VARCHAR" },
   { value: "CHAR", label: "CHAR" },

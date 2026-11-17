@@ -554,7 +554,11 @@ export function invalidateProjectAttributeRequests() {
   projectAttributeRequests.clear();
 }
 
-export async function listProjectAttributes(projectId: string, signal?: AbortSignal): Promise<ProjectAttributeRecord[]> {
+export async function listProjectAttributes(
+  projectId: string,
+  signal?: AbortSignal,
+  options?: { bypassCache?: boolean },
+): Promise<ProjectAttributeRecord[]> {
   const scope = getAuthenticatedReadScope();
   const revision = projectAttributeRevision;
   const key = JSON.stringify([scope, projectId]);
@@ -562,12 +566,15 @@ export async function listProjectAttributes(projectId: string, signal?: AbortSig
   // Re-read completed requests: Values may change in another tab or session.
   // Cancelable callers own their request. SSR and unknown identities never share.
   const share = typeof window !== "undefined" && scope !== null && !signal;
-  const existing = share ? projectAttributeRequests.get(key) : undefined;
+  const existing = share && !options?.bypassCache ? projectAttributeRequests.get(key) : undefined;
   if (existing) return existing.then(records => records.map(record => ({ ...record })));
   const pending = getApiData<unknown>(API_ROUTES.projects.attributes(projectId), {
     skipGlobalError: true,
     timeout: 30000,
     signal,
+    // Local dev can replay an older copy of this GET from disk. This flag
+    // tells that copy to step aside and read the rows stored now.
+    params: options?.bypassCache ? { force_refresh: 1 } : undefined,
   }).then(payload => {
     if (revision !== projectAttributeRevision) throw new Error("Project values changed during retrieval; reload them.");
     if (share && scope !== getAuthenticatedReadScope()) throw new Error("Authenticated session changed; reload project values.");
@@ -590,7 +597,7 @@ export async function createProjectAttribute(
   const result = await postEnvelopeData<ProjectAttributeRecord>(
     API_ROUTES.projects.attributes(projectId),
     buildApiEnvelope("projects.attributes.create", payload, { project_id: projectId }),
-    { signal },
+    { signal, skipGlobalError: true },
   );
   invalidateProjectAttributeRequests();
   return result;
@@ -638,6 +645,7 @@ export async function updateProjectAttribute(
       project_id: projectId,
       attribute_id: attributeId,
     }),
+    { skipGlobalError: true },
   );
   invalidateProjectAttributeRequests();
   return result;
