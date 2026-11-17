@@ -55,8 +55,8 @@ function Details({option,catalog,selected=false}:{option:AutoMapCandidate;catalo
   </AiaBox>;
 }
 
-/** All review controls belong beneath the selected source, within that cell. */
-export function MappingRowCandidates({row}:{row:MappingState}) {
+/** All review controls belong beneath the selected source, within that cell. Manual mappings hide the AI reasoning and candidates. */
+export function MappingRowCandidates({row,hideAiReview=false}:{row:MappingState;hideAiReview?:boolean}) {
   const context=useSttmBuilderContext();
   const {selectSheetCandidate,undoSheetSuggestion,mappingLoading,sources,derivedSources}=context;
   const search=useSearchParams();const id=useId();
@@ -64,7 +64,7 @@ export function MappingRowCandidates({row}:{row:MappingState}) {
   const [actionAnchor,setActionAnchor]=useState<HTMLElement|null>(null);
   const [currentOpen,setCurrentOpen]=useState(false);const [busy,setBusy]=useState(false);const [error,setError]=useState<string|null>(null);
   const catalog=useMemo(()=>reviewCatalog(sources,derivedSources),[sources,derivedSources]);
-  const alternatives=alternativeCandidates(row,catalog);const current=currentCandidate(row,catalog);const manualCurrent=!current&&row.status==='MAPPED'?previousMappingCandidate(row):null;const suggestions=guidanceForRow(row).filter(item=>relevantWarnings(row,[item.message],context.mappings.map(item=>item.targetColumn)).length);
+  const alternatives=hideAiReview?[]:alternativeCandidates(row,catalog);const current=currentCandidate(row,catalog);const manualCurrent=!current&&row.status==='MAPPED'?previousMappingCandidate(row):null;const suggestions=guidanceForRow(row).filter(item=>relevantWarnings(row,[item.message],context.mappings.map(item=>item.targetColumn)).length);
   useEffect(()=>{
     const focus=(event?:Event)=>{const detail=(event as CustomEvent)?.detail;const mappingId=detail?.mappingId??search.get('reviewRow');
       if(mappingId===row.id)setSection((detail?.section??search.get('reviewSection'))==='suggestions'?'suggestions':'candidates');};
@@ -79,7 +79,7 @@ export function MappingRowCandidates({row}:{row:MappingState}) {
     window.sessionStorage.setItem('sttm:focused-join-recommendation',suggestion.suggestion_id);
     window.dispatchEvent(new CustomEvent('sttm:open-join-recommendation',{detail:{suggestionId:suggestion.suggestion_id}}));
   };
-  const reason=[current?.confidence_reason,current?.preprocessing_nl_rule,row.confidenceReason,row.nlRule].map(businessReviewText).find(Boolean);
+  const reason=hideAiReview?undefined:[current?.confidence_reason,current?.preprocessing_nl_rule,row.confidenceReason,row.nlRule].map(businessReviewText).find(Boolean);
 
   return <AiaBox id={`review-${row.id}`} sx={{...textSx,width:'100%',minWidth:0,mt:.5,display:'grid',gap:.5}}>
     <AiaBox sx={{display:'flex',gap:.5,flexWrap:'wrap'}}>

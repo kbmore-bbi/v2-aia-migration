@@ -8,7 +8,7 @@ import { useAiChatLayout } from '@/features/ai-agent/ai-chat-layout-context';
 import { useTour } from '@/features/tour/engine/tour-context';
 
 import { useSttmBuilderContext } from '@/features/sttm/context/sttm-builder-context';
-import type { MappingMode } from '@/features/sttm/types/sttm.types';
+import type { MappingMode, MappingState } from '@/features/sttm/types/sttm.types';
 import {
   buildSourceColumnOptions,
   manualSourceScopeWarning,
@@ -61,6 +61,7 @@ import {
   countMappingsByConfidenceGroup,
   getConfidenceGroup,
   hasConfidenceScore,
+  isSavedManualMapping,
   sortMappingsByConfidenceGroups,
   withPreservedAutoMapConfidence,
   type ConfidenceGroupId,
@@ -437,14 +438,22 @@ const SourceTargetAttributeMapping = () => {
   const hasUnsavedManualEdits = dirtyMappingIds.length > 0;
   const manualSaveMappingCount = isSavingManualEdits || !dirtyMappingIds.length
     ? savingMappingCount : dirtyMappingIds.length;
+  // Pre-edit rows that decide group and position. Kept through a Save until it
+  // succeeds, so edited rows only move to High once they are saved.
+  const [savingRankSnapshots, setSavingRankSnapshots] = useState<Record<string, MappingState>>({});
+  const confidenceRankSource = useCallback(
+    (row: MappingState) => pendingManualEditSnapshots?.[row.id] ?? savingRankSnapshots[row.id] ?? row,
+    [pendingManualEditSnapshots, savingRankSnapshots],
+  );
 
   const showConfidenceColumn = useMemo(
     () =>
       autoMapGroupingEnabled
+      || hasUnsavedManualEdits
       || mappings.some(
         (row) => hasConfidenceScore(row.confidenceScore) || Boolean(row.manuallySaved),
       ),
-    [autoMapGroupingEnabled, mappings],
+    [autoMapGroupingEnabled, hasUnsavedManualEdits, mappings],
   );
   const confidenceGroupingActive = showConfidenceColumn;
   const visibleColumnKeys = useMemo(
@@ -560,6 +569,7 @@ const SourceTargetAttributeMapping = () => {
 
   const handleCancelManualEdits = useCallback(() => {
     cancelPendingManualMappingEdits();
+    setSavingRankSnapshots({});
     clearUndoStack();
     setSaveConfirmOpen(false);
     setCancelConfirmOpen(false);
@@ -569,9 +579,11 @@ const SourceTargetAttributeMapping = () => {
     if ((!hasUnsavedManualEdits && !saveConfirmOpen) || isSavingManualEdits) return;
     setSavingMappingCount(dirtyMappingIds.length || savingMappingCount);
     setIsSavingManualEdits(true);
+    setSavingRankSnapshots((held) => ({ ...held, ...pendingManualEditSnapshots }));
     try {
       commitPendingManualMappingEdits();
       await flushWorkspace();
+      setSavingRankSnapshots({});
       clearUndoStack();
       setSaveConfirmOpen(false);
       setCancelConfirmOpen(false);
@@ -587,6 +599,7 @@ const SourceTargetAttributeMapping = () => {
     flushWorkspace,
     hasUnsavedManualEdits,
     isSavingManualEdits,
+    pendingManualEditSnapshots,
     saveConfirmOpen,
     dirtyMappingIds.length,
     savingMappingCount,
@@ -656,12 +669,12 @@ const SourceTargetAttributeMapping = () => {
     if (!confidenceGroupingActive) {
       return filteredMappings;
     }
-    return sortMappingsByConfidenceGroups(filteredMappings);
-  }, [confidenceGroupingActive, filteredMappings]);
+    return sortMappingsByConfidenceGroups(filteredMappings, confidenceRankSource);
+  }, [confidenceGroupingActive, confidenceRankSource, filteredMappings]);
 
   const confidenceGroupCounts = useMemo(
-    () => countMappingsByConfidenceGroup(filteredMappings),
-    [filteredMappings],
+    () => countMappingsByConfidenceGroup(filteredMappings, confidenceRankSource),
+    [confidenceRankSource, filteredMappings],
   );
 
   const toggleConfidenceGroup = (groupId: ConfidenceGroupId) => {
@@ -678,10 +691,10 @@ const SourceTargetAttributeMapping = () => {
       return sortedForDisplay;
     }
     return sortedForDisplay.filter((row) => {
-      const groupId = getConfidenceGroup(row);
+      const groupId = getConfidenceGroup(confidenceRankSource(row));
       return expandedConfidenceGroups[groupId] !== false;
     });
-  }, [confidenceGroupingActive, sortedForDisplay, expandedConfidenceGroups]);
+  }, [confidenceGroupingActive, confidenceRankSource, sortedForDisplay, expandedConfidenceGroups]);
 
   type MappingTableBodyItem =
     | { kind: 'header'; groupId: ConfidenceGroupId }
@@ -695,7 +708,7 @@ const SourceTargetAttributeMapping = () => {
     const items: MappingTableBodyItem[] = [];
     for (const groupId of CONFIDENCE_GROUP_ORDER) {
       const groupRows = sortedForDisplay.filter(
-        (row) => getConfidenceGroup(row) === groupId,
+        (row) => getConfidenceGroup(confidenceRankSource(row)) === groupId,
       );
       if (!groupRows.length) {
         continue;
@@ -710,6 +723,7 @@ const SourceTargetAttributeMapping = () => {
     return items;
   }, [
     confidenceGroupingActive,
+    confidenceRankSource,
     expandableRowsForDisplay,
     sortedForDisplay,
     expandedConfidenceGroups,
@@ -1300,6 +1314,13 @@ const SourceTargetAttributeMapping = () => {
               const isProcessing =
                 autoMapProcessingIds.includes(row.id) || row.status === 'PROCESSING';
               const previewType = row.sourceType ?? row.targetType ?? undefined;
+              const pendingManualEdit = Boolean(
+                pendingManualEditSnapshots?.[row.id] || savingRankSnapshots[row.id],
+              );
+              // Mapped by the user (saved, or edited and not saved yet): no AI review links.
+              const isManualMapping = pendingManualEdit
+                ? row.status !== 'UNMAPPED'
+                : isSavedManualMapping(row);
               const sourceColumns =
                 row.sourceColumns && row.sourceColumns.length
                   ? row.sourceColumns
@@ -1463,7 +1484,7 @@ const SourceTargetAttributeMapping = () => {
 
                       updateMappingWithUndo(row.id, withPreservedAutoMapConfidence(row, updates));
                     }}
-                    firCandidates={firCandidatesByTarget.get(row.targetColumn.toUpperCase()) ?? []}
+                    firCandidates={isManualMapping ? [] : firCandidatesByTarget.get(row.targetColumn.toUpperCase()) ?? []}
                     onApplyFirCandidate={(candidate) => {
                       if (!candidate.sourceColumn) return;
                       void (async () => {
@@ -1572,11 +1593,11 @@ const SourceTargetAttributeMapping = () => {
                     minWidth={MAPPING_COLUMN_MIN_WIDTH.sourceColumn}
                     confidenceReason={reviewNames.diagnostic(row.confidenceReason ?? '')}
                     businessMeaning={reviewNames.diagnostic(row.description ?? row.nlRule ?? '')}
-                    candidateSourceColumns={row.candidateSourceColumns}
+                    candidateSourceColumns={isManualMapping ? [] : row.candidateSourceColumns}
                     sx={scrollableBodyCellSx}
                     displayText={row.mappingMode === 'constant' || row.mappingMode === 'attribute' ? undefined : reviewNames.display}
                   >
-                    <MappingRowCandidates row={row} />
+                    <MappingRowCandidates row={row} hideAiReview={isManualMapping} />
                   </MappingSourceColumnsCell>
 
                   {showConfidenceColumn ? (
@@ -1586,7 +1607,8 @@ const SourceTargetAttributeMapping = () => {
                       reason={reviewNames.diagnostic(row.confidenceReason ?? '')}
                       businessMeaning={reviewNames.diagnostic(row.description ?? row.nlRule ?? '')}
                       manuallyEditedAfterAutoMap={Boolean(row.manuallyEditedAfterAutoMap)}
-                      manuallySaved={Boolean(row.manuallySaved && !row.aiCandidates?.length)}
+                      manuallySaved={Boolean(row.manuallySaved)}
+                      pendingManualEdit={pendingManualEdit}
                       width={columnWidths.confidence}
                       minWidth={MAPPING_COLUMN_MIN_WIDTH.confidence}
                       sx={scrollableBodyCellSx}
