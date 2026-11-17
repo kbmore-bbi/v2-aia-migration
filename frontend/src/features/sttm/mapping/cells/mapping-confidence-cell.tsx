@@ -35,6 +35,7 @@ const BAND_COLORS = {
   high: { text: '#166534', bar: '#22c55e', track: '#dcfce7' },
   medium: { text: '#92400e', bar: '#f59e0b', track: '#fef3c7' },
   low: { text: '#b91c1c', bar: '#ef4444', track: '#fee2e2' },
+  unmapped: { text: '#475569', bar: '#94a3b8', track: '#e2e8f0' },
 } as const;
 
 function buildTooltipContent({

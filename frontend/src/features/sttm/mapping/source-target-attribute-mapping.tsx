@@ -97,6 +97,7 @@ const DEFAULT_EXPANDED_CONFIDENCE_GROUPS: Record<ConfidenceGroupId, boolean> = {
   high: true,
   medium: true,
   low: true,
+  unmapped: true,
 };
 
 const MAPPING_TYPE_DIRECT = 'direct';
@@ -377,7 +378,7 @@ const SourceTargetAttributeMapping = () => {
       const mappingId = detail?.mappingId ?? reviewSearch.get('reviewRow');
       if (!mappingId || !mappings.some(row => row.id === mappingId)) return;
       setReviewFocus({mappingId, section: detail?.section ?? reviewSearch.get('reviewSection') ?? 'candidates', nonce: Date.now()});
-      setExpandedConfidenceGroups({high:true,medium:true,low:true});
+      setExpandedConfidenceGroups(DEFAULT_EXPANDED_CONFIDENCE_GROUPS);
     };
     focus(); window.addEventListener('sttm:review-row',focus);
     return () => window.removeEventListener('sttm:review-row',focus);
@@ -455,7 +456,8 @@ const SourceTargetAttributeMapping = () => {
       ),
     [autoMapGroupingEnabled, hasUnsavedManualEdits, mappings],
   );
-  const confidenceGroupingActive = showConfidenceColumn;
+  // Rows are always grouped, so a new mapping starts with everything under Unmapped.
+  const confidenceGroupingActive = true;
   const visibleColumnKeys = useMemo(
     () => getVisibleMappingColumnKeys(showConfidenceColumn),
     [showConfidenceColumn],

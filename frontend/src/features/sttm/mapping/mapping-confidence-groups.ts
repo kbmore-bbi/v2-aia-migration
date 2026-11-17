@@ -1,6 +1,6 @@
 import type { MappingState } from '@/features/sttm/types/sttm.types';
 
-export type ConfidenceGroupId = 'high' | 'medium' | 'low';
+export type ConfidenceGroupId = 'high' | 'medium' | 'low' | 'unmapped';
 
 export type ConfidenceGroupConfig = {
   id: ConfidenceGroupId;
@@ -13,7 +13,7 @@ export type ConfidenceGroupConfig = {
   badgeColor: string;
 };
 
-export const CONFIDENCE_GROUP_ORDER: ConfidenceGroupId[] = ['high', 'medium', 'low'];
+export const CONFIDENCE_GROUP_ORDER: ConfidenceGroupId[] = ['high', 'medium', 'low', 'unmapped'];
 
 export const CONFIDENCE_GROUP_CONFIG: Record<ConfidenceGroupId, ConfidenceGroupConfig> = {
   high: {
@@ -38,11 +38,21 @@ export const CONFIDENCE_GROUP_CONFIG: Record<ConfidenceGroupId, ConfidenceGroupC
   },
   low: {
     id: 'low',
-    title: 'LOW CONFIDENCE / UNMAPPED',
+    title: 'LOW CONFIDENCE',
     rangeLabel: 'Confidence: 0-60%',
     backgroundColor: '#fef2f2',
     dotColor: '#dc2626',
     titleColor: '#b91c1c',
+    badgeBackground: '#f1f5f9',
+    badgeColor: '#64748b',
+  },
+  unmapped: {
+    id: 'unmapped',
+    title: 'UNMAPPED',
+    rangeLabel: 'No mapping yet',
+    backgroundColor: '#f8fafc',
+    dotColor: '#94a3b8',
+    titleColor: '#475569',
     badgeBackground: '#f1f5f9',
     badgeColor: '#64748b',
   },
@@ -101,9 +111,13 @@ export function getConfidenceGroup(
     if (isSavedManualMapping(mappingOrScore)) {
       return 'high';
     }
+    if (mappingOrScore.status === 'UNMAPPED') {
+      return 'unmapped';
+    }
     const percent = normalizeConfidencePercent(mappingOrScore.confidenceScore);
     if (percent == null) {
-      return 'low';
+      // Rows waiting on Auto-map have no result yet.
+      return mappingOrScore.status === 'PROCESSING' ? 'unmapped' : 'low';
     }
     if (percent >= 80) return 'high';
     if (percent >= 60) return 'medium';
@@ -170,7 +184,7 @@ export function countMappingsByConfidenceGroup(
       counts[group] += 1;
       return counts;
     },
-    { high: 0, medium: 0, low: 0 } satisfies Record<ConfidenceGroupId, number>,
+    { high: 0, medium: 0, low: 0, unmapped: 0 } satisfies Record<ConfidenceGroupId, number>,
   );
 }
 
