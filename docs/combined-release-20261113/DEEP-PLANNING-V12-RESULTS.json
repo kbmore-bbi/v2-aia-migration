@@ -1,0 +1,93 @@
+{
+  "release": "v12-working-tree",
+  "backend_release_regressions_passed": 566,
+  "additional_join_scope_regressions_passed": 1,
+  "frontend_tests_passed": 22,
+  "typescript": "passed",
+  "native_capabilities": {
+    "workbench_rag": {
+      "status": "succeeded",
+      "seconds": 1.007,
+      "evidence_count": 5,
+      "error_code": null
+    },
+    "sql_analyst": {
+      "status": "succeeded",
+      "seconds": 20.499,
+      "sql_returned": true,
+      "error_code": null,
+      "summary": "This is our interpretation of your question:\n\nReturn INCOME_ID and TOTAL_AMOUNT_CENTS from the __dl_amount_loan_income_amount_calculation table, limited to 5 rows, without joining any other tables."
+    },
+    "analyst_preview": {
+      "status": "succeeded",
+      "error_code": null,
+      "data_keys": [
+        "columns",
+        "rows",
+        "row_count",
+        "max_rows",
+        "truncated",
+        "statement_timeout_seconds",
+        "result_max_bytes"
+      ],
+      "row_count": 3
+    }
+  },
+  "native_exact_transport": [
+    {
+      "stream": false,
+      "model": "claude-sonnet-4-5",
+      "request_bytes": 224687,
+      "tool_choice": {
+        "type": "function",
+        "function": {
+          "name": "validate_migration_plan"
+        }
+      },
+      "error_type": "ReadTimeout",
+      "seconds": 121.71
+    },
+    {
+      "stream": true,
+      "model": "claude-sonnet-4-5",
+      "request_bytes": 224729,
+      "tool_choice": {
+        "type": "function",
+        "function": {
+          "name": "validate_migration_plan"
+        }
+      },
+      "http_status": 200,
+      "chunks": 3869,
+      "text_characters": 0,
+      "argument_characters": 26870,
+      "seconds": 128.005
+    }
+  ],
+  "native_plan_acceptance": {
+    "status": "running_not_accepted",
+    "run_id": "run_264fdddde7734c37b9ca536abeaa6700",
+    "conversation_id": "conv_d999f05b061941766864ee89130095f4",
+    "verified_contract_columns": [
+      33,
+      31,
+      11,
+      12
+    ],
+    "draft_created": false,
+    "actual_source_specialist_verified": false,
+    "actual_transformation_specialist_verified": false
+  },
+  "previous_native_attempt": {
+    "run_id": "run_a55c5d2ea0b9499b9de71e62bcfa9f20",
+    "status": "failed",
+    "compact_submission_reached_validator": true,
+    "validator_result": "unverified_plan_relationship",
+    "draft_created": false,
+    "later_control_session_error": "390114 expired authentication token"
+  },
+  "spcs_acceptance": "not_run",
+  "environment_files_included": false,
+  "pushed_to_codecommit": false,
+  "production_release_ready": false
+}

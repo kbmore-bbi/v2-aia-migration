@@ -274,6 +274,7 @@ class SnowflakeStageCheckpointSaver(BaseCheckpointSaver):
         thread_id = str(values["thread_id"])
         namespace = str(values.get("checkpoint_ns") or "")
         checkpoint_id = get_checkpoint_id(config)
+        requested_checkpoint = checkpoint_id
         empty_key = (thread_id, namespace)
         if self._assume_new_thread and not checkpoint_id and empty_key not in self._initial_empty_checks:
             # A freshly created run has a unique checkpoint namespace. Avoid a
@@ -296,7 +297,11 @@ class SnowflakeStageCheckpointSaver(BaseCheckpointSaver):
             row = rows[0]
             with self._write_lock:
                 self._checkpoint_cache[(thread_id, namespace, str(row["CHECKPOINT_ID"]))] = dict(row)
-                self._latest_cache[(thread_id, namespace)] = str(row["CHECKPOINT_ID"])
+                # Delta-channel recovery walks historical parents. Reading a
+                # parent must not rewind the hot head used by the next graph
+                # continuation or fork the run from that historical state.
+                if not requested_checkpoint:
+                    self._latest_cache[(thread_id, namespace)] = str(row["CHECKPOINT_ID"])
         return self._as_tuple(rows[0]) if rows else None
 
     def list(self, config: RunnableConfig | None, *, filter: dict[str, Any] | None = None, before: RunnableConfig | None = None, limit: int | None = None) -> Iterator[CheckpointTuple]:

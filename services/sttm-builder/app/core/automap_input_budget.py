@@ -62,4 +62,7 @@ def fit_optional_history(packet, render, *, max_chars, max_bytes):
         if fits(result):
             return result, packet['context_budget']
     from app.core.agent_payload_budget import AgentPayloadBudgetError
-    raise AgentPayloadBudgetError('Essential transformation contracts exceed the final serialized message budget')
+    raise AgentPayloadBudgetError(
+        'Essential transformation contracts exceed the final serialized message budget '
+        f'(characters={len(wire_text(result))}, bytes={len(wire_text(result).encode("utf-8"))}, '
+        f'limits={max_chars}/{max_bytes})')

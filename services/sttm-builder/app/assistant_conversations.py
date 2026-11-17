@@ -236,7 +236,13 @@ def resolve_assistant_intent(
         text,
     ):
         return AssistantIntent.CONTINUE_RUN
-    if re.search(r"\b(?:cancel|stop|abort)\b", text) and re.search(r"\b(?:run|agent|task|it|this)\b", text):
+    # Controls must be the request, not words embedded in a migration plan
+    # (for example "stop at approval" or "do not run inserts").
+    if re.fullmatch(
+        r"(?:(?:please|can you|could you|would you)\s+)*(?:cancel|stop|abort)"
+        r"(?:\s+(?:(?:the|my|this)\s+)?(?:(?:current|active|running)\s+)?"
+        r"(?:run|agent|task|job|it|this|mapping run))?(?:\s+(?:now|please))?[.!?\s]*", text,
+    ):
         return AssistantIntent.CANCEL_RUN
     if (
         latest_run is not None
@@ -335,6 +341,10 @@ def intent_from_classification(
         return AssistantIntent.CONVERSATIONAL_QA, False, False
     if label == "MIGRATION_TASK":
         return AssistantIntent.NEW_MIGRATION_TASK, False, True
+    if label == "DIAGNOSE" and latest_run is not None and not latest_run.error_code and latest_run.status not in {RunStatus.FAILED, RunStatus.CANCELLED, RunStatus.EXPIRED}:
+        # Historical formula/explanation follow-ups are not failed-run diagnosis.
+        # Explicit diagnostic wording already takes the deterministic route.
+        return fallback, False, False
     if latest_run is not None:
         control = {"CONTINUE": AssistantIntent.CONTINUE_RUN, "CANCEL": AssistantIntent.CANCEL_RUN,
                    "DIAGNOSE": AssistantIntent.RUN_DIAGNOSTIC}.get(label)

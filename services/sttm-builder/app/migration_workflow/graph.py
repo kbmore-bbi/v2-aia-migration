@@ -27,6 +27,18 @@ from app.migration_workflow.state import MigrationState
 from app.schema.workspace_context import WorkbenchContextSnapshotV1
 
 
+def _other_option_revision(answer: Any) -> dict[str, Any] | None:
+    if not isinstance(answer, dict) or answer.get('decision') != 'other':
+        return None
+    feedback = str(answer.get('feedback') or '').strip()
+    if not feedback:
+        raise ValueError('Describe the alternative for the agent to research')
+    return {'status': 'PLAN_REVISION_REQUIRED', 'approved_plan_hash': None,
+            'plan_revision_request': {'category': 'user_alternative', 'feedback': feedback,
+                'instruction': 'Research this user-proposed alternative, verify current bindings and revise the plan. Do not execute unverified names or SQL.'},
+            'messages': [AIMessage(content='The agent will check your alternative and update the plan before implementing it.')]}
+
+
 class WorkflowHandlers(Protocol):
     def authorize_scope(self, state: MigrationState) -> dict[str, Any]: ...
     def ingest_attachments(self, state: MigrationState) -> dict[str, Any]: ...
@@ -229,13 +241,13 @@ def build_migration_graph(
                 }
                 for index, table in enumerate(candidate_tables)
             ]
-            if not choices:
-                # Catalog discovery is autonomous supervisor work, not a user
-                # decision. Reaching the compiled executor without candidates
-                # means discovery/validation was incomplete. Ask only for a
-                # concrete override; never offer a button that resumes with no
-                # target and recreates this same interrupt.
-                choices = []
+            if missing_targets and not choices:
+                # Missing discovery is agent work, not a text-only business
+                # question. Retain research and return for scoped discovery.
+                return {"manifest": planned, "status": "PLAN_REVISION_REQUIRED",
+                        "plan_revision_request": {"category": "target_discovery_incomplete",
+                            "instruction": "Discover and verify the requested target within the caller's scope. Ask only when at least two supported alternatives remain."},
+                        "messages": [AIMessage(content="Target discovery is incomplete; no draft was created and no unsupported choice is being requested.")]}
             answer = interrupt(
                 {
                     "category": "target_scope",
@@ -251,6 +263,8 @@ def build_migration_graph(
                     "allow_free_text": True,
                 }
             ) if missing_targets else None
+            if revision := _other_option_revision(answer):
+                return {**revision, 'manifest': planned}
             if isinstance(answer, dict):
                 targets = answer.get("target_tables") or {}
                 for item in planned:
@@ -451,6 +465,8 @@ def build_migration_graph(
                 "action_digest": str(request.get("action_digest") or ""),
                 "artifact_revision": str(request.get("artifact_revision") or "1"),
             })
+            if revision := _other_option_revision(answer):
+                return revision
             selected = str(answer.get("selected_value") or "") if isinstance(answer, dict) else ""
             if selected not in {str(item.get("selection_payload", {}).get("selected_value") or "") for item in choices}:
                 raise ValueError("The source answer does not match this research checkpoint")
@@ -544,6 +560,8 @@ def build_migration_graph(
                                                                sort_keys=True).encode()).hexdigest(),
                     "artifact_revision": str(int(state.get("plan_revision") or 0) + 1),
                 })
+                if revision := _other_option_revision(batch_answer):
+                    return revision
                 if isinstance(batch_answer, dict) and batch_answer.get("batch_decision") == "accept_recommended":
                     accepted = set()
                     for question, best in recommended_paths:
@@ -557,6 +575,12 @@ def build_migration_graph(
                 options = list(question.get("options") or [])[:3]
                 rejection = ""
                 while True:
+                    if not options:
+                        return {"status": "PLAN_REVISION_REQUIRED",
+                                "plan_revision_request": {"category": "join_discovery_incomplete",
+                                    "instruction": f"Retain supported source drafts. Research a verified join or CTE dependency for {target}; do not ask the user to type join SQL or invent alternatives.",
+                                    "completed_join_choices": answers},
+                                "messages": [AIMessage(content=f"The connection to {target} remains a dependency; completed research is preserved.")]}
                     choices = [{
                         "choice_id": f"join_path_{index}_{option_index}",
                         "label": str(option.get("label") or "Use this candidate path"),
@@ -600,6 +624,8 @@ def build_migration_graph(
                             "remaining_options": [option.get("id") for option in options], "finding": rejection}, sort_keys=True).encode()).hexdigest(),
                         "artifact_revision": str(int(state.get("plan_revision") or 0) + 1),
                     })
+                    if revision := _other_option_revision(response):
+                        return revision
                     if isinstance(response, dict) and response.get("exclude_source"):
                         if response.get("join_question_index") != index or str(response["exclude_source"]) != target:
                             raise ValueError("The join answer does not match this research checkpoint")
@@ -775,17 +801,11 @@ def build_migration_graph(
 
                         selected = normalize_typed_project_value(selected, data_type)
 
-                        while not valid_typed_project_value(selected, data_type):
-                            correction = interrupt({
-                                "category": "value_binding_input",
-                                "question": f"Enter a valid {data_type or 'current'} value for {name}.",
-                                "safe_summary": "The supplied value does not match the typed project-value contract.",
-                                "choices": [], "allow_free_text": True,
-                                "subject_keys": [subject], "action_digest": digest,
-                                "artifact_revision": str(int(state.get("plan_revision") or 0) + 1),
-                            })
-                            selected = str(correction.get("answer") or "").strip() if isinstance(correction, dict) else str(correction or "").strip()
-                            selected = normalize_typed_project_value(selected, data_type)
+                        if not valid_typed_project_value(selected, data_type):
+                            # Preserve the unresolved binding rather than trap
+                            # the user in a free-text correction loop.
+                            binding.update({"resolution_status": "unresolved", "resolved_value": None})
+                            continue
                         binding.update({"resolved_value": selected, "source": "user_answer",
                                         "applicability": "current_project", "approval_state": "approved",
                                         "resolution_status": "resolved"})
@@ -802,9 +822,21 @@ def build_migration_graph(
                                 "score_margin": 1.0, "alternatives": []}
             changed = True
 
+        # Legacy checkpoints can predate the supervisor question contract.
+        # An absent current business Value is a draft dependency, never a
+        # fabricated historical literal or a request to type an unknown value.
+        for index, decision in enumerate(decisions):
+            if str(decision.get("subject") or "") != "value_binding" or not gated(decision):
+                continue
+            offered = [option_value(option) for option in options(decision)]
+            if len(set(offered)) < 2 or "__provide_current__" in offered:
+                decisions[index] = {**decision, "alternatives": [], "allow_free_text": False,
+                                    "question": None,
+                                    "rationale": str(decision.get("rationale") or "") + " Current business Value remains an unresolved draft dependency."}
+                changed = True
         pending = [index for index, decision in enumerate(decisions) if gated(decision)]
         if not pending:
-            return {}
+            return {"supervisor_plan": {**plan, "decisions": decisions}} if changed else {}
 
         # 1. Reuse this user's earlier answer to the same question. A remembered
         #    choice counts only while it is still one of the current options;
@@ -860,6 +892,8 @@ def build_migration_graph(
                 "action_digest": batch_digest,
                 "artifact_revision": str(int(state.get("plan_revision") or 0) + 1),
             })
+            if revision := _other_option_revision(answer):
+                return revision
             if isinstance(answer, dict) and answer.get("batch_decision") == "accept_recommended":
                 for index in batchable:
                     apply_selection(index, decisions[index], str(recommended_value(decisions[index])), batch_digest)
@@ -910,19 +944,13 @@ def build_migration_graph(
                 "action_digest": digest,
                 "artifact_revision": str(int(state.get("plan_revision") or 0) + 1),
             })
+            if revision := _other_option_revision(answer):
+                return revision
             selected = str(answer.get("selected_value") or answer.get("answer") or "").strip() if isinstance(answer, dict) else str(answer or "").strip()
-            if selected == "__provide_current__":
-                supplied = interrupt({
-                    "category": "value_binding_input",
-                    "question": str(decision.get("question") or "Enter the current project value."),
-                    "safe_summary": "The historical value will not be reused without a current-project value.",
-                    "choices": [], "allow_free_text": True,
-                    "subject_keys": [subject], "action_digest": digest,
-                    "artifact_revision": str(int(state.get("plan_revision") or 0) + 1),
-                })
-                selected = str(supplied.get("answer") or "").strip() if isinstance(supplied, dict) else str(supplied or "").strip()
             if not selected or selected == "__provide_current__":
                 raise ValueError("A current value or cited choice is required to resolve this decision")
+            if subject == 'population' and selected != str(decision.get('selected_value') or ''):
+                return _other_option_revision({'decision': 'other', 'feedback': f"Use the researched population choice: {selected}"}) or {}
             apply_selection(index, decision, selected, digest)
         if changed:
             plan["decisions"] = decisions
@@ -1024,7 +1052,7 @@ def build_migration_graph(
             return {
                 "status": "PLAN_REVISION_REQUIRED",
                 "approved_plan_hash": None,
-                "plan_revision_request": feedback,
+                "plan_revision_request": {"category": "user_plan_edit", "feedback": feedback},
                 "messages": [AIMessage(content="The previous plan approval was superseded; a revised plan is being prepared.")],
             }
         if decision not in {"approve", "approved", "approve plan"}:
@@ -1144,7 +1172,8 @@ def build_migration_graph(
             final = next((p for p in owned if p.stage == "compile"), owned[-1] if owned else None)
             result = dict(final.result) if final else {}
             if not owned or any(p.state != PartitionState.COMPLETED for p in owned):
-                result.update(status="NEEDS_REVIEW", safe_summary="Required mapping partitions or dependencies remain unresolved.")
+                result["status"] = "NEEDS_REVIEW"
+                result.setdefault("safe_summary", "Required mapping partitions or dependencies remain unresolved.")
             result.update(mapping_key=key, mapping_name=mapping["mapping_name"], sttm_id=mapping.get("sttm_id"))
             result["partitions"] = [p.model_dump(mode="json") for p in owned]
             results.append(result)
@@ -1184,14 +1213,22 @@ def build_migration_graph(
     graph.add_edge("normalize_request", "authorize_scope")
     graph.add_edge("authorize_scope", "ingest_attachments")
     graph.add_edge("ingest_attachments", "create_manifest")
-    graph.add_edge("create_manifest", "clarify_research")
+    graph.add_conditional_edges(
+        "create_manifest",
+        lambda state: "research" if state.get("status") == "PLAN_REVISION_REQUIRED" else "continue",
+        {"research": END, "continue": "clarify_research"},
+    )
     graph.add_conditional_edges(
         "clarify_research",
         lambda state: "review" if state.get("status") in {"NEEDS_REVIEW", "PLAN_REVISION_REQUIRED"} else "continue",
         {"review": END, "continue": "coordinate_plan"},
     )
     graph.add_edge("coordinate_plan", "resolve_ambiguities")
-    graph.add_edge("resolve_ambiguities", "offer_plan_mode")
+    graph.add_conditional_edges(
+        "resolve_ambiguities",
+        lambda state: "revise" if state.get("status") == "PLAN_REVISION_REQUIRED" else "continue",
+        {"revise": END, "continue": "offer_plan_mode"},
+    )
     graph.add_conditional_edges(
         "offer_plan_mode",
         lambda state: "cancel" if state.get("status") == "CANCELLED" else "prepare",

@@ -132,7 +132,7 @@ def mapping_summaries(result: dict[str, Any], requested_targets: Iterable[str] =
 def render_answer(summaries: list[dict[str, Any]], review_items: Iterable[dict[str, Any]], *,
                   project_name: str | None = None) -> str:
     counts = {key: sum(1 for item in summaries if item["status"] == key) for key in _STATUS_LABEL}
-    generated = counts[READY] + counts[NEEDS_REVIEW]
+    generated = sum(1 for item in summaries if item.get("sttm_id") and item.get("total", 0) > 0)
     lines = [
         f"**{generated} draft mapping{'s' if generated != 1 else ''} generated; "
         f"{sum(item['mapped'] for item in summaries)}/{sum(item['total'] for item in summaries)} target columns mapped.**"

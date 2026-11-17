@@ -1,0 +1,11 @@
+# Native natural-language timing — V15
+
+Cumulative over V14. Native tests used the actual localhost conversation API, worker and Snowflake, with natural prompts and no seeded execution context. These are API-to-worker timings, not browser click measurements.
+
+“Create a new empty project called Deep Small Request Timing V14.” completed in 135 seconds with 2 model calls and 1 tool. Project 3801 was created. No catalog discovery, semantic/FIR search or migration plan was needed. Exact events show approximately 13 seconds queue-to-worker, 5 seconds supervisor startup, 16 seconds first model, 19 seconds project tool, 11 seconds final model, and a further 61 seconds to the final answer event. Those event intervals include persistence; they are not pure inference/SQL timers. The finalization gap remains unaccounted for and is not claimed fixed.
+
+“What does calculated monthly income mean in our Loan Income mapping? Can you check what our saved semantics and earlier mappings say?” completed in 82 seconds, with 3 model calls and 4 tool submissions (5 domain operations). It read knowledge search, precedent search, one project and stored semantics. No migration plan or business-data writes. Stored semantics were unavailable for this request; the answer used historical context. Its inference that reporting aggregation defines the field is not a certified business definition.
+
+“Yes, show me how the earlier mapping actually calculated it. Please explain it simply.” exposed a false failure-diagnosis classification. V15 corrects model diagnosis routing for successful runs; explicit diagnostic controls remain. The router suite passed 12 tests. A retest correctly used the earlier project, but inspect_precedent_mapping was denied because it requires migration-preparation evidence. The answer admitted it could not show the formula. This conversational SQL-inspection limitation remains open and must not be reported as successful semantic/formula acceptance.
+
+See JSON for completed follow-up timing where available. All prior V13/V14 limitations remain. No new table, setting, grant or agent-spec migration. Build matching API/frontend/workers. No CodeCommit push or SPCS deployment is claimed.

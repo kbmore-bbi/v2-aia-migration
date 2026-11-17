@@ -115,3 +115,21 @@ def test_uploaded_transcript_question_is_read_only_but_draft_request_is_not() ->
     assert is_read_only_document_question(prompt, has_attachments=True)
     assert not is_read_only_document_question(prompt, has_attachments=False)
     assert not is_read_only_document_question("Summarize it and create a mapping draft", has_attachments=True)
+
+
+def test_stop_at_approval_and_do_not_run_are_not_cancellation_requests():
+    for run in (None, _failed_run()):
+        message = 'Please plan a Loan Income mapping. Stop at the plan approval checkpoint. After approval run a preview. Do not publish.'
+        assert resolve_assistant_intent(message, latest_run=run) is AssistantIntent.NEW_MIGRATION_TASK
+        assert resolve_assistant_intent('Create a draft mapping; do not stop the agent when YAML is missing.', latest_run=run) is AssistantIntent.NEW_MIGRATION_TASK
+    for message in ('Stop', 'Please stop the current run', 'Can you cancel this task?', 'Abort it now'):
+        assert resolve_assistant_intent(message, latest_run=_failed_run()) is AssistantIntent.CANCEL_RUN
+
+
+def test_model_diagnosis_label_cannot_invent_failure_for_successful_history():
+    from types import SimpleNamespace
+    from app.assistant_conversations import intent_from_classification
+    from app.agent_runs.models import RunStatus, AssistantIntent
+    result=intent_from_classification('DIAGNOSE',latest_run=SimpleNamespace(status=RunStatus.COMPLETED,error_code=None),
+        fallback=AssistantIntent.NEW_MIGRATION_TASK)
+    assert result[0] == AssistantIntent.NEW_MIGRATION_TASK

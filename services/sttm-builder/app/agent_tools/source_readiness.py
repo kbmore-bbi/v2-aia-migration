@@ -3,6 +3,65 @@ from __future__ import annotations
 from typing import Any
 
 
+def declared_derived_bindings(definitions: list[dict[str, Any]], allowed_tables: set[str],
+                              allowed_functions: set[str] | None = None) -> set[str]:
+    """Expose explicit SELECT outputs after checking the entire CTE dependency SQL.
+
+    This establishes proposal scope, not Snowflake compilation or row readiness.
+    Wildcards do not authorize invented columns; execution resolves their catalog.
+    """
+    from sqlglot import exp, parse_one
+    from sqlglot.errors import ParseError
+    from app.agent_tools.catalog_discovery import identifier_parts
+    from app.agent_tools.contract_reader import normalize_fqn
+    from app.core.sql_execution_guard import validate_relations
+
+    if not definitions:
+        return set()
+    bodies, outputs, names = [], set(), set()
+    for definition in definitions:
+        name = normalize_fqn(definition.get('name'))
+        sql = str(definition.get('sql') or definition.get('sql_outline') or '').strip().rstrip(';')
+        if len(identifier_parts(name)) != 1 or name in names or not sql:
+            raise ValueError('Each derived source needs a unique name and complete SELECT SQL')
+        names.add(name)
+        try:
+            query = parse_one(sql, read='snowflake')
+        except ParseError as error:
+            raise ValueError('Derived SELECT SQL could not be parsed') from error
+        if not isinstance(query, exp.Query):
+            raise ValueError('Derived sources must be SELECT or WITH queries')
+        bodies.append(f'{name} AS ({sql})')
+        for projection in query.selects:
+            identifier = projection.args.get('alias') if isinstance(projection, exp.Alias) else projection.this if isinstance(projection, exp.Column) else None
+            if isinstance(identifier, exp.Identifier):
+                outputs.add(f'{name}.{normalize_fqn(identifier.sql(dialect="snowflake"))}')
+    validate_relations('WITH ' + ', '.join(bodies) + ' SELECT * FROM ' + next(iter(names)),
+                       allowed_tables, allowed_functions=allowed_functions)
+    return outputs
+
+
+def proposal_reference_in_scope(reference: str, tables: set[str], derived_outputs: set[str]) -> bool:
+    from sqlglot import exp, parse_one
+    from app.agent_tools.catalog_discovery import identifier_parts
+    from app.agent_tools.contract_reader import normalize_fqn
+    try:
+        column = parse_one(reference, into=exp.Column, dialect='snowflake')
+    except Exception:
+        return False
+    if not isinstance(column, exp.Column) or len(column.parts) < 2:
+        return False
+    relation = normalize_fqn('.'.join(part.sql(dialect='snowflake') for part in column.parts[:-1]))
+    field = normalize_fqn(column.this.sql(dialect='snowflake'))
+    if f'{relation}.{field}' in derived_outputs:
+        return True
+    normalized = {normalize_fqn(table) for table in tables}
+    if relation in normalized:
+        return True
+    parts = identifier_parts(relation)
+    return len(parts) == 1 and sum(identifier_parts(table)[-1:] == parts for table in normalized) == 1
+
+
 def disconnected_plan_sources(driving_source: str | None, supporting_sources: list[str],
                               relationships: list[dict[str, Any]]) -> list[str]:
     """Find selected physical sources without a verified join path to the driver."""

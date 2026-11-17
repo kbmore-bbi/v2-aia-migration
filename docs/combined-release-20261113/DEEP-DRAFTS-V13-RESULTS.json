@@ -1,0 +1,103 @@
+{
+  "release": "v13",
+  "date": "2026-11-17",
+  "release_status": "changes packaged; final native revision and SPCS acceptance incomplete",
+  "regressions": {
+    "frontend": {
+      "passed": 562,
+      "failed": 0
+    },
+    "typescript_current": "passed",
+    "typescript_reconstructed_baseline_3": "passed",
+    "full_backend_before_final_correction": {
+      "passed": 4824,
+      "skipped": 31,
+      "failed": 1,
+      "failure": "obsolete test expected confirmation of supported low-confidence drafts; updated to new requested behavior"
+    },
+    "final_correction_suite": {
+      "passed": 133,
+      "failed": 0
+    },
+    "real_graph_question_edit_suite": {
+      "passed": 11,
+      "failed": 0
+    }
+  },
+  "native": {
+    "draft": {
+      "project_id": "3601",
+      "mapping_id": "7601",
+      "saved_targets": 33,
+      "unresolved_targets": 0,
+      "sql_compile": "passed",
+      "snowflake_preview_rows": 3,
+      "mni_values": [
+        5730.77,
+        4215.4,
+        7586.05
+      ],
+      "open_questions_after_current_filter": 0,
+      "limitation": "CALCULATION_TYPE originally followed a mislabeled direct proposal; latest approved-plan custom routing regression passes but native rerun pending"
+    },
+    "firm_values": {
+      "actual_transformation_responses": 1,
+      "rules": 3,
+      "model_confidence": [
+        0.95,
+        0.92,
+        0.92
+      ],
+      "compile_valid": true,
+      "expected_preview_values_match": true,
+      "scope": "native specialist contract and Snowflake SELECT; not UI/persistence acceptance"
+    },
+    "business_name_discovery": {
+      "verified_objects": 4,
+      "full_table_names_supplied": false,
+      "database_hint_supplied": true,
+      "plan_approval_reached": true,
+      "planning_seconds_approx": 1200,
+      "performance_pass": false
+    },
+    "revision": {
+      "result": "failed before correction: text feedback treated as dict",
+      "correction": "structured handoff plus legacy checkpoint normalization",
+      "local_regression": "passed",
+      "native_retest": "blocked by automatic approval-service review quota"
+    },
+    "packet_replay": {
+      "targets": 16,
+      "characters": 172625,
+      "utf8_bytes": 172669,
+      "limit": 180000,
+      "deferred_evidence": 0
+    }
+  },
+  "browser": {
+    "recent_chats": true,
+    "quick_deep_selector": true,
+    "project_new_chat": true,
+    "scroll_top_and_jump_latest": true,
+    "plan_implement_button_enabled": true,
+    "compile_preview_http_status": 200,
+    "page_errors": 0,
+    "plan_restore_before_final_query_optimization_ms": 39343
+  },
+  "limitations": [
+    "Final native revision with planning-loop fixes not rerun",
+    "No final-image SPCS concurrency acceptance",
+    "No universal 200-second timing guarantee",
+    "Exact fixture FIR search returned zero cards; useful historical precedents were drafts",
+    "Complete workbook business parity not certified",
+    "Working tree not claimed pushed to CodeCommit"
+  ],
+  "deployment": {
+    "matching_frontend_api_workers_required": true,
+    "existing_variable": "MIGRATION_AGENT_MODEL_TIMEOUT_SECONDS=180",
+    "new_env_variables": [],
+    "new_tables": [],
+    "bootstrap": "existing Deep run knowledge migration now included and validated in main bootstrap",
+    "new_agent_spec_change_in_v13": false
+  }
+}

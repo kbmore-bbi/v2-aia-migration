@@ -138,3 +138,76 @@ def test_complete_decision_is_preserved():
     middleware = SharedBudgetMiddleware(ExecutionBudget(model_limit=5, tool_limit=10))
     response = SimpleNamespace(result=[AIMessage(content="complete", response_metadata={"finish_reason": "stop"})])
     assert middleware.wrap_model_call(SimpleNamespace(messages=[], tools=[]), lambda _: response) is response
+
+
+def test_exact_offloaded_record_is_included_once_without_truncating_sql():
+    import json
+    sql='WITH src AS (SELECT "Mixed.Column" FROM DB.S.T) SELECT * FROM src'
+    body=json.dumps({'sql':sql,'evidence_refs':['e1']})
+    result=model_adapter.normalize_cortex_tool_history([
+        ToolMessage(content=body,tool_call_id='a'),
+        ToolMessage(content='   1  '+body,tool_call_id='b'),
+        ToolMessage(content=json.dumps({'sql':sql+' LIMIT 5','evidence_refs':['e2']}),tool_call_id='c')])
+    assert sum(body in str(m.content) for m in result)==1
+    assert 'Repeated complete' in result[1].content
+    assert 'LIMIT 5' in result[2].content
+
+
+def test_failed_tool_result_is_not_replayed_as_verified_evidence():
+    result=model_adapter.normalize_cortex_tool_history([
+        ToolMessage(content='{"status":"denied","summary":"Outside source scope"}',tool_call_id='a'),
+        ToolMessage(content='Required SQL argument is missing',status='error',tool_call_id='b')])
+    assert all('Unsuccessful tool result' in m.content for m in result)
+
+
+def test_legacy_clipped_pages_are_marked_incomplete_and_not_duplicated():
+    clipped='   1  {"records":['+'x'*79900+'[Use appropriate formatting tools to split long lines.]'
+    result=model_adapter.normalize_cortex_tool_history([
+        ToolMessage(content=clipped,name='read_file',tool_call_id='a'),
+        ToolMessage(content=clipped,name='read_file',tool_call_id='b')])
+    assert result[0].content.startswith('[Incomplete tool page;')
+    assert len(result[1].content)<200
+
+
+def test_native_sse_interleaved_tool_arguments_are_assembled_by_identity():
+    import json
+    import httpx
+    def call(index, name=None, args='', identity=None):
+        return {'index':index,'id':identity,'type':'function','function':{'name':name,'arguments':args}}
+    deltas=[
+        [call(0,'inspect_objects','', 'first'),call(1,'execute_read_only_sql','', 'second')],
+        [call(1,args='{"sql":"SELECT '),call(0,args='{"tables":["DB.S.T"]}')],
+        [call(1,args='1"}')],
+    ]
+    chunks=[{'id':'reply','model':'test','choices':[{'index':0,'delta':{'tool_calls':d},'finish_reason':None}]} for d in deltas]
+    chunks.append({'id':'reply','model':'test','choices':[{'index':0,'delta':{},'finish_reason':'tool_calls'}]})
+    body=''.join('data: '+json.dumps(c)+'\n\n' for c in chunks)+'data: [DONE]\n\n'
+    with httpx.Client(transport=httpx.MockTransport(lambda r:httpx.Response(200,headers={'content-type':'text/event-stream'},text=body))) as client:
+        model=model_adapter.SnowflakeCortexChatOpenAI(model='test',api_key='test',http_client=client,base_url='https://example.test/v1',max_retries=0)
+        merged=None
+        for chunk in model.stream([HumanMessage(content='test')]):
+            merged=chunk if merged is None else merged+chunk
+    assert [(c['id'],c['args']) for c in merged.tool_calls]==[
+        ('first',{'tables':['DB.S.T']}),('second',{'sql':'SELECT 1'})]
+    assert not merged.invalid_tool_calls
+
+
+def test_interrupted_native_tool_stream_reports_counters_without_arguments():
+    import json
+    import httpx
+    from app.agent_runtime.execution import model_failure_diagnostics
+    class Broken(httpx.SyncByteStream):
+        def __iter__(self):
+            for call in [
+                {'index':0,'id':'call','type':'function','function':{'name':'validate_migration_plan','arguments':''}},
+                {'index':0,'function':{'arguments':'{"plan":{"private":"secret'}}]:
+                yield ('data: '+json.dumps({'id':'r','model':'test','choices':[{'index':0,'delta':{'tool_calls':[call]},'finish_reason':None}]})+'\n\n').encode()
+            raise httpx.ReadTimeout('private provider detail')
+    with httpx.Client(transport=httpx.MockTransport(lambda r:httpx.Response(200,headers={'content-type':'text/event-stream'},stream=Broken()))) as client:
+        model=model_adapter.SnowflakeCortexChatOpenAI(model='test',api_key='test',http_client=client,base_url='https://example.test/v1',max_retries=0)
+        with pytest.raises(httpx.ReadTimeout) as failure:
+            list(model.stream([HumanMessage(content='test')]))
+    diagnostics=model_failure_diagnostics(failure.value)
+    assert diagnostics['stream']['tool_chunks']==2
+    assert diagnostics['stream']['argument_characters']>0
+    assert 'secret' not in str(diagnostics) and 'private provider detail' not in str(diagnostics)

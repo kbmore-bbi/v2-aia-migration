@@ -300,10 +300,13 @@ export type ServerAssistantConversation = {
   pinned?: boolean;
 };
 
-export async function fetchAssistantConversationHistory(): Promise<ServerAssistantConversation[]> {
+export async function fetchAssistantConversationHistory(scope?: { projectId?: string | null; sttmId?: string | null }): Promise<ServerAssistantConversation[]> {
   const history: ServerAssistantConversation[] = [];
   for (let offset = 0; offset < 1000; offset += 100) {
-    const page = await api<ServerAssistantConversation[]>(`/api/v1/assistant-conversations?limit=100&offset=${offset}`);
+    const params = new URLSearchParams({ limit: '100', offset: String(offset) });
+    if (scope?.projectId) params.set('project_id', scope.projectId);
+    if (scope?.sttmId) params.set('sttm_id', scope.sttmId);
+    const page = await api<ServerAssistantConversation[]>(`/api/v1/assistant-conversations?${params}`);
     history.push(...page);
     if (page.length < 100) break;
   }
@@ -462,7 +465,7 @@ export class MigrationAgentSessionClient {
     this.closed = false;
     this.onMessage = onMessage;
     this.onDisconnect = onDisconnect;
-    this.streamGeneration += 1;
+    const restoreGeneration = ++this.streamGeneration;
     this.streamAbort?.abort();
     const detail = await api<{
       conversation: ServerAssistantConversation;
@@ -474,7 +477,9 @@ export class MigrationAgentSessionClient {
         safe_error?: string | null;
       }>;
       attachments?: Array<{ id: string; name: string }>;
+      current_plan?: Record<string, unknown> | null;
     }>(`/api/v1/assistant-conversations/${encodeURIComponent(conversationId)}`);
+    if (this.closed || restoreGeneration !== this.streamGeneration) return;
     this.conversationId = conversationId;
     this.attachmentIds = (detail.attachments ?? []).map((attachment) => attachment.id);
     const latest = detail.linked_runs.at(-1) ?? null;
@@ -491,7 +496,35 @@ export class MigrationAgentSessionClient {
         .filter((turn) => turn.role === "user" || turn.role === "assistant")
         .map((turn) => ({ role: turn.role, content: turn.message, turn_id: turn.turn_id, question: turn.metadata?.question })),
       attachments: detail.attachments ?? [],
+      current_plan: detail.current_plan ?? null,
     });
+    if (latest && ['AWAITING_INPUT', 'AWAITING_CONFIRMATION'].includes(status)) {
+      const state = await api<RunState>(`/api/v1/agent-runs/${encodeURIComponent(latest.run_id)}`);
+      if (this.closed || restoreGeneration !== this.streamGeneration || this.runId !== latest.run_id) return;
+      const pending = state.review_items.find(item => item.status === 'OPEN' && item.interrupt_id);
+      if (pending) {
+        this.reviewItemId = pending.review_item_id;
+        this.pendingInterruptId = pending.interrupt_id ?? null;
+        this.pendingActionDigest = pending.action_digest ?? null;
+        this.pendingArtifactRevision = pending.artifact_revision ?? null;
+        const plan = detail.current_plan?.plan;
+        this.emit('permission.requested', snapshot.context_hash, {
+          permission_id: pending.review_item_id, category: pending.category,
+          tool: pending.category === 'plan_approval' ? 'approve_migration_plan' : 'answer_migration_question',
+          resource: 'run-owned draft plan', reason: pending.question ?? pending.safe_summary,
+          expected_effect: 'Resume this exact saved plan.', risk: 'draft_write', reversible: true,
+          interrupt_id: pending.interrupt_id, action_digest: pending.action_digest,
+          artifact_revision: pending.artifact_revision, recommended_choice_id: pending.recommended_choice_id,
+          allow_free_text: pending.allow_free_text === true,
+          plan: plan && typeof plan === 'object' ? plan : undefined,
+          questions: [{question: pending.question ?? pending.safe_summary,
+            options: (pending.choices ?? []).map(choice => ({id: choice.choice_id, label: choice.label,
+              description: choice.description ?? undefined, impact: choice.impact ?? undefined,
+              recommended: choice.recommended || choice.choice_id === pending.recommended_choice_id,
+              confidence: choice.confidence ?? null}))}],
+        });
+      }
+    }
     const terminal = ["COMPLETED", "NEEDS_REVIEW", "COMPLETED_WITH_REVIEW_ITEMS", "READY_FOR_REVIEW", "FAILED", "CANCELLED", "EXPIRED"].includes(status);
     if (latest && terminal) {
       const generation = ++this.streamGeneration;
@@ -1000,12 +1033,22 @@ export class MigrationAgentSessionClient {
     answer: string | null = null): Promise<void> {
     if (!this.runId) throw new Error("No saved migration run is available for review.");
     const runId = this.runId;
+    const state = await api<RunState>(`/api/v1/agent-runs/${encodeURIComponent(runId)}`);
+    const item = state.review_items.find(value => value.review_item_id === reviewItemId && value.status === 'OPEN');
+    if (!item) throw new Error('This question has changed. Refresh the conversation.');
     await api(`/api/v1/agent-runs/${encodeURIComponent(runId)}/answer`, {
       method: "POST",
       body: JSON.stringify({ review_item_id: reviewItemId, choice_id: choiceId, answer,
-        idempotency_key: crypto.randomUUID() }),
+        interrupt_id: item.interrupt_id, action_digest: item.action_digest,
+        artifact_revision: item.artifact_revision, idempotency_key: crypto.randomUUID() }),
     });
     await this.refreshReviewItems(contextHash, runId);
+    if (['AWAITING_INPUT', 'AWAITING_CONFIRMATION'].includes(state.run.status)) {
+      this.terminalEventReceived = false;
+      this.reviewItemId = null;
+      const generation = ++this.streamGeneration;
+      void this.stream(contextHash, runId, generation).catch(error => this.emitError(error));
+    }
   }
 
   /** The run's tiered review table: planning questions, confidence rows, blockers. */

@@ -488,8 +488,14 @@ def test_deep_agent_adapts_workbench_auto_map_candidates_and_confidence() -> Non
 
     class _WorkbenchClient:
         payload = None
+        payloads = []
         def run_detailed(self, messages, **_kwargs):
             self.payload = json.loads(messages[0]["content"][0]["text"])
+            self.payloads.append(self.payload)
+            if len(self.payloads) > 1:
+                rules = {"rules": [{"target_attribute": "CITY", "rule": "UPPER(CONTACTS.CITY)",
+                                    "confidence": .68, "description": "Verified case normalization"}]}
+                return json.dumps(rules), "thread-rule", rules
             result = {"data": {"result": {"mappings": {
                 "CITY": {"source_attributes": ["CONTACTS.CITY"], "confidence_score": 0.68,
                          "confidence_reason": "Semantic match needs review",
@@ -512,13 +518,15 @@ def test_deep_agent_adapts_workbench_auto_map_candidates_and_confidence() -> Non
             "output_columns": [{"name": "CITY"}, {"name": "MAIL_CITY"}]}]},
         actor_user_id="1", effective_role="EDITOR", tenant_id="default")
     mapped, transformed = adapter.map_targets(request, max_workers=1, before_call=lambda _operation: None)
-    assert client.payload["operation"] == "sttm.auto_map"
-    assert client.payload["data"]["intent"] == "AUTO_MAP"
-    assert client.payload["context"]["relation_graph"]["nodes"][0]["alias"] == "S1"
+    assert client.payloads[0]["operation"] == "sttm.auto_map"
+    assert client.payloads[0]["data"]["intent"] == "AUTO_MAP"
+    assert client.payloads[0]["context"]["relation_graph"]["nodes"][0]["alias"] == "S1"
     assert mapped.decisions[0].source_columns == ["DB.S.CONTACTS.CITY"]
     assert mapped.decisions[0].confidence == 0.68
     assert mapped.decisions[0].expression == "UPPER(CONTACTS.CITY)"
-    assert transformed.decisions == []
+    assert len(client.payloads) == 2
+    assert transformed.decisions[0].target_column == "CITY"
+    assert transformed.decisions[0].expression == "UPPER(CONTACTS.CITY)"
     assert mapped.review_items[0]["details"]["candidates"][1]["source_columns"] == ["DB.S.CONTACTS.MAIL_CITY"]
 
 

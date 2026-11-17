@@ -2760,6 +2760,7 @@ class ProjectService:
             # Preserve authored placeholder text, and capture the exact resolved SQL
             # actually checked against current Values for historical reproducibility.
             snapshot["_publication_validation"] = validated
+            snapshot["published_mapping_sql"] = validated["display_sql"]
         except ValueError as exc:
             raise AppValidationError(message=str(exc)) from exc
         except Exception as exc:
@@ -2862,7 +2863,8 @@ class ProjectService:
         )
         artifact_ids_json = json.dumps(artifact_ids, default=str, allow_nan=False)
         raw_mapping_sql = str(
-            snapshot_payload.get("raw_mapping_sql")
+            snapshot_payload.get("published_mapping_sql")
+            or snapshot_payload.get("raw_mapping_sql")
             or snapshot_payload.get("mapping_sql")
             or snapshot_payload.get("compiled_mapping_sql")
             or ""

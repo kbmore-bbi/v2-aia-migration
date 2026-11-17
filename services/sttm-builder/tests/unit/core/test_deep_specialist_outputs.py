@@ -24,6 +24,37 @@ def test_batched_specialist_outputs_keep_original_provider_trace_receipts():
     assert not transformation_result.decisions
 
 
+def test_source_sql_proposals_still_reach_rule_specialist():
+    request = SpecialistRequest(run_id='run', step_id='map', project_id='p', sttm_id='s', snapshot_id='snapshot',
+        target_columns=['DIRECT', 'AMOUNT', 'VALUE_RULE'],
+        target_contract={}, allowed_source_tables=['DB.S.T'],
+        actor_user_id='user', effective_role='ROLE', tenant_id='tenant')
+    adapter = object.__new__(CortexSpecialistAdapter)
+    decisions = [
+        SpecialistDecision(target_column='DIRECT', decision='mapped', source_columns=['DB.S.T.ID'],
+                           confidence=.8, decision_reason='Verified direct column', mapping_classification='direct'),
+        SpecialistDecision(target_column='AMOUNT', decision='mapped', source_columns=['DB.S.T.CENTS'],
+                           expression='TRY_TO_NUMBER(DB.S.T.CENTS) / 100', confidence=.8,
+                           decision_reason='Convert verified cents', mapping_classification='derived'),
+        SpecialistDecision(target_column='VALUE_RULE', decision='mapped', source_columns=[],
+                           expression="CASE WHEN $Flag = 'Y' THEN $Code ELSE NULL END", confidence=.8,
+                           decision_reason='Approved Value expression',
+                           mapping_classification='derived'),
+    ]
+    adapter.source_mapping = lambda scoped: SpecialistResponse(decisions=[d for d in decisions if d.target_column in scoped.target_columns])
+    calls = []
+    def transform(scoped):
+        calls.append(scoped)
+        return SpecialistResponse(decisions=[d for d in decisions if d.target_column in scoped.target_columns])
+    adapter.transformation_rule = transform
+    source, rules = adapter.map_targets(request, max_workers=1, before_call=lambda _: None)
+    assert len(calls) == 1
+    assert calls[0].target_columns == ['AMOUNT', 'VALUE_RULE']
+    assert calls[0].current_mapping_rows[1]['expression'] == decisions[1].expression
+    assert [d.target_column for d in rules.decisions] == ['AMOUNT', 'VALUE_RULE']
+    assert len(source.decisions) == 3
+
+
 def test_source_mapper_accepts_only_verified_cte_outputs_and_routes_transformations():
     import json
     request = SpecialistRequest(run_id='run', step_id='step', project_id='project', sttm_id='mapping',
@@ -45,6 +76,56 @@ def test_source_mapper_accepts_only_verified_cte_outputs_and_routes_transformati
     request.compiler_relation_graph = {}
     denied = CortexSpecialistAdapter._parse_source_mapping_response(None, json.dumps({'data': {'result': {'mappings': mappings}}}), request)
     assert all(decision.decision == 'unresolved' for decision in denied.decisions)
+
+
+def test_value_only_custom_rule_is_not_collapsed_to_direct_value():
+    import json
+    request = SpecialistRequest(run_id='run', step_id='map', project_id='p', sttm_id='s', snapshot_id='snapshot',
+        target_contract={}, allowed_source_tables=[], target_columns=['DIRECT_VALUE', 'CUSTOM_VALUE'],
+        project_value_placeholders=[{'name': 'Code'}, {'name': 'Flag'}],
+        actor_user_id='user', effective_role='ROLE', tenant_id='tenant')
+    expression = "CASE WHEN $Flag = 'Y' THEN $Code ELSE NULL END"
+    mappings = {
+        'DIRECT_VALUE': {'source_attributes': [], 'mapping_mode': 'attribute', 'attribute_name': 'Code', 'confidence_score': .8},
+        'CUSTOM_VALUE': {'source_attributes': [], 'mapping_mode': 'attribute', 'attribute_name': 'Code',
+                         'preprocessing_rule': expression, 'confidence_score': .7,
+                         'preprocessing_nl_rule': 'Use Code only when Flag is enabled'},
+    }
+    result = CortexSpecialistAdapter._parse_source_mapping_response(None, json.dumps({'data': {'result': {'mappings': mappings}}}), request)
+    direct, custom = result.decisions
+    assert direct.expression == '$Code' and not direct.requires_transformation
+    assert custom.decision == 'mapped' and custom.source_columns == []
+    assert custom.expression == expression and custom.requires_transformation
+    assert custom.assumptions == ['Use Code only when Flag is enabled']
+
+
+def test_constant_preserves_literal_and_skips_rule_specialist():
+    import json
+    request=SpecialistRequest(run_id='r',step_id='s',project_id='p',sttm_id='m',snapshot_id='snap',
+        target_contract={'columns':[{'name':'LABEL','type':'VARCHAR'}]},allowed_source_tables=[],target_columns=['LABEL'],
+        actor_user_id='u',effective_role='ROLE',tenant_id='t')
+    result=CortexSpecialistAdapter._parse_source_mapping_response(None,json.dumps({'data':{'result':{'mappings':{
+        'LABEL':{'source_attributes':[],'mapping_mode':'constant','constant_value':"O'Reilly",'confidence_score':.8}
+    }}}}),request)
+    row=result.decisions[0]
+    assert row.decision=='mapped' and row.expression=="'O''Reilly'"
+    assert row.mapping_classification=='constant' and not row.requires_transformation
+
+
+def test_direct_label_does_not_hide_natural_language_rule_intent():
+    import json
+    request=SpecialistRequest(run_id='r',step_id='s',project_id='p',sttm_id='m',snapshot_id='snap',
+        target_contract={},allowed_source_tables=['DB.S.T'],allowed_source_columns={'DB.S.T':['CENTS']},
+        target_columns=['AMOUNT'],actor_user_id='u',effective_role='ROLE',tenant_id='t')
+    result=CortexSpecialistAdapter._parse_source_mapping_response(None,json.dumps({'data':{'result':{'mappings':{
+        'AMOUNT':{'source_attributes':['DB.S.T.CENTS'],'preprocessing_rule':'Direct',
+                  'preprocessing_nl_rule':'Convert cents to dollars','rule_intent':{'operation':'divide','divisor':100},
+                  'confidence_score':.8}
+    }}}}),request)
+    row=result.decisions[0]
+    assert row.requires_transformation and row.expression is None
+    assert row.assumptions[0]=='Convert cents to dollars'
+    assert 'divide' in row.assumptions[1]
 
 
 def test_draft_identity_is_run_scoped_and_same_target_mappings_stay_separate():
@@ -139,3 +220,78 @@ def test_compile_retry_reuses_completed_rules_without_replacing_unfinished_decis
     handler.execute_partition(state, {'mapping_key': key, 'sttm_id': '401'}, compile_part, [source, compile_part])
     assert observed[0][0] == completed
     assert observed[0][1] == {'target_column': 'STATUS_LABEL', 'status': 'unresolved'}
+
+
+def test_deployed_transformation_packet_uses_actual_agent_input_contract():
+    request = SpecialistRequest(run_id='run', step_id='compile', project_id='p', sttm_id='s', snapshot_id='snap',
+        target_contract={'target_table':'DB.T.OUT','columns':[{'name':'AMOUNT','type':'FLOAT'}]},
+        target_columns=['AMOUNT'],allowed_source_tables=['DB.S.INCOME'],allowed_source_columns={'DB.S.INCOME':['CENTS']},
+        current_mapping_rows=[{'target_column':'AMOUNT','source_columns':['PARSED.NUMERIC_CENTS'],
+            'confidence_reason':'Convert numeric cents to dollars','candidates':[{'transformation':'PARSED.NUMERIC_CENTS / 100.0'}]}],
+        derived_outputs=[{'name':'PARSED','sql':'SELECT TRY_CAST(CENTS AS NUMBER) AS NUMERIC_CENTS FROM DB.S.INCOME'}],
+        actor_user_id='u',effective_role='ROLE',tenant_id='t')
+    payload=CortexSpecialistAdapter._transformation_payload(request)
+    assert payload['operation']=='sttm.transform' and payload['data']['intent']=='TRANSFORM'
+    selected=payload['data']['attributes'][0]['selected_mapping']
+    assert selected['source_attributes']==['PARSED.NUMERIC_CENTS']
+    assert selected['candidates'][0]['transformation']=='PARSED.NUMERIC_CENTS / 100.0'
+    assert selected['rule_candidate_id']
+    assert payload['context']['cte_dependencies']==request.derived_outputs
+    assert 'workspace_context' not in payload['context']
+    assert 'rules' in payload['output_contract']['properties']
+
+
+def test_workbench_rule_parser_keeps_declared_dependencies_and_explicit_zero():
+    import json
+    request=SpecialistRequest(run_id='r',step_id='s',project_id='p',sttm_id='m',snapshot_id='snap',
+        target_contract={},target_columns=['AMOUNT'],allowed_source_tables=[],
+        actor_user_id='u',effective_role='ROLE',tenant_id='t')
+    response=CortexSpecialistAdapter._parse_transformation_response(None,json.dumps({'data':{'result':{'rules':[
+        {'target_attribute':'AMOUNT','rule':'PARSED.NUMERIC_CENTS / 100.0',
+         'confidence_score':0,'source_dependencies':['PARSED.NUMERIC_CENTS']}]}}}),request)
+    assert response.decisions[0].source_columns==['PARSED.NUMERIC_CENTS']
+    assert response.decisions[0].confidence==0
+
+
+def test_transformation_semantics_keep_meanings_and_cte_sql_without_duplicate_native_serializations():
+    import json
+    from app.core.automap_input_budget import fit_optional_history,wire_text
+    native_sql='CREATE SEMANTIC VIEW redundant_definition ' * 4000
+    request=SpecialistRequest(run_id='r',step_id='s',project_id='p',sttm_id='m',snapshot_id='snap',
+        target_contract={'target_table':'DB.T.OUT','columns':[{'name':'AMOUNT','type':'FLOAT'}]},
+        target_columns=['AMOUNT'],allowed_source_tables=['DB.S.INCOME'],
+        stored_semantic_context={'mapping_projection':{'tables':[{'fqn':'DB.S.INCOME',
+            'attributes':[{'name':'CENTS','business_meaning':'Amount in cents','data_type':'NUMBER'}],
+            'semantic_view':{'name':'SEM_INCOME','yaml_hash':'asset-version','yaml':native_sql,'ddl':native_sql}}],
+            'derived_sources':[{'name':'PARSED','sql_text':'SELECT CENTS AS NUMERIC_CENTS FROM DB.S.INCOME',
+                                'output_columns':[{'name':'NUMERIC_CENTS'}],'query_scope':{'duplicate_ast':native_sql}}]}},
+        actor_user_id='u',effective_role='ROLE',tenant_id='t')
+    packet=CortexSpecialistAdapter._transformation_payload(request)
+    projection=packet['context']['source_semantics']['mapping_projection']
+    assert projection['tables'][0]['attributes'][0]['business_meaning']=='Amount in cents'
+    assert projection['tables'][0]['semantic_view']=={'name':'SEM_INCOME','yaml_hash':'asset-version'}
+    assert projection['derived_sources'][0]['sql_text']=='SELECT CENTS AS NUMERIC_CENTS FROM DB.S.INCOME'
+    assert request.stored_semantic_context['mapping_projection']['tables'][0]['semantic_view']['yaml']==native_sql
+    messages,coverage=fit_optional_history(packet,lambda p:[{'role':'user','content':json.dumps(p)}],max_chars=180000,max_bytes=180000)
+    assert len(wire_text(messages).encode())<=180000 and coverage['deferred_evidence_count']==0
+
+
+def test_rule_batches_submit_in_parallel_with_exact_target_scopes():
+    import json,threading
+    barrier=threading.Barrier(3);calls=[];lock=threading.Lock()
+    class Client:
+        def run_detailed(self,messages,**kwargs):
+            packet=json.loads(messages[0]['content'][0]['text'])
+            names=[a['target_attribute'] for a in packet['data']['attributes']]
+            with lock:calls.append(names)
+            barrier.wait(timeout=5)
+            return json.dumps({'rules':[{'target_attribute':name,'rule':'INCOME.CENTS / 100.0','confidence_score':.8} for name in names]}),'trace-'+names[0],{}
+    columns=[f'C{i}' for i in range(17)]
+    request=SpecialistRequest(run_id='r',step_id='s',project_id='p',sttm_id='m',snapshot_id='snap',
+        target_contract={'target_table':'DB.T.OUT','columns':[{'name':name,'type':'FLOAT'} for name in columns]},
+        target_columns=columns,allowed_source_tables=['DB.S.INCOME'],actor_user_id='u',effective_role='ROLE',tenant_id='t')
+    adapter=CortexSpecialistAdapter(Client(),source_mapping_agent='source',transformation_rule_agent='rule')
+    result=adapter.transformation_rule(request)
+    assert sorted(map(len,calls))==[1,8,8]
+    assert [decision.target_column for decision in result.decisions]==columns
+    assert len(result.raw_trace_ids)==3

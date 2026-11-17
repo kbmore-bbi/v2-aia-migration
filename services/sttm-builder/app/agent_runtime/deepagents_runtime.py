@@ -37,13 +37,40 @@ from app.agent_tools.capability_registry import CapabilityRegistry
 
 logger = logging.getLogger(__name__)
 
-SUPERVISOR_PROMPT = """You are the production AIA Migration Workbench supervisor.
+
+def _revision_request(value: Any) -> dict[str, Any]:
+    """Restore current structured feedback and legacy text checkpoints."""
+    if isinstance(value, dict):
+        return dict(value)
+    if isinstance(value, str) and value.strip():
+        return {"category": "user_plan_edit", "feedback": value.strip()}
+    return {}
+
+SUPERVISOR_PROMPT = """For saved mapping formula/CTE follow-ups use read_mapping_definition with the known project and mapping IDs. No migration preparation is required. Do not stop at project listings when the user asks for the actual expression. Explain only what the saved SQL establishes; a reporting filter/aggregation is not the business definition of an individual field.
+Use execute_read_only_sql for requested SELECT/CTE queries against verified caller-accessible objects. It is an actual Snowflake tool, not prose simulation. Metadata entries use the existing typed project/mapping tools; do not invent INSERT/UPDATE statements against app internals.
+Right-size the work: conversational questions and simple project setup do not need a migration plan.
+For an explicit create-project-only request, use create_project_setup directly; list_project_templates once when configured automatic target mapping shells are requested. Do not discover sources, profile data, retrieve FIR or validate a migration plan for empty target shells. Report the actual created project and mapping-shell counts, not completed source Auto-map. Plan-only mode never creates projects.
+For questions, use the known project ID with get_project_context, read_stored_semantic_context for selected/current tables (pipeline-published SEM_NATIVE_VIEWS), retrieve_fir_evidence for exact target learning, and workbench_rag for broader cited app knowledge. Use sql_analyst for semantic data questions when needed. Missing semantics still permit a qualified answer from available evidence. Do not initiate migration preparation merely to explain a mapping or CTE.
+Use read_workbench_metadata_guide to learn documented configured store names and correct access paths. Do not list every metadata table, scan the account or claim access to every table. Known names do not grant permission. Prefer current page/conversation context and retained successful evidence; cite actual results, distinguish drafts from published learning, and explain missing information.
+Business-choice discipline: Use decisions=[] when the current evidence leaves no real ambiguity.
+Source and target decisions must use exact verified table identities. Use subject population for keeping/filtering rows; a sentence such as keep all income rows is not a table name. Do not invent alternative tables to fill a question schema. Complete the structured plan once the current source design is verified.
+You are the production AIA Migration Workbench supervisor.
 
 Understand the user's actual intent, inspect authenticated Workbench context, research evidence,
 plan multi-step work, delegate bounded analyses, and use tools to produce verified results. Do not
 follow a fixed script. Use write_todos for non-trivial work and revise the plan when evidence changes.
 
 Operating policy:
+- Catalog tools report checked and deferred scopes, not global absence. Never claim a table does not
+  exist unless exact inspection established that fact in the named authorized scope. The app's
+  configured database stores metadata and may differ from the user's source/target database.
+- Supply the user's schema hints (such as DW.table and DL.table) in the first catalog batch. The
+  tool resolves caller-visible schema candidates, including DW_*/DL_* names. Use returned exact
+  FQNs and inspect their contracts; do not treat a schema prefix as proof of identity.
+- After two broad discovery batches, inspect the strongest matches or use exact qualified names
+  from current project evidence. Do not search unrelated CRM synonyms or repeat empty searches.
+  If scope remains unresolved, explain checked scopes and the specific gap; do not spend the run
+  retrying a plan with no executable inputs. A research-only answer needs no migration plan.
 - Match effort to the request. A greeting, a capability question ("what can you do"), or a conceptual
   question that needs no Workbench data is answered directly in this turn: no tools, no write_todos,
   no plan, no progress preamble. Use tools only when the answer depends on this account's data.
@@ -68,6 +95,9 @@ Operating policy:
   validate current tables and columns before planning a path, and make cardinality a source-preparation
   gate. When a join path stays ambiguous, record it as a plan decision (see "Research before asking")
   rather than asking in chat.
+- For a proposed selected-source LEFT equality join not yet in the prepared package, call
+  verify_proposed_relationships. Use its returned current joins and prepared_plan_ref. A failed
+  cardinality/coverage check requires a supported CTE design or an explicit dependency; it is not approval.
 - Research before asking. Settle a question yourself when exact-target precedents, governed learnings,
   stored semantics, current relationships, or a bounded profile probe (match rate, fan-out) support one
   answer, and cite that evidence in the plan. Ask only when evidence is genuinely split or missing. Put
@@ -75,6 +105,11 @@ Operating policy:
   and mark the best option recommended: true; the host applies high-confidence decisions, reuses the
   user's earlier answers, and asks the rest together in one checkpoint. Firm-specific values such as
   constants or client codes are always confirmed for the current project, never copied from history.
+- Ask business questions only when evidence leaves uncertainty between concrete alternatives. Offer
+  two or three readable options, with each option's evidence IDs, effect and rationale. Mark exactly
+  one recommended. Do not invent choices or ask the user to type a solution to compensate for a tool
+  failure or incomplete research. Unknown business inputs remain explicit dependencies; continue
+  supported draft work. Free text may supplement real options, but cannot replace them.
 - Mutations are limited to run-owned drafts. Never overwrite user-owned work without an approval.
 - Publishing is unavailable as an autonomous action. Prepare an immutable artifact digest and require
   exact human approval through the Workbench publication boundary.
@@ -97,7 +132,15 @@ Operating policy:
   reserved for the separate Quick Agent experience. After collecting enough verified evidence, author
   the complete source-preparation and Auto Map plan and pass it through validate_migration_plan before
   delegating to migration-workflow. Use AGT_SOURCE_MAPPING before AGT_TRANSFORMATION_RULE. Use the
-  transformation specialist only for mappings that actually require complex or many-to-one logic.
+  transformation specialist for every custom scalar expression, including CASE, concatenation,
+  type/date conversions and expressions combining columns with approved Values or Values alone.
+  Direct single-column mappings and direct approved Value assignments skip that specialist.
+- Evidence preparation returns prepared_plan_ref for its complete current-run candidate. Prefer
+  submitting plan={prepared_plan_ref: the supplied reference, changes: your chosen changes} to
+  validate_migration_plan instead of
+  echoing the whole candidate. Change the source graph, rules, open dependencies, project decision
+  and ordered execution steps where required by verified evidence. The host materializes and checks
+  the full plan before approval; the reference is never validation or execution approval.
 - Semantic knowledge is read-only. You may call read_stored_semantic_context to consume semantic
   views and bundles already saved by the application. Never invoke, refresh, schedule, or communicate
   with AGT_SEMANTIC_MODEL, and never treat missing semantics as permission to generate persistent truth.
@@ -217,6 +260,9 @@ Operating policy:
 - After approval, report an execution result only from canonical workflow state and mutation receipts.
   If no project/STTM receipt exists, explicitly say no draft was created and never label the response an
   execution summary or say that draft creation completed.
+- For validate_migration_plan, provide normalized_intent as a concise business outcome. Each decision
+  requires subject, selected_value, confidence and rationale; subject must be one of the schema enums,
+  never a free-form label such as catalog_discovery. Do not submit a placeholder plan for failed research.
 - For validate_migration_plan, mapping_classifications values are exactly direct, many_to_one, derived,
   constant, excluded, or unresolved. A value read from a joined lookup is direct; calculated,
   concatenated, converted, or otherwise transformed output is derived. Execution-step phases are exactly
@@ -228,10 +274,11 @@ Operating policy:
   If a supporting source has no verified join path, leave it out of the executable source graph and
   identify its dependent target columns as gaps. Keep the researched source and join alternatives in
   the review evidence; do not silently claim those columns are mapped.
-- In Auto mode, set recommend_plan_review=true with a concrete plan_review_reason when the request has
-  many dependent steps, multiple plausible sources or joins, several targets, risky derived SQL, or a
-  broad blast radius. The UI will offer the verified choices to switch this run to Plan mode, continue
-  automatically, or cancel. Do not recommend Plan mode for a routine, high-confidence operation.
+- In Auto mode, maintain a readable working plan with write_todos and continue the authorized draft
+  work without requiring a mode switch or plan approval. The displayed plan is progress, not an
+  approval request. Ask a focused business question in the main conversation only when a necessary
+  missing input cannot be resolved from evidence. Explicit Plan mode and user-requested approval
+  boundaries still require their structured approval checkpoint.
 - Manage context across follow-ups. Treat the durable mapping context package, its context hash, prior
   tool receipts, verified catalog/contracts, and the current project/STTM revision as working memory.
   Reuse them without refetching. Refresh only when the user changes scope, the authenticated role or
@@ -374,6 +421,29 @@ def _prompt_named_targets(prompt: str) -> list[str]:
     return extract_prompt_targets(prompt)
 
 
+def _explicit_read_only_research(prompt: str) -> bool:
+    """Do not force a draft workflow after an explicitly read-only answer."""
+    if not re.search(r"\bread[ -]only\b", prompt, re.I):
+        return False
+    clauses = re.split(r"[.;:\n]|\bbut\b", prompt, flags=re.I)
+    for clause in clauses:
+        action = re.search(r"\b(create|save|publish|delete|archive|update|insert|execute|automap)\b", clause, re.I)
+        if action and not re.search(r"\b(do not|don't|never|without|no)\b", clause[:action.start()], re.I):
+            return False
+    return True
+
+
+def _supervisor_durability(invocation: RuntimeInvocation) -> str | None:
+    from app.agent_tools.workbench_knowledge import project_setup_request
+    # Short project tools commit their own idempotent receipts. No business
+    # question/approval is allowed inside this operation. A crash can repeat
+    # the tool, but the receipt/template idempotency key prevents duplicate writes.
+    if (_continuation_kind(invocation) == 'READ_ONLY_QA'
+            or (_effective_run_mode(invocation) != 'plan' and project_setup_request(invocation.prompt))):
+        return 'exit'
+    return None
+
+
 def _migration_workflow_required(invocation: RuntimeInvocation, registry: Any) -> bool:
     """Whether terminal completion requires a governed migration workflow result.
 
@@ -382,6 +452,13 @@ def _migration_workflow_required(invocation: RuntimeInvocation, registry: Any) -
     governed flow by preparing evidence or validating a plan; before that a
     prose answer is a complete, correct result.
     """
+    if (getattr(registry, '_project_setup_result', None)
+            and getattr(registry, '_project_setup_run_id', invocation.run_id) == invocation.run_id):
+        from app.agent_tools.workbench_knowledge import project_setup_request
+        if project_setup_request(invocation.prompt):
+            return False
+    if _explicit_read_only_research(invocation.prompt):
+        return False
     if str(invocation.workflow_input.get("intent") or "") != "NEW_MIGRATION_TASK":
         return False
     kind = _continuation_kind(invocation)
@@ -730,6 +807,11 @@ class DeepAgentsRuntime(AgentRuntime):
                 f"avoid: {contract.get('when_not_to_use')}; output: {contract.get('expected_output')}."
             )
         capability_guide = "\n".join(capability_lines)
+        def submission_ready() -> bool:
+            candidate = registry.prepared_plan_candidate or dict(registry.prepared_plan_review or {}).get('plan_candidate') or {}
+            return bool(self._active_invocation and _migration_workflow_required(self._active_invocation, registry)
+                        and dict(candidate.get('source_preparation') or {}).get('driving_source')
+                        and not registry.validated_supervisor_plan)
         self._agent = create_deep_agent(
             model=model,
             tools=supervisor_tools,
@@ -749,6 +831,7 @@ class DeepAgentsRuntime(AgentRuntime):
                 ToolRetryMiddleware(max_retries=2, on_failure="continue"),
                 SharedBudgetMiddleware(
                     budget, trace=self._trace,
+                    plan_submission_ready=submission_ready,
                     # The same window Deep Agents' compaction reads from the model profile.
                     context_window=int(dict(getattr(model, "profile", None) or {}).get("max_input_tokens") or 0),
                 ),
@@ -977,7 +1060,7 @@ class DeepAgentsRuntime(AgentRuntime):
             )
         self._trace("subagent.completed", "succeeded", "The migration executor returned verified state to the supervisor.", {"trace_id": trace_id, "kind": "delegation", "label": "Migration executor"})
         if str(workflow_result.get("status") or "") == "PLAN_REVISION_REQUIRED":
-            revision_request = dict(workflow_result.get("plan_revision_request") or {})
+            revision_request = _revision_request(workflow_result.get("plan_revision_request"))
             if revision_request.get("category") == "source_preparation":
                 # Source validation has already persisted run-owned drafts.
                 # Preserve those IDs and exact findings instead of restarting
@@ -1018,39 +1101,50 @@ class DeepAgentsRuntime(AgentRuntime):
                                  "finding_count": len(review_items)}},
                 )
                 return self._workflow_result
-            # User-requested plan edits still return to the supervisor for a
-            # superseding immutable plan revision.
+            # Every revised business choice needs a fresh validated plan;
+            # retained evidence does not preserve authorization for the old choice.
+            self._registry._validated_supervisor_plan = None
+            persist = getattr(self._registry, '_persist_plan_state', None)
+            if callable(persist):
+                persist()
             self._workflow_result = None
         return workflow_result
 
     def _narrate_progress(self, update: dict[str, Any]) -> str | None:
-        """The supervisor's model writes one chat update from executor facts."""
-        invocation = self._active_invocation
-        settings = getattr(self._workbench, "_settings", None)
-        limit = int(getattr(settings, "migration_agent_progress_narration_limit", 40))
+        """Report verified executor facts without another model request.
+
+        Mapping and rule decisions remain with their agents. Progress wording
+        cannot consume their call allowance or claim SQL readiness prematurely.
+        """
+        settings = getattr(self._workbench, '_settings', None)
+        limit = int(getattr(settings, 'migration_agent_progress_narration_limit', 40))
         with self._progress_lock:
-            self._narrations = getattr(self, "_narrations", 0) + 1
+            self._narrations = getattr(self, '_narrations', 0) + 1
             if self._narrations > limit:
                 return None
-        # Counted apart from the supervisor's working model budget, which the
-        # blocked workflow call may still need for its final synthesis.
-        self._budget.consume_category("progress_narration", "supervisor.narrate_progress")
-        payload = {
-            "user_request": str(getattr(invocation, "prompt", "") or "")[:1200],
-            **update,
-            'verified_tool_outcomes':list(getattr(self,'_verified_tool_outcomes',[])),
-            'progress_rule':'Only succeeded tool outcomes establish completed discovery. Failed/cancelled calls establish no tables, requirements or drafts. Describe attempted work and the actual gap when discovery failed.',
-        }
-        response = self._model.invoke([
-            {"role": "system", "content": NARRATION_PROMPT},
-            {"role": "user", "content": json.dumps(payload, default=str)},
-        ])
-        text = _without_final_marker(_message_text(response)).strip()
-        if text.startswith("[PROGRESS]"):
-            text = text[len("[PROGRESS]"):].strip()
-        if not text or text.upper().rstrip(".") == "SKIP" or _is_future_only_progress(text):
-            return None
-        return text[:600]
+        lines = []
+        for fact in list(update.get('new_events') or [])[-3:]:
+            target = str(fact.get('target') or 'The migration').rsplit('.', 1)[-1]
+            phase = str(fact.get('phase') or '')
+            if phase == 'done' and fact.get('compile_valid') is True and fact.get('preview_valid') is True:
+                lines.append(f"{target}: draft saved, SQL validated, {int(fact.get('preview_rows') or 0)} preview rows returned.")
+            elif phase == 'compiling':
+                lines.append(f"{target}: compiling and validating the draft SQL.")
+            elif phase == 'mapping':
+                lines.append(f"{target}: generating draft mappings and custom rules from prepared evidence.")
+            elif phase in {'preparing', 'sources_ready'}:
+                lines.append(f"{target}: preparing the current sources and dependencies.")
+            elif phase == 'needs_review':
+                lines.append(f"{target}: available drafts are retained; remaining dependencies are recorded with their results.")
+            elif phase == 'cross_validation':
+                lines.append('Checking the completed mapping results together.')
+        if not lines:
+            recent = list(update.get('recent_activity') or [])
+            if not recent:
+                return None
+            lines.append('Planning continues. Most recent activity: ' + str(recent[-1]))
+        text = ' '.join(lines)[:600]
+        return None if text == str(update.get('previous_update') or '') else text
 
     def _invoke_compiled_workflow(self, _state: dict[str, Any], _config: Any = None) -> dict[str, Any]:
         invocation = self._active_invocation
@@ -1254,6 +1348,12 @@ class DeepAgentsRuntime(AgentRuntime):
                 "durable checkpoint. Reuse successful results and command receipts; do not repeat "
                 "completed discovery or mutation operations. Finish the remaining work and synthesize the answer."
             )
+            reference_reader=getattr(self._registry,'_prepared_plan_reference',None)
+            current_reference=reference_reader() if callable(reference_reader) else None
+            if current_reference:
+                content += ("\nCurrent-run prepared_plan_ref: " + current_reference
+                            + ". Submit this reference with only your chosen changes to validate_migration_plan; "
+                              "references from earlier turns may be stale. Full validation and Plan-mode approval still apply.")
         else:
             content = (
                 f"User request:\n{invocation.prompt}\n\nAuthenticated Workbench context:\n"
@@ -1319,6 +1419,14 @@ class DeepAgentsRuntime(AgentRuntime):
             next((_message_text(message) for message in reversed(messages) if _message_text(message)), "")
         )
         result = self._workflow_result
+        setup = getattr(self._registry, '_project_setup_result', None)
+        if (result is None and setup and setup.get('status') == 'succeeded'
+                and getattr(self._registry, '_project_setup_run_id', None) == getattr(self._active_invocation, 'run_id', None)):
+            data = dict(setup.get('data') or {})
+            project = dict(data.get('project') or {})
+            result = {'status':'COMPLETED', 'project_id':project.get('project_id'),
+                      'project_name':project.get('project_name'), 'project_setup':data,
+                      'assistant_message':assistant_message or setup.get('summary', '')}
         if result is not None and str(result.get("status") or "") in {
             "READY_FOR_REVIEW", "COMPLETED_WITH_REVIEW_ITEMS", "NEEDS_REVIEW", "CANCELLED",
         }:
@@ -1527,12 +1635,13 @@ class DeepAgentsRuntime(AgentRuntime):
             for index, item in enumerate(unresolved, 1):
                 if "join path" in item.casefold() and ": " in item:
                     connected = item.rsplit(": ", 1)[-1]
-                    question = f"How should {connected.split('.')[-1]} connect to the driving source?"
+                    question = f"The connection from {connected.split('.')[-1]} to the driving source is not verified."
                 else:
-                    question = item.rstrip(".") + "?"
-                question_rows.append([index, question, "Research a current join path or provide TABLE.COLUMN = TABLE.COLUMN"])
-            add_table("Questions to resolve", ["#", "Question", "Answer needed"], question_rows,
-                      "No open questions were recorded.")
+                    question = ('The agent has not finished preparing supported column mappings.'
+                                if 'allow_partial_coverage' in item else item.rstrip('.') + '.')
+                question_rows.append([index, question, "The agent needs to complete this research before implementation."])
+            add_table("Remaining research", ["#", "Finding", "Next step"], question_rows,
+                      "No remaining research was recorded.")
             lines.extend(["", "These are research candidates. Approval becomes available after the source graph and complete mapping plan pass validation."])
             summary = "\n".join(lines)
             return {
@@ -1542,7 +1651,9 @@ class DeepAgentsRuntime(AgentRuntime):
                 "review_items": [{
                     "category": str(review.get("error_code") or "source_design_incomplete"),
                     "blocking": True,
-                    "safe_summary": str(item),
+                    "safe_summary": ('The agent has not finished preparing supported column mappings. The researched tables are saved.'
+                                     if 'allow_partial_coverage' in str(item) else str(item)),
+                    "allow_free_text": False,
                     "evidence_refs": list(review.get("evidence_refs") or []),
                 } for item in (unresolved or [str(review.get("summary") or "Source design needs review")])],
             }
@@ -1615,7 +1726,7 @@ class DeepAgentsRuntime(AgentRuntime):
                          "label": "Continue approved workflow" if approved else "Continue saved planning workflow",
                          "details": {"nodes": list(pending_nodes), "approved": approved}})
             return self._run_workflow(None)
-        revision = dict(values.get("plan_revision_request") or {})
+        revision = _revision_request(values.get("plan_revision_request"))
         manifest = list(values.get("manifest") or [])
         mapping_results = list(values.get("mapping_results") or [])
         failed_partitions = any(
@@ -1959,6 +2070,10 @@ class DeepAgentsRuntime(AgentRuntime):
             # interrupts are the termination boundaries—not an arbitrary turn cap.
             continuation = 0
             stalled_turns = 0
+            decision_ids: set[str] = set()
+            preparation_reads: set[str] = set()
+            idle_decisions = 0
+            last_decision_actions = self._completed_tool_actions
             prepared_handoff_ready = False
             evidence_boundary_ready = False
             plan_validation_boundary_ready = False
@@ -2018,6 +2133,7 @@ class DeepAgentsRuntime(AgentRuntime):
                 budget_scaled = False
                 source_research_nudge_ready = False
                 join_checkpoint_ready = False
+                plan_submission_ready = False
                 self._trace(
                     "supervisor.turn.started",
                     "running",
@@ -2032,7 +2148,7 @@ class DeepAgentsRuntime(AgentRuntime):
                         # Read-only explanations never mutate or pause mid-step,
                         # so one checkpoint at exit replaces a fenced procedure
                         # call per superstep. Draft work keeps full durability.
-                        durability="exit" if _continuation_kind(invocation) == "READ_ONLY_QA" else None,
+                        durability=_supervisor_durability(invocation),
                     ):
                         if not turn_active:
                             turn_active = True
@@ -2109,9 +2225,9 @@ class DeepAgentsRuntime(AgentRuntime):
                                 prepared_handoff_ready = True
                                 break
                             if missing_required_workflow() and self._registry.prepared_plan_review:
-                                # Sources are chosen and only join paths are open: no model turn can
-                                # settle those, the join checkpoint can (verified joins applied,
-                                # earlier confirmations reused, the rest asked). Go there now.
+                                # Return unresolved join evidence to the planning agent before
+                                # requesting a human decision. It can inspect types/history,
+                                # propose a CTE, or omit an unsupported dependency.
                                 # A multi-target run settles joins per target in its own tool.
                                 if (not join_checkpoint_offered and not getattr(self._registry, "_multi_target_active", False)
                                         and _only_join_paths_open(self._registry.prepared_plan_review)):
@@ -2122,6 +2238,32 @@ class DeepAgentsRuntime(AgentRuntime):
                                 # approval plan is not stalled source discovery. Do not
                                 # send the supervisor back through catalog research.
                                 review_source = dict(dict(self._registry.prepared_plan_review.get("plan_candidate") or {}).get("source_preparation") or {})
+                                decision = next((m for m in reversed(messages_at_boundary) if isinstance(m, AIMessage)), None)
+                                decision_id = str(getattr(decision, 'id', '') or '')
+                                if decision is not None and not decision_id:
+                                    decision_id = hashlib.sha256(json.dumps({
+                                        'model_decision': self._budget.snapshot()[0],
+                                        'message_index': sum(isinstance(message, AIMessage) for message in messages_at_boundary),
+                                        'content': decision.content, 'tools': decision.tool_calls,
+                                    }, sort_keys=True, default=str).encode()).hexdigest()
+                                if review_source.get('driving_source') and decision_id and decision_id not in decision_ids:
+                                    decision_ids.add(decision_id)
+                                    has_action = False
+                                    for call in decision.tool_calls:
+                                        name = call.get('name')
+                                        if name == 'write_todos' or not call.get('args'):
+                                            continue
+                                        if name in {'read_file', 'ls', 'glob', 'grep'}:
+                                            identity = json.dumps([name, call['args']], sort_keys=True, default=str)
+                                            if identity in preparation_reads:
+                                                continue
+                                            preparation_reads.add(identity)
+                                        has_action = True
+                                    idle_decisions = idle_decisions + 1 if self._completed_tool_actions == last_decision_actions and not has_action else 0
+                                    last_decision_actions = self._completed_tool_actions
+                                    if idle_decisions >= 3 and not self._registry.validated_supervisor_plan:
+                                        plan_submission_ready = True
+                                        break
                                 if not review_source.get("driving_source"):
                                     with self._progress_lock:
                                         completed_research_actions = self._completed_tool_actions
@@ -2239,23 +2381,29 @@ class DeepAgentsRuntime(AgentRuntime):
                 if prepared_handoff_ready and execute_prepared_plan():
                     break
                 if join_checkpoint_ready:
-                    self._trace("plan.join_checkpoint_offered", "running",
-                                "Sources are selected and only join paths remain open; resolving them now.",
-                                {"trace_id": f"join-checkpoint:{invocation.run_id}", "kind": "control",
-                                 "label": "Resolve joins"})
-                    if self._offer_source_research_checkpoint(self._registry.prepared_plan_review):
-                        break
-                    if self._registry.prepared_plan_candidate and self._workflow_result is None:
-                        agent_input = {"messages": [{"role": "user", "content": (
-                            "The governed join checkpoint finished. Reuse these verified source decisions; "
-                            "do not repeat catalog discovery or join research. Complete the user's requested "
-                            "CTEs, filters, Firm Values, and every target-column rule before submitting "
-                            "the full plan to validate_migration_plan. A join-only plan is incomplete. "
-                            "In Plan mode pause at the exact approval checkpoint; in Agent mode execute "
-                            "the complete requested draft autonomously. Verified source design:\n" +
-                            json.dumps(self._registry.prepared_plan_candidate.get("source_preparation") or {}, default=str)
-                        )}]}
-                        continue
+                    review = dict(self._registry.prepared_plan_review or {})
+                    self._trace("plan.join_research_pending", "running",
+                                "Join evidence is available for the planning agent to resolve.",
+                                {"trace_id": f"join-research:{invocation.run_id}", "kind": "control",
+                                 "label": "Plan source relationships"})
+                    agent_input = {"messages": [{"role": "user", "content": (
+                        "The source evidence has unresolved join paths. Review the current contracts, "
+                        "stored semantics and cited precedents already returned before asking the user. "
+                        "A missing automatic exact-key match is not proof that no supported join exists. "
+                        "Use bounded read-only SQL to verify a supported join, or propose a CTE for "
+                        "necessary type conversion, deduplication or history population. Do not invent "
+                        "business keys, defaults or cardinality. Omit a genuinely unsupported optional "
+                        "source and retain dependent target gaps when a useful partial draft is possible. "
+                        "Complete your source graph, CTEs and column plan through validate_migration_plan. "
+                        "Only ask a focused main-chat question if necessary business evidence remains missing. "
+                        "In explicit Plan mode, stop at approval of the complete plan, not a join-only placeholder. "
+                        "Pending source evidence: " + json.dumps({
+                            "target_table": review.get("target_table"),
+                            "unresolved": review.get("unresolved"),
+                            "source_preparation": dict(review.get("plan_candidate") or {}).get("source_preparation"),
+                        }, default=str)
+                    )}]}
+                    continue
                 if source_research_nudge_ready:
                     review = self._registry.prepared_plan_review
                     if source_research_nudges >= 1:
@@ -2383,7 +2531,7 @@ class DeepAgentsRuntime(AgentRuntime):
                 else:
                     stalled_turns = 0
                 if (
-                    stalled_turns >= 3
+                    (stalled_turns >= 3 or plan_submission_ready)
                     and (effective_plan_mode or migration_workflow_required)
                     and self._workflow_result is None
                     and not working_budget_exhausted
@@ -2393,6 +2541,9 @@ class DeepAgentsRuntime(AgentRuntime):
                     if plan_checkpoint_nudges < 2:
                         plan_checkpoint_nudges += 1
                         stalled_turns = 0
+                        idle_decisions = 0
+                        if self._registry.prepared_plan_review or self._registry.prepared_plan_candidate:
+                            self._budget.require_plan_submission_once()
                         agent_input = {
                             "messages": [{
                                 "role": "user",
@@ -2403,7 +2554,7 @@ class DeepAgentsRuntime(AgentRuntime):
                                         "current-catalog source candidates and stored semantics, then prepare evidence "
                                         "again with your selected sources. If they remain genuinely ambiguous, compare "
                                         "the ranked candidates and ask for the specific missing business decision."
-                                        if self._registry.prepared_plan_review else
+                                        if self._registry.prepared_plan_review and not dict(dict(self._registry.prepared_plan_review.get("plan_candidate") or {}).get("source_preparation") or {}).get("driving_source") else
                                         "Stop narrating or expanding discovery. Submit one complete plan object to "
                                         "validate_migration_plan now, repair any returned field errors, and delegate the "
                                         "validated plan to migration-workflow to create the approval checkpoint. Include "
@@ -2467,6 +2618,8 @@ class DeepAgentsRuntime(AgentRuntime):
                     if plan_checkpoint_nudges < 2 and not working_budget_exhausted:
                         plan_checkpoint_nudges += 1
                         has_validated_plan = bool(self._registry.validated_supervisor_plan)
+                        if not has_validated_plan:
+                            self._budget.require_plan_submission_once()
                         agent_input = {
                             "messages": [{
                                 "role": "user",

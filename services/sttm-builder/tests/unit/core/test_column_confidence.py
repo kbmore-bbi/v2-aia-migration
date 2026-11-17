@@ -110,7 +110,7 @@ def test_identifiers_match_across_naming_styles_of_client_copies() -> None:
     assert "CONTACTS.OWNER_NAME" in score_column(row, [other])["reasons"][-1]
 
 
-def test_uncorroborated_drafts_are_confirmed_together_but_disagreements_stay_separate() -> None:
+def test_supported_drafts_need_no_confirmation_but_conflicts_and_missing_bindings_remain() -> None:
     from app.agent_tools.workbench import WorkbenchWorkflowHandlers
 
     rows = [
@@ -128,6 +128,5 @@ def test_uncorroborated_drafts_are_confirmed_together_but_disagreements_stay_sep
     result = WorkbenchWorkflowHandlers._batch_uncorroborated_reviews(reviews, rows, "DB.T.HOUSEHOLD")
     singles = [item["details"].get("target_column") for item in result if item["details"].get("target_column")]
     assert singles == ["C", "D"]
-    batch = next(item for item in result if item["details"].get("target_columns"))
-    assert batch["details"]["target_columns"] == ["B", "A"] and batch["blocking"] is False
-    assert "T.B" in batch["safe_summary"] and "HOUSEHOLD" in batch["safe_summary"]
+    assert len(result) == 2
+    assert not any(item["details"].get("target_columns") for item in result)

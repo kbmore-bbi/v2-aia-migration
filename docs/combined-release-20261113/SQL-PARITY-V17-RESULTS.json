@@ -1,0 +1,22 @@
+{
+  "release": "v17",
+  "regressions": {
+    "publication_compiler_passed": 194,
+    "snapshot_autosave_passed": 19,
+    "frontend_passed": 562,
+    "current_typescript": "passed",
+    "reconstructed_baseline_3_typescript": "passed"
+  },
+  "browser": {
+    "auto_off_nonempty": true,
+    "auto_on_nonempty": true,
+    "mapping_summary_exact": true,
+    "sql_characters": 3592,
+    "errors": []
+  },
+  "publication_validation": "real server capture/validator with test SQL session; no native publication performed",
+  "config_changes": [],
+  "new_tables": [],
+  "scope": "SQL parity fixed; existing provisional SQL behavior inspected and retained",
+  "prior_limitations": "Other unfinished standalone actions and prior SPCS/performance acceptance remain unchanged"
+}

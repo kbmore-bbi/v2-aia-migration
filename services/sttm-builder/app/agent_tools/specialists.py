@@ -205,7 +205,43 @@ class CortexSpecialistAdapter:
         return self._invoke(self._source_mapping_agent, "source_mapping", request)
 
     def transformation_rule(self, request: SpecialistRequest) -> SpecialistResponse:
-        return self._invoke(self._transformation_rule_agent, "transformation_rule", request)
+        from concurrent.futures import ThreadPoolExecutor
+        from app.core.agent_payload_budget import AgentPayloadBudgetError
+        groups = [request.target_columns[index:index + 8] for index in range(0, len(request.target_columns), 8)]
+        def run(columns):
+            selected = {name.upper() for name in columns}
+            scoped = request.model_copy(update={
+                'target_columns': columns,
+                'target_contract': {**request.target_contract, 'columns': [item for item in request.target_contract.get('columns') or []
+                    if str(item.get('name') or '').upper() in selected]},
+                'current_mapping_rows': [row for row in request.current_mapping_rows if str(row.get('target_column') or '').upper() in selected],
+                'target_mapping_patterns': [row for row in request.target_mapping_patterns if str(row.get('target_column') or '').upper() in selected],
+            })
+            try:
+                return self._invoke(self._transformation_rule_agent, 'transformation_rule', scoped)
+            except AgentPayloadBudgetError:
+                # This exception precedes POST. Only undispatched work splits;
+                # uncertain transport/model calls are never replayed here.
+                if len(columns) == 1:
+                    return SpecialistResponse(decisions=[SpecialistDecision(target_column=columns[0],decision='unresolved',confidence=0,
+                        decision_reason='The essential current rule contract does not fit the serialized message limit.',
+                        missing_dependencies=['rule_context_budget'])])
+                middle = len(columns) // 2
+                parts = [run(columns[:middle]), run(columns[middle:])]
+                return SpecialistResponse(decisions=[d for part in parts for d in part.decisions],
+                    review_items=[item for part in parts for item in part.review_items],
+                    raw_trace_ids=[ref for part in parts for ref in [part.raw_trace_id,*part.raw_trace_ids] if ref])
+            except MalformedAgentResultError:
+                return SpecialistResponse(decisions=[SpecialistDecision(target_column=name,decision='unresolved',confidence=0,
+                    decision_reason='No valid structured rule was returned for this target.',
+                    missing_dependencies=['valid_transformation_decision']) for name in columns])
+        if not groups:
+            return SpecialistResponse()
+        with ThreadPoolExecutor(max_workers=min(5,len(groups))) as pool:
+            responses = list(pool.map(run, groups))
+        return SpecialistResponse(decisions=[d for response in responses for d in response.decisions],
+            review_items=[item for response in responses for item in response.review_items],
+            raw_trace_ids=list(dict.fromkeys(ref for response in responses for ref in [response.raw_trace_id,*response.raw_trace_ids] if ref)))
 
     def map_targets(self, request: SpecialistRequest, *, max_workers: int, before_call, transform: bool = True):
         from concurrent.futures import ThreadPoolExecutor
@@ -286,8 +322,8 @@ class CortexSpecialistAdapter:
                 for trace in [response.raw_trace_id, *response.raw_trace_ids] if trace)))
         complex_columns = [d.target_column for d in merged.decisions
                            if d.requires_transformation or
-                           (d.mapping_classification in {"derived", "many_to_one"} and not d.expression) or
-                           (len(d.source_columns) > 1 and not d.expression)]
+                           d.mapping_classification in {"derived", "many_to_one"} or
+                           len(d.source_columns) > 1]
         transformed = SpecialistResponse()
         if complex_columns and transform:
             try:
@@ -317,7 +353,9 @@ class CortexSpecialistAdapter:
         if not agent:
             raise ValueError(f"The {specialty} Cortex Agent is not configured")
         payload = (self._source_mapping_payload(request)
-                   if specialty == "source_mapping" and request.target_contract.get("target_table") else {
+                   if specialty == "source_mapping" and request.target_contract.get("target_table") else
+                   self._transformation_payload(request)
+                   if specialty == "transformation_rule" and request.target_contract.get("target_table") else {
             "contract_version": "1.0",
             "specialty": specialty,
             "request": request.model_dump(mode="json"),
@@ -349,9 +387,19 @@ class CortexSpecialistAdapter:
             ],
         })
         from contextlib import nullcontext
+        messages = [{"role": "user", "content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False)}]}]
+        if specialty == 'transformation_rule' and request.target_contract.get('target_table'):
+            from app.core.automap_input_budget import fit_optional_history, INPUT_HARD_LIMIT
+            import logging
+            logging.getLogger(__name__).info('Deep transformation packet targets=%s section_chars=%s',
+                len(request.target_columns), {key: len(json.dumps(value, ensure_ascii=False, default=str))
+                    for key, value in payload.get('context', {}).items()})
+            messages, _coverage = fit_optional_history(payload,
+                lambda packet: [{"role": "user", "content": [{"type": "text", "text": json.dumps(packet, ensure_ascii=False)}]}],
+                max_chars=INPUT_HARD_LIMIT, max_bytes=INPUT_HARD_LIMIT)
         with self._slots, (self._capacity_pool.acquire(project_id=request.project_id) if self._capacity_pool else nullcontext()):
             text, thread_id, raw = self._client.run_detailed(
-                [{"role": "user", "content": [{"type": "text", "text": json.dumps(payload)}]}],
+                messages,
                 agent=agent,
             )
         try:
@@ -366,6 +414,91 @@ class CortexSpecialistAdapter:
         if response.raw_trace_id is None:
             response.raw_trace_id = thread_id
         return response
+
+    @staticmethod
+    def _transformation_payload(request: SpecialistRequest) -> dict[str, Any]:
+        """Use the deployed rule agent's actual TRANSFORM contract.
+
+        A generic Deep response schema is not its input protocol. Keep source
+        selections, complete retained expressions and current CTE contracts in
+        the fields its instruction spec reads, without duplicating the workspace.
+        """
+        from hashlib import sha256
+        from app.schema.sttm_builder import TransformationResult
+        payload = CortexSpecialistAdapter._source_mapping_payload(request)
+        payload['operation'] = 'sttm.transform'
+        context = payload['context']
+        context.pop('workspace_context', None)
+        # Recipes are projected once below. The source envelope's learning
+        # context otherwise repeats every historical SQL body, including
+        # unrelated target recipes, before final sizing.
+        context.get('learning_context', {}).pop('target_mapping_patterns', None)
+        context['semantic_context'] = request.stored_semantic_context.get('semantic_context') or []
+        from copy import deepcopy
+        semantics = deepcopy(request.stored_semantic_context)
+        projection = semantics.get('mapping_projection') or {}
+        omitted = []
+        for table in projection.get('tables') or []:
+            native = table.get('semantic_view')
+            if isinstance(native, dict):
+                for field in ('ddl', 'yaml'):
+                    if field in native:
+                        native.pop(field)
+                        omitted.append('redundant_native_semantic_' + field)
+        for derived in projection.get('derived_sources') or []:
+            # The checked SQL, outputs, grain, lineage and population remain.
+            # query_scope is a duplicate compiler AST, not extra business meaning.
+            if derived.pop('query_scope', None) is not None:
+                omitted.append('redundant_compiler_ast')
+        if omitted:
+            semantics['projection_reductions'] = sorted(set(omitted))
+        context['source_semantics'] = semantics
+        # The compact mapping projection is authoritative; do not send a
+        # second copy through semantic_context when already present here.
+        if request.stored_semantic_context.get('mapping_projection'):
+            context['semantic_context'] = []
+        context['target_semantics'] = request.target_contract
+        context['cte_dependencies'] = request.derived_outputs
+        context['approved_values'] = request.project_value_placeholders
+        requested = {name.upper() for name in request.target_columns}
+        context['mapping_evidence'] = {name: {'patterns': [item for item in request.target_mapping_patterns
+            if str(item.get('target_column') or '').upper() == name.upper()]} for name in request.target_columns}
+        context['population_contract'] = {'relationships': request.relationship_graph,
+                                          'filters': request.query_rules, 'grain': request.intended_grain}
+        by_target = {str(row.get('target_column') or '').upper(): row
+                     for row in request.current_mapping_rows}
+        for attribute in payload['data']['attributes']:
+            name = attribute['target_attribute']
+            row = dict(by_target.get(name.upper()) or {})
+            columns = list(row.get('source_columns') or [])
+            candidate_id = sha256(f'{request.run_id}:{request.step_id}:{name}'.encode()).hexdigest()[:24]
+            planned = [item for item in request.target_mapping_patterns if item.get('evidence_source') == 'current_plan'
+                       and str(item.get('target_column') or '').upper() == name.upper()]
+            planned_columns = list(dict.fromkeys(str(ref) for item in planned for ref in item.get('source_columns') or []))
+            planned_rules = [str(item.get('transformation') or item.get('expression') or '').strip() for item in planned]
+            attribute['selected_mapping'] = {
+                **row, 'current_plan_candidates': planned,
+                'admitted_source_attributes': list(dict.fromkeys([*columns,*planned_columns])),
+                'rule_candidate_id': candidate_id,
+                'source_attributes': columns, 'source_dependencies': columns,
+                'rule_intent': {'description': row.get('confidence_reason') or row.get('decision_reason')
+                                or request.original_request,
+                                'required_columns': list(dict.fromkeys([*columns,*planned_columns])),
+                                'current_plan_rules': [rule for rule in planned_rules if rule]},
+            }
+        payload['data']['intent'] = 'TRANSFORM'
+        payload['data']['message'] = (
+            'Generate one executable scalar SQL expression for every requested target. '
+            'Return data.result.rules using the TRANSFORM response contract. '
+            'A category such as CAST, Direct or Custom is intent, never a column or executable rule. '
+            'The current approved plan candidates express user intent and override source-agent naming guesses. '
+            'Use complete retained candidate expressions when supported by current contracts. '
+            'Preserve current CTE output boundaries and approved Value placeholders. '
+            'Return numeric confidence_score, exact target_attribute and rule_candidate_id. '
+            'If business inputs are absent, identify the dependency; do not invent a literal. '
+            + (request.original_request or ''))
+        payload['output_contract'] = TransformationResult.model_json_schema()
+        return payload
 
     @staticmethod
     def _parse_transformation_response(raw: Any, text: str,
@@ -408,7 +541,9 @@ class CortexSpecialistAdapter:
                 target_column=target, decision="mapped", expression=expression,
                 # The Workbench rule contract carries no score; start neutral and
                 # let evidence scoring (column_confidence) decide.
-                confidence=float(item.get("confidence") or item.get("confidence_score") or 0.5),
+                confidence=float(item.get("confidence") if item.get("confidence") is not None else
+                                 item.get("confidence_score") if item.get("confidence_score") is not None else 0.5),
+                source_columns=list(item.get("source_dependencies") or []),
                 decision_reason=str(item.get("description") or "Workbench transformation rule candidate"),
                 evidence_ids_used=list(item.get("used_inference_ids") or [])
                     + list(item.get("used_recommendation_ids") or []),
@@ -541,8 +676,25 @@ class CortexSpecialistAdapter:
             target = requested.get(target_name.upper()) or requested.get(target_name.rsplit(".", 1)[-1].upper())
             if not target:
                 continue
+            rule = str(mapping.preprocessing_rule or "").strip()
+            complex_rule = bool((rule and rule.lower() not in {"direct", "source", "value", "none"})
+                                or mapping.rule_intent or mapping.preprocessing_nl_rule
+                                or str(mapping.preprocessing_rule_type or '').lower() == 'custom')
+            if mapping.mapping_mode == "constant" and mapping.constant_value is not None and not complex_rule:
+                from app.core.mapping_sql import MappingSqlService
+                target_type = next((str(item.get("data_type") or item.get("type") or "")
+                                    for item in request.target_contract.get("columns") or []
+                                    if str(item.get("name") or "").upper() == target.upper()), "")
+                decisions.append(SpecialistDecision(
+                    target_column=target, decision="mapped",
+                    expression=MappingSqlService._compile_constant(mapping.constant_value, target_type),
+                    confidence=mapping.confidence_score,
+                    decision_reason=str(mapping.confidence_reason or "Source specialist selected a constant."),
+                    evidence_ids_used=list(mapping.used_inference_ids) + list(mapping.used_recommendation_ids),
+                    learning_ids_used=list(mapping.used_learning_ids), mapping_classification="constant"))
+                continue
             firm_value = firm_values.get(re.sub(r"[^A-Z0-9]", "", str(mapping.attribute_name or "").upper()))
-            if mapping.mapping_mode == "attribute" and firm_value and not mapping.source_attributes:
+            if mapping.mapping_mode == "attribute" and firm_value and not mapping.source_attributes and not complex_rule:
                 # Auto Map bound the column to one of the project's firm values.
                 decisions.append(SpecialistDecision(
                     target_column=target, decision="mapped", expression=f"${firm_value}",
@@ -567,18 +719,20 @@ class CortexSpecialistAdapter:
                         break
             mode = mapping.mapping_mode
             confidence = mapping.confidence_score
-            rule = str(mapping.preprocessing_rule or "").strip()
             # Workbench can return a UI rule name (for example, Concatenate)
             # instead of executable SQL. Let the transformation specialist
             # turn such labels into an expression before compilation.
-            rule_is_label = bool(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_ ]*", rule))
-            complex_rule = bool(rule and rule.lower() not in {"direct", "source", "value", "none"})
+            rule_is_label = bool(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_ ]*", rule)) and rule.upper() not in {
+                "NULL", "TRUE", "FALSE", "CURRENT_DATE", "CURRENT_TIMESTAMP"}
+            value_rule = bool(firm_value and mapping.mapping_mode == "attribute" and not source_refs and complex_rule)
             missing = [] if valid_sources else ["current_source_contract"] if source_refs else []
-            if mode != "source" and not valid_sources:
+            if mode != "source" and not valid_sources and not value_rule:
                 missing.append("value_or_attribute_binding")
-            mapped = valid_sources and confidence > 0
+            mapped = (valid_sources or value_rule) and confidence > 0
             reason = str(mapping.confidence_reason or mapping.unmatched_reason or
                          "Workbench source mapping candidate")
+            if complex_rule and rule_is_label:
+                reason += f" Requested rule: {rule}."
             if valid_sources and not source_refs:
                 reason = f"Provisional best candidate from Auto Map. {reason}"
             decisions.append(SpecialistDecision(target_column=target,
@@ -588,11 +742,13 @@ class CortexSpecialistAdapter:
                 confidence=confidence, decision_reason=reason,
                 evidence_ids_used=list(mapping.used_inference_ids) + list(mapping.used_recommendation_ids),
                 learning_ids_used=list(mapping.used_learning_ids),
+                assumptions=([mapping.preprocessing_nl_rule] if mapping.preprocessing_nl_rule else []) + (
+                    ['Requested rule intent: ' + json.dumps(mapping.rule_intent, sort_keys=True)] if mapping.rule_intent else []),
                 missing_dependencies=missing,
-                # Auto Map already supplied its proposed transformation.
-                # Compile and preview validate that SQL; a second agent is
-                # needed only when no usable rule was returned.
-                requires_transformation=bool(mapped and complex_rule and rule_is_label),
+                # A source-stage expression remains a proposal. The rule
+                # specialist must confirm it before compilation, including
+                # expressions already returned as SQL rather than labels.
+                requires_transformation=bool(mapped and complex_rule),
                 mapping_classification=("derived" if complex_rule else "direct") if mapped else "unresolved"))
             if confidence < review_confidence or not mapped:
                 candidates = []

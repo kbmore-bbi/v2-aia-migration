@@ -783,7 +783,7 @@ def test_close_verified_candidates_pause_with_immutable_ranked_choices() -> None
     assert completed["migration_plan"]["source_preparation"]["driving_source"] == "DB.SRC.PARTY"
 
 
-def test_historical_firm_value_requires_current_answer_before_plan_approval() -> None:
+def test_historical_firm_value_is_a_dependency_without_a_fake_text_question() -> None:
     saver = InMemorySaver()
     graph = build_migration_graph(checkpointer=saver)
     config = {"configurable": {"thread_id": "firm-binding-run"}}
@@ -815,18 +815,14 @@ def test_historical_firm_value_requires_current_answer_before_plan_approval() ->
         },
     }, config=config)
     prompt = first["__interrupt__"][0].value
-    assert prompt["category"] == "confidence_gate"
-    assert prompt["recommended_choice_id"] is None
-    assert prompt["question"] == "Which firm ID applies to this project?"
-    second = graph.invoke(Command(resume=prompt["choices"][1]["selection_payload"]), config=config)
-    assert second["__interrupt__"][0].value["category"] == "value_binding_input"
-    invalid = graph.invoke(Command(resume="not-a-number"), config=config)
-    assert invalid["__interrupt__"][0].value["category"] == "value_binding_input"
-    approved = graph.invoke(Command(resume="2202"), config=config)
-    assert approved["__interrupt__"][0].value["category"] == "plan_approval"
-    binding = approved["migration_plan"]["source_preparation"]["value_bindings"][0]
-    assert binding["resolved_value"] == "2202"
-    assert binding["source"] == "user_answer"
+    assert prompt["category"] == "plan_approval"
+    binding = first["migration_plan"]["source_preparation"]["value_bindings"][0]
+    assert binding["resolution_status"] == "unresolved"
+    assert binding.get("resolved_value") is None
+    assert binding["candidate_value"] == "1101"
+    decision = first["migration_plan"]["decisions"][0]
+    assert not decision["alternatives"] and not decision["allow_free_text"]
+    assert "dependency" in decision["rationale"]
 
 
 def test_join_clarification_replaces_only_the_chosen_verified_pair() -> None:
@@ -981,13 +977,12 @@ def test_source_research_asks_for_join_paths_one_at_a_time_before_plan_approval(
     assert first_prompt["category"] == "source_join_path"
     assert first_table in first_prompt["question"]
     second = graph.invoke(Command(resume=first_prompt["choices"][0]["selection_payload"]), config=config)
-    second_prompt = second["__interrupt__"][0].value
-    assert second_prompt["category"] == "source_join_path"
-    assert second_table in second_prompt["question"]
-    final = graph.invoke(Command(resume={"answer": "ADDRESSES.COUNTRY = COUNTRY_CODES.CODE"}), config=config)
-    assert final["__interrupt__"][0].value["category"] == "plan_approval"
-    assert captured[0]["joins"][0]["right_table"] == first_table
-    assert captured[1]["rule"] == "ADDRESSES.COUNTRY = COUNTRY_CODES.CODE"
+    assert not second.get("__interrupt__")
+    assert second["status"] == "PLAN_REVISION_REQUIRED"
+    request = second["plan_revision_request"]
+    assert request["category"] == "join_discovery_incomplete"
+    assert request["completed_join_choices"][0]["joins"][0]["right_table"] == first_table
+    assert not second.get("project_id")
 
 
 def test_invalid_reviewed_join_reopens_question_with_validated_alternative() -> None:
@@ -1198,9 +1193,11 @@ def test_explicit_driving_source_skips_redundant_source_question() -> None:
                       "source_candidate_evidence": [
                           {"table": driver, "target_column_lineage_count": 10},
                           {"table": support, "target_column_lineage_count": 3}]}
-    assert runtime._offer_source_research_checkpoint(initial_review)
+    assert not runtime._offer_source_research_checkpoint(initial_review)
     assert captured_sources == [driver, support]
-    assert runtime._workflow_result["__interrupt__"][0].value["category"] == "source_join_path"
+    # No verified join alternatives: return to autonomous research rather
+    # than presenting a text-only join question.
+    assert runtime._workflow_result is None
 
 
 def test_runtime_offers_join_question_when_driver_was_already_selected() -> None:
@@ -1232,12 +1229,9 @@ def test_runtime_offers_join_question_when_driver_was_already_selected() -> None
               "unresolved": [f"Current relationship evidence has no join path to {driver}: {name}"
                              for name in supporting]}
 
-    assert runtime._offer_source_research_checkpoint(review)
-    prompt = runtime._workflow_result["__interrupt__"][0].value
-    assert prompt["category"] == "source_join_path"
-    assert "1 of 4" in prompt["question"]
+    assert not runtime._offer_source_research_checkpoint(review)
     assert [question["target"] for question in seen_questions] == supporting
-    assert runtime._workflow_result.get("project_id") is None
+    assert runtime._workflow_result is None
 
 
 def test_existing_prepared_join_questions_do_not_reprepare_with_driver_only() -> None:
@@ -1390,7 +1384,7 @@ def test_catalog_discovery_stops_repeating_after_viable_candidates() -> None:
     # source and target candidate exist. Medium and high policies retain wider
     # ceilings for genuinely ambiguous scopes.
     assert catalog.calls == 2
-    assert bounded.data["discovery_complete"] is True
+    assert bounded.data["discovery_complete"] is False
     assert bounded.data["candidate_count"] == 4
 
 
@@ -2114,8 +2108,11 @@ def test_host_rejects_join_choice_changed_after_evidence_preparation() -> None:
             {"target_column": "ID", "source_columns": ["CONTACTS.ID"], "mapping_mode": "direct"}]},
         "decisions": [{"subject": "join", "decision_key": "DB.SRC.ADDRESSES / DB.SRC.CONTACTS",
                        "selected_value": "join_0", "confidence": 0.5, "score_margin": 0,
-                       "rationale": "Current joins conflict.",
-                       "alternatives": [{"value": "join_1", "relationship": alternative}]}],
+                       "rationale": "Current joins conflict.", "selected_label": "Contact identifier",
+                       "evidence_ids": ["join:contact-id"], "recommended": True,
+                       "alternatives": [{"value": "join_1", "relationship": alternative,
+                                         "label": "Parent identifier", "description": "Follow the parent relationship instead.",
+                                         "evidence_ids": ["join:parent-id"]}]}],
         "execution_steps": [{"sequence": 1, "title": "Compile", "description": "Compile mapping",
                              "phase": "draft_execution", "query_kind": "mapping", "dynamic_sql": True}],
     }
@@ -2872,12 +2869,10 @@ def test_generic_request_pauses_before_creating_mapping_without_target_scope() -
         config={"configurable": {"thread_id": "run-generic"}},
     )
 
-    interrupts = result.get("__interrupt__")
-    assert interrupts
-    assert interrupts[0].value["category"] == "target_scope"
-    assert interrupts[0].value["affected_mappings"] == ["Mapping"]
-    assert interrupts[0].value["choices"] == []
-    assert interrupts[0].value["recommended_choice_id"] is None
+    assert not result.get("__interrupt__")
+    assert result["status"] == "PLAN_REVISION_REQUIRED"
+    assert result["plan_revision_request"]["category"] == "target_discovery_incomplete"
+    assert not result.get("project_id")
 
 
 def test_authorized_target_repairs_a_resumed_manifest_without_reasking() -> None:
@@ -3221,3 +3216,59 @@ def test_a_plan_waiting_only_on_join_paths_goes_straight_to_the_join_checkpoint(
     assert not _only_join_paths_open({**ready, "plan_candidate": {"source_preparation": {}}})
     # Other gaps only: nothing for the join checkpoint to settle.
     assert not _only_join_paths_open({**ready, "unresolved": ["Target column X has no verified current source"]})
+
+
+def test_explicit_read_only_discovery_finishes_without_draft_checkpoint() -> None:
+    saver = InMemorySaver()
+    runtime = DeepAgentsRuntime(model=_model(), migration_graph=build_migration_graph(checkpointer=saver),
+        budget=ExecutionBudget(model_limit=10,tool_limit=20),checkpointer=saver)
+    class Supervisor:
+        calls=0
+        def stream(self,_input,**kwargs):
+            self.calls+=1
+            assert self.calls==1, 'Read-only answer must not trigger migration recovery turns'
+            yield 'values', {'messages':[AIMessage(content='[FINAL] Verified the four current table contracts.')],
+                             'todos':[{'content':'Inspect current tables','status':'completed'}]}
+    supervisor=Supervisor();runtime._agent=supervisor
+    result=runtime.invoke(RuntimeInvocation(run_id='read-only-discovery',thread_id='read-only-discovery',
+        prompt='Read-only discovery: inspect the Loan Income tables. Do not create a mapping or migration plan.',
+        effort=EffortLevel.MEDIUM,workflow_input={**_workflow_input(),'intent':'NEW_MIGRATION_TASK','run_mode':'auto'}))
+    assert supervisor.calls==1
+    assert result.status=='COMPLETED'
+    assert not result.interrupt
+
+
+def test_join_gap_returns_to_planning_agent_before_human_checkpoint() -> None:
+    class Graph:
+        calls=0
+        def invoke(self,value,**kwargs):
+            self.calls+=1
+            return {'status':'READY_FOR_REVIEW','mapping_results':[{'mapping_key':'loan'}]}
+    graph=Graph()
+    runtime=DeepAgentsRuntime(model=_model(),migration_graph=graph,budget=ExecutionBudget(model_limit=10,tool_limit=30))
+    source={'driving_source':'DB.DL.LOAN','supporting_sources':['DB.DW.USERS'],'target_table':'DB.DW.LOAN'}
+    class Supervisor:
+        calls=0
+        def stream(self,value,**kwargs):
+            self.calls+=1
+            if self.calls==1:
+                runtime._registry._prepared_plan_review={'target_table':'DB.DW.LOAN',
+                    'plan_candidate':{'source_preparation':source},'unresolved':['Current relationship evidence has no join path to DB.DL.LOAN: DB.DW.USERS']}
+                yield 'values',{'messages':[AIMessage(content='Source evidence inspected.')],
+                    'todos':[{'content':'Resolve joins and produce complete plan','status':'in_progress'}]}
+            else:
+                assert 'Review the current contracts' in str(value)
+                runtime._registry._prepared_plan_review=None
+                runtime._registry._prepared_plan_candidate={'source_preparation':source}
+                runtime._registry._validated_supervisor_plan={'source_preparation':source,'_deep_supervisor_validated':True}
+                yield 'values',{'messages':[AIMessage(content='Complete source plan is ready.')],
+                    'todos':[{'content':'Complete plan','status':'in_progress'}]}
+    supervisor=Supervisor();runtime._agent=supervisor
+    runtime._registry.validate_prepared_plan=lambda:{'status':'succeeded'}
+    def premature_question(*args):raise AssertionError('Do not force a join-only human checkpoint before the planner can reason')
+    runtime._offer_source_research_checkpoint=premature_question
+    result=runtime.invoke(RuntimeInvocation(run_id='join-planner-first',thread_id='join-planner-first',
+        prompt='Create the Loan Income draft after presenting its plan.',effort=EffortLevel.MEDIUM,
+        workflow_input={**_workflow_input(),'intent':'NEW_MIGRATION_TASK','run_mode':'auto'}))
+    assert supervisor.calls==2 and graph.calls==1
+    assert result.status=='READY_FOR_REVIEW'

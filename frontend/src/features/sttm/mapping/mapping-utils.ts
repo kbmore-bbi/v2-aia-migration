@@ -122,7 +122,7 @@ export function buildCompilerRelationGraph(params: {
       sql_text: source.sqlText ?? null,
       definition_sql: source.definitionSql ?? null,
       query_scope: source.queryScope ?? null,
-      original_cte_name: source.id.startsWith('sql-cte:') ? String(source.queryScope?.name_sql ?? source.queryScope?.name ?? source.sourceName) : null,
+      original_cte_name: String(source.queryScope?.name_sql ?? source.queryScope?.name ?? source.sourceName),
       output_columns: (source.outputColumns ?? source.previewColumns?.map((column) => ({
         name: column.name,
         data_type: column.dataType,

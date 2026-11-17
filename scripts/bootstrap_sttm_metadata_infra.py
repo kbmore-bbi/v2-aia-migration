@@ -28,6 +28,7 @@ BASE_SQL_FILES = [
     ROOT_DIR / "infra/snowflake/fir_system/tables/tbl_fir_agent_recommendations.sql",
     ROOT_DIR / "infra/snowflake/create-table-ddl.sql",
     ROOT_DIR / "infra/snowflake/project-bootstrap-lock.sql",
+    ROOT_DIR / "infra/snowflake/migrations/20260929_deep_run_knowledge.sql",
     ROOT_DIR / "infra/snowflake/automap-evidence-tool.sql",
     ROOT_DIR / "infra/snowflake/automap-call-operations.sql",
     ROOT_DIR / "infra/snowflake/sql_upload_recovery_v1.sql",
@@ -370,6 +371,8 @@ def render_sql(
     semantic_native_object: str = "LATEST_NATIVE_VIEWS",
 ) -> str:
     rendered = raw_sql.replace(NAMESPACE_PLACEHOLDER, namespace)
+    rendered = re.sub(r"(CREATE TABLE IF NOT EXISTS\s+)TBL_AGENT_RUN_KNOWLEDGE\b",
+                      rf"\g<1>{namespace}.TBL_AGENT_RUN_KNOWLEDGE", rendered, flags=re.IGNORECASE)
     rendered = rendered.replace("FFP_HDP_CRM_MIG_DB_DEV.SCH_STTM_METADATA", namespace)
     metadata_database, metadata_schema = namespace.split(".", 1)
     rendered = rendered.replace(METADATA_DATABASE_PLACEHOLDER, metadata_database)
@@ -587,6 +590,13 @@ def read_repository_text(path: Path) -> str:
     return path.read_text(encoding="utf-8-sig")
 
 
+def validate_deep_run_knowledge(connection, namespace: str) -> None:
+    # Fail deployment on an incompatible pre-existing table; never replace data.
+    with connection.cursor() as cursor:
+        cursor.execute(f"SELECT KNOWLEDGE_SCOPE, ACCESS_SCOPE, KIND, ITEM_KEY, FINGERPRINT, "
+                       f"PAYLOAD, RUN_ID, CREATED_AT, UPDATED_AT FROM {namespace}.TBL_AGENT_RUN_KNOWLEDGE WHERE 1=0")
+
+
 def validate_project_bootstrap_lock(connection, namespace: str) -> None:
     with connection.cursor() as cursor:
         cursor.execute(f"SELECT LOCK_KEY, FENCE FROM {namespace}.TBL_PROJECT_BOOTSTRAP_LOCK")
@@ -674,6 +684,8 @@ def apply_sql_files(
             semantic_native_object=semantic_native_object,
         )
         execute_multi_statement(connection, sql_text, str(path.relative_to(ROOT_DIR)))
+        if path.name == "20260929_deep_run_knowledge.sql":
+            validate_deep_run_knowledge(connection, namespace)
         if path.name == "project-bootstrap-lock.sql":
             validate_project_bootstrap_lock(connection, namespace)
         if path.name == "automap-call-operations.sql":

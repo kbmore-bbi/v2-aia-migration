@@ -1,0 +1,53 @@
+{
+  "release": "v11",
+  "incident_run": "run_b8fb74cc48c34b50b1724b2b9d0efb96",
+  "native_registered_tool_acceptance": {
+    "discovery_seconds": 7.821,
+    "contract_seconds": 1.558,
+    "discovery_status": "succeeded",
+    "contract_status": "succeeded",
+    "tables": [
+      {
+        "table": "BBI_STTM_TEST_DB.DL_AMOUNT.LOAN_INCOME_AMOUNT_CALCULATION",
+        "columns": 31
+      },
+      {
+        "table": "BBI_STTM_TEST_DB.DL_AMOUNT.NOTE",
+        "columns": 11
+      },
+      {
+        "table": "BBI_STTM_TEST_DB.DW_OPS.LOAN_INCOME_AMOUNT_CALCULATION",
+        "columns": 33
+      },
+      {
+        "table": "BBI_STTM_TEST_DB.DW_OPS.PORTAL_USER_HISTORY",
+        "columns": 12
+      }
+    ],
+    "failures": []
+  },
+  "frontend_tests_passed": 22,
+  "typescript": "passed",
+  "live_read_only_ui_test": {
+    "run_id": "run_c5b19e52080d491e9339e01f71189052",
+    "status": "finished_with_review_on_pre_final_fix_worker",
+    "failed_incident_replayed": false,
+    "verified_all_four_tables": true,
+    "formatted_findings_verified_in_browser": true,
+    "additional_defects_found": [
+      "quoted_candidate_contract_handoff",
+      "read_only_request_forced_migration_checkpoint"
+    ],
+    "final_defects_fixed_and_regression_tested": true,
+    "full_final_image_mapping_acceptance": false
+  },
+  "spcs_acceptance": "not_run",
+  "environment_files_included": false,
+  "backend_tests_passed": 150,
+  "working_plan_ui": {
+    "approval_independent": true,
+    "questions_in_main_chat": true,
+    "research_requires_special_heading": false,
+    "browser_recheck": "not_completed_after_final_working_plan_changes; navigation returned a connection error; static/type checks passed"
+  }
+}

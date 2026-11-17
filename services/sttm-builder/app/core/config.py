@@ -1295,7 +1295,7 @@ class Settings(BaseSettings):
     migration_agent_model_medium: str = Field(default="", alias="MIGRATION_AGENT_MODEL_MEDIUM")
     migration_agent_model_high: str = Field(default="", alias="MIGRATION_AGENT_MODEL_HIGH")
     migration_agent_model_timeout_seconds: float = Field(
-        default=90.0,
+        default=180.0,
         gt=0,
         alias="MIGRATION_AGENT_MODEL_TIMEOUT_SECONDS",
     )

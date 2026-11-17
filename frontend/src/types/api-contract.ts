@@ -310,6 +310,8 @@ export type WorkbenchContextSnapshotV2 = {
   authored_sql_semantic_key?: string | null;
   mapping_preview_sql?: string | null;
   mapping_sql_variant?: "original" | "optimized" | null;
+  publication_sql_source?: "compiled" | "authored";
+  published_mapping_sql?: string | null;
   compiled_mapping_sql?: string | null;
   compiled_mapping_preview_sql?: string | null;
   compiled_mapping_script_sql?: string | null;

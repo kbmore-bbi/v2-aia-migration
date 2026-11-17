@@ -10,6 +10,33 @@ from uuid import uuid4
 from langchain.agents.middleware.types import AgentMiddleware
 
 
+def model_failure_diagnostics(exc: BaseException) -> dict[str, Any]:
+    """Allowlisted transport metadata; never include messages or request bodies."""
+    import httpx
+
+    result: dict[str, Any] = {"error_type": type(exc).__name__, "category": "model_failure"}
+    current: BaseException | None = exc
+    seen: set[int] = set()
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if isinstance(current, (httpx.TimeoutException, TimeoutError)):
+            result["category"] = "model_timeout"
+        elif isinstance(current, (httpx.NetworkError, ConnectionError)) and result["category"] != "model_timeout":
+            result["category"] = "model_connection_failure"
+        status = getattr(current, "status_code", None)
+        stream_metrics=getattr(current,'model_stream_metrics',None)
+        if isinstance(stream_metrics,dict):
+            result['stream']={key:value for key,value in stream_metrics.items()
+                              if key in {'text_characters','argument_characters','tool_chunks'}
+                              and isinstance(value,int) and value>=0}
+        if status is None and isinstance(current, httpx.HTTPStatusError):
+            status = current.response.status_code
+        if isinstance(status, int) and 100 <= status <= 599:
+            result["http_status"] = status
+        current = current.__cause__ or current.__context__
+    return result
+
+
 class ModelOutputTruncatedError(RuntimeError):
     """Provider output ended before a complete decision; never replay it as success."""
 
@@ -93,8 +120,20 @@ class ExecutionBudget:
         self._specialist_calls = 0
         self._cache_hits = 0
         self._lock = threading.Lock()
+        self._next_required_tool: str | None = None
         self._cancellation_check = cancellation_check or (lambda: False)
         self._authentication_check = lambda: None
+
+    def require_plan_submission_once(self) -> None:
+        """Focus the next existing supervisor call; never grant an extra call."""
+        with self._lock:
+            self._next_required_tool = "validate_migration_plan"
+
+    def take_required_tool(self) -> str | None:
+        with self._lock:
+            name = self._next_required_tool
+            self._next_required_tool = None
+            return name
 
     def set_authentication_check(self, check) -> None:
         self._authentication_check = check
@@ -250,13 +289,14 @@ class SharedBudgetMiddleware(AgentMiddleware):
     """
 
     def __init__(self, budget: ExecutionBudget, trace: "TraceEmitter | None" = None,
-                 *, context_window: int = 0) -> None:
+                 *, context_window: int = 0, plan_submission_ready: Callable[[], bool] | None = None) -> None:
         super().__init__()
         self._budget = budget
         self._trace = trace or null_trace
         self._context_window = max(0, int(context_window or 0))
         self._tool_tokens: dict[str, int] = {}
         self._summary_cutoff: int | None = None
+        self._plan_submission_ready = plan_submission_ready or (lambda: False)
 
     def _usage(self, request: Any, response: Any, trace_id: str) -> dict[str, Any]:
         """Record provider usage; emit the context meter and any compaction."""
@@ -347,14 +387,82 @@ class SharedBudgetMiddleware(AgentMiddleware):
     def wrap_tool_call(self, request: Any, handler: Callable[[Any], Any]) -> Any:
         self._budget.ensure_active(f"supervisor.tool.{request.tool_call.get('name', 'unknown')}")
         self._budget.record_supervisor_tool_request()
-        return handler(request)
+        return self._readable_tool_record(handler(request))
 
     async def awrap_tool_call(self, request: Any, handler: Callable[[Any], Any]) -> Any:
         self._budget.ensure_active(f"supervisor.tool.{request.tool_call.get('name', 'unknown')}")
         self._budget.record_supervisor_tool_request()
-        return await handler(request)
+        return self._readable_tool_record(await handler(request))
+
+    @staticmethod
+    def _readable_tool_record(result: Any) -> Any:
+        # Filesystem offload reads lines. A minified evidence record can exceed
+        # its per-line ceiling and be cut mid-expression on every read. Preserve
+        # the complete JSON values while making the record safely pageable.
+        from langchain_core.messages import ToolMessage
+        if isinstance(result, ToolMessage) and isinstance(result.content, str) and len(result.content) > 16000:
+            try:
+                value = json.loads(result.content)
+            except (ValueError, TypeError):
+                return result
+            if isinstance(value, (dict, list)):
+                return result.model_copy(update={'content': json.dumps(value, ensure_ascii=False, indent=2)})
+        return result
+
+    def _focus_requested_submission(self, request: Any) -> Any:
+        name = self._budget.take_required_tool()
+        if not name:
+            return request
+        names = set()
+        for tool in request.tools or []:
+            names.add(getattr(tool, "name", None) or (tool.get("name") or tool.get("function", {}).get("name") if isinstance(tool, dict) else None))
+        if name not in names:
+            raise UnfinishedPlanError("The structured plan submission tool is unavailable")
+        self._trace("plan.submission.focused", "running",
+                    "The next model call must submit its structured plan for validation.",
+                    {"kind":"control", "label":"Submit complete plan", "tool":name})
+        selected_tools = [tool for tool in request.tools or []
+                          if (getattr(tool, 'name', None) or (tool.get('name') or tool.get('function', {}).get('name') if isinstance(tool, dict) else None)) == name]
+        overrides = {"tool_choice": {"type": "function", "function": {"name": name}},
+                     "tools": selected_tools}
+        if self._plan_submission_ready():
+            # The complete candidate remains in the server-owned run artifact.
+            # Re-emitting it wastes output time and can introduce copying errors.
+            # Narrow only this provider call; the registered execution tool and
+            # its full materialization/authorization checks remain unchanged.
+            from copy import deepcopy
+            from langchain_core.messages import HumanMessage
+            from langchain_core.utils.function_calling import convert_to_openai_tool
+
+            tools = []
+            for tool in selected_tools:
+                projected = deepcopy(convert_to_openai_tool(tool))
+                function = projected.get("function", {})
+                if function.get("name") == name:
+                    parameters = function.get("parameters", {})
+                    plan = parameters.get("properties", {}).get("plan", {})
+                    properties = plan.get("properties", {})
+                    if "prepared_plan_ref" in properties and "changes" in properties:
+                        changed_fields = {key: value for key, value in properties.items()
+                                          if key not in {"prepared_plan_ref", "changes"}}
+                        plan.update(additionalProperties=False, required=["prepared_plan_ref", "changes"], properties={
+                            "prepared_plan_ref": properties["prepared_plan_ref"],
+                            "changes": {**properties["changes"], "properties": changed_fields},
+                        })
+                tools.append(projected)
+            overrides["tools"] = tools
+            overrides["messages"] = [*request.messages, HumanMessage(content=(
+                "Submit the most recent current-run prepared_plan_ref with only your chosen changes. "
+                "The host retains and validates the complete candidate. Do not copy unchanged mapping_evidence, "
+                "semantic records, precedent SQL or explanations into the submission. Include the corrected "
+                "source graph, requested CTE, project decision and execution steps where needed. "
+                "A supplied array replaces that whole array, so retain every required item in any array you change. "
+                "This compact submission does not waive validation or Plan-mode approval."
+            ))]
+        return request.override(**overrides)
 
     def wrap_model_call(self, request: Any, handler: Callable[[Any], Any]) -> Any:
+        request = self._focus_requested_submission(request)
         trace_id = f"model:supervisor:{uuid4().hex}"
         started_at = time.perf_counter()
         self._trace(
@@ -365,7 +473,11 @@ class SharedBudgetMiddleware(AgentMiddleware):
         )
         try:
             response = handler(request)
-        except Exception:
+        except Exception as exc:
+            if (getattr(request, 'tool_choice', None) == {'type': 'function', 'function': {'name': 'validate_migration_plan'}}
+                    or (model_failure_diagnostics(exc)['category'] in {'model_timeout', 'model_connection_failure'}
+                        and self._plan_submission_ready())):
+                self._budget.require_plan_submission_once()
             self._trace(
                 "model.failed",
                 "failed",
@@ -374,6 +486,7 @@ class SharedBudgetMiddleware(AgentMiddleware):
                     "trace_id": trace_id,
                     "kind": "model",
                     "label": "Analyze evidence",
+                    "failure": model_failure_diagnostics(exc),
                     "metrics": {"duration_ms": round((time.perf_counter() - started_at) * 1000)},
                 },
             )
@@ -397,6 +510,7 @@ class SharedBudgetMiddleware(AgentMiddleware):
         return response
 
     async def awrap_model_call(self, request: Any, handler: Callable[[Any], Any]) -> Any:
+        request = self._focus_requested_submission(request)
         trace_id = f"model:supervisor:{uuid4().hex}"
         started_at = time.perf_counter()
         self._trace(
@@ -407,7 +521,11 @@ class SharedBudgetMiddleware(AgentMiddleware):
         )
         try:
             response = await handler(request)
-        except Exception:
+        except Exception as exc:
+            if (getattr(request, 'tool_choice', None) == {'type': 'function', 'function': {'name': 'validate_migration_plan'}}
+                    or (model_failure_diagnostics(exc)['category'] in {'model_timeout', 'model_connection_failure'}
+                        and self._plan_submission_ready())):
+                self._budget.require_plan_submission_once()
             self._trace(
                 "model.failed",
                 "failed",
@@ -416,6 +534,7 @@ class SharedBudgetMiddleware(AgentMiddleware):
                     "trace_id": trace_id,
                     "kind": "model",
                     "label": "Analyze evidence",
+                    "failure": model_failure_diagnostics(exc),
                     "metrics": {"duration_ms": round((time.perf_counter() - started_at) * 1000)},
                 },
             )

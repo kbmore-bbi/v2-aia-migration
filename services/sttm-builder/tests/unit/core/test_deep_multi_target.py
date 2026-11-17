@@ -326,3 +326,12 @@ def test_host_applies_the_precedent_design_after_a_stalled_source_decision() -> 
     # Without a precedent the host does not guess.
     registry._prepared_plan_review = {"target_table": "DB.TGT.NOTES", "research_summary": {}}
     assert registry.prepare_evidence_from_precedent_design() is None
+
+
+def test_target_scope_handles_sentence_periods_and_sources_labeled_after_a_list():
+    from app.agent_runs.prompt_scope import extract_prompt_targets
+    prompt = ('The target is BBI_STTM_TEST_DB.DW_OPS.LOAN_INCOME_AMOUNT_CALCULATION. '
+              'The driving source is BBI_STTM_TEST_DB.DL_AMOUNT.LOAN_INCOME_AMOUNT_CALCULATION. '
+              'Consider BBI_STTM_TEST_DB.DL_AMOUNT.NOTE and BBI_STTM_TEST_DB.DW_OPS.PORTAL_USER_HISTORY '
+              'as supporting sources, and other tables only if needed.')
+    assert extract_prompt_targets(prompt)==['BBI_STTM_TEST_DB.DW_OPS.LOAN_INCOME_AMOUNT_CALCULATION']

@@ -2156,9 +2156,7 @@ function MappingPageContent() {
               filterCount={filterCount}
               joinCount={relationships.length}
               generatedSql={
-                approvedVariant === 'optimized' && approvedPreviewSql && currentSqlHasValidationReceipt
-                  ? reviewResult?.optimized_script_sql || approvedPreviewSql
-                  : currentSqlArtifact.source === 'generated' ? provisionalSql : currentSqlArtifact.scriptSql
+                currentSqlArtifact.source === 'generated' ? provisionalSql : currentSqlArtifact.scriptSql
               }
               suggestions={sqlCompletionCandidates}
               onCompile={() => {

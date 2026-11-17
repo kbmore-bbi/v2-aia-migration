@@ -638,13 +638,14 @@ def test_resume_requeues_the_same_run_and_checkpoint_once() -> None:
         )
 
 
-def test_worker_pauses_for_scope_then_exact_plan_approval_and_resumes() -> None:
+def test_worker_uses_verified_scope_then_exact_plan_approval_and_resumes() -> None:
     repository = InMemoryAgentRunRepository()
     service = AgentRunService(repository)
     run = service.create_run(
         RunCreateRequest(
             prompt="Create Household, Contact, Address, and Family mappings",
             run_mode="plan",
+            target_scope=["CRM.PUBLIC.PERSON"],
         ),
         _user(),
     )
@@ -654,21 +655,6 @@ def test_worker_pauses_for_scope_then_exact_plan_approval_and_resumes() -> None:
         worker_id="worker-1",
     )
 
-    assert worker.run_once() is True
-    paused = service.get_state(run.run_id, _user())
-    assert paused.run.status is RunStatus.AWAITING_INPUT
-    assert paused.run.mapping_manifest
-    question = paused.review_items[0]
-
-    service.answer(
-        run.run_id,
-        RunAnswerRequest(
-            review_item_id=question.review_item_id,
-            answer="CRM.PUBLIC.PERSON",
-            interrupt_id=question.interrupt_id,
-        ),
-        _user(),
-    )
     assert worker.run_once() is True
     awaiting_approval = service.get_state(run.run_id, _user())
     assert awaiting_approval.run.status is RunStatus.AWAITING_CONFIRMATION
@@ -1125,3 +1111,27 @@ def test_long_trace_ids_are_shortened_the_same_way_for_the_column_and_the_links(
     assert child.data["parent_trace_id"] == parent.trace_id
     short = service.build_event(run, "tool.completed", "succeeded", "short", trace_id="tool:1", data={"trace_id": "tool:1"})
     assert short.trace_id == "tool:1"
+
+
+def test_completed_answer_is_durable_before_outbox_projection_and_survives_its_failure():
+    from app.agent_runtime.interface import RuntimeResult
+    seen=[]
+    class Repository(InMemoryAgentRunRepository):
+        def flush_command_outbox(self, run_id):
+            events=self.list_events(run_id)
+            assert any(event.event_type=='assistant.final' for event in events)
+            assert self.get_run(run_id).status is RunStatus.COMPLETED
+            seen.append('outbox')
+            raise RuntimeError('projection temporarily unavailable')
+    class Runtime:
+        def invoke(self, invocation):
+            return RuntimeResult(status='COMPLETED',safe_summary='Created project',
+                workflow_state={'status':'COMPLETED','assistant_message':'Created project'})
+        def usage_snapshot(self):return 1,1
+        def budget_snapshot(self):return {}
+    repository=Repository()
+    run=AgentRunService(repository).create_run(RunCreateRequest(prompt='Create project example'),_user())
+    worker=AgentWorker(repository,None,worker_id='worker',runtime_factory=lambda run:(Runtime(),lambda:None))
+    assert worker.run_once()
+    assert seen==['outbox']
+    assert repository.get_run(run.run_id).status is RunStatus.COMPLETED
