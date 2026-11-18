@@ -363,7 +363,8 @@ export default function SourceTargetPanel({ type }: { type: "source" | "target" 
         </AiaBox>
       </AiaBox>
 
-      {type !== "derived" ? <AiaBox
+      {/* Target Tables holds a single table, so only Source Tables needs a search. */}
+      {type === "source" ? <AiaBox
         sx={{
           display: "flex",
           alignItems: "stretch",

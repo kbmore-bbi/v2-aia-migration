@@ -35,6 +35,7 @@ import { dbService } from "@/services/dbService";
 import { appendPreviewClauses, type PreviewClauses } from "./query-preview-clauses";
 import { readablePreviewSql } from "@/features/sttm/mapping/relation-alias";
 import { useSttmBuilderContext } from "@/features/sttm/context/sttm-builder-context";
+import { SelectTablesDataPreview } from "./select-tables-data-preview";
 
 export type { RuleLogic, RuleCondition, RuleGroup, RuleNode };
 
@@ -96,7 +97,20 @@ interface FilterConditionsProps {
   onApplySql?: (sql: string) => void | { message?: string; validationContext?:string } | Promise<void | { message?: string; validationContext?:string }>;
   requireSyncForNext?: boolean;
   previewRevision?: string;
+  /**
+   * Which part to show. Select Tables puts each part in its own tab; the
+   * hidden parts stay mounted so filters, edited SQL and results are kept.
+   */
+  visibleSection?: FilterConditionsSection;
+  /** Called after Validate & Run in the query section returns sample data. */
+  onPreviewRun?: () => void;
+  /** Opens the query section from the data section's empty state. */
+  onOpenQueryPreview?: () => void;
 }
+
+export type FilterConditionsSection = "all" | "builder" | "query" | "data" | "lineage";
+
+const HIDDEN_SECTION_STYLE = { display: "none" } as const;
 
 const DEFAULT_CONTROL_SIZES: Required<FilterControlSizes> = {
   fieldSelectMaxPx: 220,
@@ -106,6 +120,8 @@ const DEFAULT_CONTROL_SIZES: Required<FilterControlSizes> = {
 };
 /** Smallest height the filter builder body can be dragged down to. */
 const FILTER_BODY_MIN_HEIGHT = 120;
+/** Opening height of the filter builder body: five times its old 76px content height. */
+const FILTER_BODY_DEFAULT_MIN_HEIGHT = 380;
 // The query preview grows with the generated SQL instead of sitting at a fixed
 // height, and the user can drag it to any size from the handle below it.
 const SOURCE_QUERY_PREVIEW_MIN_HEIGHT = 140;
@@ -189,7 +205,12 @@ export function FilterConditions({
   requireSyncForNext = false,
   previewRevision = "",
   titleSx,
+  visibleSection = "all",
+  onPreviewRun,
+  onOpenQueryPreview,
 }: FilterConditionsProps) {
+  const showBuilderSection = visibleSection === "all" || visibleSection === "builder";
+  const showQuerySection = visibleSection === "all" || visibleSection === "query";
   const { setSourcePreviewGate, sourceValidationSignature, sourceValidation, activeProjectId } = useSttmBuilderContext();
   const {isLoadingProjectAttributes, projectAttributesError} = useProjectAttributes(activeProjectId);
   const latestValidationRevision = useRef('');
@@ -1090,6 +1111,8 @@ export function FilterConditions({
     SOURCE_QUERY_PREVIEW_MIN_HEIGHT,
     autoPreviewHeight + previewHeightDelta,
   );
+  // On its own tab the query or data fills the screen and scrolls inside, so there is no height handle.
+  const fillsTab = visibleSection === "query" || visibleSection === "data";
 
   const handlePreviewResizeMouseDown = useCallback(
     (event: React.MouseEvent<HTMLDivElement>) => {
@@ -1343,9 +1366,13 @@ export function FilterConditions({
   });
 
   return (
-    <AiaBox sx={{ display: "flex", flexDirection: "column", gap: 1.5, flexShrink: 0 }}>
+    <AiaBox
+      style={visibleSection === "lineage" ? HIDDEN_SECTION_STYLE : undefined}
+      sx={{ display: "flex", flexDirection: "column", gap: 1.5, ...(fillsTab ? { flex: 1, minHeight: 0 } : { flexShrink: 0 }) }}
+    >
     <AiaBox
       className="filter-section"
+      style={showBuilderSection ? undefined : HIDDEN_SECTION_STYLE}
       sx={{
         backgroundColor: "#ffffff",
         display: "flex",
@@ -1486,7 +1513,7 @@ export function FilterConditions({
         style={{
           display: isFiltersExpanded ? "flex" : "none",
           ...(filterBodyHeight === null
-            ? {}
+            ? { minHeight: FILTER_BODY_DEFAULT_MIN_HEIGHT }
             : { flex: "0 0 auto", height: filterBodyHeight }),
         }}
       >
@@ -1659,7 +1686,14 @@ export function FilterConditions({
     </AiaBox>
 
       {showPreview && tables.length > 0 && (
-        <AiaBox className="filter-preview" data-tour={previewTourTarget ?? TOUR_TARGETS.sttmQueryPreview}>
+        <AiaBox
+          className="filter-preview"
+          data-tour={previewTourTarget ?? TOUR_TARGETS.sttmQueryPreview}
+          style={!showQuerySection
+            ? HIDDEN_SECTION_STYLE
+            // On its own tab the editor runs edge to edge, like the Mapping screen's SQL tab.
+            : fillsTab ? { flex: "1 1 auto", minHeight: 0, border: "none", borderRadius: 0 } : undefined}
+        >
           <SqlEditor
             className="filter-preview__sql-editor"
             value={editablePreviewSql}
@@ -1702,7 +1736,11 @@ export function FilterConditions({
                   size="small"
                   variant="outlined"
                   disabled={isValidatingPreview || isSyncingPreview}
-                  onClick={() => void handleValidatePreviewSql()}
+                  onClick={() => {
+                    void handleValidatePreviewSql().then((valid) => {
+                      if (valid) onPreviewRun?.();
+                    });
+                  }}
                   sx={{ minHeight: 28, py: 0.25, whiteSpace: "nowrap" }}
                 >
                   {isValidatingPreview ? "Validating…" : "Validate & Run"}
@@ -1717,19 +1755,23 @@ export function FilterConditions({
             )}
             emptyText="-- No query clauses defined"
             showCopy
-            minHeight={previewHeight}
-            maxHeight={previewHeight}
+            fillHeight={fillsTab}
+            minHeight={fillsTab ? SOURCE_QUERY_PREVIEW_MIN_HEIGHT : previewHeight}
+            maxHeight={fillsTab ? undefined : previewHeight}
             sx={{
               width: "100%",
               border: "none",
               borderRadius: 0,
+              ...(fillsTab ? { flex: 1 } : null),
             }}
           />
-          <AiaResizeHandle
-            className="canvas-area__resize-handle"
-            direction="vertical"
-            onMouseDown={handlePreviewResizeMouseDown}
-          />
+          {fillsTab ? null : (
+            <AiaResizeHandle
+              className="canvas-area__resize-handle"
+              direction="vertical"
+              onMouseDown={handlePreviewResizeMouseDown}
+            />
+          )}
           {previewValidation ? (
             <AiaBox
               role={previewValidation.type === "error" ? "alert" : "status"}
@@ -1746,7 +1788,8 @@ export function FilterConditions({
               </AiaText>
             </AiaBox>
           ) : null}
-          {validatedPreview ? (
+          {/* Select Tables shows the rows on its Data Preview tab instead. */}
+          {validatedPreview && visibleSection === "all" ? (
             <AiaBox sx={{ borderTop: "1px solid #e2e8f0", backgroundColor: "#ffffff" }}>
               <AiaBox
                 sx={{
@@ -1829,6 +1872,22 @@ export function FilterConditions({
           ) : null}
         </AiaBox>
       )}
+      {showPreview && visibleSection === "data" ? (
+        <SelectTablesDataPreview
+          hasTables={tables.length > 0}
+          loading={isValidatingPreview}
+          error={previewValidation?.type === "error" ? previewValidation.message : null}
+          result={validatedPreview}
+          onOpenQueryPreview={onOpenQueryPreview}
+        />
+      ) : null}
+      {showPreview && tables.length === 0 && visibleSection === "query" ? (
+        <AiaBox className="filter-preview">
+          <AiaText sx={{ px: 1.5, py: 3, fontSize: 12, color: "#64748b", textAlign: "center" }}>
+            Select source tables in the Select Tables tab to build a query.
+          </AiaText>
+        </AiaBox>
+      ) : null}
     </AiaBox>
   );
 }
