@@ -7166,6 +7166,17 @@ export const sttmBuilderSlice = createSlice({
             ),
           );
         };
+        const libraryRuleNote = (row: Record<string, unknown>) => {
+          const libraryRuleId = String(row.library_rule_id ?? row.LIBRARY_RULE_ID ?? "").trim();
+          if (!libraryRuleId) return {};
+          const versionRaw = row.library_rule_version ?? row.LIBRARY_RULE_VERSION;
+          const version = versionRaw == null || versionRaw === "" ? null : Number(versionRaw);
+          return {
+            libraryRuleId,
+            libraryRuleName: String(row.library_rule_name ?? row.LIBRARY_RULE_NAME ?? "").trim() || null,
+            libraryRuleVersion: version != null && Number.isFinite(version) ? version : null,
+          };
+        };
         const downgradedTargetColumns: string[] = [];
         state.mappings = rawMappingRows.map((row, targetOrdinal) => {
           const rawSourceColumns = row.source_columns ?? row.SOURCE_COLUMNS;
@@ -7238,6 +7249,7 @@ export const sttmBuilderSlice = createSlice({
             rule: ruleRaw as MappingRuleType,
             status: (wasMapped ? 'MAPPED' : statusRaw === 'VALIDATION_FAILED' ? 'VALIDATION_FAILED' : statusRaw === 'NEEDS_VALIDATION' ? 'NEEDS_VALIDATION' : 'UNMAPPED') as MappingStatus,
             nlRule: (row.natural_language_rule ?? row.NATURAL_LANGUAGE_RULE ?? null) as string | null,
+            ...libraryRuleNote(row),
             loadOrder: row.load_order != null ? String(row.load_order) : row.LOAD_ORDER != null ? String(row.LOAD_ORDER) : null,
             description: (row.description ?? row.DESCRIPTION ?? null) as string | null,
             targetOrdinal: Number(row.target_ordinal ?? row.TARGET_ORDINAL ?? targetOrdinal),

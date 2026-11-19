@@ -21,6 +21,8 @@ export type SqlSnippetAction = {
 
 export type SqlInsertOptions = {
   wrapExisting?: boolean;
+  /** When false, the snippet is inserted exactly at the caret. */
+  separateTokens?: boolean;
 };
 
 export type SqlEditorProps = {
@@ -71,4 +73,11 @@ export type SqlEditorProps = {
   maxHeight?: number | string;
   className?: string;
   sx?: import('@mui/material/styles').SxProps;
+  /**
+   * Receives the editor's insert-at-cursor function. The last caret is kept
+   * after the editor loses focus, so a sidebar click can insert there.
+   */
+  insertAtCursorRef?: import('react').MutableRefObject<
+    ((snippet: string, options?: SqlInsertOptions) => void) | null
+  >;
 };

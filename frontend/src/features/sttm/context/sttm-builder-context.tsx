@@ -278,6 +278,13 @@ export function semanticWorkspaceFingerprint(liveState: SttmBuilderState): strin
       rule: persisted.rule,
       status: rowMappingStatus(persisted),
       nlRule: persisted.nlRule ?? null,
+      ...(persisted.libraryRuleId
+        ? {
+            libraryRuleId: persisted.libraryRuleId,
+            libraryRuleName: persisted.libraryRuleName ?? null,
+            libraryRuleVersion: persisted.libraryRuleVersion ?? null,
+          }
+        : {}),
       loadOrder: persisted.loadOrder ?? null,
       description: persisted.description ?? null,
       targetOrdinal: persisted.targetOrdinal ?? targetOrdinal,

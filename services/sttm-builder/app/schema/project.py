@@ -177,6 +177,39 @@ class ProjectAttributeImportRequest(BaseModel):
     overwrite_existing: bool = False
 
 
+class ProjectCustomRuleRenameRequest(BaseModel):
+    rule_name: str = Field(min_length=1, max_length=255)
+
+
+class ProjectCustomRuleSaveRequest(BaseModel):
+    rule_name: str = Field(min_length=1, max_length=255)
+    description: str | None = Field(default=None, max_length=4000)
+    expression: str = Field(min_length=1, max_length=16777216)
+    origin_sttm_id: str | None = None
+    on_conflict: Literal["ask", "overwrite"] = "ask"
+
+
+class ProjectCustomRuleRecord(BaseModel):
+    rule_id: str
+    project_id: str
+    rule_name: str
+    description: str | None = None
+    expression: str
+    source_references: list[str] = Field(default_factory=list)
+    firm_value_references: list[str] = Field(default_factory=list)
+    origin_sttm_id: str | None = None
+    version: int = 1
+    is_latest: bool = True
+    family_key: str
+    sql_hash: str
+    status: str = "ACTIVE"
+    created_by: str | None = None
+    updated_by: str | None = None
+    created_at: datetime | None = None
+    updated_at: datetime | None = None
+    reused: bool = False
+
+
 class ProjectAttributeRecord(BaseModel):
     attribute_id: str
     project_id: str

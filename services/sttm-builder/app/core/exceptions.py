@@ -123,6 +123,12 @@ class DerivedSourceNameConflictError(ConflictError):
     code = ErrorCode.DERIVED_SOURCE_NAME_CONFLICT
 
 
+class CustomRuleNameConflictError(ConflictError):
+    """A different custom rule already uses this name in the project."""
+
+    code = ErrorCode.CUSTOM_RULE_NAME_CONFLICT
+
+
 # ---------------------------------------------------------------------------
 # Validation
 # ---------------------------------------------------------------------------

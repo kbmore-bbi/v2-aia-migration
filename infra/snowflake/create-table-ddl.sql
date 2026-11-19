@@ -279,6 +279,27 @@ CREATE TABLE IF NOT EXISTS __STTM_METADATA_NAMESPACE__.TBL_PROJECT_ATTRIBUTES (
 )
 COMMENT = 'Project-scoped named values available to mappings as governed value bindings';
 
+CREATE TABLE IF NOT EXISTS __STTM_METADATA_NAMESPACE__.TBL_PROJECT_CUSTOM_RULES (
+    RULE_ID                 STRING          NOT NULL PRIMARY KEY,
+    PROJECT_ID              STRING          NOT NULL,
+    RULE_NAME               VARCHAR(255)    NOT NULL,
+    DESCRIPTION             TEXT,
+    EXPRESSION              TEXT            NOT NULL,
+    SOURCE_REFERENCES       VARIANT,
+    FIRM_VALUE_REFERENCES   VARIANT,
+    ORIGIN_STTM_ID          STRING,
+    VERSION                 NUMBER          DEFAULT 1,
+    IS_LATEST               BOOLEAN         DEFAULT TRUE,
+    FAMILY_KEY              STRING,
+    SQL_HASH                STRING,
+    STATUS                  VARCHAR(20)     DEFAULT 'ACTIVE',
+    CREATED_BY              VARCHAR(128),
+    UPDATED_BY              VARCHAR(128),
+    CREATED_AT              TIMESTAMP_NTZ   DEFAULT CURRENT_TIMESTAMP(),
+    UPDATED_AT              TIMESTAMP_NTZ   DEFAULT CURRENT_TIMESTAMP()
+)
+COMMENT = 'Project-scoped named custom transform rules. A mapping keeps its own copied SQL.';
+
 CREATE TABLE IF NOT EXISTS __STTM_METADATA_NAMESPACE__.TBL_AGENT_ARTIFACT_JOBS (
     JOB_ID STRING NOT NULL PRIMARY KEY,
     JOB_TYPE VARCHAR(64) NOT NULL,

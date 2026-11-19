@@ -395,6 +395,13 @@ export function buildWorkbenchContextSnapshot(
       rule: mapping.rule,
       expression: mapping.expression,
       natural_language_rule: mapping.nlRule,
+      ...(mapping.libraryRuleId
+        ? {
+            library_rule_id: mapping.libraryRuleId,
+            library_rule_name: mapping.libraryRuleName ?? null,
+            library_rule_version: mapping.libraryRuleVersion ?? null,
+          }
+        : {}),
       description: mapping.description,
       load_order: mapping.loadOrder,
       confidence: mapping.confidenceScore,

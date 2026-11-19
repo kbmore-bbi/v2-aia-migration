@@ -57,7 +57,7 @@ export function insertSqlSnippet(
     return { nextValue, selectionStart: cursor, selectionEnd: cursor };
   }
 
-  const insertedText = buildInsertText(before, snippet);
+  const insertedText = options.separateTokens === false ? snippet : buildInsertText(before, snippet);
   const nextValue = `${before}${insertedText}${after}`;
   const cursor = before.length + insertedText.length;
   return { nextValue, selectionStart: cursor, selectionEnd: cursor };

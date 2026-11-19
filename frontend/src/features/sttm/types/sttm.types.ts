@@ -642,6 +642,10 @@ export interface MappingState {
   rule: MappingRuleType;
   status: MappingStatus;
   nlRule?: string | null;
+  /** Which project library rule this row copied. The SQL itself stays on expression. */
+  libraryRuleId?: string | null;
+  libraryRuleName?: string | null;
+  libraryRuleVersion?: number | null;
   loadOrder?: string | null;
   description?: string | null;
   descriptionEdited?: boolean;

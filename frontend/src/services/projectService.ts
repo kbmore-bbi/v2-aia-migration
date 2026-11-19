@@ -151,6 +151,18 @@ export type ProjectBootstrapResponse = {
   unavailable_target_tables: string[];
 };
 
+export type ProjectCustomRuleRecord = {
+  rule_id: string;
+  project_id: string;
+  rule_name: string;
+  description?: string | null;
+  expression: string;
+  version: number;
+  is_latest?: boolean;
+  status?: string;
+  reused?: boolean;
+};
+
 export type ProjectAttributeRecord = {
   attribute_id: string;
   project_id: string;
@@ -552,6 +564,54 @@ let projectAttributeRevision = 0;
 export function invalidateProjectAttributeRequests() {
   projectAttributeRevision += 1;
   projectAttributeRequests.clear();
+}
+
+export async function listProjectCustomRules(projectId: string): Promise<ProjectCustomRuleRecord[]> {
+  const payload = await getApiData<unknown>(API_ROUTES.projects.customRules(projectId), {
+    skipGlobalError: true,
+    timeout: 30000,
+  });
+  const rows = Array.isArray(payload) ? payload : [];
+  return rows
+    .map((row) => {
+      if (!row || typeof row !== "object") return null;
+      const record = row as Record<string, unknown>;
+      const ruleId = String(record.rule_id ?? "").trim();
+      const ruleName = String(record.rule_name ?? "").trim();
+      const expression = String(record.expression ?? "").trim();
+      if (!ruleId || !ruleName || !expression) return null;
+      const version = Number(record.version ?? 1);
+      return {
+        rule_id: ruleId,
+        project_id: String(record.project_id ?? projectId),
+        rule_name: ruleName,
+        description: String(record.description ?? "").trim() || null,
+        expression,
+        version: Number.isFinite(version) ? version : 1,
+        is_latest: record.is_latest !== false,
+        status: String(record.status ?? "ACTIVE"),
+        reused: record.reused === true,
+      } satisfies ProjectCustomRuleRecord;
+    })
+    .filter((row): row is ProjectCustomRuleRecord => Boolean(row))
+    .sort((left, right) => left.rule_name.localeCompare(right.rule_name));
+}
+
+export async function saveProjectCustomRule(
+  projectId: string,
+  payload: {
+    rule_name: string;
+    description?: string | null;
+    expression: string;
+    origin_sttm_id?: string | null;
+    on_conflict?: "ask" | "overwrite";
+  },
+): Promise<ProjectCustomRuleRecord> {
+  return postEnvelopeData<ProjectCustomRuleRecord>(
+    API_ROUTES.projects.customRules(projectId),
+    buildApiEnvelope("projects.custom_rules.save", payload, { project_id: projectId }),
+    { skipGlobalError: true },
+  );
 }
 
 export async function listProjectAttributes(

@@ -1,5 +1,5 @@
 'use client';
-import { AiaAccordion, AiaAccordionDetails, AiaAccordionSummary, AiaBox, AiaButton, AiaCheckbox, AiaChip, AiaDialog } from '@/components/ui';
+import { AiaAccordion, AiaAccordionDetails, AiaAccordionSummary, AiaBox, AiaButton, AiaCheckbox, AiaChip, AiaDialog, AiaDialogActions, AiaDialogContent, AiaDialogTitle, AiaInput } from '@/components/ui';
 import { AiaText } from '@/components/ui/aia-text';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { ExpandMoreIcon, KeyIcon, LinkIcon, StorageRoundedIcon } from '@/utils/icons';
@@ -19,8 +19,11 @@ import { TOUR_TARGETS } from '@/features/tour/constants/tour-targets';
 import type { ColumnGroup, DerivedSource } from '@/features/sttm/types/sttm.types';
 import { withPreservedAutoMapConfidence } from './mapping-confidence-groups';
 import { useProjectAttributes } from './use-project-attributes';
+import { useProjectCustomRules } from './use-project-custom-rules';
+import { parseAppError } from '@/api/errors/app-error';
+import { matchingLibraryRule, missingLibraryColumns } from './custom-rule-library';
 import { firmValueLiteral, firmValueLiteralPattern } from './firm-value-literal';
-import type { ProjectAttributeRecord } from '@/services/projectService';
+import { saveProjectCustomRule, type ProjectAttributeRecord } from '@/services/projectService';
 import { AiaResizeHandle } from '@/components/ui/aia-resize-handle';
 import { SttmSidebarCollapseFooter } from '@/features/sttm/layout/sttm-sidebar-collapse-footer';
 import { SttmSidebarCollapsedRail } from '@/features/sttm/layout/sttm-sidebar-collapsed-rail';
@@ -230,11 +233,18 @@ export default function PreProcessModal() {
     relationships,
     refreshAssistantSignals,
     activeProjectId,
+    activeSttmId,
   } = useSttmBuilderContext();
   // Firm values (project attributes) of the mapping's project; loaded only while open.
   const { projectAttributes: firmValues } = useProjectAttributes(
     isPreProcessModalOpen ? activeProjectId : null,
   );
+  const {
+    rules: libraryRules,
+    isLoading: libraryRulesLoading,
+    error: libraryRulesError,
+    reload: reloadLibraryRules,
+  } = useProjectCustomRules(isPreProcessModalOpen ? activeProjectId : null);
   const {
     isOpen: isAssistantOpen,
     effectiveSidebarWidth,
@@ -244,10 +254,19 @@ export default function PreProcessModal() {
   const { registerModalTour, startTour } = useTour();
 
   const [expression, setExpression] = useState('');
+  const insertAtCursorRef = useRef<((text: string, options?: { wrapExisting?: boolean }) => void) | null>(null);
   const [selectedColumns, setSelectedColumns] = useState<string[]>([]);
   const [sourceSearch, setSourceSearch] = useState('');
   const [cteSearch, setCteSearch] = useState('');
   const [firmSearch, setFirmSearch] = useState('');
+  const [ruleSearch, setRuleSearch] = useState('');
+  const [saveDialogOpen, setSaveDialogOpen] = useState(false);
+  const [saveName, setSaveName] = useState('');
+  const [saveDescription, setSaveDescription] = useState('');
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const [saveConflictName, setSaveConflictName] = useState<string | null>(null);
+  const [savingRule, setSavingRule] = useState(false);
+  const [libraryNotice, setLibraryNotice] = useState<string | null>(null);
   const [expandedTables, setExpandedTables] = useState<Record<string, boolean>>({});
   // Collapsing keeps the dragged width, so expanding reopens the sidebar at the same size.
   const [sourceSidebarCollapsed, setSourceSidebarCollapsed] = useState(false);
@@ -327,6 +346,9 @@ export default function PreProcessModal() {
     setSourceSearch('');
     setCteSearch('');
     setFirmSearch('');
+    setRuleSearch('');
+    setSaveDialogOpen(false);
+    setLibraryNotice(null);
   }
 
   useEffect(() => {
@@ -349,7 +371,58 @@ export default function PreProcessModal() {
   }, [isPreProcessModalOpen, registerModalTour]);
 
   const handleClose = () => {
+    setSaveDialogOpen(false);
     setPreProcessModalOpen(false);
+  };
+
+  const openSaveDialog = () => {
+    if (!expression.trim() || !activeProjectId) return;
+    const matched = matchingLibraryRule(libraryRules, expression);
+    setSaveName(matched?.rule_name ?? '');
+    setSaveDescription('');
+    setSaveError(null);
+    setSaveConflictName(null);
+    setSaveDialogOpen(true);
+  };
+
+  const submitLibraryRule = async (onConflict: 'ask' | 'overwrite') => {
+    if (!activeProjectId) return;
+    const name = (onConflict === 'overwrite' ? saveConflictName ?? saveName : saveName).trim();
+    if (!name) {
+      setSaveError('Enter a rule name.');
+      return;
+    }
+    setSavingRule(true);
+    setSaveError(null);
+    try {
+      const saved = await saveProjectCustomRule(activeProjectId, {
+        rule_name: name,
+        description: saveDescription.trim() || null,
+        expression: expression.trim(),
+        origin_sttm_id: activeSttmId,
+        on_conflict: onConflict,
+      });
+      await reloadLibraryRules();
+      setSaveDialogOpen(false);
+      setLibraryNotice(
+        saved.reused ? `Already saved as ${saved.rule_name}.` : `Saved ${saved.rule_name}.`,
+      );
+    } catch (error) {
+      const parsed = parseAppError(error);
+      if (parsed.payload.code === 'CUSTOM_RULE_NAME_CONFLICT' || parsed.payload.statusCode === 409) {
+        const existing = parsed.payload.details?.find((item) => item.field === 'existing_rule_name')?.message;
+        setSaveConflictName(existing || name);
+        setSaveError(
+          parsed.payload.message
+            || `A rule named ${existing || name} already exists. Type a different name, or overwrite it.`,
+        );
+        return;
+      }
+      setSaveConflictName(null);
+      setSaveError(parsed.payload.message || 'The rule could not be saved.');
+    } finally {
+      setSavingRule(false);
+    }
   };
 
   const handleApply = () => {
@@ -365,6 +438,16 @@ export default function PreProcessModal() {
     });
 
     const hasContent = trimmedExpression || selectedColumns.length > 0;
+    const matchedLibraryRule = matchingLibraryRule(libraryRules, trimmedExpression);
+    const libraryNote = matchedLibraryRule
+      ? {
+          libraryRuleId: matchedLibraryRule.rule_id,
+          libraryRuleName: matchedLibraryRule.rule_name,
+          libraryRuleVersion: matchedLibraryRule.version,
+        }
+      : !libraryRulesLoading && !libraryRulesError
+        ? { libraryRuleId: null, libraryRuleName: null, libraryRuleVersion: null }
+        : {};
 
     const updates = {
       expression: trimmedExpression || null,
@@ -377,6 +460,7 @@ export default function PreProcessModal() {
       attributeName: null,
       rule: nextRule,
       status: (hasContent ? 'MAPPED' : 'UNMAPPED') as 'MAPPED' | 'UNMAPPED',
+      ...libraryNote,
       ...(activeMapping?.descriptionEdited ? {} : { description }),
     };
 
@@ -391,6 +475,14 @@ export default function PreProcessModal() {
   };
 
   const insertText = (text: string, wrapExisting = false) => {
+    const insertAtCursor = insertAtCursorRef.current;
+    if (insertAtCursor) {
+      insertAtCursor(text, {
+        wrapExisting: wrapExisting || undefined,
+        separateTokens: false,
+      });
+      return;
+    }
     if (wrapExisting && text.includes('()')) {
       setExpression((prev) => (prev ? text.replace('()', `(${prev})`) : text));
     } else {
@@ -482,12 +574,33 @@ export default function PreProcessModal() {
     [derivedColumnGroups, cteSearch],
   );
 
+  const filteredLibraryRules = useMemo(() => {
+    const query = ruleSearch.trim().toLowerCase();
+    if (!query) return libraryRules;
+    return libraryRules.filter((rule) =>
+      rule.rule_name.toLowerCase().includes(query)
+      || rule.expression.toLowerCase().includes(query),
+    );
+  }, [libraryRules, ruleSearch]);
+
+  const availableColumnRefs = useMemo(
+    () => sourceAttributeGroups.flatMap((group) =>
+      group.columns.map((column) => group.derivedSource
+        ? derivedColumnReference(group.derivedSource, column.name)
+        : `${tableAlias(group.table)}.${column.name}`),
+    ),
+    [sourceAttributeGroups],
+  );
+  const missingRuleColumns = missingLibraryColumns(expression, availableColumnRefs);
+  const loadedLibraryRule = matchingLibraryRule(libraryRules, expression);
+
   const renderSectionSearch = (
     value: string,
     onChange: (value: string) => void,
     placeholder: string,
+    extraSx?: Record<string, unknown>,
   ) => (
-    <AiaBox sx={{ ...STICKY_SEARCH_SX, px: 1, pb: 1 }}>
+    <AiaBox sx={{ ...STICKY_SEARCH_SX, px: 1, pb: 1, ...extraSx }}>
       <AiaSearchbox
         value={value}
         onChange={onChange}
@@ -560,6 +673,9 @@ export default function PreProcessModal() {
             return (
               <AiaBox
                 key={`${group.qualifiedName}-${colName}`}
+                onMouseDown={(event) => {
+                  event.preventDefault();
+                }}
                 onClick={() => toggleColumnSelection(group, colName)}
                 sx={{
                   px: 1.25,
@@ -636,6 +752,34 @@ export default function PreProcessModal() {
     );
   };
 
+  const renderLibraryRule = (rule: (typeof libraryRules)[number]) => {
+    const isLoaded = loadedLibraryRule?.rule_id === rule.rule_id;
+    return (
+      <AiaBox
+        key={rule.rule_id}
+        onClick={() => setExpression(rule.expression)}
+        sx={{
+          px: 1.25,
+          py: 0.6,
+          cursor: 'pointer',
+          borderRadius: '6px',
+          bgcolor: isLoaded ? '#eef2ff' : 'transparent',
+          '&:hover': { bgcolor: isLoaded ? '#eef2ff' : '#f3f4f6' },
+        }}
+      >
+        <AiaText
+          title={rule.rule_name}
+          sx={{ ...sttmSidebarSecondaryTextSx, ...singleLineNameSx, color: 'var(--color-text)' }}
+        >
+          {rule.rule_name}
+        </AiaText>
+        <AiaText title={rule.expression} sx={{ ...sttmSidebarColumnTypeSx, ...singleLineNameSx, display: 'block' }}>
+          {rule.expression}
+        </AiaText>
+      </AiaBox>
+    );
+  };
+
   const renderFirmValue = (attribute: ProjectAttributeRecord) => {
     const name = attribute.attribute_name;
     const value = String(attribute.attribute_value ?? '');
@@ -644,6 +788,9 @@ export default function PreProcessModal() {
     return (
       <AiaBox
         key={attribute.attribute_id}
+        onMouseDown={(event) => {
+          event.preventDefault();
+        }}
         onClick={() => toggleFirmValue(literal)}
         sx={{
           px: 1.25,
@@ -715,6 +862,7 @@ export default function PreProcessModal() {
     isAssistantOpen && !isMobile && !isTablet ? effectiveSidebarWidth : 0;
 
   return (
+    <>
     <AiaDialog
       open={isPreProcessModalOpen}
       onClose={handleClose}
@@ -966,17 +1114,21 @@ export default function PreProcessModal() {
 
         <AiaBox sx={{ flex: 1, minWidth: 0, minHeight: 0, display: 'flex', flexDirection: 'column' }}>
         <AiaBox
-          data-tour={TOUR_TARGETS.preprocessSqlEditor}
           sx={{
             flex: 1,
             minWidth: 0,
             minHeight: 0,
             display: 'flex',
+            gap: 1.5,
             p: 3,
             bgcolor: '#f8fafc',
             overflow: 'hidden',
           }}
         >
+          <AiaBox
+            data-tour={TOUR_TARGETS.preprocessSqlEditor}
+            sx={{ flex: 1, minWidth: 0, minHeight: 0, display: 'flex' }}
+          >
           <SqlEditor
             value={expression}
             onChange={setExpression}
@@ -984,19 +1136,83 @@ export default function PreProcessModal() {
             title="SQL Preview"
             subtitle={joinSubtitle}
             placeholder={`-- Type or click a column from the left panel\n-- e.g. UPPER(a.NAME)   or   ROW_NUMBER() OVER(ORDER BY a.DATE_KEY)`}
-            showFunctionLibrary
             showCopy
-            functionLibraryTourTargets={{
-              root: TOUR_TARGETS.preprocessFunctionLibraryRoot,
-              library: TOUR_TARGETS.preprocessFunctionLibrary,
-              tabs: TOUR_TARGETS.preprocessFunctionTabs,
-              panel: TOUR_TARGETS.preprocessFunctionLibrary,
-            }}
+            insertAtCursorRef={insertAtCursorRef}
             fillHeight
             minHeight={SQL_EDITOR_PANEL_MIN_HEIGHT}
             maxHeight="100%"
-            sx={{ width: '100%', flex: 1, minHeight: 0 }}
+            sx={{ width: '100%', flex: 1, minWidth: 0, minHeight: 0 }}
           />
+          </AiaBox>
+          <AiaBox
+            data-tour={TOUR_TARGETS.preprocessCustomRuleLibrary}
+            sx={{
+              width: 280,
+              flexShrink: 0,
+              minHeight: 0,
+              display: 'flex',
+              flexDirection: 'column',
+              bgcolor: '#fff',
+              border: '1px solid #e2e8f0',
+              borderRadius: 2,
+              overflow: 'hidden',
+            }}
+          >
+            <AiaBox
+              sx={{
+                height: 'var(--aia-sidebar-nav-item-height)',
+                minHeight: 'var(--aia-sidebar-nav-item-height)',
+                px: 'var(--aia-sidebar-nav-padding-x)',
+                borderBottom: '1px solid #eef2f7',
+                bgcolor: '#fafafa',
+                display: 'flex',
+                alignItems: 'center',
+                gap: 'var(--aia-sidebar-nav-icon-gap)',
+                flexShrink: 0,
+              }}
+            >
+              <SttmSidebarSectionIcon kind="rules" />
+              <AiaText
+                sx={{
+                  fontSize: 'var(--aia-sidebar-nav-font-size)',
+                  fontWeight: 'var(--aia-sidebar-nav-font-weight)',
+                  lineHeight: 'var(--aia-sidebar-nav-line-height)',
+                  color: 'var(--aia-sidebar-nav-text-color)',
+                  textTransform: 'capitalize',
+                  whiteSpace: 'nowrap',
+                }}
+              >
+                Custom Rule Library
+              </AiaText>
+            </AiaBox>
+            {renderSectionSearch(ruleSearch, setRuleSearch, 'Search saved rules...', { pt: 1.25, px: 1.5 })}
+            {libraryNotice ? (
+              <AiaText sx={{ px: 1.5, pb: 0.75, fontSize: 12, color: '#047857' }}>
+                {libraryNotice}
+              </AiaText>
+            ) : null}
+            <AiaBox sx={{ flex: 1, minHeight: 0, overflowY: 'auto', px: 0.5, pb: 1 }}>
+              {filteredLibraryRules.map((rule) => renderLibraryRule(rule))}
+              {filteredLibraryRules.length === 0
+                ? renderSectionEmpty(
+                    !activeProjectId
+                      ? 'Open a project to use saved rules.'
+                      : libraryRulesLoading
+                        ? 'Loading saved rules...'
+                        : libraryRulesError
+                          ? libraryRulesError
+                          : libraryRules.length === 0
+                            ? 'No saved rules in this project yet.'
+                            : 'No saved rules match your search.',
+                  )
+                : null}
+              {loadedLibraryRule && missingRuleColumns.length > 0
+                ? renderSectionEmpty(
+                    'Some columns in this rule are not in the current mapping. Edit the SQL before applying.',
+                  )
+                : null}
+            </AiaBox>
+          </AiaBox>
         </AiaBox>
 
       <AiaBox
@@ -1026,6 +1242,16 @@ export default function PreProcessModal() {
             Cancel
           </AiaButton>
           <AiaButton
+            variant="outlined"
+            size="large"
+            onClick={openSaveDialog}
+            disabled={!expression.trim() || !activeProjectId || savingRule}
+            customBorderColor="var(--aia-primary-bg-color)"
+            customColor="var(--aia-primary-bg-color)"
+          >
+            Save to library
+          </AiaButton>
+          <AiaButton
             variant="contained"
             size="large"
             color="primary"
@@ -1041,5 +1267,78 @@ export default function PreProcessModal() {
         </AiaBox>
       </AiaBox>
     </AiaDialog>
+    <AiaDialog
+      open={isPreProcessModalOpen && saveDialogOpen}
+      onClose={() => {
+        if (savingRule) return;
+        setSaveDialogOpen(false);
+      }}
+      fullWidth
+      maxWidth="sm"
+    >
+      <AiaDialogTitle sx={{ fontWeight: 700 }}>Save to library</AiaDialogTitle>
+      <AiaDialogContent>
+        <AiaBox sx={{ display: 'flex', flexDirection: 'column', gap: 2, pt: 1 }}>
+          <AiaBox>
+            <AiaText sx={{ fontSize: 12, fontWeight: 600, color: '#64748b', mb: 0.5 }}>RULE NAME</AiaText>
+            <AiaInput
+              fullWidth
+              value={saveName}
+              placeholder="Enter a rule name"
+              disabled={savingRule}
+              onChange={(value) => setSaveName(value)}
+            />
+          </AiaBox>
+          <AiaBox>
+            <AiaText sx={{ fontSize: 12, fontWeight: 600, color: '#64748b', mb: 0.5 }}>
+              DESCRIPTION
+            </AiaText>
+            <AiaInput
+              fullWidth
+              multiline
+              minRows={2}
+              value={saveDescription}
+              placeholder="Optional"
+              disabled={savingRule}
+              onChange={(value) => setSaveDescription(value)}
+            />
+          </AiaBox>
+          {saveError ? (
+            <AiaText sx={{ fontSize: 13, color: '#b45309', lineHeight: 1.45 }}>{saveError}</AiaText>
+          ) : null}
+        </AiaBox>
+      </AiaDialogContent>
+      <AiaDialogActions sx={{ px: 3, pb: 2.5, gap: 1 }}>
+        <AiaButton
+          variant="outlined"
+          size="medium"
+          disabled={savingRule}
+          onClick={() => setSaveDialogOpen(false)}
+        >
+          Cancel
+        </AiaButton>
+        {saveConflictName && saveName.trim().toUpperCase() === saveConflictName.trim().toUpperCase() ? (
+          <AiaButton
+            variant="outlined"
+            size="medium"
+            disabled={savingRule}
+            onClick={() => void submitLibraryRule('overwrite')}
+          >
+            Overwrite
+          </AiaButton>
+        ) : null}
+        <AiaButton
+          variant="contained"
+          color="primary"
+          size="medium"
+          disabled={savingRule || !saveName.trim()}
+          onClick={() => void submitLibraryRule('ask')}
+          {...modalPrimaryButtonColors}
+        >
+          {savingRule ? 'Saving...' : 'Save'}
+        </AiaButton>
+      </AiaDialogActions>
+    </AiaDialog>
+    </>
   );
 }

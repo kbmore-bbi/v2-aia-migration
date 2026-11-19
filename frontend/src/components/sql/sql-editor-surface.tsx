@@ -396,6 +396,12 @@ export function SqlEditorSurface({
               event.currentTarget.selectionEnd,
             );
           }}
+          onBlur={(event) => {
+            updateSelection(
+              event.currentTarget.selectionStart,
+              event.currentTarget.selectionEnd,
+            );
+          }}
           onKeyDown={(event) => {
             if (applyAutoPair(event)) return;
             if (event.key !== 'Tab' || !completion || !onChange) return;

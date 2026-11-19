@@ -938,6 +938,10 @@ class Settings(BaseSettings):
         default="TBL_PROJECT_ATTRIBUTES",
         alias="SNOWFLAKE_PROJECT_ATTRIBUTES_TABLE",
     )
+    snowflake_project_custom_rules_table: str = Field(
+        default="TBL_PROJECT_CUSTOM_RULES",
+        alias="SNOWFLAKE_PROJECT_CUSTOM_RULES_TABLE",
+    )
     snowflake_sttm_table: str = Field(
         default="TBL_STTM",
         alias="SNOWFLAKE_STTM_TABLE",

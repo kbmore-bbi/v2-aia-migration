@@ -519,6 +519,15 @@ def get_project_service(
     )
 
 
+def get_custom_rule_service(
+    client: Annotated[SnowflakeClient, Depends(get_snowflake_client)],
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> "CustomRuleService":
+    from app.core.custom_rule_service import CustomRuleService
+
+    return CustomRuleService(session=client.session, settings=settings)
+
+
 def get_transactional_project_service(
     request: Request,
     settings: Annotated[Settings, Depends(get_settings)],

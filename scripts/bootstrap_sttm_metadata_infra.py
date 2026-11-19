@@ -35,6 +35,7 @@ BASE_SQL_FILES = [
     ROOT_DIR
     / "infra/snowflake/migrations/20260723_warehouse_routing_conversation_artifacts.sql",
     ROOT_DIR / "infra/snowflake/migrations/20260731_project_attributes.sql",
+    ROOT_DIR / "infra/snowflake/migrations/20261118_project_custom_rules.sql",
     ROOT_DIR / "infra/snowflake/migrations/20260801_agent_artifact_jobs.sql",
     ROOT_DIR / "infra/snowflake/migrations/20260911_full_registry_semantic_mode.sql",
     ROOT_DIR / "infra/snowflake/create-derived-sources-table.sql",

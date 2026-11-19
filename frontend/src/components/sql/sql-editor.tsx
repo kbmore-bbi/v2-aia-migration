@@ -54,6 +54,7 @@ export function SqlEditor({
   maxHeight,
   className,
   sx,
+  insertAtCursorRef,
 }: SqlEditorProps) {
   const editorRef = useRef<HTMLTextAreaElement | null>(null);
   const selectionRef = useRef({ start: 0, end: 0 });
@@ -98,8 +99,10 @@ export function SqlEditor({
     (snippet: string, options?: SqlInsertOptions) => {
       if (readOnly || !onChange) return;
 
-      const { start, end } = selectionRef.current;
-      const result = insertSqlSnippet(editorRef.current?.value ?? value, snippet, start, end, options);
+      const editor = editorRef.current;
+      const start = editor?.selectionStart ?? selectionRef.current.start;
+      const end = editor?.selectionEnd ?? selectionRef.current.end;
+      const result = insertSqlSnippet(editor?.value ?? value, snippet, start, end, options);
       onChange(result.nextValue);
 
       requestAnimationFrame(() => {
@@ -119,6 +122,12 @@ export function SqlEditor({
   const handleSelectionChange = useCallback((start: number, end: number) => {
     selectionRef.current = { start, end };
   }, []);
+
+  // Assigned during render so a sidebar click always sees the latest insert,
+  // including after the editor loses focus.
+  if (insertAtCursorRef) {
+    insertAtCursorRef.current = handleInsert;
+  }
 
   const editorPanel = (
     <>

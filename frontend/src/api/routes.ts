@@ -48,6 +48,8 @@ export const API_ROUTES = {
     sttms: (projectId: string) => `/v1/projects/${encodeURIComponent(projectId)}/sttms`,
     attributes: (projectId: string) =>
       `/v1/projects/${encodeURIComponent(projectId)}/attributes`,
+    customRules: (projectId: string) =>
+      `/v1/projects/${encodeURIComponent(projectId)}/custom-rules`,
     batchUpsertAttributes: (projectId: string) =>
       `/v1/projects/${encodeURIComponent(projectId)}/attributes/batch-upsert`,
     attribute: (projectId: string, attributeId: string) =>

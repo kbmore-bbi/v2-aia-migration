@@ -126,9 +126,7 @@ export const TOUR_TARGETS = {
   // Pre-processing modal
   preprocessSourceTables: "preprocess-source-tables",
   preprocessSqlEditor: "preprocess-sql-editor",
-  preprocessFunctionLibraryRoot: "preprocess-function-library-root",
-  preprocessFunctionLibrary: "preprocess-function-library",
-  preprocessFunctionTabs: "preprocess-function-tabs",
+  preprocessCustomRuleLibrary: "preprocess-custom-rule-library",
   preprocessApplyRule: "preprocess-apply-rule",
   preprocessCancel: "preprocess-cancel",
 

@@ -4,8 +4,15 @@ from typing import Annotated
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request, Response
 
-from app.api.deps import get_project_service, get_transactional_project_service, get_postsave_projection_runner
-from app.auth.dependencies import get_current_principal
+from app.api.deps import (
+    get_custom_rule_service,
+    get_project_service,
+    get_transactional_project_service,
+    get_postsave_projection_runner,
+)
+from app.core.custom_rule_service import CustomRuleService
+from app.auth.dependencies import get_current_principal, require_persona
+from app.auth.models import AppPersona, CurrentPrincipal
 from app.core.config import Settings, get_settings
 from app.core.exceptions import SnowflakeQueryError
 from app.core.project_service import ProjectService
@@ -17,6 +24,9 @@ from app.schema.project import (
     ProjectAttributeBatchUpsertRequest,
     ProjectAttributeBatchUpsertResponse,
     ProjectAttributeCreateRequest,
+    ProjectCustomRuleRecord,
+    ProjectCustomRuleRenameRequest,
+    ProjectCustomRuleSaveRequest,
     ProjectAttributeImportRequest,
     ProjectAttributeRecord,
     ProjectAttributeUpdateRequest,
@@ -253,6 +263,92 @@ def create_project_attribute(
         actor=_actor_from_request(request),
         context={"project_id": project_id},
         data=service.create_project_attribute(project_id, payload, user_id=_user_id(request)),
+    )
+
+
+@router.get(
+    "/projects/{project_id}/custom-rules",
+    response_model=ApiResponseEnvelope[list[ProjectCustomRuleRecord]],
+)
+def list_project_custom_rules(
+    request: Request,
+    project_id: str,
+    response: Response,
+    service: Annotated[CustomRuleService, Depends(get_custom_rule_service)],
+) -> ApiResponseEnvelope[list[ProjectCustomRuleRecord]]:
+    get_current_principal(request)
+    response.headers["Cache-Control"] = "no-store"
+    return build_response_envelope(
+        operation="projects.custom_rules.list",
+        request=request,
+        actor=_actor_from_request(request),
+        context={"project_id": project_id},
+        data=service.list_rules(project_id),
+    )
+
+
+@router.post(
+    "/projects/{project_id}/custom-rules",
+    response_model=ApiResponseEnvelope[ProjectCustomRuleRecord],
+)
+def save_project_custom_rule(
+    request: Request,
+    project_id: str,
+    body: ApiRequestEnvelope[ProjectCustomRuleSaveRequest] | ProjectCustomRuleSaveRequest,
+    service: Annotated[CustomRuleService, Depends(get_custom_rule_service)],
+) -> ApiResponseEnvelope[ProjectCustomRuleRecord]:
+    _require_edit(request)
+    payload = _unwrap(body, ProjectCustomRuleSaveRequest)
+    return build_response_envelope(
+        operation="projects.custom_rules.save",
+        request=request,
+        request_id=getattr(body, "request_id", None),
+        actor=_actor_from_request(request),
+        context={"project_id": project_id},
+        data=service.save_rule(project_id, payload, user_id=_user_id(request)),
+    )
+
+
+@router.patch(
+    "/projects/{project_id}/custom-rules/{rule_id}",
+    response_model=ApiResponseEnvelope[ProjectCustomRuleRecord],
+)
+def rename_project_custom_rule(
+    request: Request,
+    project_id: str,
+    rule_id: str,
+    body: ApiRequestEnvelope[ProjectCustomRuleRenameRequest] | ProjectCustomRuleRenameRequest,
+    service: Annotated[CustomRuleService, Depends(get_custom_rule_service)],
+    _: Annotated[CurrentPrincipal, Depends(require_persona(AppPersona.ADMIN))],
+) -> ApiResponseEnvelope[ProjectCustomRuleRecord]:
+    payload = _unwrap(body, ProjectCustomRuleRenameRequest)
+    return build_response_envelope(
+        operation="projects.custom_rules.rename",
+        request=request,
+        request_id=getattr(body, "request_id", None),
+        actor=_actor_from_request(request),
+        context={"project_id": project_id, "rule_id": rule_id},
+        data=service.rename_rule(project_id, rule_id, payload.rule_name, user_id=_user_id(request)),
+    )
+
+
+@router.delete(
+    "/projects/{project_id}/custom-rules/{rule_id}",
+    response_model=ApiResponseEnvelope[ProjectCustomRuleRecord],
+)
+def delete_project_custom_rule(
+    request: Request,
+    project_id: str,
+    rule_id: str,
+    service: Annotated[CustomRuleService, Depends(get_custom_rule_service)],
+    _: Annotated[CurrentPrincipal, Depends(require_persona(AppPersona.ADMIN))],
+) -> ApiResponseEnvelope[ProjectCustomRuleRecord]:
+    return build_response_envelope(
+        operation="projects.custom_rules.delete",
+        request=request,
+        actor=_actor_from_request(request),
+        context={"project_id": project_id, "rule_id": rule_id},
+        data=service.delete_rule(project_id, rule_id, user_id=_user_id(request)),
     )
 
 

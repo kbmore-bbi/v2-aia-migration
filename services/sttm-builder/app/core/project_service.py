@@ -3745,7 +3745,8 @@ class ProjectService:
         fields = (
             "expression", "target_sql_name", "target_ordinal", "source_type", "source_dependencies",
             "value_binding_ids", "manually_saved", "manually_edited_after_auto_map", "description_edited",
-            "learning_origin", "draft_issues", "reconciliation_warnings", "proposed_sql_source",
+            "learning_origin", "library_rule_id", "library_rule_name", "library_rule_version",
+            "draft_issues", "reconciliation_warnings", "proposed_sql_source",
             "unmatched_reason", "candidate_source_attributes", "transformation_classification",
             "precedent_decision", "precedent_mapping_id", "override_evidence",
             "used_inference_ids", "used_recommendation_ids", "used_learning_ids",
