@@ -16,7 +16,7 @@ import {
 } from "@/components/ui";
 import { AiaText } from "@/components/ui/aia-text";
 import { BODY_SX, CARD_TITLE_SX } from "@/config/typography-tokens";
-import { ViewColumnOutlinedIcon } from "@/utils/icons";
+import { FilterAltOutlinedIcon } from "@/utils/icons";
 
 type SelectTablesDataPreviewProps = {
   hasTables: boolean;
@@ -32,6 +32,23 @@ type SelectTablesDataPreviewProps = {
 function previewValue(value: unknown): string {
   if (value == null) return "NULL";
   return typeof value === "object" ? JSON.stringify(value) : String(value);
+}
+
+const COLUMN_MIN_WIDTH = 96;
+const COLUMN_MAX_WIDTH = 420;
+const CELL_PADDING = 36;
+
+/**
+ * Picks a width for each column from its longest header or value, so short
+ * columns stay narrow and long ones are capped and wrap.
+ */
+function columnWidth(column: { name: string; dataType: string }, rows: Array<Record<string, unknown>>): number {
+  let valueChars = 0;
+  for (const row of rows) {
+    valueChars = Math.max(valueChars, previewValue(row[column.name]).length);
+  }
+  const content = Math.max(column.name.length * 8.6, column.dataType.length * 6.4, valueChars * 7.2);
+  return Math.round(Math.min(COLUMN_MAX_WIDTH, Math.max(COLUMN_MIN_WIDTH, content + CELL_PADDING)));
 }
 
 /** Select Tables' Data Preview tab, laid out like the Mapping screen's Result preview. */
@@ -51,6 +68,10 @@ export function SelectTablesDataPreview({
     () => allColumns.filter((column) => !hiddenColumns.has(column.name)),
     [allColumns, hiddenColumns],
   );
+  const columnWidths = useMemo(() => {
+    const rows = result?.rows ?? [];
+    return new Map(allColumns.map((column) => [column.name, columnWidth(column, rows)]));
+  }, [allColumns, result]);
   const allShown = shownColumns.length === allColumns.length;
   const noneShown = shownColumns.length === 0;
 
@@ -88,7 +109,7 @@ export function SelectTablesDataPreview({
               <AiaButton
                 variant="outlined"
                 size="small"
-                startIcon={<ViewColumnOutlinedIcon sx={{ fontSize: 17 }} />}
+                startIcon={<FilterAltOutlinedIcon sx={{ fontSize: 17 }} />}
                 customColor="#334155"
                 customBorderColor="#cbd5e1"
                 aria-haspopup="true"
@@ -126,7 +147,7 @@ export function SelectTablesDataPreview({
               />
               <AiaText sx={{ fontSize: "0.82rem", fontWeight: 700, color: "#0f172a" }}>Select all</AiaText>
             </AiaBox>
-            <AiaBox sx={{ maxHeight: 320, overflowY: "auto", py: 0.5 }}>
+            <AiaBox sx={{ maxHeight: 320, overflowY: "auto", overflowX: "hidden", py: 0.5 }}>
               {allColumns.map((column) => (
                 <AiaBox
                   key={column.name}
@@ -140,10 +161,12 @@ export function SelectTablesDataPreview({
                     uncheckedColor="#94a3b8"
                     checkedColor="var(--color-primary)"
                   />
-                  <AiaText sx={{ fontSize: "0.82rem", color: "#0f172a", minWidth: 0, flex: 1, overflowWrap: "anywhere" }}>
+                  <AiaText
+                    title={column.name}
+                    sx={{ fontSize: "0.82rem", color: "#0f172a", minWidth: 0, flex: 1, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}
+                  >
                     {column.name}
                   </AiaText>
-                  <AiaText sx={{ fontSize: "0.7rem", color: "#94a3b8", flexShrink: 0 }}>{column.dataType}</AiaText>
                 </AiaBox>
               ))}
             </AiaBox>
@@ -228,7 +251,10 @@ export function SelectTablesDataPreview({
                     <AiaTableRowPrimitive>
                       <AiaTableCellPrimitive sx={{ width: 52, fontWeight: 800 }}>#</AiaTableCellPrimitive>
                       {shownColumns.map((column) => (
-                        <AiaTableCellPrimitive key={column.name} sx={{ minWidth: 180, fontWeight: 800 }}>
+                        <AiaTableCellPrimitive
+                          key={column.name}
+                          sx={{ minWidth: columnWidths.get(column.name), fontWeight: 800, verticalAlign: "top", overflowWrap: "anywhere" }}
+                        >
                           {column.name}
                           <AiaText component="span" sx={{ display: "block", fontSize: "0.7rem", fontWeight: 400, color: "#94a3b8" }}>
                             {column.dataType}
@@ -240,13 +266,24 @@ export function SelectTablesDataPreview({
                   <AiaTableBody>
                     {result.rows.map((row, rowIndex) => (
                       <AiaTableRowPrimitive key={rowIndex} hover>
-                        <AiaTableCellPrimitive sx={{ fontSize: "0.8rem", color: "#64748b" }}>{rowIndex + 1}</AiaTableCellPrimitive>
+                        <AiaTableCellPrimitive sx={{ fontSize: "0.8rem", color: "#64748b", verticalAlign: "top" }}>{rowIndex + 1}</AiaTableCellPrimitive>
                         {shownColumns.map((column) => (
                           <AiaTableCellPrimitive
                             key={`${rowIndex}:${column.name}`}
-                            sx={{ fontSize: "0.82rem", color: "var(--aia-text-color)", whiteSpace: "nowrap" }}
+                            sx={{
+                              fontSize: "0.82rem",
+                              color: "var(--aia-text-color)",
+                              verticalAlign: "top",
+                              minWidth: columnWidths.get(column.name),
+                              maxWidth: columnWidths.get(column.name),
+                            }}
                           >
-                            {previewValue(row[column.name])}
+                            {/* Long values wrap within the column and scroll after a few lines. */}
+                            <AiaBox
+                              sx={{ maxHeight: 140, overflowY: "auto", whiteSpace: "pre-wrap", overflowWrap: "anywhere", lineHeight: 1.45 }}
+                            >
+                              {previewValue(row[column.name])}
+                            </AiaBox>
                           </AiaTableCellPrimitive>
                         ))}
                       </AiaTableRowPrimitive>
