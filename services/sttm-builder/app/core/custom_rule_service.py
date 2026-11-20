@@ -323,9 +323,10 @@ class CustomRuleService:
         rule_id: str,
         rule_name: str,
         *,
+        expression: str | None = None,
         user_id: str | None,
     ) -> ProjectCustomRuleRecord:
-        """Change the library name. The SQL and mappings that copied it stay as they are."""
+        """Change this rule's name and, when supplied, its SQL. Other mappings keep the SQL they copied."""
         self.ensure_table_exists()
         self._require_project(project_id)
         name = rule_name.strip()
@@ -336,8 +337,9 @@ class CustomRuleService:
                 details=[{"field": "rule_name", "message": "Enter a rule name."}],
             )
         existing = self._latest_rule(project_id, rule_id)
+        active = self._active_rows(project_id)
         taken = [
-            row for row in self._active_rows(project_id)
+            row for row in active
             if str(row.get("RULE_ID") or "") != str(rule_id)
             and str(row.get("RULE_NAME") or "").strip().upper() == name.upper()
             and _flag(row.get("IS_LATEST"), True)
@@ -352,13 +354,58 @@ class CustomRuleService:
                     {"field": "existing_version", "message": str(int(other.get("VERSION") or 1))},
                 ],
             )
+        next_expression = (expression if expression is not None else str(existing.get("EXPRESSION") or "")).strip()
+        if not next_expression:
+            raise AppValidationError(
+                message="Enter the SQL for this rule.",
+                details=[{"field": "expression", "message": "Enter the SQL for this rule."}],
+            )
+        sql_hash = custom_rule_sql_hash(next_expression)
+        sql_changed = sql_hash != str(existing.get("SQL_HASH") or "")
+        references = _source_references(next_expression) if sql_changed else _string_list(existing.get("SOURCE_REFERENCES"))
+        version = int(existing.get("VERSION") or 1)
+        if sql_changed:
+            if not valid_attribute_expression(next_expression):
+                raise AppValidationError(
+                    message="Enter one attribute expression, such as UPPER(a.NAME).",
+                    details=[{
+                        "field": "expression",
+                        "message": "The rule must be one attribute expression. A full SELECT is not saved.",
+                    }],
+                )
+            duplicate = next(
+                (
+                    row for row in active
+                    if str(row.get("RULE_ID") or "") != str(rule_id)
+                    and str(row.get("SQL_HASH") or "") == sql_hash
+                    and _flag(row.get("IS_LATEST"), True)
+                ),
+                None,
+            )
+            if duplicate is not None:
+                raise AppValidationError(
+                    message=f"This SQL is already saved as {duplicate.get('RULE_NAME')}.",
+                    details=[{
+                        "field": "expression",
+                        "message": str(duplicate.get("RULE_NAME") or ""),
+                    }],
+                )
+            version += 1
+        expression_sql = (
+            f"EXPRESSION = {self._quote_literal(next_expression)},\n"
+            f"                SOURCE_REFERENCES = PARSE_JSON({self._quote_literal(json.dumps(references))}),\n"
+            f"                VERSION = {version},\n"
+            f"                SQL_HASH = {self._quote_literal(sql_hash)},\n"
+            if sql_changed
+            else ""
+        )
         self._session.sql(
             f"""
             UPDATE {self._rules_table}
             SET
                 RULE_NAME = {self._quote_literal(name)},
                 FAMILY_KEY = {self._quote_literal(family_key)},
-                UPDATED_BY = {self._quote_literal(user_id) if user_id else "NULL"},
+                {expression_sql}UPDATED_BY = {self._quote_literal(user_id) if user_id else "NULL"},
                 UPDATED_AT = CURRENT_TIMESTAMP()
             WHERE RULE_ID = {self._quote_literal(rule_id)}
               AND TO_VARCHAR(PROJECT_ID) = {self._quote_literal(project_id)}
@@ -368,6 +415,10 @@ class CustomRuleService:
         record = self._record_from_row(existing)
         record.rule_name = name
         record.family_key = family_key
+        record.expression = next_expression
+        record.version = version
+        record.sql_hash = sql_hash
+        record.source_references = references
         record.updated_by = user_id
         return record
 

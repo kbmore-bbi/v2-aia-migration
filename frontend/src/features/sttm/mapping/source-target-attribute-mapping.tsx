@@ -1509,6 +1509,7 @@ const SourceTargetAttributeMapping = () => {
                     }
                     value={row.sourceColumn}
                     sourceColumns={row.sourceColumns}
+                    librarySql={row.libraryRuleId ? row.expression : null}
                     firmValueNames={firmValueNamesInExpression(row.expression, projectAttributesForActiveProject)}
                     options={sourceColumnOptions}
                     attributeName={row.attributeName}

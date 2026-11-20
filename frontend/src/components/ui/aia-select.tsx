@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   FormControl,
   InputLabel,
@@ -48,6 +48,11 @@ export interface AiaSelectProps {
   emptyMessage?: string;
   /** Keep this option visible as the primary action, outside the search results. */
   pinnedOptionValue?: string;
+  /**
+   * Keep the open menu the same width as the control. Long labels stay inside
+   * that width, and hovering a label shows the full text.
+   */
+  menuMatchAnchor?: boolean;
 }
 
 const ITEM_HEIGHT = 48;
@@ -95,8 +100,11 @@ const AiaSelect = ({
   noResultsMessage = 'No matches found',
   emptyMessage = 'No options found',
   pinnedOptionValue,
+  menuMatchAnchor = false,
 }: AiaSelectProps) => {
   const [search, setSearch] = useState('');
+  const [anchorNode, setAnchorNode] = useState<HTMLDivElement | null>(null);
+  const [anchorMenuWidth, setAnchorMenuWidth] = useState<number | null>(null);
   const enhanced = searchable || Boolean(pinnedOptionValue);
   const pinnedOption = pinnedOptionValue
     ? options.find((option) => option.value === pinnedOptionValue)
@@ -108,6 +116,15 @@ const AiaSelect = ({
   const visibleOptions = searchable && query
     ? selectableOptions.filter((option) => option.label.toLowerCase().includes(query))
     : selectableOptions;
+
+  useEffect(() => {
+    if (!menuMatchAnchor || !anchorNode) return;
+    const update = () => setAnchorMenuWidth(anchorNode.offsetWidth);
+    update();
+    const observer = new ResizeObserver(update);
+    observer.observe(anchorNode);
+    return () => observer.disconnect();
+  }, [anchorNode, menuMatchAnchor]);
 
   const handleChange = (event: SelectChangeEvent<string | string[]>) => {
     const rawValue = event.target.value;
@@ -127,25 +144,66 @@ const AiaSelect = ({
         transformOrigin: { vertical: 'bottom' as const, horizontal: 'left' as const },
       }
     : {};
+  const anchorMenuSx = menuMatchAnchor && anchorMenuWidth
+    ? {
+        width: `${anchorMenuWidth}px !important`,
+        minWidth: `${anchorMenuWidth}px !important`,
+        maxWidth: `${anchorMenuWidth}px !important`,
+        boxSizing: 'border-box' as const,
+        overflowX: 'hidden' as const,
+      }
+    : {};
   const menuProps = enhanced
     ? {
         ...MenuProps,
         ...abovePlacement,
         autoFocus: false,
         disableAutoFocusItem: true,
+        ...(menuMatchAnchor ? { marginThreshold: 0 } : {}),
         slotProps: {
           paper: {
             sx: {
               maxHeight: 360,
-              minWidth: 240,
+              minWidth: menuMatchAnchor ? undefined : 240,
+              ...anchorMenuSx,
             },
           },
         },
       }
-    : { ...MenuProps, ...abovePlacement };
+    : {
+        ...MenuProps,
+        ...abovePlacement,
+        ...(menuMatchAnchor ? { marginThreshold: 0 } : {}),
+        slotProps: {
+          paper: {
+            sx: {
+              maxHeight: ITEM_HEIGHT * 4 + ITEM_PADDING_TOP,
+              ...anchorMenuSx,
+            },
+          },
+        },
+      };
+
+  const renderSelectedLabel = (label: string) =>
+    menuMatchAnchor ? (
+      <span
+        title={label}
+        style={{
+          display: 'block',
+          overflow: 'hidden',
+          textOverflow: 'ellipsis',
+          whiteSpace: 'nowrap',
+        }}
+      >
+        {label}
+      </span>
+    ) : (
+      label
+    );
 
   const select = (
     <Select
+      ref={menuMatchAnchor ? setAnchorNode : undefined}
       multiple={multiple}
       value={value}
       label={label || undefined}
@@ -182,10 +240,11 @@ const AiaSelect = ({
               if (!s) {
                 return <span style={{ color: '#9ca3af' }}>{placeholder}</span>;
               }
-              return (
-                options.find((o) => o.value === s)?.label ?? (
-                  <span style={{ color: '#9ca3af' }}>{placeholder}</span>
-                )
+              const label = options.find((o) => o.value === s)?.label;
+              return label ? (
+                renderSelectedLabel(label)
+              ) : (
+                <span style={{ color: '#9ca3af' }}>{placeholder}</span>
               );
             })()
       }
@@ -226,7 +285,22 @@ const AiaSelect = ({
         const row = (
           <>
             {multiple && <Checkbox checked={!!isSelected} size="medium" />}
-            <ListItemText primary={opt.label} />
+            <ListItemText
+              primary={menuMatchAnchor ? (
+                <span
+                  title={opt.label}
+                  style={{
+                    display: 'block',
+                    overflow: 'hidden',
+                    textOverflow: 'ellipsis',
+                    whiteSpace: 'nowrap',
+                  }}
+                >
+                  {opt.label}
+                </span>
+              ) : opt.label}
+              sx={menuMatchAnchor ? { minWidth: 0 } : undefined}
+            />
           </>
         );
 
@@ -238,6 +312,7 @@ const AiaSelect = ({
               ...(Array.isArray(menuItemSx) ? menuItemSx : menuItemSx ? [menuItemSx] : []),
               hidden ? { display: 'none' } : null,
               opt.hint !== undefined ? { px: 0, py: 0 } : null,
+              menuMatchAnchor ? { minWidth: 0, overflow: 'hidden' } : null,
             ]}
           >
             {opt.hint === undefined ? row : (

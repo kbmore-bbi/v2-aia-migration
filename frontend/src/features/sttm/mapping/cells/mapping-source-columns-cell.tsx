@@ -59,6 +59,11 @@ type MappingSourceColumnsCellProps = {
   mappingType: SourceMappingType;
   value: string | null;
   sourceColumns?: string[] | null;
+  /**
+   * SQL from a saved library rule. Shown on this Custom row only.
+   * Typed custom SQL and other transform rules keep their current source-column text.
+   */
+  librarySql?: string | null;
   /** Firm values used in the custom rule; counted after the source columns. */
   firmValueNames?: string[];
   options: AiaAutocompleteOption[];
@@ -188,6 +193,7 @@ export const MappingSourceColumnsCell = ({
   displayText,
   value,
   sourceColumns,
+  librarySql,
   firmValueNames = [],
   options,
   onChange,
@@ -225,7 +231,9 @@ export const MappingSourceColumnsCell = ({
   const customSourceParts = friendlySources.length ? {firstName:friendlySources[0],othersCount:friendlySources.length-1} : formatCustomSourceColumnsParts(value, sourceColumns, firmValueNames);
   const plainTextValue = formatCustomSourceColumnsLabel(value, sourceColumns, firmValueNames);
   const customSourceTooltip = (friendlySources.length ? friendlySources : customSourceNames(value, sourceColumns, firmValueNames)).join(', ');
-  const showCustomPlaceholder = !customSourceParts;
+  const librarySqlText = librarySql?.trim() ?? '';
+  const showLibrarySql = Boolean(librarySqlText);
+  const showCustomPlaceholder = !customSourceParts && !showLibrarySql;
   const directColumnName = value?.trim() ? columnLeafName(value.trim()) : '';
   const directDisplayValue = displayText && value ? displayText(value) : formatDirectLikeSourceDisplay(mappingType, directColumnName);
   const showDirectPlaceholder = !directColumnName;
@@ -245,10 +253,10 @@ export const MappingSourceColumnsCell = ({
           }}
         >
           <AiaTooltip
-            title={customSourceTooltip || 'Use Pre-process to add source columns...'}
+            title={showLibrarySql ? librarySqlText : customSourceTooltip || 'Use Pre-process to add source columns...'}
             arrow
             placement="top"
-            disableHoverListener={!plainTextValue}
+            disableHoverListener={!showLibrarySql && !plainTextValue}
           >
             <AiaText
               component="div"
@@ -256,8 +264,8 @@ export const MappingSourceColumnsCell = ({
                 flex: 1,
                 minWidth: 0,
                 ...MAPPING_TABLE_BODY_TEXT_SX,
-                ...(displayText && value ? {fontFamily:'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace'} : {}),
-                color: plainTextValue ? undefined : '#94a3b8',
+                ...(showLibrarySql || (displayText && value) ? {fontFamily:'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace'} : {}),
+                color: showLibrarySql || plainTextValue ? undefined : '#94a3b8',
                 lineHeight: 1.45,
                 textAlign: 'left',
                 ...(showCustomPlaceholder
@@ -274,7 +282,9 @@ export const MappingSourceColumnsCell = ({
                     }),
               }}
             >
-              {customSourceParts ? (
+              {showLibrarySql ? (
+                librarySqlText
+              ) : customSourceParts ? (
                 <>
                   {customSourceParts.firstName}
                   {customSourceParts.othersCount > 0 ? (

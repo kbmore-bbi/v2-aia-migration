@@ -179,6 +179,40 @@ def test_rename_uses_the_name_the_admin_typed_and_leaves_the_sql():
     assert "EXPRESSION" not in update.upper()
 
 
+def test_edit_replaces_the_sql_on_the_same_rule():
+    service = _service([_stored("UPPER(a.NAME)")])
+
+    edited = service.rename_rule(
+        "1",
+        "rule-1",
+        "Clean Customer Name",
+        expression="LOWER(a.NAME)",
+        user_id="ADMIN",
+    )
+
+    assert edited.rule_name == "Clean Customer Name"
+    assert edited.expression == "LOWER(a.NAME)"
+    assert edited.version == 2
+    update = next(query for query in service._session.calls if query.upper().lstrip().startswith("UPDATE"))
+    assert "EXPRESSION" in update.upper()
+    assert "LOWER(a.NAME)" in update
+
+
+def test_edit_rejects_sql_already_saved_on_another_rule():
+    other = _stored("LOWER(b.CITY)", name="City Rule")
+    other["RULE_ID"] = "rule-2"
+    service = _service([_stored("UPPER(a.NAME)"), other])
+
+    with pytest.raises(AppValidationError, match="City Rule"):
+        service.rename_rule(
+            "1",
+            "rule-1",
+            "Standardize Name",
+            expression="LOWER(b.CITY)",
+            user_id="ADMIN",
+        )
+
+
 def test_rename_rejects_a_name_already_used_by_another_rule():
     other = _stored("LOWER(b.CITY)", name="Clean Customer Name")
     other["RULE_ID"] = "rule-2"

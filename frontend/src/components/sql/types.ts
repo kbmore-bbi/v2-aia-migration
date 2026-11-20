@@ -23,6 +23,11 @@ export type SqlInsertOptions = {
   wrapExisting?: boolean;
   /** When false, the snippet is inserted exactly at the caret. */
   separateTokens?: boolean;
+  /**
+   * When the user has highlighted part of `table.COLUMN`, replace that whole
+   * reference instead of only the highlighted characters.
+   */
+  replaceColumnReference?: boolean;
 };
 
 export type SqlEditorProps = {
@@ -80,4 +85,11 @@ export type SqlEditorProps = {
   insertAtCursorRef?: import('react').MutableRefObject<
     ((snippet: string, options?: SqlInsertOptions) => void) | null
   >;
+  /**
+   * Keeps an editor undo stack for Ctrl+Z / Ctrl+Y. Off unless a caller opts in,
+   * so other SQL editors keep their current undo behavior.
+   */
+  undoHistory?: boolean;
+  /** Clears the undo stack when this value changes, for example when the row changes. */
+  historyKey?: string | null;
 };

@@ -28,6 +28,7 @@ type SqlEditorSurfaceProps = {
   onSelectionChange?: (start: number, end: number) => void;
   editorRef?: React.RefObject<HTMLTextAreaElement | null>;
   completionCandidates?: string[];
+  onEditorKeyDown?: (event: React.KeyboardEvent<HTMLTextAreaElement>) => void;
 };
 
 // Shared by the transparent textarea and the highlight layer under it. With a
@@ -75,6 +76,7 @@ export function SqlEditorSurface({
   onSelectionChange,
   editorRef,
   completionCandidates = [],
+  onEditorKeyDown,
 }: SqlEditorSurfaceProps) {
   const [lastEditedValue, setLastEditedValue] = useState<string | null>(null);
   const value = useMemo(
@@ -403,6 +405,8 @@ export function SqlEditorSurface({
             );
           }}
           onKeyDown={(event) => {
+            onEditorKeyDown?.(event);
+            if (event.defaultPrevented) return;
             if (applyAutoPair(event)) return;
             if (event.key !== 'Tab' || !completion || !onChange) return;
             event.preventDefault();

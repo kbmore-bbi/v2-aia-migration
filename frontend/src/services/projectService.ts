@@ -5,6 +5,7 @@ import {
   buildApiEnvelope,
   deleteApiData,
   getApiData,
+  patchEnvelopeData,
   postEnvelopeData,
   putEnvelopeData,
 } from "@/api/axiosInstance";
@@ -610,6 +611,31 @@ export async function saveProjectCustomRule(
   return postEnvelopeData<ProjectCustomRuleRecord>(
     API_ROUTES.projects.customRules(projectId),
     buildApiEnvelope("projects.custom_rules.save", payload, { project_id: projectId }),
+    { skipGlobalError: true },
+  );
+}
+
+export async function renameProjectCustomRule(
+  projectId: string,
+  ruleId: string,
+  payload: { rule_name: string; expression: string },
+): Promise<ProjectCustomRuleRecord> {
+  return patchEnvelopeData<ProjectCustomRuleRecord>(
+    API_ROUTES.projects.customRule(projectId, ruleId),
+    buildApiEnvelope("projects.custom_rules.rename", payload, {
+      project_id: projectId,
+      rule_id: ruleId,
+    }),
+    { skipGlobalError: true },
+  );
+}
+
+export async function deleteProjectCustomRule(
+  projectId: string,
+  ruleId: string,
+): Promise<ProjectCustomRuleRecord> {
+  return deleteApiData<ProjectCustomRuleRecord>(
+    API_ROUTES.projects.customRule(projectId, ruleId),
     { skipGlobalError: true },
   );
 }

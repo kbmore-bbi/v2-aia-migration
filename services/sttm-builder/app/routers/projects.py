@@ -328,7 +328,13 @@ def rename_project_custom_rule(
         request_id=getattr(body, "request_id", None),
         actor=_actor_from_request(request),
         context={"project_id": project_id, "rule_id": rule_id},
-        data=service.rename_rule(project_id, rule_id, payload.rule_name, user_id=_user_id(request)),
+        data=service.rename_rule(
+            project_id,
+            rule_id,
+            payload.rule_name,
+            expression=payload.expression,
+            user_id=_user_id(request),
+        ),
     )
 
 

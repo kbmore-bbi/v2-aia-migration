@@ -179,6 +179,7 @@ class ProjectAttributeImportRequest(BaseModel):
 
 class ProjectCustomRuleRenameRequest(BaseModel):
     rule_name: str = Field(min_length=1, max_length=255)
+    expression: str | None = Field(default=None, max_length=16777216)
 
 
 class ProjectCustomRuleSaveRequest(BaseModel):
