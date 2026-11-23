@@ -80,6 +80,10 @@ export const TOUR_TARGETS = {
   sttmNextButton: "sttm-next-button",
   sttmAddJoin: "sttm-add-join",
   sttmQueryPreview: "sttm-query-preview",
+  /** Select Tables: Join Definitions section and the Data Preview / Data Lineage tabs. */
+  sttmJoinDefinitions: "sttm-join-definitions-panel",
+  sttmSelectTablesDataPreviewTab: "sttm-select-tables-data-preview-tab",
+  sttmSelectTablesDataLineageTab: "sttm-select-tables-data-lineage-tab",
 
   // Join Definitions modal
   sttmJoinDrivingTab: "sttm-join-driving-tab",
@@ -127,6 +131,9 @@ export const TOUR_TARGETS = {
   preprocessSourceTables: "preprocess-source-tables",
   preprocessSqlEditor: "preprocess-sql-editor",
   preprocessCustomRuleLibrary: "preprocess-custom-rule-library",
+  preprocessFunctionLibraryRoot: "preprocess-function-library-root",
+  preprocessFunctionLibrary: "preprocess-function-library",
+  preprocessFunctionTabs: "preprocess-function-tabs",
   preprocessApplyRule: "preprocess-apply-rule",
   preprocessCancel: "preprocess-cancel",
 

@@ -312,11 +312,13 @@ function BuilderLayoutShell({ children }: { children: ReactNode }) {
             gap: 1,
           }}
         >
-          <AiaText sx={{ fontSize: '0.76rem', color: '#166534', fontWeight: 600 }}>
-            Project: {activeProjectName || `${activeProjectId.slice(0, 8)}...`}
+          <AiaText sx={{ fontSize: '0.76rem', color: '#166534', fontWeight: 400 }}>
+            <AiaText component="span" sx={{ fontSize: 'inherit', fontWeight: 700 }}>Project:</AiaText>{' '}
+            {activeProjectName || `${activeProjectId.slice(0, 8)}...`}
           </AiaText>
-          <AiaText sx={{ fontSize: '0.72rem', color: '#15803d' }}>
-            Mapping: {activeSttmName || `${activeSttmId.slice(0, 8)}...`}
+          <AiaText sx={{ fontSize: '0.72rem', color: '#15803d', fontWeight: 400 }}>
+            <AiaText component="span" sx={{ fontSize: 'inherit', fontWeight: 700 }}>Mapping:</AiaText>{' '}
+            {activeSttmName || `${activeSttmId.slice(0, 8)}...`}
           </AiaText>
         </AiaBox>
       )}
