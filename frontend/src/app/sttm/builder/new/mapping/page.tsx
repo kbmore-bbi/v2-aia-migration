@@ -26,7 +26,7 @@ import { SttmLineageWorkspacePanel } from '@/features/sttm/lineage/sttm-lineage-
 import { useSttmBuilderContext } from '@/features/sttm/context/sttm-builder-context';
 import { joinConnectorPayload } from '@/features/sttm/source-target/join-predicate';
 import { useProjectAttributes } from '@/features/sttm/mapping/use-project-attributes';
-import { buildRelationDiagnosticAliases, formatRelationDisplayText, formatDiagnosticDisplayText, splitSourceDisplayLabel } from '@/features/sttm/mapping/relation-alias';
+import { buildRelationDiagnosticAliases, readablePreviewSql, formatRelationDisplayText, formatDiagnosticDisplayText, splitSourceDisplayLabel } from '@/features/sttm/mapping/relation-alias';
 import { useStore } from 'react-redux';
 import type { RootState } from '@/store/store';
 import { useAppDispatch } from '@/store/hooks';
@@ -973,10 +973,14 @@ function MappingPageContent() {
     drivingId: drivingTableId, mappings, filterSql: sourceFilterSql,
     groupBySql: sourceGroupBySql, orderBySql: sourceOrderBySql}),
     [compilerRelationGraph, drivingTableId, mappings, sourceFilterSql, sourceGroupBySql, sourceOrderBySql]);
-  const provisionalSql = !draftCount ? '-- Map a target column to see SQL here.'
+  const provisionalRawSql = !draftCount ? '-- Map a target column to see SQL here.'
     : isLoadingProjectAttributes || savedWorkspaceHydrating ? '-- Loading source context and project values...'
     : provisionalSupported ? buildWorkingMappingSql({mappings, sourceQuerySql: resolvedSourceQuerySql, sourceFilterSql, sourceGroupBySql, sourceOrderBySql})
     : cteDraft?.status === 'complete' ? cteDraft.sql : buildWorkingMappingSql({mappings, sourceQuerySql: resolvedSourceQuerySql, sourceFilterSql, sourceGroupBySql, sourceOrderBySql});
+  const provisionalSql = useMemo(() => readablePreviewSql(provisionalRawSql,
+    compilerRelationGraph.nodes.map(node => ({identity: node.relation_id, alias: node.alias,
+      displaySeed: node.table?.table ?? selectedDerivedSourceRecords.find(source => source.id === node.relation_id)?.sourceName}))),
+    [provisionalRawSql, compilerRelationGraph.nodes, selectedDerivedSourceRecords]);
 
   // Preference is not mapping content and never dirties autosave or learning.
   const autoCompilePreferenceKey = session?.user_id ? `sttm:auto-compile:${session.user_id}` : null;
@@ -1990,15 +1994,15 @@ function MappingPageContent() {
         || workspacePersistenceStatus === 'details_pending' ? (
         <AiaBox sx={{ px: 2, py: 0.5, bgcolor: '#eff6ff', borderBottom: '1px solid #bfdbfe' }}>
           <AiaText sx={{ fontSize: '0.75rem', color: '#1d4ed8', fontWeight: 700 }}>
-            {workspacePersistenceStatus === 'saving' ? 'Saving draft…'
-              : workspacePersistenceStatus === 'details_pending' ? 'Draft saved · Background details still pending'
-                : 'Draft saved · Updating background details…'}
+            {workspacePersistenceStatus === 'saving' ? 'Saving mapping…'
+              : workspacePersistenceStatus === 'details_pending' ? 'Mapping saved · Background details still pending'
+                : 'Mapping saved · Updating background details…'}
           </AiaText>
         </AiaBox>
       ) : workspacePersistenceStatus === 'error' ? (
         <AiaBox sx={{ px: 2, py: 0.5, bgcolor: '#fff7ed', borderBottom: '1px solid #fed7aa' }}>
           <AiaText sx={{ fontSize: '0.75rem', color: '#9a3412', fontWeight: 700 }}>
-            {workspacePersistenceError || 'The latest draft save needs attention.'}
+            {workspacePersistenceError || 'The latest mapping save needs attention.'}
           </AiaText>
         </AiaBox>
       ) : null}
@@ -2146,8 +2150,8 @@ function MappingPageContent() {
               provisional={currentSqlArtifact.source === 'generated'}
               sqlTitle={
                 currentSqlArtifact.source === 'generated'
-                  ? isCompilingSql ? 'Draft SQL · Compiling' : cteDraft?.status === 'partial' ? 'Partial draft · Not validated'
-                    : cteDraft?.status === 'blocked' ? 'Draft unavailable · Not validated' : 'Draft SQL · Not validated'
+                  ? isCompilingSql ? 'Mapping SQL · Compiling' : cteDraft?.status === 'partial' ? 'Mapping SQL · Some columns unavailable'
+                    : cteDraft?.status === 'blocked' ? 'Mapping SQL · Source context needed' : 'Mapping SQL'
                   : currentSqlArtifact.source === 'authored' ? 'Imported SQL' : 'Compiled SQL'
               }
               targetLabel={selectedTargetQualifiedName?.split('.').pop() ?? null}
@@ -2196,11 +2200,11 @@ function MappingPageContent() {
                   {currentSqlArtifact.source === 'generated' && cteDraft && !savedWorkspaceHydrating ? (
                     <AiaAlert severity={cteDraft.status === 'complete' ? 'info' : 'warning'} sx={{ mb: 1 }}>
                       <AiaText sx={{ fontSize: '0.8rem', fontWeight: 700 }}>
-                        Working text for {draftCount} mapped targets. Not validated.
+                        SQL for {draftCount} mapped targets.
                       </AiaText>
                       {cteDraft.diagnostics.length > 0 || cteDraft.blockers.length > 0 ? (
                         <AiaBox component="details" sx={{ mt: 0.35, fontSize: '0.76rem', lineHeight: 1.5, overflowWrap: 'anywhere' }}>
-                          <summary>Review draft issues ({cteDraft.diagnostics.length + cteDraft.blockers.length})</summary>
+                          <summary>SQL details ({cteDraft.diagnostics.length + cteDraft.blockers.length})</summary>
                           <AiaBox sx={{ maxHeight: 180, overflow: 'auto' }}>
                             <AiaText sx={{ fontSize: 'inherit', mt: 0.5 }}>All mapped rows remain included in compilation.</AiaText>
                             {cteDraft.diagnostics.map(item => <AiaText key={item.targetColumn} sx={{ fontSize: 'inherit', mt: 0.5 }}>
@@ -2215,7 +2219,7 @@ function MappingPageContent() {
                   {isMappingSqlValidated && currentSqlArtifact.source !== 'generated' && !compilerError && !reviewLoading ? (
                     <AiaAlert severity="success" sx={{ mb: 1 }}>
                       <AiaText sx={{ fontSize: '0.8rem', fontWeight: 700 }}>
-                        SQL validated for the mapped columns. Unmapped targets and business rules still require review before publishing.
+                        SQL compiled successfully for the mapped columns.
                       </AiaText>
                     </AiaAlert>
                   ) : null}
@@ -2234,7 +2238,7 @@ function MappingPageContent() {
                         {compilerError ? formatDiagnosticDisplayText(compilerError, previewRelationLabels) : null}
                       </AiaText>
                       <AiaText sx={{ mt: 0.35, fontSize: '0.73rem', lineHeight: 1.45 }}>
-                        Resolve the compiler error and compile again. Any draft shown is not validated.
+                        The mapping results are retained. Update the affected SQL or source binding, then compile again.
                       </AiaText>
                     </AiaAlert>
                   ) : null}

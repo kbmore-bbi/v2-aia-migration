@@ -54,6 +54,7 @@ class PreparedWorkspaceContextResponse(BaseModel):
     dependency_fingerprint: str | None = None
     readiness: dict[str, bool] = Field(default_factory=dict)
     stage_timings_ms: dict[str, float] = Field(default_factory=dict)
+    request_timings_ms: dict[str, float] = Field(default_factory=dict)
     warnings: list[str] = Field(default_factory=list)
     created_at: datetime | None = None
     updated_at: datetime | None = None

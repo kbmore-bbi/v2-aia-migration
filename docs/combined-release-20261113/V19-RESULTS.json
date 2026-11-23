@@ -1,0 +1,350 @@
+{
+  "release": "v19",
+  "client_date": "2026-11-23",
+  "base_commit": "709de8b2162a71cc377cbad990f227b4b79bcd15",
+  "branch": "codex/release-v19-service-recovery-20261122",
+  "team_commits_intentionally_excluded": [
+    "57c140a",
+    "61d8f54"
+  ],
+  "tests": {
+    "backend": {
+      "passed": 5366,
+      "skipped": 31,
+      "seconds": 273.86
+    },
+    "frontend": {
+      "passed": 562,
+      "failed": 0
+    },
+    "typescript": "passed",
+    "agent_spec_manifest": "passed",
+    "shell_syntax": "passed",
+    "bootstrap_release_parity": "passed",
+    "late_routing_and_receipt_regressions": {
+      "passed": 430
+    },
+    "semantic_coverage_wording_regressions": {
+      "passed": 230
+    }
+  },
+  "native_runs_before_last_binding_correction": [
+    {
+      "job_id": "739d3347-b236-507c-aa05-fca2293c08bf",
+      "status": "completed",
+      "targets": 33,
+      "batches": 10,
+      "completed_batches": 10,
+      "counts": {
+        "processed": 33,
+        "requested": 33,
+        "supported_proposals": 32,
+        "without_supported_proposal": 1
+      },
+      "end_to_end_seconds": 247.92,
+      "job_seconds": 222.06499,
+      "prepared_cache": "durable",
+      "context_prepare_seconds": 4.20126,
+      "job_preparation_seconds": 30.04033,
+      "preparation_phase_ms": null,
+      "first_model_phase_after_acceptance_seconds": 76.282,
+      "actual_posts_by_stage": {
+        "source_mapping": 11,
+        "transformation_rule": 5
+      },
+      "max_overlapping_model_phases": 10,
+      "timing_note": "Model phase includes provider submission/polling and terminal-result persistence; it is not pure inference time.",
+      "source_dml": false,
+      "publication": false
+    },
+    {
+      "job_id": "473bc839-c6b6-563c-9d61-7558d83fd64b",
+      "status": "completed",
+      "targets": 33,
+      "batches": 10,
+      "completed_batches": 10,
+      "counts": {
+        "processed": 33,
+        "requested": 33,
+        "supported_proposals": 31,
+        "without_supported_proposal": 2
+      },
+      "end_to_end_seconds": 249.31,
+      "job_seconds": 220.52063,
+      "prepared_cache": "durable",
+      "context_prepare_seconds": 4.593979999999999,
+      "job_preparation_seconds": 30.59465,
+      "preparation_phase_ms": {
+        "evidence_handoff": 14242.27,
+        "packet_packing": 14229.31,
+        "prepared_envelope_persistence": 2098.15,
+        "ready_packet_persistence": 3115.43
+      },
+      "first_model_phase_after_acceptance_seconds": 75.144,
+      "actual_posts_by_stage": {
+        "source_mapping": 12,
+        "transformation_rule": 4
+      },
+      "max_overlapping_model_phases": 10,
+      "timing_note": "Model phase includes provider submission/polling and terminal-result persistence; it is not pure inference time.",
+      "source_dml": false,
+      "publication": false
+    }
+  ],
+  "native_affected_targets_after_final_correction": {
+    "job_id": "14ee21f1-19aa-54d2-9840-df48739dcfae",
+    "status": "completed",
+    "targets": 4,
+    "batches": 1,
+    "completed_batches": 1,
+    "counts": {
+      "processed": 4,
+      "requested": 4,
+      "supported_proposals": 4,
+      "without_supported_proposal": 0
+    },
+    "end_to_end_seconds": 210.85,
+    "job_seconds": 137.62762,
+    "prepared_cache": "fresh",
+    "context_prepare_seconds": 57.30111,
+    "job_preparation_seconds": 15.11192,
+    "preparation_phase_ms": {
+      "evidence_handoff": 12758.18,
+      "packet_packing": 1160.32,
+      "prepared_envelope_persistence": 1185.3,
+      "ready_packet_persistence": 1607.63
+    },
+    "first_model_phase_after_acceptance_seconds": 48.874,
+    "actual_posts_by_stage": {
+      "source_mapping": 1,
+      "transformation_rule": 1
+    },
+    "max_overlapping_model_phases": 1,
+    "timing_note": "Model phase includes provider submission/polling and terminal-result persistence; it is not pure inference time.",
+    "source_dml": false,
+    "publication": false
+  },
+  "native_sql": {
+    "checked_targets": 33,
+    "preview_rows": 3,
+    "provenance": "All 33 results come from the single final native job f80829f7-ce12-512d-831a-3c1214a1bf22; no composition from separate runs.",
+    "expected_values_verified": {
+      "CALCULATED_MNI_AMOUNT": [
+        5730.77,
+        4215.4,
+        7586.05
+      ],
+      "CALCULATION_TYPE": [
+        "specialist_calculation",
+        "specialist_calculation",
+        "system_calculation"
+      ],
+      "DOC_ERROR_FLAG": [
+        false,
+        false,
+        true
+      ],
+      "INCOME_REVIEW_DOCUMENT": [
+        null,
+        null,
+        null
+      ]
+    },
+    "readable_aliases": true,
+    "source_dml": false,
+    "publication": false
+  },
+  "native_save_reopen": {
+    "passed": true,
+    "mapping_id": "7901",
+    "rows": 4,
+    "checks": {
+      "CALCULATION_TYPE": {
+        "sources_preserved": true,
+        "expression_preserved": true,
+        "confidence_preserved": true,
+        "candidate_provenance_preserved": true
+      },
+      "DOC_ERROR_FLAG": {
+        "sources_preserved": true,
+        "expression_preserved": true,
+        "confidence_preserved": true,
+        "candidate_provenance_preserved": true
+      },
+      "DOCUMENTATION_ERROR_NOTE": {
+        "sources_preserved": true,
+        "expression_preserved": true,
+        "confidence_preserved": true,
+        "candidate_provenance_preserved": true
+      },
+      "TEAM_LEAD_INCOME_DISCREPANCY_ERROR_NOTE": {
+        "sources_preserved": true,
+        "expression_preserved": true,
+        "confidence_preserved": true,
+        "candidate_provenance_preserved": true
+      }
+    }
+  },
+  "native_background_recovery": {
+    "original_job_id": "18115fa4-8185-5716-9035-428e16c90db0",
+    "provider_response_preserved": true,
+    "fenced_operation_released": "SUCCEEDED",
+    "additional_model_posts": 0,
+    "authentication": "fresh same-user DEV connection",
+    "limit": "The original running context failure remains unproven; the original log retained only an exception type. New fixed-vocabulary recovery diagnostics preserve stage, HTTP status and native code."
+  },
+  "native_service_connection": {
+    "passed": true,
+    "scenario": "Injected native 390114 on a read, then executed a real Snowflake SELECT through a recreated connection with ownership revalidation.",
+    "limit": "Mounted SPCS service-token rotation was not accessible for live verification."
+  },
+  "native_billingstreet": {
+    "passed": true,
+    "cases": 6,
+    "first_line_null_preserves_later_lines": true,
+    "all_lines_missing_returns_sql_null": true,
+    "model_calls": 0
+  },
+  "persistence_benchmark": {
+    "old_seconds": 4.753,
+    "scalar_fencing_seconds": 2.203,
+    "model_calls": 0,
+    "isolated_operational_rows": 2
+  },
+  "limitations": [
+    "One final-code warm saved-workspace 33-target run passed the 200-second target at 182.1 seconds. Three representative warm 40-target SPCS runs have not been verified; this is not a latency guarantee.",
+    "Warm packet packing was 14.46 seconds and the first model phase exceeded the 20-second startup target. Overall 200-second completion passed in the recorded final sample; earlier measured slower/partial results remain recorded.",
+    "No client SPCS deployment, browser acceptance or client OAuth run was available. The native acceptance used the local prepare/job/worker path with real DEV Snowflake agents.",
+    "CSS_AUTOMAP_RECIPES_V1 returned 404/service-not-found-or-not-authorized in this DEV account; full live FIR search acceptance is not claimed.",
+    "Mounted SPCS service-token rotation was not accessible for live verification. Service-connection recovery has offline regressions and a real Snowflake SELECT following injected session expiry.",
+    "The local parallel profile matches existing UAT deployment settings; no production capacity, context ceiling, timeout or credentials were increased or copied."
+  ],
+  "delivery": {
+    "environment_files_included": false,
+    "credentials_included": false,
+    "new_environment_variables": [],
+    "new_metadata_tables_in_this_followup": [],
+    "deploy_together": [
+      "frontend",
+      "API",
+      "Auto-map workers",
+      "Deep workers"
+    ],
+    "agent_bootstrap_required": true,
+    "client_mappings_modified": false,
+    "isolated_test_mapping_id": "7901",
+    "git_push_performed": false,
+    "original_deep_zip_inventory_covered_for_both_baselines": true
+  },
+  "native_final_complete_run": {
+    "job_id": "f80829f7-ce12-512d-831a-3c1214a1bf22",
+    "status": "completed",
+    "targets": 33,
+    "batches": 10,
+    "completed_batches": 10,
+    "counts": {
+      "processed": 33,
+      "requested": 33,
+      "supported_proposals": 33,
+      "without_supported_proposal": 0
+    },
+    "end_to_end_seconds": 182.1,
+    "job_seconds": 167.63,
+    "prepared_cache": "memory",
+    "context_prepare_seconds": 1.25076,
+    "job_preparation_seconds": 18.39129,
+    "preparation_phase_ms": {
+      "evidence_handoff": 637.17,
+      "packet_packing": 14463.51,
+      "prepared_envelope_persistence": 3258.54,
+      "ready_packet_persistence": 4590.11
+    },
+    "first_model_phase_after_acceptance_seconds": 64.981,
+    "actual_posts_by_stage": {
+      "source_mapping": 10,
+      "transformation_rule": 6
+    },
+    "max_overlapping_model_phases": 10,
+    "timing_note": "Model phase includes provider submission/polling and terminal-result persistence; it is not pure inference time.",
+    "source_dml": false,
+    "publication": false,
+    "background_page_prepare_seconds": 4.96,
+    "warm_click_under_200_seconds": true,
+    "positive_numeric_confidence_targets": 33,
+    "completed_custom_rules": 9,
+    "source_repair_calls": 0
+  },
+  "native_save_reopen_full": {
+    "passed": true,
+    "mapping_id": "7901",
+    "rows": 33,
+    "sources_rules_confidence_candidate_ids_preserved": true,
+    "native_job_id": "f80829f7-ce12-512d-831a-3c1214a1bf22",
+    "original_mapping_7601_unchanged": true
+  },
+  "native_frontend_reducer_replay": {
+    "passed": true,
+    "native_target_count": 33,
+    "native_proposals": 33,
+    "native_checked_bindings": 33,
+    "results": [
+      {
+        "mode": "existing",
+        "counts": {
+          "requested": 33,
+          "processed": 33,
+          "supportedProposals": 33,
+          "newMappings": 0,
+          "replaced": 33,
+          "unchanged": 0,
+          "heldForEdits": 0,
+          "withoutSupportedProposal": 0,
+          "newProposals": 0,
+          "replacementProposals": 33,
+          "preservedDefinitions": 0,
+          "unresolved": 0
+        },
+        "created_time_rule_visible": true,
+        "undo_retained": true
+      },
+      {
+        "mode": "blank",
+        "counts": {
+          "requested": 33,
+          "processed": 33,
+          "supportedProposals": 33,
+          "newMappings": 33,
+          "replaced": 0,
+          "unchanged": 0,
+          "heldForEdits": 0,
+          "withoutSupportedProposal": 0,
+          "newProposals": 33,
+          "replacementProposals": 0,
+          "preservedDefinitions": 0,
+          "unresolved": 0
+        },
+        "created_time_rule_visible": true,
+        "undo_retained": false
+      },
+      {
+        "mode": "partial",
+        "counts": {
+          "requested": 33,
+          "processed": 33,
+          "supportedProposals": 33,
+          "newMappings": 21,
+          "replaced": 12,
+          "unchanged": 0,
+          "heldForEdits": 0,
+          "withoutSupportedProposal": 0,
+          "newProposals": 21,
+          "replacementProposals": 12,
+          "preservedDefinitions": 0,
+          "unresolved": 0
+        },
+        "created_time_rule_visible": true,
+        "undo_retained": false
+      }
+    ]
+  }
+}

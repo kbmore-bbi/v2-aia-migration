@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import argparse
+from copy import deepcopy
+import hashlib
 import io
 import json
 import os
@@ -717,14 +719,111 @@ def render_agent_statement(agent_name: str, spec_text: str, namespace: str) -> s
     )
 
 
+def _agent_version_rows(connection, qualified: str) -> list[dict]:
+    with connection.cursor() as cursor:
+        cursor.execute(f'SHOW VERSIONS IN AGENT {qualified}')
+        columns = [str(item[0]).lower() for item in cursor.description or []]
+        return [dict(zip(columns, row)) for row in cursor.fetchall()]
+
+
+def _version_spec(row: dict) -> dict:
+    value = row.get('agent_spec')
+    return json.loads(value) if isinstance(value, str) else value
+
+
+def synchronize_mapping_agent(connection, namespace: str, warehouse: str, agent_name: str, template: dict) -> dict:
+    """Instruction/tool upgrade without replacing identity, grants or runtime settings."""
+    if agent_name not in {'AGT_SOURCE_MAPPING', 'AGT_TRANSFORMATION_RULE', 'AGT_STTM_BUILDER'}:
+        raise ValueError('Only the three mapping agents use this synchronization contract')
+    qualified = f"{namespace}.{agent_name}"
+    described = _fetch_single_row_dict(connection, f"DESCRIBE AGENT {qualified}")
+    if not described:
+        raise RuntimeError(f'Installed agent could not be described: {qualified}')
+    described = {key.lower(): value for key, value in described.items()}
+    original = described.get('agent_spec') or described.get('specification')
+    original = json.loads(original) if isinstance(original, str) else original
+    if not isinstance(original, dict):
+        raise RuntimeError(f'Cannot read complete installed agent specification: {qualified}')
+    default = str(described.get('default_version_name') or 'LIVE').upper()
+    if default not in {'LIVE', 'LAST'}:
+        raise RuntimeError(f'{qualified} uses a named default version; synchronize and promote through the existing versioned deployment flow')
+    live_exists = True
+    live_spec = None
+    if default == 'LAST':
+        versions = _agent_version_rows(connection, qualified)
+        active = [row for row in versions if str(row.get('is_default')).lower() == 'true']
+        live = [row for row in versions if str(row.get('spec_file_path', '')).lower().endswith('/versions/live/')]
+        if len(active) != 1 or len(live) > 1 or not isinstance(_version_spec(active[0]), dict):
+            raise RuntimeError(f'Cannot verify active agent version: {qualified}')
+        original = _version_spec(active[0])
+        live_exists = bool(live)
+        live_spec = _version_spec(live[0]) if live else None
+    merged = deepcopy(original)
+    merged['instructions'] = {**original.get('instructions', {}), **template['instructions']}
+    if agent_name != 'AGT_STTM_BUILDER':
+        try:
+            from scripts.sync_workbench_agent_specs import include_evidence_tool
+        except ModuleNotFoundError:
+            from sync_workbench_agent_specs import include_evidence_tool
+        merged = include_evidence_tool(merged, template, namespace=namespace, warehouse=warehouse)
+    if default == 'LAST' and live_spec is not None and live_spec not in (original, merged):
+        raise RuntimeError(f'{qualified} has unpublished LIVE changes; preserve them and use the reviewed versioned deployment flow')
+    text = json.dumps(merged, ensure_ascii=False, separators=(',', ':'))
+    if len(text.encode('utf-8')) > 100000 or '$$' in text:
+        raise ValueError('Agent specification cannot be represented within the supported literal/budget')
+    if merged != original:
+        # ALTER preserves the agent object and its grants. The complete merged
+        # spec is required: Snowflake removes fields omitted from a replacement.
+        with connection.cursor() as cursor:
+            if not live_exists:
+                cursor.execute(f'ALTER AGENT {qualified} ADD LIVE VERSION FROM LAST')
+            if live_spec != merged:
+                cursor.execute(f'ALTER AGENT {qualified} MODIFY LIVE VERSION SET SPECIFICATION = $$' + text + '$$')
+        if default == 'LAST':
+            # DESCRIBE follows the default committed version, so it cannot
+            # verify an unpublished LIVE update. Read the exact LIVE row.
+            versions = _agent_version_rows(connection, qualified)
+            current_live = [row for row in versions if str(row.get('spec_file_path', '')).lower().endswith('/versions/live/')]
+            installed = _version_spec(current_live[0]) if len(current_live) == 1 else None
+        else:
+            actual = _fetch_single_row_dict(connection, f'DESCRIBE AGENT {qualified}')
+            actual = {key.lower(): value for key, value in actual.items()}
+            installed = actual.get('agent_spec') or actual.get('specification')
+            installed = json.loads(installed) if isinstance(installed, str) else installed
+        if installed != merged:
+            raise RuntimeError(f'Agent update verification failed: {qualified}')
+        if default == 'LAST':
+            # LAST follows a new immutable commit. Keep the previous version
+            # and every explicit alias; never reset the agent or its grants.
+            with connection.cursor() as cursor:
+                cursor.execute(f"ALTER AGENT {qualified} COMMIT COMMENT = 'Workbench mapping contract synchronization'")
+            versions = _agent_version_rows(connection, qualified)
+            active = [row for row in versions if str(row.get('is_default')).lower() == 'true']
+            if len(active) != 1 or _version_spec(active[0]) != merged:
+                raise RuntimeError(f'Committed default agent contract was not verified: {qualified}')
+    result = {'agent': qualified, 'instructions_sha256': hashlib.sha256(
+        json.dumps(merged['instructions'], sort_keys=True).encode()).hexdigest(),
+        'runtime_preserved': True, 'updated': merged != original}
+    print('[bootstrap-sttm-metadata] Mapping agent synchronized ' + json.dumps(result))
+    return result
+
+
 def apply_agents(connection, namespace: str, warehouse: str) -> None:
     for agent_name, path in AGENT_SPECS:
         spec_text = render_sql(read_repository_text(path), namespace, warehouse=warehouse)
-        statement = render_agent_statement(agent_name, spec_text, namespace)
-        print(
-            "[bootstrap-sttm-metadata] Creating agent "
-            f"{namespace}.{agent_name} from {path.relative_to(ROOT_DIR)}"
-        )
+        if agent_name in {'AGT_SOURCE_MAPPING', 'AGT_TRANSFORMATION_RULE', 'AGT_STTM_BUILDER'}:
+            with connection.cursor() as cursor:
+                cursor.execute(f"SHOW AGENTS LIKE '{agent_name}' IN SCHEMA {namespace}")
+                columns = [str(item[0]).lower() for item in cursor.description or []]
+                rows = [dict(zip(columns, row)) for row in cursor.fetchall()]
+            if any(str(row.get('name', '')).upper() == agent_name for row in rows):
+                synchronize_mapping_agent(connection, namespace, warehouse, agent_name, yaml.safe_load(spec_text))
+                continue
+            # A racing deploy may fail CREATE, but must not replace its object.
+            statement = render_agent_statement(agent_name, spec_text, namespace).replace('CREATE OR REPLACE AGENT', 'CREATE AGENT', 1)
+        else:
+            statement = render_agent_statement(agent_name, spec_text, namespace)
+        print(f"[bootstrap-sttm-metadata] Creating agent {namespace}.{agent_name} from {path.relative_to(ROOT_DIR)}")
         with connection.cursor() as cursor:
             cursor.execute(statement)
 
@@ -835,18 +934,12 @@ def _fetch_single_row_dict(connection, sql: str) -> dict[str, object] | None:
 
 
 def _replace_agent(connection, *, agent_name: str, profile: str, spec: dict[str, object]) -> None:
-    spec_yaml = yaml.safe_dump(spec, sort_keys=False, allow_unicode=False)
-    escaped_profile = profile.replace("'", "''")
-    statement = (
-        f"CREATE OR REPLACE AGENT {agent_name}\n"
-        f"    PROFILE = '{escaped_profile}'\n"
-        "    FROM SPECIFICATION\n"
-        "    $$\n"
-        f"{spec_yaml.rstrip()}\n"
-        "    $$"
-    )
+    text = json.dumps(spec, ensure_ascii=False, separators=(',', ':'))
+    if len(text.encode('utf-8')) > 100000 or '$$' in text:
+        raise ValueError('Agent specification exceeds the supported literal/budget')
     with connection.cursor() as cursor:
-        cursor.execute(statement)
+        cursor.execute(f'ALTER AGENT {agent_name} MODIFY LIVE VERSION SET SPECIFICATION = $$' + text + '$$')
+
 
 
 def restore_bundle_analyst_tools(connection, *, namespace: str, warehouse: str) -> None:

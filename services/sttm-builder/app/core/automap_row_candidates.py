@@ -239,6 +239,27 @@ def validate_row_candidates(service, req, response):
         # A scored primary is only a compatibility projection of its roster.
         # Do not turn an unresolved projection into a new candidate on delivery.
         originals = list(mapping.candidates)
+        from app.core.automap_rule_handoff import definition_hash
+        stage = ((response.meta.get('transformation_stage') or {}).get('target_outcomes') or {}).get(target) or {}
+        completed_primary = (primary is not None and mapping.rule_stage == 'rule_complete'
+            and mapping.rule_definition_hash == definition_hash(mapping, req.context)
+            and stage.get('status') == 'rule_complete'
+            and stage.get('candidate_id') == mapping.rule_candidate_id)
+        if completed_primary:
+            # A previous projection may have marked the row unresolved while
+            # retaining this exact specialist receipt. Rehydrate its checked
+            # kind before revalidating; stale labels are not new SQL failures.
+            primary = primary.model_copy(update={'transformation_classification': 'complex',
+                'preprocessing_rule_type': 'Custom'})
+            # A source-stage draft ID must not hide the checked specialist's
+            # identical expression. Replace that exact definition's old receipt;
+            # retain unrelated alternatives and malformed-field audit warnings.
+            same = [item for item in originals if candidate_identity(item) == candidate_identity(primary)]
+            primary.warnings = list(dict.fromkeys(warning for item in same for warning in item.warnings))
+            primary.scoring_policy_version = SCORING_POLICY_VERSION
+            primary.scoring_issues = []
+            originals = [primary, *[item for item in originals
+                                   if candidate_identity(item) != candidate_identity(primary)]]
         if primary is not None and not (mapping.draft_candidate_id or mapping.selected_candidate_id) and not any(
                 candidate_identity(item) == candidate_identity(primary) for item in originals):
             originals.insert(0, primary)
@@ -303,6 +324,14 @@ def validate_row_candidates(service, req, response):
             def issue(code, message, category, severity="error"):
                 issues.append(CandidateScoringIssue(code=code, message=message, category=category, severity=severity))
             for warning in warnings:
+                if warning.startswith("Malformed proposal field transformation_classification:"):
+                    from app.core.automap_rule_handoff import definition_hash
+                    if (option.rule_stage == 'rule_complete'
+                            and option.rule_definition_hash == definition_hash(option, req.context)
+                            and option.transformation_classification == 'complex'):
+                        # The specialist has replaced this field and the checked
+                        # expression. Keep other malformed fields blocking.
+                        continue
                 if warning.startswith("Malformed proposal field"):
                     field = warning.split(":", 1)[0].removeprefix("Malformed proposal field ")
                     category = ("source" if field in {"sources", "source_attributes", "source_dependencies"} else
@@ -336,6 +365,12 @@ def validate_row_candidates(service, req, response):
             if not graph or not graph.nodes:
                 incomplete = True
                 issue("graph_unavailable", "The current source graph is unavailable for validation.", "validation")
+            if req.meta.get('automap_rules_policy') == 'rules-v2':
+                from app.core.automap_rule_handoff import rule_route
+                route, route_reason = rule_route(option, req.context)
+                if route == 'rule_pending':
+                    incomplete = True
+                    issue('rule_pending', route_reason, 'validation', 'warning')
             if option.transformation_classification == "unresolved":
                 incomplete = True
                 issue("unresolved_validation", option.unmatched_reason or "This option is unresolved.", "validation")
@@ -398,7 +433,11 @@ def validate_row_candidates(service, req, response):
                 "validation_errors": list(dict.fromkeys(errors)), "warnings": list(dict.fromkeys(warnings))}), issues,
                     req=req, store=store, target=target))
         # Apply the strongest cap before ranking; unknown scores rank last.
-        validated.sort(key=lambda option: -(option.adjusted_confidence_score if option.adjusted_confidence_score is not None else -1))
+        primary_identity = candidate_identity(mapping)
+        validated.sort(key=lambda option: (
+            -(option.adjusted_confidence_score if option.adjusted_confidence_score is not None else -1),
+            candidate_identity(option) != primary_identity,
+        ))
         # Compiler prerequisites can supply actionable guidance without inventing
         # matching keys, a join type, or a mapping from explanatory prose.
         for option in validated:

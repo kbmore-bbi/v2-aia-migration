@@ -1,3 +1,11 @@
+# Current release: V19
+
+For this delivery follow [V19-RELEASE.md](V19-RELEASE.md) and [V19-RESULTS.json](V19-RESULTS.json). They supersede the historical instructions and acceptance claims below. V19 preserves ownership-only dispatch; shared execution slots are not reintroduced. Agent bootstrap now updates instructions/tools without replacing existing runtime settings or grants.
+
+The remaining sections document earlier cumulative deliveries and their original verification status.
+
+---
+
 # Cumulative Auto-map and Deep Agent overlay
 
 ## v4 publication and Deep Agent authentication follow-up

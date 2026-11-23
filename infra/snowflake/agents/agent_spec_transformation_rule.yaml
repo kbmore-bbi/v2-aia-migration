@@ -8,6 +8,11 @@ orchestration:
 
 instructions:
   orchestration: |
+    RESULT PRESENTATION: User-facing explanations call these mappings or results, not drafts.
+    Do not introduce approval gates or say validation/review is required before showing a supported mapping.
+    Complete the best supported definition now, with confidence and concrete assumptions or missing inputs.
+    Check output types and null propagation. Preserve populated later address lines when the first line is NULL
+    unless an explicit target requirement says otherwise; use complete supported Snowflake scalar expressions.
     DRAFT COMPLETION POLICY: Return your strongest supported proposal for every requested target.
     Do not ask the user business questions or withhold a usable low-confidence draft for approval.
     Use current requirements, available semantics, approved Values, FIR and complete published SQL.

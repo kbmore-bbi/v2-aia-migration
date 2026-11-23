@@ -118,11 +118,11 @@ const cteDraft = buildCteDraftSql({graph:draftGraph,drivingId:'driver',mappings:
 assert.match(cteDraft,/FROM cte_source AS cte_source/);
 assert.match(cteDraft,/WHERE ACTIVE = TRUE/);
 assert.match(cteDraft,/cte_source\."ID"\s+AS TARGET_ID/);
-assert.match(buildCteDraftSql({graph:draftGraph,drivingId:'driver',mappings:[{...draftRows[0],sourceColumn:'D.S.A.ID'}]}),/TARGET_ID: review/);
+assert.match(buildCteDraftSql({graph:draftGraph,drivingId:'driver',mappings:[{...draftRows[0],sourceColumn:'D.S.A.ID'}]}),/TARGET_ID: check/);
 assert.ok(!buildCteDraftSql({graph:draftGraph,drivingId:'driver',mappings:[{...draftRows[0],sourceColumn:'D.S.A.ID'}]}).includes('FROM accounts'));
 const expressionDraft = buildCteDraftSql({graph:draftGraph,drivingId:'driver',mappings:[{...draftRows[0],expression:"'accounts.ID' || TRIM(cte_source.ID)"}]});
 assert.ok(expressionDraft.includes("'accounts.ID' || TRIM(cte_source.\"ID\")"));
-assert.match(buildCteDraftSql({graph:draftGraph,drivingId:'driver',mappings:[{...draftRows[0],expression:'(SELECT ID FROM D.S.A)'}]}),/TARGET_ID: review/);
+assert.match(buildCteDraftSql({graph:draftGraph,drivingId:'driver',mappings:[{...draftRows[0],expression:'(SELECT ID FROM D.S.A)'}]}),/TARGET_ID: check/);
 console.log('CTE drafts retain driver filters and flag unresolved parent references.');
 const workspace = buildSqlUploadWorkspace(upload);
 assert.equal(workspace.targetTableFqn,null);
@@ -265,8 +265,8 @@ assert.equal(readablePreviewSql(`WITH contacts AS (SELECT 1) ${sql}`,nodes),`WIT
 assert.equal(readablePreviewSql(`SELECT "${alias}".ID FROM D.S.CONTACTS ${alias}`,nodes),`SELECT "${alias}".ID FROM D.S.CONTACTS ${alias}`);
 const collisionNodes = [...nodes,{identity:'D.OTHER.CONTACTS',alias:relationAliasFor('D.OTHER.CONTACTS')}];
 const collisionReadable = readablePreviewSql(sql,collisionNodes);
-assert.match(collisionReadable,/SELECT contacts_1.ID/);
-assert.match(collisionReadable,/FROM D.S.CONTACTS AS contacts_1 WHERE contacts_1.ID/);
+assert.match(collisionReadable,/SELECT contacts_s.ID/);
+assert.match(collisionReadable,/FROM D.S.CONTACTS AS contacts_s WHERE contacts_s.ID/);
 assert.ok(collisionReadable.includes(`'${alias}.ID'`));
 assert.ok(collisionReadable.endsWith(`-- ${alias}`));
 const legacySql = "accounts.ID = target.ID AND note = 'accounts.ID' -- accounts.ID\n/* accounts.ID */ SELECT \"accounts.ID\", $$accounts.ID$$, accounts.NAME";

@@ -10,17 +10,29 @@ import json
 import time
 
 VERSION = 'prepared-automap-v2'
+REVISION_POLICY_VERSION = 'authored-evidence-revision-v3'
 
 
 def evidence_inputs(workspace):
     value = workspace.model_dump(mode='json') if hasattr(workspace, 'model_dump') else workspace
-    value = value or {}
+    def optional_fields(item):
+        if isinstance(item, dict):
+            return {key: optional_fields(child) for key, child in item.items() if child is not None}
+        if isinstance(item, list):
+            return [optional_fields(child) for child in item]
+        return item
+    # Model-wire serialization omits absent optional fields. That cannot turn an
+    # unchanged CTE into a new authored revision or discard prepared FIR evidence.
+    value = optional_fields(value or {})
     keys = ('project_id', 'sttm_id', 'source_tables', 'target_table', 'selected_columns_by_table',
             'derived_sources', 'relationships', 'relation_graph', 'driving_table',
             'driving_relation_id', 'mapping_intent', 'filters', 'raw_mapping_sql')
     result = {key: deepcopy(value.get(key)) for key in keys}
     # Legacy authored SQL can live in mapping_sql. Generated SQL is not an evidence input.
-    result['legacy_authored_sql'] = value.get('mapping_sql') if value.get('mapping_sql') != value.get('compiled_mapping_sql') else None
+    generated = (value.get('publication_sql_source') == 'compiled'
+                 or value.get('mapping_sql_variant') == 'compiled'
+                 or value.get('mapping_sql') == value.get('compiled_mapping_sql'))
+    result['legacy_authored_sql'] = None if generated else value.get('mapping_sql')
     result['target_contracts'] = [{key: row.get(key) for key in ('target_column', 'target_type')}
                                   for row in value.get('mapping_rows') or []]
     return result

@@ -22,12 +22,26 @@ def definition_hash(mapping, context=None):
 
 def custom_rule(mapping):
     expression = (mapping.preprocessing_rule or '').strip()
+    if expression.upper() in {'DIRECT', 'IDENTITY', 'VALUE', 'SELECT...'}:
+        expression = ''
     nl = (mapping.preprocessing_nl_rule or '').strip()
-    descriptive_direct = bool(re.match(r'^(?:direct (?:mapping|copy|assignment)|copy (?:the )?source|use (?:the )?(?:approved )?firm value)\b', nl, re.I))
-    operation_intent = bool(re.search(r'\b(case|when|if|concat(?:enate)?|trim|upper|lower|convert|cast|format|combine|prefix|suffix|coalesce|replace|calculate|derive)\b', nl, re.I))
+    direct_statement = re.sub(r'[^a-z0-9 ]', '', nl.lower()).strip() in {
+        'use the source value directly', 'use source value directly',
+        'no transformation required', 'no transformation is required',
+        'copy the source value as is', 'copy source value as is',
+    }
+    descriptive_direct = direct_statement or bool(re.match(r'^(?:use|copy|map)\b.*\b(?:directly|unchanged|as[ -]is)\b', nl, re.I)) or bool(re.match(r'^(?:direct (?:mapping|copy|assignment)|copy (?:the )?source|use (?:the )?(?:approved )?firm value)\b', nl, re.I))
+    operation_intent = bool(re.search(r'\b(case|when|if|concat(?:enate)?|trim|upper|lower|convert|cast|format|combine|prefix|suffix|coalesce|replace|calculate|derive|round|divide|multiply|subtract|split|substring|parse|scale|to_[a-z_]+)\b', nl, re.I))
     direct_value = mapping.mapping_mode in {'constant', 'attribute'} and (
         not expression or expression == mapping.constant_value or expression.upper() in {'NULL', 'TRUE', 'FALSE'})
-    intent = bool(mapping.rule_intent or (nl and not descriptive_direct and (not direct_value or operation_intent)))
+    if mapping.mapping_mode == 'constant' and mapping.constant_value:
+        try:
+            value_tree = parse_one(mapping.constant_value, read='snowflake')
+            if isinstance(value_tree, (exp.Func, exp.Binary, exp.Case, exp.Cast)):
+                return True
+        except Exception:
+            pass
+    intent = bool(mapping.rule_intent or (nl and (not descriptive_direct or operation_intent) and (not direct_value or operation_intent)))
     if intent:
         return True
     if mapping.mapping_mode in {'constant', 'attribute'} and (not expression or expression == mapping.constant_value):
@@ -69,14 +83,14 @@ def review_optional_history_claims(mapping, *, recipe_ids, precedent_ids):
     notes = list((mapping.decision_basis or {}).get('history_review_required') or [])
     if mapping.pattern_decision in {'accept_exact_precedent', 'adapt_pattern'} and not set(mapping.used_learning_ids) & set(recipe_ids):
         mapping.pattern_decision = 'unresolved'
-        notes.append('Historical recipe reuse was not cited; review this draft against the supplied evidence.')
+        notes.append('Historical recipe reuse was not established; no historical support is credited.')
     if mapping.precedent_decision == 'accept_precedent' and mapping.precedent_mapping_id not in set(precedent_ids):
         mapping.precedent_decision = 'unresolved'
         mapping.precedent_mapping_id = None
         notes.append('Linked mapping reuse was not established; no linked precedent is credited.')
     if notes:
-        if 'Historical attribution requires review.' not in (mapping.confidence_reason or ''):
-            mapping.confidence_reason = ((mapping.confidence_reason or '') + ' Historical attribution requires review.').strip()
+        if 'Historical attribution is unverified.' not in (mapping.confidence_reason or ''):
+            mapping.confidence_reason = ((mapping.confidence_reason or '') + ' Historical attribution is unverified.').strip()
         mapping.decision_basis = {**(mapping.decision_basis or {}), 'history_review_required': list(dict.fromkeys(notes))}
     return mapping
 
@@ -128,3 +142,61 @@ def match_retrieved_recipe(mapping, store, target, context):
         mapping.used_learning_ids = sorted(set(mapping.used_learning_ids) | set(matched))
         mapping.decision_basis = {**mapping.decision_basis, 'backend_matched_recipe_ids': sorted(set(matched))}
     return mapping
+
+
+def discard_unverified_positive_attributions(mapping, *, allowed_ids):
+    """Remove unsupported positive claims without rejecting current bindings.
+
+    This grants no evidence access or historical confidence. Mandatory correction
+    reads and override_evidence are deliberately untouched. Raw model claims stay
+    in the durable response archive; the usable definition is checked normally.
+    """
+    allowed = set(allowed_ids)
+    rejected = set()
+    for field in ('used_learning_ids', 'used_inference_ids', 'used_recommendation_ids'):
+        values = getattr(mapping, field)
+        rejected.update(set(values) - allowed)
+        setattr(mapping, field, [value for value in values if value in allowed])
+    if rejected:
+        basis = dict(mapping.decision_basis or {})
+        basis['unverified_history_claim_count'] = len(rejected)
+        basis['historical_attribution_verified'] = False
+        mapping.decision_basis = basis
+        note = 'Historical attribution could not be verified; current bindings are checked separately.'
+        if note not in (mapping.confidence_reason or ''):
+            mapping.confidence_reason = ((mapping.confidence_reason or '') + ' ' + note).strip()
+    return mapping
+
+
+def normalize_rule_attributions(rule, *, allowed_ids, current_requirements):
+    """Keep checked current SQL usable without crediting unsupported history.
+
+    Natural-language quotations of the actual user request are rationale, not
+    historical override IDs. Only authorized override IDs survive as evidence.
+    Mandatory correction/dependency checks are unchanged.
+    """
+    allowed = set(allowed_ids)
+    rejected = set()
+    for field in ('learning_evidence', 'used_inference_ids', 'used_recommendation_ids'):
+        values = getattr(rule, field)
+        rejected.update(set(values) - allowed)
+        setattr(rule, field, [value for value in values if value in allowed])
+    requirements = ' '.join(str(current_requirements or '').split()).casefold()
+    overrides = []
+    for value in rule.override_evidence:
+        if value in allowed:
+            overrides.append(value)
+            continue
+        match = re.fullmatch(r'User requirement:\s*(.+)', value, flags=re.I | re.S)
+        quote = ' '.join(match.group(1).split()).casefold() if match else ''
+        if len(quote) >= 24 and quote in requirements:
+            # Exact supplied instruction remains in the frozen packet and model
+            # receipt. Removing a mislabeled quotation creates no evidence ID.
+            continue
+        # An unknown citation cannot authorize a correction override. Keep the
+        # expression, discard that authority claim, and award no history credit.
+        # The independent mandatory correction/read/rejected-source checks still
+        # run on the actual selected expression and dependencies below.
+        rejected.add(value)
+    rule.override_evidence = overrides
+    return len(rejected)

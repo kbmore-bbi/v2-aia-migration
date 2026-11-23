@@ -55,3 +55,41 @@ def test_reference_cannot_choose_another_packet_or_target_scope(mutation):
     elif mutation=='index':small.meta['_automap_packet_ref']['batch_index']=99
     else:service._session=SimpleNamespace(sql=lambda *a,**kw:SimpleNamespace(collect=lambda:[]))
     with pytest.raises(ValueError):hydrate_worker_reference(service,small)
+
+
+@pytest.mark.parametrize('durable_v2', [False, True])
+def test_acknowledged_packets_use_scoped_references_in_both_job_protocols(monkeypatch, durable_v2):
+    from app.core.auto_mapping_proxy import AutoMappingProxyClient
+    req, _, service, _ = fixture()
+    client = AutoMappingProxyClient(service._settings.model_copy(update={'automap_durable_runs_v2': durable_v2}))
+    req._automap_durable_receipt = True
+    captured = []
+    class AtTransportBoundary(Exception):
+        pass
+    def capture(candidate):
+        budgeted, diagnostics = AutoMappingProxyClient._budget_batch_request(client, candidate)
+        captured.append(budgeted)
+        assert diagnostics['final_bytes'] < 10000
+        raise AtTransportBoundary()
+    monkeypatch.setattr(client, '_budget_batch_request', capture)
+    with pytest.raises(AtTransportBoundary):
+        client._invoke_batch_unlimited(req, headers={}, batch_index=0)
+    restored = hydrate_worker_reference(service, captured[0])
+    assert restored.model_dump(mode='json') == req.model_dump(mode='json')
+
+
+def test_unacknowledged_packet_does_not_claim_a_durable_reference(monkeypatch):
+    from app.core.auto_mapping_proxy import AutoMappingProxyClient
+    req, _, service, _ = fixture()
+    client = AutoMappingProxyClient(service._settings)
+    captured = []
+    class AtTransportBoundary(Exception):
+        pass
+    def capture(candidate):
+        captured.append(candidate)
+        raise AtTransportBoundary()
+    monkeypatch.setattr(client, '_budget_batch_request', capture)
+    with pytest.raises(AtTransportBoundary):
+        client._invoke_batch_unlimited(req, headers={}, batch_index=0)
+    assert '_automap_packet_ref' not in captured[0].meta
+    assert captured[0].context.execution_context == req.context.execution_context

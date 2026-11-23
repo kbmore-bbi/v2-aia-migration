@@ -33,6 +33,7 @@ def test_nl_rule_mislabeled_still_runs_specialist_with_identity(transport_harnes
         else:
             packet = unpack(json.loads(outgoing.content)['messages'])
             selected = packet['data']['attributes'][0]['selected_mapping']
+            assert selected['transformation_classification'] == 'complex'
             answer = json.loads(rules('NAME0'))
             answer['data']['result']['rules'][0]['rule_candidate_id'] = selected['rule_candidate_id']
             h.state.answer = json.dumps(answer)
@@ -169,7 +170,7 @@ def test_value_only_case_runs_specialist_without_fake_source_column(transport_ha
     h.state.hook = hook
     final = asyncio.run(builder.invoke_auto_map_parallel(req))
     mapping = final.result.mappings['NAME0']
-    assert mapping.rule_stage == 'rule_complete', final.meta.get('transformation_stage')
+    assert mapping.rule_stage == 'rule_complete', json.dumps(final.meta.get('transformation_stage'))
     assert mapping.source_attributes == []
     assert mapping.value_binding_ids == ['$FirmPrefix']
     assert mapping.preprocessing_rule.startswith('CASE ')
@@ -213,7 +214,8 @@ def test_rule_receipt_changes_with_current_firm_values():
 def test_partial_specialist_response_keeps_valid_sibling_through_failed_repair(transport_harness):
     h = transport_harness
     builder, models, req, source = setup(h, 2)
-    req = draft_request(req)
+    from tests.unit.core.test_automap_fast_batch import prepared_request
+    req = draft_request(prepared_request(req.model_dump(mode='json')))
     posts = []
     def hook(outgoing):
         if 'AGT_SOURCE_MAPPING' in outgoing.url.path:
@@ -394,3 +396,286 @@ def test_preparation_error_isolates_target_without_replaying_model(transport_har
     assert 'preparation failed' in final.result.mappings['NAME0'].rule_stage_reason
     assert models[0]._stage_calls['transformation_rule']==1
     assert final.meta['transformation_preparation_failures'][0]['targets']==['NAME0']
+
+
+@pytest.mark.parametrize('description', [
+    'Use the source value directly.', 'Use source value directly',
+    'No transformation required.', 'No transformation is required.',
+    'Copy the source value as is.',
+])
+def test_direct_identity_instructions_do_not_schedule_a_specialist(description):
+    from app.schema.sttm_builder import AttributeMapping
+    mapping = AttributeMapping(source_attributes=['a.ID'], confidence_score=.8, transformation_classification='direct',
+        preprocessing_rule='Direct', preprocessing_rule_type='Direct', preprocessing_nl_rule=description)
+    assert rule_route(mapping)[0] == 'direct'
+    mapping.preprocessing_nl_rule = description + ' Then convert it to upper case.'
+    assert rule_route(mapping)[0] == 'rule_pending'
+
+
+@pytest.mark.parametrize('nl', [
+    'Use the source UPDATED_TIME value directly; it is already TIMESTAMP_NTZ.',
+    'Copy the source LOAN_UUID unchanged.', 'Map the source value as-is.',
+])
+def test_identity_narration_does_not_schedule_a_specialist(nl):
+    mapping = AttributeMapping(source_attributes=['a.X47'], confidence_score=.8, preprocessing_rule='Direct',
+        preprocessing_rule_type='Direct', preprocessing_nl_rule=nl, transformation_classification='direct')
+    assert rule_route(mapping)[0] == 'direct'
+
+
+@pytest.mark.parametrize('nl', ['Use the source value directly and round to two decimals.',
+    'Copy the source directly then split the full name.', 'Map source directly and divide by 100.'])
+def test_direct_narration_does_not_hide_a_real_custom_operation(nl):
+    mapping = AttributeMapping(source_attributes=['a.X47'], confidence_score=.8, preprocessing_rule='Direct',
+        preprocessing_rule_type='Direct', preprocessing_nl_rule=nl, transformation_classification='direct')
+    assert rule_route(mapping)[0] == 'rule_pending'
+
+
+def test_sql_null_value_with_direct_label_skips_specialist():
+    mapping = AttributeMapping(source_attributes=[], confidence_score=.8, mapping_mode='constant', constant_value='NULL',
+        preprocessing_rule='Direct', preprocessing_rule_type='Value',
+        preprocessing_nl_rule='Use the SQL NULL constant value.', transformation_classification='value')
+    assert rule_route(mapping)[0] == 'value'
+
+
+def test_value_expression_still_requires_specialist_without_nl_intent():
+    mapping = AttributeMapping(source_attributes=[], confidence_score=.8, mapping_mode='constant', constant_value="CASE WHEN $Flag='Y' THEN $Name ELSE NULL END",
+        preprocessing_rule='Direct', preprocessing_rule_type='Value', transformation_classification='value')
+    assert rule_route(mapping)[0] == 'rule_pending'
+
+
+def test_specialist_can_use_other_admitted_recipe_without_redundant_repair(transport_harness):
+    h = transport_harness
+    builder, models, req, source = setup(h, 1)
+    from app.core.automap_batch import freeze_fast_handoff
+    recipe = {'pattern': {
+        'target_contract': {'target_column': 'NAME0'}, 'pattern_id': 'specialist-recipe',
+        'derived_dependencies': [{'sql_text': 'SELECT X47 FROM D.S.A ' * 160}],
+    }}
+    req = draft_request(req)
+    discovery = {'NAME0': {'evidence': {'canonical_target_mapping_patterns': [recipe]},
+        'available_evidence': {'canonical_target_mapping_patterns': [recipe]},
+        'diagnostics': {'status': 'matched'}}}
+    req.meta['_automap_fast_handoff'] = freeze_fast_handoff(req, discovery=discovery)
+    posts = []
+    def hook(outgoing):
+        if 'AGT_SOURCE_MAPPING' in outgoing.url.path:
+            h.state.answer = source
+        else:
+            posts.append(outgoing)
+            packet = unpack(json.loads(outgoing.content)['messages'])
+            selected = packet['data']['attributes'][0]['selected_mapping']
+            answer = json.loads(rules('NAME0', evidence=['specialist-recipe']))
+            answer['data']['result']['rules'][0]['rule_candidate_id'] = selected['rule_candidate_id']
+            h.state.answer = json.dumps(answer)
+    h.state.hook = hook
+    final = asyncio.run(builder.invoke_auto_map_parallel(req))
+    mapping = final.result.mappings['NAME0']
+    assert mapping.rule_stage == 'rule_complete', json.dumps(final.meta.get('transformation_stage'))
+    assert mapping.preprocessing_rule == 'TRIM(a.X47)'
+    assert mapping.selected_candidate_id
+    assert mapping.used_learning_ids == ['specialist-recipe']
+    assert len(posts) == 1
+
+
+def test_specialist_receives_original_user_requirements_and_repairs_source_label(transport_harness):
+    h = transport_harness
+    builder, models, req, source = setup(h, 1)
+    req.data.message = "For NAME0 return 'system' when X47 is 'Y', otherwise 'specialist'."
+    from tests.unit.core.test_automap_fast_batch import prepared_request
+    req = draft_request(prepared_request(req.model_dump(mode='json')))
+    source = json.loads(source)
+    source['data']['result']['mappings']['NAME0']['transformation_classification'] = 'derived'
+    def hook(outgoing):
+        if 'AGT_SOURCE_MAPPING' in outgoing.url.path:
+            h.state.answer = json.dumps(source)
+        else:
+            packet = unpack(json.loads(outgoing.content)['messages'])
+            assert req.data.message in packet['data']['message']
+            selected = packet['data']['attributes'][0]['selected_mapping']
+            answer = json.loads(rules('NAME0'))
+            rule = answer['data']['result']['rules'][0]
+            rule.update(rule="CASE WHEN a.X47 = 'Y' THEN 'system' ELSE 'specialist' END",
+                        rule_candidate_id=selected['rule_candidate_id'])
+            h.state.answer = json.dumps(answer)
+    h.state.hook = hook
+    final = asyncio.run(builder.invoke_auto_map_parallel(req))
+    mapping = final.result.mappings['NAME0']
+    assert mapping.rule_stage == 'rule_complete'
+    assert mapping.selected_candidate_id
+    assert mapping.preprocessing_rule.startswith('CASE WHEN')
+    selected = next(item for item in mapping.candidates if item.candidate_id == mapping.selected_candidate_id)
+    assert selected.validation_status == 'valid'
+
+
+def test_identical_specialist_expression_replaces_source_candidate_receipt(transport_harness):
+    h = transport_harness
+    builder, models, req, source = setup(h, 1)
+    req = draft_request(req)
+    source = json.loads(source)
+    item = source['data']['result']['mappings']['NAME0']
+    item.update(transformation_classification='derived', preprocessing_rule='TRIM(a.X47)')
+    def hook(outgoing):
+        if 'AGT_SOURCE_MAPPING' in outgoing.url.path:
+            h.state.answer = json.dumps(source)
+        else:
+            packet = unpack(json.loads(outgoing.content)['messages'])
+            selected = packet['data']['attributes'][0]['selected_mapping']
+            answer = json.loads(rules('NAME0'))
+            answer['data']['result']['rules'][0]['rule_candidate_id'] = selected['rule_candidate_id']
+            h.state.answer = json.dumps(answer)
+    h.state.hook = hook
+    final = asyncio.run(builder.invoke_auto_map_parallel(req))
+    mapping = final.result.mappings['NAME0']
+    assert mapping.rule_stage == 'rule_complete'
+    assert mapping.selected_candidate_id, mapping.model_dump()
+    selected = next(item for item in mapping.candidates if item.candidate_id == mapping.selected_candidate_id)
+    assert selected.rule_stage == 'rule_complete'
+    assert selected.rule_definition_hash == mapping.rule_definition_hash
+
+
+def test_large_original_requirements_remain_complete_in_specialist_packet(transport_harness):
+    h = transport_harness
+    builder, models, req, source = setup(h, 1)
+    builder._settings = builder._settings.model_copy(update={
+        'agent_outbound_message_max_chars':180000,'agent_outbound_message_max_bytes':180000})
+    text = 'Trim the current source field and preserve NULLs. ' * 1400
+    req.data.message = text
+    from tests.unit.core.test_automap_fast_batch import prepared_request
+    req = draft_request(prepared_request(req.model_dump(mode='json')))
+    def hook(outgoing):
+        if 'AGT_SOURCE_MAPPING' in outgoing.url.path:
+            h.state.answer = source
+        else:
+            packet = unpack(json.loads(outgoing.content)['messages'])
+            assert text in packet['data']['message']
+            selected = packet['data']['attributes'][0]['selected_mapping']
+            answer = json.loads(rules('NAME0'))
+            answer['data']['result']['rules'][0]['rule_candidate_id'] = selected['rule_candidate_id']
+            h.state.answer = json.dumps(answer)
+    h.state.hook = hook
+    final = asyncio.run(builder.invoke_auto_map_parallel(req))
+    assert final.result.mappings['NAME0'].rule_stage == 'rule_complete', final.meta.get('transformation_stage')
+
+
+def test_unverified_positive_history_does_not_repeat_valid_direct_source_work(transport_harness):
+    h = transport_harness
+    builder, models, req, source = setup(h, 1)
+    req = draft_request(req)
+    source = json.loads(source)
+    source['data']['result']['mappings']['NAME0'].update(preprocessing_rule_type='Direct',
+        transformation_classification='direct',used_learning_ids=['invented-positive-attribution'],
+        pattern_decision='accept_exact_precedent')
+    h.state.answer = json.dumps(source)
+    final = asyncio.run(builder.invoke_auto_map_parallel(req))
+    mapping = final.result.mappings['NAME0']
+    assert mapping.selected_candidate_id
+    assert mapping.source_attributes == ['a.X47']
+    assert mapping.used_learning_ids == []
+    assert mapping.decision_basis['historical_attribution_verified'] is False
+    assert mapping.confidence_score > 0
+    assert models[0]._stage_calls['source_mapping'] == 1
+    assert models[0]._stage_calls['transformation_rule'] == 0
+
+
+def test_optional_attribution_cleanup_never_removes_correction_overrides():
+    from app.core.automap_rule_handoff import discard_unverified_positive_attributions
+    mapping = AttributeMapping(source_attributes=['a.X47'],confidence_score=.8,
+        used_learning_ids=['unverified'],override_evidence=['required-correction'])
+    discard_unverified_positive_attributions(mapping,allowed_ids=set())
+    assert mapping.used_learning_ids == []
+    assert mapping.override_evidence == ['required-correction']
+
+
+def test_specialist_unverified_history_does_not_withhold_checked_current_expression(transport_harness):
+    h = transport_harness
+    builder, models, req, source = setup(h, 1)
+    req.data.message = 'Trim surrounding whitespace from the selected NAME0 source column.'
+    from tests.unit.core.test_automap_fast_batch import prepared_request
+    req = draft_request(prepared_request(req.model_dump(mode='json')))
+    source = json.loads(source)
+    source['data']['result']['mappings']['NAME0'].update(
+        transformation_classification='complex', preprocessing_nl_rule='Trim surrounding whitespace',
+        rule_intent={'description': 'Trim whitespace', 'required_columns': ['a.X47']})
+    def hook(outgoing):
+        if 'AGT_SOURCE_MAPPING' in outgoing.url.path:
+            h.state.answer = json.dumps(source)
+        else:
+            packet = unpack(json.loads(outgoing.content)['messages'])
+            selected = packet['data']['attributes'][0]['selected_mapping']
+            answer = json.loads(rules('NAME0'))
+            rule = answer['data']['result']['rules'][0]
+            rule.update(rule_candidate_id=selected['rule_candidate_id'], learning_evidence=['tmp_unverified_history'],
+                override_evidence=['User requirement: ' + req.data.message])
+            h.state.answer = json.dumps(answer)
+    h.state.hook = hook
+    final = asyncio.run(builder.invoke_auto_map_parallel(req))
+    mapping = final.result.mappings['NAME0']
+    assert mapping.rule_stage == 'rule_complete'
+    assert mapping.preprocessing_rule == 'TRIM(a.X47)'
+    assert 'tmp_unverified_history' not in mapping.used_learning_ids
+    assert mapping.decision_basis['historical_attribution_verified'] is False
+    assert models[0]._stage_calls['transformation_rule'] == 1
+    assert mapping.confidence_score > 0
+
+
+def test_specialist_attribution_normalization_preserves_real_override_authorization():
+    from app.core.automap_rule_handoff import normalize_rule_attributions
+    from app.schema.sttm_builder import TransformationRule
+    rule = TransformationRule(target_attribute='T', rule='TRIM(a.X47)',
+        learning_evidence=['approved', 'foreign'],
+        override_evidence=['required-correction', 'User requirement: invent an unsupported business default'])
+    assert normalize_rule_attributions(rule, allowed_ids={'approved', 'required-correction'},
+        current_requirements='Use current selected columns without defaulting missing values.') == 2
+    assert rule.learning_evidence == ['approved']
+    assert rule.override_evidence == ['required-correction']
+
+
+def test_current_only_rule_does_not_need_repair_for_an_invented_positive_override_id():
+    from app.core.automap_rule_handoff import normalize_rule_attributions
+    from app.schema.sttm_builder import TransformationRule
+    rule = TransformationRule(target_attribute='T', rule='TRIM(a.X47)', override_evidence=['made-up-requirement'])
+    assert normalize_rule_attributions(rule, allowed_ids=set(), current_requirements='Trim the current source.') == 1
+    assert rule.override_evidence == []
+
+
+def test_direct_labeled_custom_expression_does_not_consume_source_repair_or_keep_stale_capture(transport_harness):
+    h = transport_harness
+    builder, models, req, source = setup(h, 1)
+    req = draft_request(req)
+    source = json.loads(source)
+    source['data']['result']['mappings']['NAME0'].update(
+        transformation_classification='direct', preprocessing_rule_type='Direct',
+        preprocessing_rule='CAST(a.X47 / 100.0 AS FLOAT)',
+        rule_intent={'description': 'Convert cents to dollars', 'required_columns': ['a.X47']})
+    def hook(outgoing):
+        if 'AGT_SOURCE_MAPPING' in outgoing.url.path:
+            h.state.answer = json.dumps(source)
+        else:
+            packet = unpack(json.loads(outgoing.content)['messages'])
+            selected = packet['data']['attributes'][0]['selected_mapping']
+            answer = json.loads(rules('NAME0'))
+            answer['data']['result']['rules'][0].update(
+                rule='CAST(a.X47 / 100.0 AS FLOAT)', rule_candidate_id=selected['rule_candidate_id'])
+            h.state.answer = json.dumps(answer)
+    h.state.hook = hook
+    final = asyncio.run(builder.invoke_auto_map_parallel(req))
+    mapping = final.result.mappings['NAME0']
+    assert models[0]._stage_calls['source_mapping'] == 1
+    assert models[0]._stage_calls['transformation_rule'] == 1
+    assert mapping.rule_stage == 'rule_complete'
+    assert mapping.selected_candidate_id
+    option = next(c for c in mapping.candidates if c.candidate_id == mapping.selected_candidate_id)
+    assert option.validation_status == 'valid'
+    assert not any(i.code == 'capture_validation' and i.severity == 'error' for i in option.scoring_issues)
+    # Repeat delivery/reopen can carry an old unresolved projection of this
+    # exact completed definition. The server receipt, identity and current
+    # compiler checks must recover it without another model request.
+    mapping.transformation_classification = 'unresolved'
+    mapping.selected_candidate_id = None
+    from app.core.automap_row_candidates import validate_row_candidates
+    replay = validate_row_candidates(builder, req, final)
+    restored = replay.result.mappings['NAME0']
+    assert restored.selected_candidate_id
+    assert restored.transformation_classification == 'complex'
+    assert restored.rule_stage == 'rule_complete'
+    assert models[0]._stage_calls['transformation_rule'] == 1

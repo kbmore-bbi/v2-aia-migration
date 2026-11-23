@@ -14,6 +14,7 @@ from typing import Any
 from uuid import uuid4
 
 from app.agent_runs.checkpoint import SnowflakeStageCheckpointSaver
+from app.agent_runs.service_connections import ServiceConnection, ServiceConnectionError, session_expired
 from app.agent_runs.knowledge_repository import RunKnowledgeRepository
 from app.agent_runs.models import EFFORT_POLICIES, EffortLevel
 from app.agent_runs.policy import recovered_elapsed_seconds, resolve_policy, validate_worker_configuration
@@ -132,15 +133,7 @@ def _worker_restart_delay(failures: int) -> float:
 
 def _expired_worker_session(error: BaseException) -> bool:
     """An expired Snowflake session cannot recover by polling with itself."""
-    seen: set[int] = set()
-    current: BaseException | None = error
-    while current is not None and id(current) not in seen:
-        seen.add(id(current))
-        message = str(current).casefold()
-        if "390114" in message or "authentication token has expired" in message:
-            return True
-        current = current.__cause__ or current.__context__
-    return False
+    return session_expired(error)
 
 
 def _acquire_local_supervisor_lock(settings: object):
@@ -314,37 +307,40 @@ def main() -> None:
         _supervise_worker_slots(settings.migration_agent_max_concurrency)
         return
     slot_index = int(slot_value or "0")
-    client = SnowflakeClient.for_service(settings)
-    # A detached transaction can hold the lease row after a killed replica.
-    # Bound lock waits on this worker session so one claim cannot consume the
-    # warehouse's full statement timeout before the worker retries.
-    client.session.sql(
-        f"ALTER SESSION SET LOCK_TIMEOUT = {settings.migration_agent_lock_timeout_seconds}"
-    ).collect()
-    repository = SnowflakeAgentRunRepository(
-        client.session,
-        database=settings.snowflake_database,
-        schema=settings.snowflake_schema,
-    )
-    heartbeat_client = SnowflakeClient.for_service(settings)
-    heartbeat_repository = SnowflakeAgentRunRepository(
-        heartbeat_client.session,
-        database=settings.snowflake_database,
-        schema=settings.snowflake_schema,
-    )
-    checkpoint_client = SnowflakeClient.for_service(settings)
+    def operational_client():
+        current = SnowflakeClient.for_service(settings)
+        try:
+            current.session.sql(
+                f"ALTER SESSION SET LOCK_TIMEOUT = {settings.migration_agent_lock_timeout_seconds}"
+            ).collect()
+            return current
+        except BaseException:
+            current.close()
+            raise
+
+    def operational_connection(purpose):
+        return ServiceConnection(operational_client, purpose,
+            timeout_seconds=settings.migration_agent_checkpoint_io_timeout_seconds)
+
+    client = operational_connection("run_repository")
+    heartbeat_client = operational_connection("heartbeat")
+    checkpoint_client = operational_connection("checkpoint")
+    repository = SnowflakeAgentRunRepository(client.session,
+        database=settings.snowflake_database, schema=settings.snowflake_schema)
+    heartbeat_repository = SnowflakeAgentRunRepository(heartbeat_client.session,
+        database=settings.snowflake_database, schema=settings.snowflake_schema)
     # Sessions are reused across the runs this slot executes serially. With
     # local externalbrowser auth every new session is an interactive SSO, and
     # even key-pair/OAuth logins cost seconds on the critical path.
-    shared_trace_client: dict[str, SnowflakeClient] = {}
+    shared_trace_client: dict[str, ServiceConnection] = {}
     local_user_pools: dict[str, SnowflakeSessionLeasePool] = {}
     # One run session plus the most parallel partitions any effort allows.
     local_pool_size = 1 + max(policy.max_parallel_mappings for policy in EFFORT_POLICIES.values())
 
-    def trace_session_client() -> SnowflakeClient:
+    def trace_session_client() -> ServiceConnection:
         client = shared_trace_client.get("client")
         if client is None:
-            client = SnowflakeClient.for_service(settings)
+            client = operational_connection("trace")
             shared_trace_client["client"] = client
         return client
 
@@ -662,7 +658,25 @@ def main() -> None:
 
         return runtime, cleanup_runtime
 
+    def validate_service_lease(run):
+        from datetime import UTC, datetime
+        from app.agent_runtime.execution import ExecutionLeaseLostError
+        current = heartbeat_repository.get_run(run.run_id)
+        if (current is None or current.lease_owner != run.lease_owner
+                or current.lease_generation != run.lease_generation
+                or current.lease_expires_at is None or current.lease_expires_at <= datetime.now(UTC)):
+            raise ExecutionLeaseLostError("Service connection recovery could not validate the run lease")
+
+    def recover_service_connections(run):
+        for connection in (client, heartbeat_client, checkpoint_client, *shared_trace_client.values()):
+            connection.recover()
+        if run is not None:
+            validate_service_lease(run)
+
     def runtime_factory(run):
+        for connection in (client, checkpoint_client, trace_session_client()):
+            connection.set_lease_check(lambda: validate_service_lease(run), run.run_id)
+        heartbeat_client.set_lease_check(None, run.run_id)
         # Leased sessions must return to the pool even when construction
         # fails; otherwise the pool's capacity leaks and later runs stall.
         run_sessions = ExitStack()
@@ -682,37 +696,50 @@ def main() -> None:
         heartbeat_seconds=settings.migration_agent_heartbeat_seconds,
         runtime_factory=runtime_factory,
         heartbeat_repository=heartbeat_repository,
+        service_connection_recovery=recover_service_connections,
+        heartbeat_connection_recovery=heartbeat_client.recover,
         outbox_recovery_interval_seconds=settings.migration_agent_outbox_recovery_interval_seconds,
         outbox_recovery_batch_size=settings.migration_agent_outbox_recovery_batch_size,
     )
     wake = WorkerWakeListener(settings, slot_index)
     _stop_on_sigterm()
     idle_delay = 0.25
-    while True:
-        try:
-            worked = worker.run_once()
-        except KeyboardInterrupt:
-            raise
-        except Exception as exc:
-            # Lease polling is infrastructure I/O. A transient Snowflake timeout,
-            # failover, or lock left by a terminated replica must not terminate the
-            # durable worker process (and therefore the whole service group).
-            logger.exception("Migration Agent worker loop failed; retrying after backoff")
-            if _expired_worker_session(exc):
-                # A fresh process creates new service, heartbeat, and checkpoint
-                # sessions. Reusing the expired clients cannot claim new runs.
+    try:
+        while True:
+            try:
+                for connection in (client, heartbeat_client, checkpoint_client, *shared_trace_client.values()):
+                    connection.set_lease_check(None)
+                worked = worker.run_once()
+            except KeyboardInterrupt:
                 raise
-            time.sleep(5)
-            idle_delay = 0.25
-            continue
-        if worked:
-            idle_delay = 0.25
-            continue
-        # A wake-up from the API means a run was just queued: claim it now.
-        if wake.wait(idle_delay):
-            idle_delay = 0.25
-            continue
-        idle_delay = min(2.0, idle_delay * 1.7)
+            except Exception as exc:
+                # Lease polling is infrastructure I/O. A transient Snowflake timeout,
+                # failover, or lock left by a terminated replica must not terminate the
+                # durable worker process (and therefore the whole service group).
+                logger.exception("Migration Agent worker loop failed; retrying after backoff")
+                if isinstance(exc, ServiceConnectionError) or _expired_worker_session(exc):
+                    # No new claim may inherit a known-expired service session.
+                    # Replacement also works when only one worker is configured.
+                    recover_service_connections(None)
+                    time.sleep(1)
+                    continue
+                time.sleep(5)
+                idle_delay = 0.25
+                continue
+            if worked:
+                idle_delay = 0.25
+                continue
+            # A wake-up from the API means a run was just queued: claim it now.
+            if wake.wait(idle_delay):
+                idle_delay = 0.25
+                continue
+            idle_delay = min(2.0, idle_delay * 1.7)
+    finally:
+        for connection in (client, heartbeat_client, checkpoint_client, *shared_trace_client.values()):
+            connection.close()
+        for pool in local_user_pools.values():
+            pool.close()
+
 
 
 if __name__ == "__main__":

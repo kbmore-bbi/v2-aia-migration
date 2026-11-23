@@ -1204,8 +1204,8 @@ function buildPendingAiMappingReviewRows(
       confidenceScore: mapping.confidenceScore ?? (sourceAttributes.length ? 0.9 : 0.72),
       confidenceReason:
         sourceAttributes.length > 0
-          ? "The rule is scoped to the current mapping context and is ready for review."
-          : "The rule was generated for the current target attribute and still needs source review.",
+          ? "The rule uses the current mapping context."
+          : "The rule was generated for the current target attribute; its source is not specified.",
       candidateSourceAttributes: mapping.candidateSourceColumns ?? [],
       unmatchedReason: mapping.unmatchedReason ?? null,
       preprocessingRule: responseRule.rule,
@@ -1237,7 +1237,7 @@ function buildPendingAiMappingReviewRows(
         targetColumn: mapping.targetColumn,
         sourceAttributes,
         confidenceScore: mapping.confidenceScore ?? (sourceAttributes.length ? 0.9 : 0.72),
-        confidenceReason: "Matched the generated rule to the current target attribute for review.",
+        confidenceReason: "Matched the generated rule to the current target attribute.",
         candidateSourceAttributes: mapping.candidateSourceColumns ?? [],
         unmatchedReason: mapping.unmatchedReason ?? null,
         preprocessingRule: responseRule.rule,
@@ -1636,11 +1636,11 @@ export function autoMapCompletionMessage(total: number, counts: {
   replaced?: number; unchanged?: number; heldForEdits?: number; supportedProposals?: number;
 }) {
   if (counts.replaced === undefined) {
-  return `Auto-map processed ${total} targets: ${counts.newMappings} new draft mappings applied, ${counts.newProposals} new proposals, `
+  return `Auto-map processed ${total} targets: ${counts.newMappings} new mappings applied, ${counts.newProposals} new proposals, `
     + `${counts.replacementProposals} replacement proposals available, ${counts.preservedDefinitions} existing definitions retained, `
     + `${counts.unresolved} with no suggestion returned.`;
   }
-  return `Auto-map processed ${total} targets: ${counts.newMappings} new drafts applied, ${counts.replaced ?? 0} definitions replaced, `
+  return `Auto-map processed ${total} targets: ${counts.newMappings} new mappings applied, ${counts.replaced ?? 0} definitions replaced, `
     + `${counts.unchanged ?? 0} reevaluated and unchanged, ${counts.heldForEdits ?? 0} held for your edits, `
     + `${counts.unresolved} without a supported proposal.`;
 }

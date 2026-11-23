@@ -300,6 +300,32 @@ def fast_project_enabled(settings, project_id):
     return isinstance(legacy_scopes, (list,tuple)) and project_id in legacy_scopes and bool(project_id.strip())
 
 
+def runtime_call_timings(runtime):
+    """Bounded success/failure timings; never request bodies or authorization data."""
+    import math
+    stages = getattr(runtime, '_request_stages', {})
+    result = []
+    for index, request in sorted(getattr(runtime, '_requests', {}).items()):
+        trace = getattr(request, 'runtime_trace', None)
+        if trace is None:
+            continue
+        snapshot = trace.snapshot()
+        item = {'call_index': index, 'stage': stages.get(index, 'source_mapping')}
+        for field in ('runtime_seconds', 'control_session_wait_seconds', 'model_post_attempts',
+                      'thread_post_attempts', 'terminal_responses', 'archived_responses'):
+            value = snapshot.get(field)
+            if type(value) in (int, float) and math.isfinite(value) and value >= 0:
+                item[field] = value
+        for field in ('phase_seconds', 'phase_started_at'):
+            from app.core.automap_scan import RuntimePhase
+            allowed = {phase.value for phase in RuntimePhase}
+            item[field] = {key: value for key, value in snapshot.get(field, {}).items()
+                           if key in allowed and type(value) in (int, float)
+                           and math.isfinite(value) and value >= 0}
+        result.append(item)
+    return result
+
+
 def canonical_model_wire_request(req, *, allow_sample_rows=None, wire=True):
     """Pure privacy projection and typed worker round trip, never a new proof.
 
@@ -1003,7 +1029,7 @@ def invoke_batch(service, req, decision=None):
                             # Invalid IDs cannot survive as apparent supporting citations.
                             if any("outside" in item for item in receipts):
                                 candidate = candidate.model_copy(update={"decision_basis": {"citations": [],
-                                    "semantic_reason": "Invalid packet citations removed; review required"}})
+                                    "semantic_reason": "Unsupported evidence attributions removed; current source bindings are retained"}})
                         candidates[target] = candidate
                     missing = service._validate_auto_map_candidate(req, store, attribute, candidate)
                 except Exception as validation_error:
@@ -1028,7 +1054,7 @@ def invoke_batch(service, req, decision=None):
                     continue
                 citation_notes = receipts
                 if block_review_calls and target in review_only_targets:
-                    citation_notes = [*citation_notes, "Exact evidence was examined in blocks; review the original contract."]
+                    citation_notes = [*citation_notes, "Exact evidence was supplied in blocks; coverage is recorded separately."]
                 retained_proposals[target] = record_proposal(candidate, retained_proposals.get(target),
                     messages=missing or citation_notes, category="validation" if missing else "evidence",
                     warning=not missing)
@@ -1143,6 +1169,25 @@ def invoke_batch(service, req, decision=None):
                                 outcome_codes[target] = "required_evidence_budget_exceeded"
                                 reasons[target] = "Required binding evidence cannot fit the complete-message or exact-read budget; split this target or review its source contract."
                                 continue
+                            if (code in {"unadmitted_binding", "missing_exact_evidence"}
+                                    and req.meta.get('automap_generation_policy') == 'draft-v3'
+                                    and candidate.source_attributes):
+                                # The model already selected this definition. Hydrate
+                                # its exact authorized evidence, then recheck locally;
+                                # do not ask a second source call to certify the read.
+                                # Missing/invalid definitions still use focused repair.
+                                fast_plan.validate_candidate(candidate)
+                                remaining_issues = service._validate_auto_map_candidate(req, store, attributes[target], candidate)
+                                if not remaining_issues:
+                                    accepted = candidate.model_copy(update={'decision_basis': {
+                                        **candidate.decision_basis,
+                                        'binding_evidence_hydrated_after_selection': True}})
+                                    completed[target] = candidates[target] = accepted
+                                    retained_proposals[target] = record_proposal(accepted, retained_proposals.get(target))
+                                    outcome_codes.pop(target, None)
+                                    deficits.pop(target, None)
+                                    reasons.pop(target, None)
+                                    continue
                         except CandidateAdmissionError as admission_error:
                             fast_plan.restore_admission(before)
                             outcome_codes[target] = admission_error.code
@@ -1278,9 +1323,9 @@ def invoke_batch(service, req, decision=None):
         if target in review_only_targets and candidate.transformation_classification != "unresolved":
             if block_review_calls:
                 candidate = candidate.model_copy(update={"confidence_reason": (candidate.confidence_reason or "") +
-                    " Exact evidence was examined in blocks; review the original contract before accepting this proposal."})
+                    " Exact evidence was supplied in blocks; coverage details are recorded separately."})
             fast_warnings.append(ApiWarning(code="AUTO_MAP_EVIDENCE_REVIEW_REQUIRED", field=attribute.target_attribute,
-                message="This mapping requires human review of packet evidence and citation receipts."))
+                message="Some evidence attributions could not be confirmed; available mapping results are retained."))
         mappings[attribute.target_attribute] = candidate.model_dump(mode="json")
         audits.append({"target": attribute.target_attribute, "snapshot_hash": store.snapshot_hash,
                        "evidence_ids": sorted(store.evidence_ids(target)),
@@ -1315,7 +1360,7 @@ def invoke_batch(service, req, decision=None):
                 for group in sorted(fast_plan.selected) if group.startswith("table:") and fast_plan.group_relation.get(group) != store.target_table)
         if fast_plan is not None and any(event.get('stage') == 'final_message_repack' for event in fast_plan.admission_events):
             fast_warnings.append(ApiWarning(code='auto_map_context_reduced', message=
-                'Auto-map used the highest-priority evidence that fits. Additional source evidence remains unexamined; review the draft and its confidence.'))
+                'Auto-map used the highest-priority evidence that fits. Additional retained source evidence was not included in this call.'))
         warnings = list({encoded(warning.model_dump(mode="json")): warning.model_dump(mode="json")
                          for warning in [*agent_warnings, *fast_warnings]}.values())
         from app.schema.sttm_builder import AutoMapContextBudget
@@ -1387,6 +1432,7 @@ def invoke_batch(service, req, decision=None):
             "strategy": STRATEGY_VERSION, "target_count": len(mappings),
             "planned_model_call_count": model_calls + block_review_calls,
             "actual_model_post_count": actual_posts, "completed_model_response_count": completed_responses,
+            "call_phase_timings": runtime_call_timings(fast_runtime),
             "model_call_count": actual_posts if actual_posts is not None else model_calls + block_review_calls,
             "operation_count": operation_count, "peak_message_bytes": peak_bytes, "targets": audits,
             "source_preparation_issues": preparation_issues,

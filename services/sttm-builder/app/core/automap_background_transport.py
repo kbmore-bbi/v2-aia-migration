@@ -8,6 +8,7 @@ import time
 
 import httpx
 
+from app.core.automap_scan import ScanTransportReason
 from app.core.automap_admission import ThreadReference, request_digest, RemoteCallNotDispatched, AdmissionError
 from app.core.automap_scan_transport import (
     SnowflakeScanTransport, ScanTransportError, TerminalCallFailure, DiagnosticPhase,
@@ -17,6 +18,18 @@ from app.core.automap_scan_transport import (
 
 class BackgroundRunTransport(SnowflakeScanTransport):
     atomic_dispatch_preparation = True
+    def verified_result_receipt(self, request, text):
+        receipt = getattr(self, '_verified_result_receipts', {}).get(request_digest(request))
+        if receipt and receipt[0] == hashlib.sha256(text.encode('utf-8')).hexdigest():
+            return receipt[1]
+        return None
+
+    def _remember_result(self, request, text, reference):
+        if not hasattr(self, '_verified_result_receipts'):
+            self._verified_result_receipts = {}
+        self._verified_result_receipts[request_digest(request)] = (hashlib.sha256(text.encode('utf-8')).hexdigest(), reference)
+        return text
+
     def _thread_recovery_cap(self):
         # A persisted thread includes JSON-escaped original 180K input plus the
         # output. Its read allowance must be separate from the 120K model output.
@@ -43,7 +56,19 @@ class BackgroundRunTransport(SnowflakeScanTransport):
             if response.status_code not in (200,201,202,409):
                 if model_post and response.status_code == 429:
                     raise TerminalCallFailure('Provider rejected model submission with HTTP 429')
-                raise ScanTransportError('Background run control unavailable')
+                error = ScanTransportError('Background run control unavailable',
+                    reason=ScanTransportReason.UNEXPECTED_HTTP_STATUS)
+                error.control_http_status = response.status_code
+                # Provider codes are useful for distinguishing token/session expiry
+                # from routing/storage failures. Never retain message text or bodies.
+                try:
+                    failed = _load_json(raw.decode('utf-8'))
+                    code = failed.get('code') if type(failed) is dict else None
+                    if type(code) in (str, int) and re.fullmatch(r'[0-9]{5,6}', str(code)):
+                        error.provider_code = str(code)
+                except (ValueError, UnicodeError, RecursionError):
+                    pass
+                raise error
             data=_load_json(raw.decode('utf-8')) if raw else {}
             if emit is not None:
                 diagnostic_data=data
@@ -123,7 +148,7 @@ class BackgroundRunTransport(SnowflakeScanTransport):
         text=value['text']
         if type(text) is not str or len(text)>request.output_budget.max_chars or len(text.encode())>request.output_budget.max_bytes:
             raise ScanTransportError('Invalid durable model output budget')
-        return text
+        return self._remember_result(request, text, row['CONTENT_HASH'])
 
     def save_result(self, request, text, *, lifecycle=None, provider_run_id=None):
         body=json.dumps({'scope':{'owner_id':request.scope.owner_id,'snapshot_id':request.scope.snapshot_id},
@@ -132,18 +157,22 @@ class BackgroundRunTransport(SnowflakeScanTransport):
                 **({'provider_run_id':provider_run_id} if provider_run_id else {})}},
             sort_keys=True,separators=(',',':'),ensure_ascii=False)
         ref=hashlib.sha256(body.encode()).hexdigest()
-        archive=self.result_archive.with_deadline(request.effective_deadline)
+        # Only terminal-result persistence may use the existing finalization
+        # reserve. Inference, polling and admission retain the model cutoff.
+        archive=getattr(self, 'finalization_archive', None)
+        if archive is None:
+            archive=self.result_archive.with_deadline(request.effective_deadline)
         from app.core.automap_runtime import SnowflakeReductionArchive
         if (isinstance(archive, SnowflakeReductionArchive) and lifecycle is not None
                 and callable(getattr(self._admission.store, 'complete_on_session', None))):
             lifecycle.commit_terminal_result(archive, ref, body)
-            return text
+            return self._remember_result(request, text, ref)
         if isinstance(archive, SnowflakeReductionArchive):
             archive.put_verified(ref,body)
-            return text
+            return self._remember_result(request, text, ref)
         archive.put(ref,body)
         if archive.get(ref)!=body: raise ScanTransportError('Model result receipt not acknowledged')
-        return text
+        return self._remember_result(request, text, ref)
 
     def _result(self, terminal, messages, request, emit, *, lifecycle=None):
         if terminal.status.value != 'completed':

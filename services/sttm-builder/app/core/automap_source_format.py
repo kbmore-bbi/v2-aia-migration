@@ -14,6 +14,15 @@ def normalize_source_objects(envelope, plan):
     mappings = result.get("mappings") if isinstance(result, dict) else None
     rows = list(mappings.items()) if isinstance(mappings, dict) else [(item.get('target_attribute'), item) for item in mappings if isinstance(item, dict)] if isinstance(mappings, list) else []
     admitted = list(plan.admitted_sources())
+    # Name resolution uses the complete authorized selectable inventory, not
+    # just the pages already supplied in this packet. Admission/read checks run
+    # afterward and still decide whether a resolved binding needs more evidence.
+    inventory = getattr(plan, 'eligible_by_ref', {})
+    known = {record.record_id: record for record in admitted}
+    for records in inventory.values():
+        for record in records:
+            known.setdefault(record.record_id, record)
+    admitted = list(known.values())
     cards = [card.body for card in admitted]
     identities = {}
     for record in admitted:
@@ -33,17 +42,21 @@ def normalize_source_objects(envelope, plan):
         # exact quoted case and reject ambiguous self-join/unqualified names.
         from sqlglot import parse, exp
         try:
-            trees = parse(value, read='snowflake')
+            citation = value.startswith('src:')
+            candidate = value[4:] if citation else value
+            trees = parse(candidate, read='snowflake')
             if len(trees) != 1 or not isinstance(trees[0], exp.Column):
                 return value
             parts = trees[0].parts
+            if citation and len(parts) < 2:
+                return value
             if not all(isinstance(part, exp.Identifier) for part in parts):
                 return value
             key = tuple(part.name if part.args.get('quoted') else part.name.upper() for part in parts)
             direct = {f'{card["binding"]["sql_qualifier"]}.{card["column"]}' for card in cards
                       if _reference_key(f'{card["binding"]["sql_qualifier"]}.{card["column"]}') == key}
             if len(direct) == 1:
-                return value
+                return next(iter(direct)) if citation else value
             if len(parts) == 1:
                 found = {f'{card["binding"]["sql_qualifier"]}.{card["column"]}' for card in cards
                          if _reference_key(f'{card["binding"]["sql_qualifier"]}.{card["column"]}')[-1:] == key}
@@ -119,7 +132,32 @@ def normalize_source_objects(envelope, plan):
             row['original_confidence_score'] = score if type(score) in (int, float) and 0 <= score <= 1 else None
             if row['original_confidence_score'] is None:
                 row['confidence_score'] = 0.0
+        label = str(row.get('transformation_classification') or '').casefold()
+        if label in {'constant', 'literal'} and row.get('mapping_mode') == 'constant' and isinstance(row.get('constant_value'), str):
+            # A category alias changes no Value or SQL. The normal binding,
+            # placeholder and literal/expression checks still decide readiness.
+            row['transformation_classification'] = 'value'
+        elif label in {'derived', 'custom', 'transformation'}:
+            from app.core.mapping_contracts import valid_attribute_expression
+            if (valid_attribute_expression(row.get('preprocessing_rule'))
+                    or row.get('rule_intent') or row.get('preprocessing_nl_rule')):
+                row['transformation_classification'] = 'complex'
         intent = row.get('rule_intent')
+        declared = [item for field in ('source_attributes', 'source_dependencies', 'sources')
+                    for item in row.get(field, []) if isinstance(item, str)]
+        if isinstance(intent, dict) and isinstance(intent.get('required_columns'), list):
+            declared.extend(item for item in intent['required_columns'] if isinstance(item, str))
+        replacements = {item: reference(item) for item in declared if item.startswith('src:')}
+        replacements = {item: resolved for item, resolved in replacements.items() if resolved != item}
+        expression = row.get('preprocessing_rule')
+        if replacements and isinstance(expression, str):
+            # Only explicitly declared, uniquely authorized citation handles can
+            # be repaired inside SQL. Protect literal text, comments, quoted
+            # identifiers and dollar strings; do not reinterpret JSON paths.
+            identifiers = r'(?:"(?:""|[^"])+"|[A-Za-z_][A-Za-z0-9_$]*)'
+            tokens = re.compile(r"'(?:''|[^'])*'|\$\$[\s\S]*?\$\$|--[^\r\n]*|/\*[\s\S]*?\*/|"
+                                + r'src:' + identifiers + r'(?:\.' + identifiers + r')+|"(?:""|[^"])*"')
+            row['preprocessing_rule'] = tokens.sub(lambda match: replacements.get(match.group(), match.group()), expression)
         if isinstance(intent, dict) and isinstance(intent.get('required_columns'), list):
             intent['required_columns'] = [reference(item) for item in intent['required_columns']]
         for field in ("source_attributes", "candidate_source_attributes", "source_dependencies", "sources"):

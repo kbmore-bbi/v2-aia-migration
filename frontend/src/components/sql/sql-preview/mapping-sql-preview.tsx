@@ -104,7 +104,7 @@ export function MappingSqlPreview({
         }}
       >
         <SqlPreviewHeader
-          status={provisional ? 'draft' : 'neutral'}
+          status='neutral'
           title={sqlTitle}
           subtitle={targetLabel ?? undefined}
           stats={[
@@ -113,7 +113,7 @@ export function MappingSqlPreview({
             { id: 'filters', label: `${filterCount} FILTERS` },
             { id: 'joins', label: `${joinCount} JOINS` },
           ]}
-          showCopy={!provisional}
+          showCopy={Boolean(generatedSql.trim())}
           copyValue={generatedSql}
           onCopy={onCopyGeneratedSql}
           actions={

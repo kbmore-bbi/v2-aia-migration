@@ -1058,9 +1058,13 @@ def build_fast_model_runtime(service, req, decision, store, deadline, *, finaliz
         if getattr(settings, 'automap_durable_runs_v2', False):
             backend.run_seconds = settings.automap_run_seconds
             backend.result_archive = bundle.archive
+            if finalization_deadline is not None:
+                backend.finalization_archive = bundle.archive.with_deadline(finalization_deadline)
             if specialist is not None:
                 specialist.run_seconds = settings.automap_run_seconds
                 specialist.result_archive = bundle.archive
+                if finalization_deadline is not None:
+                    specialist.finalization_archive = bundle.archive.with_deadline(finalization_deadline)
             from app.core.automap_run_recovery import recovery_coordinator
             recovery_coordinator.register(bundle, backend, specialist, settings)
         failure_archive = bundle.archive.with_deadline(finalization_deadline) if finalization_deadline is not None else None

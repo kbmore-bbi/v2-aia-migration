@@ -649,9 +649,9 @@ def test_inprocess_worker_adapter_uses_private_worker_contract(monkeypatch) -> N
             captured["app"] = app
 
         def __enter__(self):
-            return self
+            raise AssertionError("A batch must not start/stop the host recovery coordinator")
 
-        def __exit__(self, *_args):
+        def close(self):
             return None
 
         def post(self, path, *, headers, json):
@@ -701,9 +701,9 @@ def test_inprocess_worker_retries_transient_response(monkeypatch) -> None:
             pass
 
         def __enter__(self):
-            return self
+            raise AssertionError("A batch must not start/stop the host recovery coordinator")
 
-        def __exit__(self, *_args):
+        def close(self):
             return None
 
         def post(self, _path, *, headers, json):
@@ -1167,6 +1167,11 @@ def test_durable_acceptance_returns_before_preparation_and_resumes_stage(monkeyp
     assert terminal["preparation_pending"] is False
     assert terminal["batch_count"] == 4
     assert terminal["preparation_ms"] >= 0
+    assert set(terminal["preparation_phase_ms"]) == {
+        'evidence_handoff', 'prepared_envelope_persistence', 'packet_packing', 'ready_packet_persistence'}
+    assert all(value >= 0 for value in terminal['preparation_phase_ms'].values())
+    ready = [item for item in persisted if (item.get('preparation_diagnostics') or {}).get('stage') == 'ready']
+    assert ready[0]['stage'] == 'source_mapping'  # One commit makes packets ready and opens dispatch.
     assert len(terminal["partial_responses"]) == 4
     with module._AUTO_MAP_JOBS_LOCK:
         module._AUTO_MAP_JOBS.pop(accepted["job_id"], None)
@@ -1492,7 +1497,14 @@ def test_v2_job_state_round_trips_through_durable_store() -> None:
     )
     assert any("SELECT JOB_STATE" in query for query, _params in session.queries)
     merge_params = next(params for query, params in session.queries if "MERGE INTO" in query)
-    assert len(merge_params) == 9
+    assert len(merge_params) == 12
+    assert merge_params[8:11] == [int(record.get('state_version') or 0),
+                                  record.get('acceptance_hash'), record.get('dispatcher_lease_owner')]
+    merge_sql = next(query for query, _ in session.queries if 'MERGE INTO' in query)
+    assert 'source.JOB_STATE:state_version' not in merge_sql
+    assert 'source.JOB_STATE:dispatcher_lease_owner' not in merge_sql
+    assert 'source.STATE_VERSION' in merge_sql
+    assert 'target.JOB_STATE:state_version' in merge_sql
 
 
 def test_durable_partial_omits_repeated_prepared_context() -> None:
@@ -1972,3 +1984,25 @@ def test_current_policy_survives_parent_to_pending_worker_handoff():
     assert pending.meta['automap_generation_policy']=='draft-v3'
     assert pending.meta['automap_rules_policy']=='rules-v2'
     assert len(pending.data.attributes)==2
+
+
+def test_draft_progress_counts_unique_supported_targets_below_review_threshold():
+    from app.schema.sttm_builder import MappingCandidate
+    root = _request(3)
+    root.meta['automap_generation_policy'] = 'draft-v3'
+    response = _response(root)
+    names = [item.target_attribute for item in root.data.attributes]
+    for mapping in response.result.mappings.values():
+        mapping.confidence_score = .79
+        mapping.selected_candidate_id = 'selected'
+        mapping.candidates = [MappingCandidate(candidate_id='selected', source_attributes=['a.ID'],
+            confidence_score=.79, validation_status='valid')]
+    response.result.mappings['FOREIGN'] = response.result.mappings[names[0]]
+    counts = AutoMappingProxyClient._draft_completion(root, [response, response])
+    assert counts == {'requested': 3, 'processed': 3, 'supported_proposals': 3,
+                      'without_supported_proposal': 0}
+    response.result.mappings[names[0]].candidates[0].validation_status = 'invalid'
+    counts = AutoMappingProxyClient._draft_completion(root, [response])
+    assert counts['processed'] == 3
+    assert counts['supported_proposals'] == 2
+    assert counts['without_supported_proposal'] == 1

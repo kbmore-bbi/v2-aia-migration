@@ -6,6 +6,14 @@ ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 SERVICE_DIR="${ROOT_DIR}/services/sttm-builder"
 VENV_DIR="${SERVICE_DIR}/.venv"
 ENV_FILE="${SERVICE_DIR}/.env.local"
+EXTERNAL_ENV=false
+if [[ "${1:-}" == "--env-file" ]]; then
+  [[ $# -eq 2 && -f "$2" ]] || { echo "Usage: $0 [--env-file existing-config]" >&2; exit 1; }
+  ENV_FILE="$(cd "$(dirname "$2")" && pwd)/$(basename "$2")"
+  EXTERNAL_ENV=true
+elif [[ $# -gt 0 ]]; then
+  echo "Usage: $0 [--env-file existing-config]" >&2; exit 1
+fi
 ENV_EXAMPLE="${SERVICE_DIR}/.env.example"
 PORT="${PORT:-8000}"
 HOST="${HOST:-0.0.0.0}"
@@ -59,6 +67,11 @@ venv_python_path() {
 }
 
 ensure_env_file() {
+  if [[ "${EXTERNAL_ENV}" == "true" ]]; then
+    [[ -f "${ENV_FILE}" ]] || die "Configured environment file is missing."
+    log "Using existing external configuration without modifying it."
+    return 0
+  fi
   if [[ -f "${ENV_FILE}" ]]; then
     sync_env_file
     return 0
@@ -251,13 +264,13 @@ start_backend() {
     APP_NAME="${APP_NAME:-BBI AI Migration Workbench API}" \
     APP_VERSION="${APP_VERSION:-local}" \
     PORT="${PORT}" \
-    "${venv_python}" -m uvicorn app.main:app --host "${HOST}" --port "${PORT}" "${reload_args[@]}"
+    "${venv_python}" -m uvicorn app.main:app --env-file "${ENV_FILE}" --host "${HOST}" --port "${PORT}" "${reload_args[@]}"
   else
     APP_ENV="${APP_ENV:-local}" \
     APP_NAME="${APP_NAME:-BBI AI Migration Workbench API}" \
     APP_VERSION="${APP_VERSION:-local}" \
     PORT="${PORT}" \
-    "${venv_python}" -m uvicorn app.main:app --host "${HOST}" --port "${PORT}"
+    "${venv_python}" -m uvicorn app.main:app --env-file "${ENV_FILE}" --host "${HOST}" --port "${PORT}"
   fi
 }
 
