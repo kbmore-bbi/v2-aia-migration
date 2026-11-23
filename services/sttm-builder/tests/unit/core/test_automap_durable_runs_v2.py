@@ -994,3 +994,49 @@ def test_background_preparation_does_not_add_a_redundant_renewal_transaction(mon
     def redundant(*args):pytest.fail('Background preparation must renew its lease in the atomic save')
     monkeypatch.setattr(DurableRunAdmission,'renew',redundant)
     test_real_background_transport_reaches_model_and_confirms_terminal_before_release('success')
+
+
+def test_expired_source_window_does_not_restart_worker_or_replace_original_diagnostic(monkeypatch):
+    req, worker = _fast_worker_response()
+    diagnostic = {'failure_kind':'stopped','stop_reason':'deadline_expired','failure_code':'stopped'}
+    worker.meta['auto_map_retrieval']['auto_map_fast_path']['fast_diagnostics'] = diagnostic
+    calls = _worker_http(monkeypatch,[worker])
+    result = _durable_proxy()._invoke_complete_batch(req,headers={},batch_index=0,planned_model_payload={})
+    assert len(calls) == 1
+    assert result.meta['auto_map_retrieval']['auto_map_fast_path']['fast_diagnostics'] == diagnostic
+    assert 'durable_transport_retries' not in result.meta
+
+
+@pytest.mark.parametrize('status,provider_code', [(400, '390114'), (503, '000630')])
+def test_background_control_failure_retains_only_safe_status_and_native_code(status, provider_code):
+    from app.core.automap_scan_transport import ScanTransportError
+    from app.core.automap_scan import ScanTransportReason
+    from app.core.automap_run_recovery import _recovery_operation, _recovery_diagnostic
+    request = ScanRequest(SnapshotScope('ALICE', 'snapshot'), 'snapshot', 'shard', ('T',), (),
+        json.dumps([{'role': 'user', 'content': [{'type': 'text', 'text': 'input'}]}]),
+        MessageBudget(10000, 10000), time.monotonic() + 10, Event(), Event())
+    def respond(_):
+        return response({'code': provider_code, 'message': 'DO NOT LOG bearer token or SQL'}, status)
+    with httpx.Client(transport=httpx.MockTransport(respond)) as http:
+        transport = BackgroundRunTransport(agent_client=SnowflakeAgentClient('synthetic', host='org-account.snowflakecomputing.com'),
+            http_client=http, config=ScanTransportConfig(agent='DB.META.AGENT', max_response_bytes=120000))
+        with pytest.raises(ScanTransportError) as caught:
+            with _recovery_operation('provider_inspection'):
+                transport._json_exchange('GET', transport._threads_url + '/123', request)
+    diagnostic = _recovery_diagnostic(caught.value)
+    assert diagnostic == {'stage': 'provider_inspection', 'reason': ScanTransportReason.UNEXPECTED_HTTP_STATUS.value,
+                          'http_status': status, 'provider_code': provider_code}
+    assert 'DO NOT LOG' not in str(caught.value)
+    assert 'token' not in json.dumps(diagnostic)
+
+
+def test_recovery_diagnostics_never_copy_arbitrary_exception_attributes():
+    from app.core.automap_run_recovery import _recovery_diagnostic
+    error = RuntimeError('private SQL and credentials')
+    error.recovery_stage = 'private SQL and credentials'
+    error.provider_code = 'private SQL and credentials'
+    error.control_http_status = 'private SQL and credentials'
+    diagnostic = _recovery_diagnostic(error)
+    assert diagnostic['stage'] == 'recovery_control'
+    assert diagnostic['provider_code'] is None and diagnostic['http_status'] is None
+    assert 'private' not in json.dumps(diagnostic)

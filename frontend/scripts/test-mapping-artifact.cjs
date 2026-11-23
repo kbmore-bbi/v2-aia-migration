@@ -256,7 +256,7 @@ findStatusPanel(pageSource);
 assert.ok(statusPanelSource.includes("cteDraft.status === 'complete' ? 'info' : 'warning'"));
 assert.ok(statusPanelSource.includes("fontSize: '0.8rem'"));
 assert.ok(statusPanelSource.includes('component="details"'));
-assert.ok(statusPanelSource.includes('Review draft issues'));
+assert.ok(statusPanelSource.includes('SQL details'));
 assert.ok(!pageSource.text.includes('<AiaBox role="status" sx={{px: 2, py: 1'));
 console.log('Draft notices use the shared compact status panel with expandable issues.');
 let projectCompilerRow;

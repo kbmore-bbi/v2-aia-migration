@@ -28,6 +28,7 @@ export type PreparedWorkspaceContext = {
   readiness?: Record<string, boolean>;
   automap_readiness?: { version: string; status: string; revision?: string | null; target_count: number; coverage: Record<string, string>; stage_timings_ms: Record<string, number> };
   stage_timings_ms?: Record<string, number>;
+  request_timings_ms?: Record<string, number>;
   warnings?: string[];
   created_at?: string | null;
   updated_at?: string | null;

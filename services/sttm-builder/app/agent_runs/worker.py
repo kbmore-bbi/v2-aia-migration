@@ -124,6 +124,8 @@ class AgentWorker:
         workflow_factory: Callable[[Any], tuple[Any, Callable[[], None]]] | None = None,
         runtime_factory: Callable[[Any], tuple[AgentRuntime, Callable[[], None]]] | None = None,
         heartbeat_repository: AgentRunRepository | None = None,
+        service_connection_recovery: Callable[[Any], None] | None = None,
+        heartbeat_connection_recovery: Callable[[], None] | None = None,
         outbox_recovery_interval_seconds: int = 60,
         outbox_recovery_batch_size: int = 25,
     ) -> None:
@@ -142,6 +144,8 @@ class AgentWorker:
         # execute concurrent statements, so production supplies a repository on
         # an independent session for lease renewal/cancellation observation.
         self.heartbeat_repository = heartbeat_repository or repository
+        self._service_connection_recovery = service_connection_recovery
+        self._heartbeat_connection_recovery = heartbeat_connection_recovery
         self.outbox_recovery_interval_seconds = outbox_recovery_interval_seconds
         self.outbox_recovery_batch_size = outbox_recovery_batch_size
         self._last_outbox_recovery = float('-inf')
@@ -180,6 +184,8 @@ class AgentWorker:
         heartbeat_stop = threading.Event()
         lease_lost = threading.Event()
         cancellation_seen = threading.Event()
+        service_failure: list[BaseException] = []
+        service_failure_seen = threading.Event()
         leased_at = time.perf_counter()
         last_confirmed_renewal = time.monotonic()
         evaluate_after_release: Any = None
@@ -195,14 +201,47 @@ class AgentWorker:
                         self.lease_seconds,
                         generation=run.lease_generation,
                     )
-                except Exception:
+                except Exception as error:
+                    from app.agent_runs.service_connections import ServiceConnectionError, session_expired
+                    if isinstance(error, ServiceConnectionError) or session_expired(error):
+                        try:
+                            if self._heartbeat_connection_recovery is None:
+                                raise error
+                            self._heartbeat_connection_recovery()
+                            current = self.heartbeat_repository.get_run(run.run_id)
+                            if (current is None or current.lease_owner != self.worker_id
+                                    or current.lease_generation != run.lease_generation
+                                    or current.lease_expires_at is None
+                                    or current.lease_expires_at <= datetime.now(UTC)):
+                                lease_lost.set()
+                                return
+                            # This is a new fenced renewal after an authoritative
+                            # ownership read, not a replay of the uncertain write.
+                            renewed = self.heartbeat_repository.renew_lease(run.run_id,
+                                self.worker_id, self.lease_seconds, generation=run.lease_generation)
+                            if not renewed:
+                                lease_lost.set()
+                                return
+                            last_confirmed_renewal = time.monotonic()
+                            logger.info('Deep heartbeat connection recovered run_id=%s worker=%s lease_validated=true',
+                                        run.run_id, self.worker_id)
+                            continue
+                        except Exception as recovery_error:
+                            service_failure.append(recovery_error)
+                            service_failure_seen.set()
+                            return
                     logger.exception("Migration run heartbeat failed for %s", run.run_id)
                     renewed = False
                 if renewed:
                     last_confirmed_renewal = time.monotonic()
                 try:
                     current = self.heartbeat_repository.get_run(run.run_id)
-                except Exception:
+                except Exception as error:
+                    from app.agent_runs.service_connections import ServiceConnectionError, session_expired
+                    if isinstance(error, ServiceConnectionError) or session_expired(error):
+                        service_failure.append(error)
+                        service_failure_seen.set()
+                        return
                     logger.exception("Migration run lease verification failed for %s", run.run_id)
                 if not renewed and _lease_is_definitively_lost(
                     current,
@@ -217,6 +256,14 @@ class AgentWorker:
                     cancellation_seen.set()
                     if runtime is not None:
                         runtime.cancel(run.run_id)
+
+        def service_boundary_check():
+            if service_failure_seen.is_set():
+                from app.agent_runs.service_connections import ServiceConnectionError, sql_diagnostics
+                error = service_failure[0]
+                raise ServiceConnectionError('heartbeat', 'renew_lease',
+                    uncertain=runtime is not None, diagnostics=sql_diagnostics(error)) from error
+            return None
 
         heartbeat_thread = threading.Thread(
             target=heartbeat_loop,
@@ -241,7 +288,7 @@ class AgentWorker:
                 runtime, cleanup = self.runtime_factory(run)
                 if hasattr(runtime, "set_cancellation_check"):
                     runtime.set_cancellation_check(
-                        lambda: (
+                        lambda: service_boundary_check() or (
                             "cancelled" if cancellation_seen.is_set()
                             else "lease_lost" if lease_lost.is_set()
                             else None
@@ -439,6 +486,7 @@ class AgentWorker:
                 step.tool_calls = run.tool_calls_used
             else:
                 result = workflow.invoke(graph_input, config=config)
+            service_boundary_check()
             if lease_lost.is_set():
                 raise ExecutionLeaseLostError("Worker lease was lost before the next safe boundary")
             if cancellation_seen.is_set():
@@ -813,6 +861,23 @@ class AgentWorker:
             # replace its traceback. This includes failures before the first
             # model call or checkpoint write.
             from app.core.exceptions import DelegatedSessionRequired, DelegatedCredentialsRotated
+            from app.agent_runs.service_connections import ServiceConnectionError, exception_chain
+            service_error = next((item for item in exception_chain(exc) if isinstance(item, ServiceConnectionError)), None)
+            if service_error is not None or service_failure:
+                heartbeat_stop.set()
+                heartbeat_thread.join()
+                if self._service_connection_recovery is None:
+                    raise
+                self._service_connection_recovery(run)
+                logger.warning('Deep internal connection recovered run_id=%s worker=%s purpose=%s diagnostics=%s',
+                    run.run_id, self.worker_id, getattr(service_error, 'purpose', 'heartbeat'),
+                    getattr(service_error, 'diagnostics', {}))
+                if service_error is None:
+                    service_error = ServiceConnectionError('heartbeat', 'renew_lease', uncertain=runtime is not None)
+                if runtime is not None:
+                    service_error = ServiceConnectionError(service_error.purpose,
+                        service_error.operation, uncertain=True, diagnostics=service_error.diagnostics)
+                exc = service_error
             authentication_required = _exception_chain_contains(exc, DelegatedSessionRequired)
             credentials_rotated = _exception_chain_contains(exc, DelegatedCredentialsRotated)
             if authentication_required:
@@ -955,7 +1020,12 @@ class AgentWorker:
                     self.repository.save_step(step)
                 except Exception:
                     logger.exception("Could not save failed step for terminal run %s", run.run_id)
-            self.service.emit(run, "run.failed", "failed", run.safe_error, data={"error_code": run.error_code})
+            self.service.emit(run, "run.failed", "failed", run.safe_error, data={
+                "error_code": run.error_code,
+                **({"connection_purpose": service_error.purpose, "operation": service_error.operation,
+                    "diagnostics": service_error.diagnostics, "recovery": "connections_replaced"}
+                   if service_error is not None else {}),
+            })
             evaluate_after_release = run
             return True
         finally:

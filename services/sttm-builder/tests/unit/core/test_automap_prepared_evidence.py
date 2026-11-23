@@ -105,3 +105,34 @@ def test_browser_execution_context_and_private_hash_are_not_finalization_authori
     final=service._finalize_auto_map_preparation(restored)
     assert final.context.execution_context.context_key!='browser-proof'
     assert final.context.execution_context.snapshot_id=='server-snapshot'
+
+
+def test_nullable_cte_metadata_survives_the_actual_worker_wire_round_trip():
+    from app.schema.workspace_context import WorkspaceDerivedSourceRef
+    from app.core.automap_batch import canonical_model_wire_request
+    req = prepared()
+    req.context.workspace_context.derived_sources = [WorkspaceDerivedSourceRef(
+        id='cte', name='Current CTE', sql_text='SELECT a.ID FROM D.S.A a',
+        output_columns=[{'name': 'ID', 'data_type': 'TEXT', 'description': None}],
+        driving_table_id=None)]
+    req.context._prepared_automap = TrustedPreparedAutoMap({**req.context._prepared_automap.body,
+        'input_revision': revision(req.context.workspace_context)})
+    wire = canonical_model_wire_request(req)
+    assert trusted(wire) is not None
+    assert revision(wire.context.workspace_context) == revision(req.context.workspace_context)
+    wire.context.workspace_context.derived_sources[0].sql_text = 'SELECT a.OTHER_ID FROM D.S.A a'
+    assert trusted(wire) is None
+
+
+def test_compiler_artifact_removal_does_not_turn_generated_sql_into_authored_sql():
+    from app.core.automap_batch import canonical_model_wire_request
+    req = prepared()
+    workspace = req.context.workspace_context
+    before = revision(workspace)
+    workspace.mapping_sql = workspace.compiled_mapping_sql = 'SELECT 1 AS GENERATED'
+    workspace.publication_sql_source = 'compiled'
+    assert revision(workspace) == before
+    wire = canonical_model_wire_request(req)
+    assert revision(wire.context.workspace_context) == before
+    wire.context.workspace_context.raw_mapping_sql = 'SELECT changed_business_population'
+    assert revision(wire.context.workspace_context) != before

@@ -122,7 +122,9 @@ class PreparedWorkspaceContextService:
             workspace.raw_mapping_sql
             or ""
         )
+        from app.core.automap_prepared_evidence import REVISION_POLICY_VERSION, evidence_inputs
         return {
+            "automap_evidence_revision_policy": REVISION_POLICY_VERSION,
             "access": self._access_fingerprint,
             "source_set_hash": workspace.source_set_hash,
             "derived_set_hash": workspace.derived_set_hash,
@@ -153,8 +155,7 @@ class PreparedWorkspaceContextService:
             "mapping_sql_hash": hashlib.sha256(
                 mapping_sql.encode("utf-8")
             ).hexdigest() if mapping_sql else None,
-            "legacy_authored_sql": (workspace.mapping_sql
-                if workspace.mapping_sql != workspace.compiled_mapping_sql else None),
+            "legacy_authored_sql": evidence_inputs(workspace)['legacy_authored_sql'],
             "document_index_version": request.document_index_version,
             "source_contract_version": request.source_contract_version,
             "semantic_registry_version": request.semantic_registry_version,
@@ -257,6 +258,21 @@ class PreparedWorkspaceContextService:
             return request.model_copy(update={"fir_epoch": f"unavailable:{uuid4().hex}"})
 
     def prepare(
+        self, request: PreparedWorkspaceContextRequest
+    ) -> PreparedWorkspaceContextResponse:
+        started = time.perf_counter()
+        try:
+            response = self._prepare(request)
+        except Exception:
+            observe("prepared_context.request.failed", (time.perf_counter() - started) * 1000)
+            raise
+        elapsed = round((time.perf_counter() - started) * 1000, 2)
+        observe("prepared_context.request.total", elapsed)
+        # Historical build timings remain backward compatible; do not present
+        # them as the current cache hydration cost.
+        return response.model_copy(update={'request_timings_ms': {'total': elapsed}})
+
+    def _prepare(
         self, request: PreparedWorkspaceContextRequest
     ) -> PreparedWorkspaceContextResponse:
         # Resolve the pipeline-published version before considering any L1/L2 hit.

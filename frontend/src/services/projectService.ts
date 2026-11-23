@@ -574,7 +574,7 @@ export async function listProjectCustomRules(projectId: string): Promise<Project
   });
   const rows = Array.isArray(payload) ? payload : [];
   return rows
-    .map((row) => {
+    .map((row): ProjectCustomRuleRecord | null => {
       if (!row || typeof row !== "object") return null;
       const record = row as Record<string, unknown>;
       const ruleId = String(record.rule_id ?? "").trim();

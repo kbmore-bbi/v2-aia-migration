@@ -145,6 +145,12 @@ export type AutoMapJob = {
   batch_count: number;
   completed_batch_count: number;
   completed_attribute_count: number;
+  completion_counts?: {
+    requested: number;
+    processed: number;
+    supported_proposals: number;
+    without_supported_proposal: number;
+  };
   partial_responses: AutoMapJobPartial[];
   response?: STTMBuilderEnvelopeResponse | null;
   error?: { code?: string; message?: string; stage?: string; invariant?: string; trace_id?: string } | null;

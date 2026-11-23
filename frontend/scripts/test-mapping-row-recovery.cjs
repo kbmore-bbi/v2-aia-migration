@@ -42,8 +42,9 @@ assert.equal(saved.unmatchedReason, 'Required relations are disconnected');
 
 const slicePath = path.resolve(__dirname, '../src/features/sttm/store/sttm-builder-slice.ts');
 const slice = ts.createSourceFile(slicePath, fs.readFileSync(slicePath, 'utf8'), ts.ScriptTarget.Latest, true);
-let recoveryReducer, restoreRow;
+let recoveryReducer, restoreRow, libraryRuleNoteSource;
 function visit(node) {
+  if (ts.isVariableDeclaration(node) && node.name.getText(slice) === 'libraryRuleNote') libraryRuleNoteSource = node.initializer.getText(slice);
   if (ts.isPropertyAssignment(node) && node.name.getText(slice) === 'ensureTargetMappings') recoveryReducer = node.initializer.getText(slice);
   if (ts.isBinaryExpression(node) && node.left.getText(slice) === 'state.mappings'
     && ts.isCallExpression(node.right) && node.right.expression.getText(slice) === 'rawMappingRows.map') restoreRow = node.right.arguments[0].getText(slice);
@@ -52,6 +53,7 @@ function visit(node) {
 visit(slice);
 assert.ok(recoveryReducer);
 assert.ok(restoreRow);
+assert.ok(libraryRuleNoteSource);
 const ensure = compile(slicePath, `module.exports = missingTargetMappings => (${recoveryReducer});`)(missingTargetMappings);
 const state = {mappings:existing, selectedMappingIds:['saved'], pendingManualEditSnapshots:{saved:{...saved}}, pendingAiMappingReviews:[{mappingId:'saved'}]};
 ensure(state, {payload:targets});
@@ -67,6 +69,7 @@ const restore = compile(slicePath, `module.exports = (savedMappingEvidence) => {
   const legacyAliasRewrites = new Map();
   const dependencyIsAvailable = () => true;
   const downgradedTargetColumns = [];
+  const libraryRuleNote = (${libraryRuleNoteSource});
   return (${restoreRow});
 };`)(savedMappingEvidence);
 const restored = restore({id:'saved', target_column:'NAME', status:'UNMAPPED',
@@ -77,6 +80,11 @@ assert.equal(restored.status, 'UNMAPPED');
 assert.equal(restored.confidenceScore, 0.97);
 assert.equal(restored.transformationClassification, 'unresolved');
 assert.deepEqual(restored.usedLearningIds, ['learn']);
+const restoredLibrary = restore({id:'library', target_column:'NAME', source_columns:['cte.NAME'],
+  LIBRARY_RULE_ID:'rule-1', LIBRARY_RULE_NAME:'Normalize name', LIBRARY_RULE_VERSION:'3'}, 0);
+assert.equal(restoredLibrary.libraryRuleId, 'rule-1');
+assert.equal(restoredLibrary.libraryRuleName, 'Normalize name');
+assert.equal(restoredLibrary.libraryRuleVersion, 3);
 console.log('Target coverage appends idempotently, preserves edits and quoted identities, and actual reopen hydration retains validation evidence.');
 
 const graphReducers = {};

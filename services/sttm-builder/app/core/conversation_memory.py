@@ -32,6 +32,7 @@ from app.schema.conversation import (
 logger = logging.getLogger(__name__)
 
 _artifact_write_lock = RLock()
+_storage_bootstrap_lock = RLock()
 
 
 def _serialize_artifact_writes(function):
@@ -48,6 +49,16 @@ def _serialize_artifact_writes(function):
         with _artifact_write_lock:
             return function(*args, **kwargs)
 
+    return wrapped
+
+
+def _serialize_storage_bootstrap(function):
+    @wraps(function)
+    def wrapped(*args, **kwargs):
+        # CREATE IF NOT EXISTS is idempotent, but parallel page requests
+        # otherwise each issue the complete bootstrap before the cache is set.
+        with _storage_bootstrap_lock:
+            return function(*args, **kwargs)
     return wrapped
 
 
@@ -207,8 +218,10 @@ class ConversationMemoryService:
     def _derived_sources_table(self) -> str:
         return self._qualified_name(self._settings.snowflake_derived_sources_table)
 
+    @_serialize_storage_bootstrap
     def ensure_storage_exists(self) -> None:
-        storage_key = "|".join(
+        storage_key = "|".join((str(getattr(self._settings, 'snowflake_account', '')),
+                                  str(getattr(self._settings, 'snowflake_role', '')))) + "|" + "|".join(
             self._settings.qualify_metadata_object_name(name)
             for name in (
                 self._settings.snowflake_conversation_turns_table,

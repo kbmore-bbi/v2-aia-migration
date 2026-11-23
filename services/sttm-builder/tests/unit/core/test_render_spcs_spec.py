@@ -97,3 +97,16 @@ def test_deep_runtime_defaults_are_valid_for_settings_and_preserve_numeric_zero(
     assert settings.migration_agent_token_budget==0
     assert settings.migration_agent_capacity_limits=={}
     assert settings.migration_agent_capacity_scopes==[]
+
+
+def test_all_agent_calling_containers_receive_matching_instruction_hashes():
+    from pathlib import Path
+    root = Path(__file__).resolve().parents[5]
+    for name in ('webapp', 'sttm-builder', 'automap-worker'):
+        text = (root/'infra/snowflake/service-specs'/f'{name}.yaml.tmpl').read_text()
+        for agent in ('SOURCE_MAPPING', 'TRANSFORMATION_RULE'):
+            key = f'AGENT_SPEC_{agent}_SHA256'
+            assert f'{key}: "${{{key}}}"' in text
+    direct = (root/'scripts/deploy_spcs_client_direct.sh').read_text()
+    for file in ('source_mapping', 'transformation_rule'):
+        assert f'shasum -a 256 "${{ROOT_DIR}}/infra/snowflake/agents/agent_spec_{file}.yaml"' in direct

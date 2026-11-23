@@ -145,3 +145,70 @@ def test_incident_citation_spelling_reaches_transformation_packet(target,columns
         'data':{'attributes':[{'target_attribute':target,'target_table':target_table,'selected_mapping':selected}]}}
     packet=transformation_packet(payload,factor=False)
     assert packet['data']['attributes'][0]['selected_mapping']['source_dependencies']==expected
+
+
+@pytest.mark.parametrize('label', ['constant', 'literal'])
+def test_literal_category_alias_preserves_explicit_sql_null(label):
+    _, plan = plan_for()
+    original = envelope({'NAME0': {'source_attributes': [], 'mapping_mode': 'constant',
+        'constant_value': 'NULL', 'preprocessing_rule_type': 'Value',
+        'transformation_classification': label, 'confidence_score': .8}})
+    result = normalize_source_objects(original, plan)['data']['result']['mappings']['NAME0']
+    assert result['transformation_classification'] == 'value'
+    assert result['constant_value'] == 'NULL'
+    assert result['mapping_mode'] == 'constant'
+
+
+@pytest.mark.parametrize('label', ['derived', 'custom', 'transformation'])
+def test_custom_category_alias_requires_actual_content_and_still_routes_to_specialist(label):
+    _, plan = plan_for()
+    row = {**mapping(['a.X47']), 'transformation_classification':label,
+           'preprocessing_rule':'TRIM(a.X47)'}
+    result = normalize_source_objects(envelope({'NAME0':row}), plan)['data']['result']['mappings']['NAME0']
+    assert result['transformation_classification'] == 'complex'
+    assert result['preprocessing_rule'] == 'TRIM(a.X47)'
+    row.pop('preprocessing_rule')
+    result = normalize_source_objects(envelope({'NAME0':row}), plan)['data']['result']['mappings']['NAME0']
+    assert result['transformation_classification'] == label
+
+
+def test_client_physical_table_citation_resolves_sources_dependencies_and_declared_expression():
+    alias = 'accounts_80ydxi'
+    table = {'database':'D','schema':'S','table':'ACCOUNTS'}
+    records = [SimpleNamespace(record_id='column:country',body={'column':'"ADDRESS1_COUNTRY"',
+        'name':'ADDRESS1_COUNTRY','binding':{'sql_qualifier':alias,'relation_id':'acct'}})]
+    plan = SimpleNamespace(admitted_sources=lambda:records,
+        store=SimpleNamespace(original={},nodes={'acct':{'table':table}}))
+    citation = 'src:ACCOUNTS.ADDRESS1_COUNTRY'
+    row = mapping([citation])
+    row.update(source_dependencies=[citation],rule_intent={'required_columns':[citation]},
+        preprocessing_rule=f"COALESCE({citation}, 'literal {citation}') /* {citation} */")
+    resolved = normalize_source_objects(envelope({'NAME0':row}),plan)['data']['result']['mappings']['NAME0']
+    expected = alias+'."ADDRESS1_COUNTRY"'
+    assert resolved['source_attributes'] == resolved['source_dependencies'] == [expected]
+    assert resolved['rule_intent']['required_columns'] == [expected]
+    assert resolved['preprocessing_rule'] == f"COALESCE({expected}, 'literal {citation}') /* {citation} */"
+    records.append(SimpleNamespace(record_id='column:other-country',body={'column':'"ADDRESS1_COUNTRY"',
+        'name':'ADDRESS1_COUNTRY','binding':{'sql_qualifier':'other_accounts','relation_id':'other'}}))
+    plan.store.nodes['other'] = {'table':table}
+    ambiguous = normalize_source_objects(envelope({'NAME0':row}),plan)['data']['result']['mappings']['NAME0']
+    assert ambiguous['source_attributes'] == [citation]
+    assert ambiguous['preprocessing_rule'] == row['preprocessing_rule']
+
+
+def test_deferred_authorized_citation_normalizes_without_bypassing_admission():
+    from app.core.automap_admission_context import CandidateAdmissionError
+    from app.schema.sttm_builder import AttributeMapping
+    _, plan = plan_for(fast_payload())
+    admitted = plan.admitted_sources()
+    record = admitted[0]
+    plan.admitted_sources = lambda: [card for card in admitted if card.record_id != record.record_id]
+    ref = f'{record.body["binding"]["sql_qualifier"]}.{record.body["column"]}'
+    from app.core.automap_fast_context import _reference_key
+    plan.allowed.remove(_reference_key(ref))
+    result = normalize_source_objects(envelope({'NAME0': mapping(['src:' + ref])}), plan)
+    row = result['data']['result']['mappings']['NAME0']
+    assert row['source_attributes'] == [ref]
+    with pytest.raises(CandidateAdmissionError) as caught:
+        plan.validate_candidate(AttributeMapping.model_validate(row))
+    assert caught.value.code == 'unadmitted_binding'

@@ -64,7 +64,7 @@ test('completion counts distinguish newly applied mappings from unaccepted evide
   helpers.applyAutoMapResponseToState(state,result);
   const counts=helpers.autoMapCompletionCounts(state,['NAME','NEW','REVIEW','UNKNOWN'],'run-one',1);
   assert.deepEqual(counts,{newMappings:1,newProposals:1,replacementProposals:1,preservedDefinitions:1,unresolved:2});
-  assert.match(helpers.autoMapCompletionMessage(4,counts),/1 new draft mappings applied, 1 new proposals, 1 replacement proposals/);
+  assert.match(helpers.autoMapCompletionMessage(4,counts),/1 new mappings applied, 1 new proposals, 1 replacement proposals/);
 });
 test('completion counts exclude old proposals from a different run or unchecked targets',()=>{
   const state=stateFor(imported(),blank('NEW'));begin(state,['NAME']);

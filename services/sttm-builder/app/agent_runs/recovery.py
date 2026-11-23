@@ -5,12 +5,16 @@ from app.agent_runs.models import RunStatus
 import httpx
 
 PERMANENT_FAILURES = {'authorization_denied','authorization_error','validation_error',
-    'missing_scope','permanent_tool_failure','schema_contract_error'}
+    'missing_scope','permanent_tool_failure','schema_contract_error','service_connection_uncertain'}
 # Snowflake lock/statement timeouts and an expired session token: retrying the same step can succeed.
 _TRANSIENT_SQL_CODES = {'000625', '000627', '000630', '390114'}
 
 
 def failure_code(exc: Exception) -> str:
+    from app.agent_runs.service_connections import exception_chain, sql_diagnostics, ServiceConnectionError
+    for item in exception_chain(exc):
+        if isinstance(item, ServiceConnectionError):
+            return item.error_code
     seen: set[int] = set()
     current: BaseException | None = exc
     while current is not None and id(current) not in seen:
@@ -20,7 +24,7 @@ def failure_code(exc: Exception) -> str:
             return 'transient_failure'
         seen.add(id(current))
         current = current.__cause__ or current.__context__
-    sql_code = str(getattr(exc,'sql_error_code','') or getattr(exc,'errno',''))
+    sql_code = sql_diagnostics(exc).get('native_code', '')
     detail = str(exc).lower()
     if sql_code == '100078' or ('too long' in detail and 'truncated' in detail):
         return 'schema_contract_error'
@@ -28,6 +32,8 @@ def failure_code(exc: Exception) -> str:
         return 'authorization_denied'
     if isinstance(exc,ValueError):
         return 'validation_error'
+    if sql_code.zfill(6) in _TRANSIENT_SQL_CODES:
+        return 'transient_failure'
     if getattr(exc, 'error_code', None):
         return str(exc.error_code)
     # A timeout or dropped connection says nothing about the request itself;

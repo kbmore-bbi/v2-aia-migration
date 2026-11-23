@@ -80,7 +80,7 @@ export function manualSourceScopeWarning(reference: string, drivingId: string | 
   if (candidates.length === 1 && connected.has(candidates[0].id)) return null;
   if (candidates.length > 1) return 'Ambiguous CTE name. Select a uniquely identified CTE output.';
   if ([...connected].some(id => id && sqlIdentifierKey(id) === qualifier)) return null;
-  return 'Outside the driving CTE scope: expose this column in the CTE or prepare an explicit connected relation. This row will be omitted from the draft, not from compilation.';
+  return 'Outside the driving CTE scope: expose this column in the CTE or prepare an explicit connected relation. The mapping is retained; expose this column before including it in the SQL projection.';
 }
 
 export function tableAlias(tableName: string) {
@@ -1020,8 +1020,8 @@ export function buildCteDraft(params: CteDraftParams): CteDraftResult | null {
   const diagnostics: CteDraftResult['diagnostics'] = [];
   const comment = (text: string) => `-- ${text.replace(/[\r\n]/g, ' ')}`;
   const blocked = (blockers: string[]): CteDraftResult => ({status:'blocked', shownCount:0, mappedCount,
-    diagnostics, blockers, sql: ['-- Draft unavailable; no mapping rows were discarded.',
-      ...blockers.map(comment), ...diagnostics.map(item => comment(`${item.targetColumn}: review ${item.reference}. ${item.reason}`))].join('\n')});
+    diagnostics, blockers, sql: ['-- SQL unavailable for this source configuration; mapping rows are retained.',
+      ...blockers.map(comment), ...diagnostics.map(item => comment(`${item.targetColumn}: check ${item.reference}. ${item.reason}`))].join('\n')});
   if (Object.keys(graph.query_modifiers ?? {}).some(key => !['distinct','having','qualify','limit','offset'].includes(key))) {
     return blocked(['This CTE uses query modifiers that require scope-aware compilation. Select Compile & Validate.']);
   }
@@ -1119,10 +1119,10 @@ export function buildCteDraft(params: CteDraftParams): CteDraftResult | null {
   if (!definitions.length || !render(driver)) return blocked(['The CTE driver needs its SQL definition.']);
   const modifiers = graph.query_modifiers ?? {};
   const header = diagnostics.length ? [
-    `-- Partial draft - not compiled or validated. ${selections.length} of ${mappedCount} mapped targets shown.`,
+    `-- Mapping SQL - partial projection. ${selections.length} of ${mappedCount} mapped targets shown.`,
     '-- Omitted projections remain in the mapping and full compiler request. This incomplete projection may change DISTINCT/grouped results.',
-    ...diagnostics.map(item => comment(`${item.targetColumn}: review ${item.reference}. ${item.reason}`)),
-  ] : ['-- Draft SQL - not compiled or validated.'];
+    ...diagnostics.map(item => comment(`${item.targetColumn}: check ${item.reference}. ${item.reason}`)),
+  ] : ['-- Mapping SQL from current selections and mappings.'];
   const sql = [...header, `WITH ${definitions.join(',\n')}`,
     `SELECT${modifiers.distinct ? ' DISTINCT' : ''}\n${selections.join(',\n')}`, `FROM ${render(driver)}`,
     ...joins, params.filterSql ? `WHERE ${params.filterSql}` : '', params.groupBySql ? `GROUP BY ${params.groupBySql}` : '',

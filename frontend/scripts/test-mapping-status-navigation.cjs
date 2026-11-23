@@ -171,7 +171,7 @@ test('actual reducer handles 45 targets as drafts, not successful validation or 
  assert.ok(next.mappings.slice(0,30).every(item=>item.validation.origin==='generation'));
  assert.ok(next.mappings.every(item=>review.mappingDisplayStatus(item)==='MAPPED'));
  assert.doesNotMatch(summary,/unresolved|review needed|validation failed|requiring validation|review the highlighted/i);
- assert.match(next.autoMapStatusMessage,/45 new drafts applied/);
+ assert.match(next.autoMapStatusMessage,/45 new mappings applied/);
 });
 
 test('all 45 invalid generated drafts have neutral presentation without changing execution guards',()=>{

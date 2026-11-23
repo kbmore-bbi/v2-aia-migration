@@ -19,6 +19,9 @@ from sqlglot.errors import ParseError, TokenError
 from app.core.agent_payload_budget import AgentPayloadBudgetError
 from app.core.mapping_context import _targets
 
+_EXACT_RESPONSE_FRAME_BYTES = 1100
+_MIN_EXACT_PAGE_BYTES = 1024
+
 
 def encoded(value: Any) -> str:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
@@ -797,13 +800,13 @@ class AutoMapContext:
         signature = digest([self.snapshot_hash, identity, value])
         cursor = request.get("cursor")
         index = 0
-        page_bytes = max_bytes - 1100
+        page_bytes = max_bytes - _EXACT_RESPONSE_FRAME_BYTES
         if cursor:
             if not isinstance(cursor, str) or cursor not in self.cursors or self.cursors[cursor][0] != signature:
                 raise ValueError("Unknown or stale retrieval cursor")
             index = self.cursors[cursor][1]
             page_bytes = self.cursors[cursor][2]
-            if page_bytes > max_bytes - 1100:
+            if page_bytes > max_bytes - _EXACT_RESPONSE_FRAME_BYTES:
                 raise AgentPayloadBudgetError("Cursor page requires its original allowance; request fewer operations")
         # Aggregate chunks may shrink between reads. A cursor must retain its
         # original page plan, otherwise the same offset skips exact fragments.
@@ -1007,14 +1010,14 @@ class AutoMapContext:
         # read state. Each exact body is paged within its allotted share.
         overhead = len(encoded({"operation": "multi_read", "snapshot_hash": self.snapshot_hash,
                                 "results": [{"request": operation, "result": {}} for operation in operations]}).encode("utf-8"))
-        required = {index: self.cursors[operation["cursor"]][2] + 1100
+        required = {index: self.cursors[operation["cursor"]][2] + _EXACT_RESPONSE_FRAME_BYTES
                     for index, operation in enumerate(operations) if operation.get("cursor")}
         remaining_bytes = max_total_bytes - overhead - 512 - sum(required.values())
         unpaged_count = len(operations) - len(required)
         allowance = min(max_bytes, remaining_bytes // max(1, unpaged_count))
         if remaining_bytes < 0 or any(value > max_bytes for value in required.values()):
             raise AgentPayloadBudgetError("Aggregate cursor pages need more allowance; request fewer operations")
-        if unpaged_count and allowance < 2048:
+        if unpaged_count and allowance < _EXACT_RESPONSE_FRAME_BYTES + _MIN_EXACT_PAGE_BYTES:
             raise AgentPayloadBudgetError("Aggregate multi-read budget is too small; request fewer operations")
         results = []
         state = {key: deepcopy(getattr(self, key)) for key in (
@@ -1024,7 +1027,13 @@ class AutoMapContext:
             query = {"tool": "AUTO_MAP_CONTEXT", "snapshot_hash": self.snapshot_hash, **operation}
             try:
                 result = self.read(query, max_bytes=required.get(index, allowance))
-            except (ValueError, AgentPayloadBudgetError) as exc:
+            except AgentPayloadBudgetError:
+                # No partial read acknowledgement may survive a budget-only
+                # retry. The caller can safely repartition this exact read group.
+                for key, previous in state.items():
+                    setattr(self, key, previous)
+                raise
+            except ValueError as exc:
                 result = {"error": "INVALID_AUTO_MAP_CONTEXT_REQUEST", "detail": str(exc), "content_returned": False}
             results.append({"request": deepcopy(operation), "result": result})
         try:
@@ -1073,6 +1082,22 @@ class AutoMapContext:
                 operations.append(operation)
         return operations
 
+    def read_required_contracts(self, target: str, mapping: dict[str, Any], *, max_bytes: int = 32768) -> None:
+        """Verify exact contracts in this frozen registry, without discovery or model calls.
+
+        This is backend verification, not a claim that the model read a deferred
+        record. In particular a specialist may select a different admitted recipe
+        from the source agent; its dependency receipts belong to this same store.
+        """
+        for operation in self.required_operations(target, mapping):
+            query = {"tool": "AUTO_MAP_CONTEXT", "snapshot_hash": self.snapshot_hash, **operation}
+            while True:
+                page = self.read(query, max_bytes=max_bytes)
+                cursor = page.get("next_cursor")
+                if not cursor:
+                    break
+                query = {**query, "cursor": cursor}
+
     @staticmethod
     def _validate_operation(operation: dict[str, Any]) -> None:
         fields = {
@@ -1095,7 +1120,7 @@ class AutoMapContext:
 
     @staticmethod
     def _pages(value: Any, *, max_bytes: int) -> list[list[dict[str, Any]]]:
-        if max_bytes < 1024:
+        if max_bytes < _MIN_EXACT_PAGE_BYTES:
             raise AgentPayloadBudgetError("Insufficient Auto-map retrieval allowance")
         fragments = []
 
@@ -1224,12 +1249,50 @@ class AutoMapContext:
                           and isinstance(value, str))
         filters = workspace.get("filters") or {}
         if isinstance(filters, dict):
-            predicates.extend(value for key, value in filters.items() if key.endswith("sql") and isinstance(value, str))
+            for key, value in filters.items():
+                if not key.endswith("sql") or not isinstance(value, str):
+                    continue
+                if key == "base_query_sql" and value:
+                    try:
+                        tree = parse_one(value, read="snowflake")
+                        if isinstance(tree, exp.Select):
+                            # The saved SELECT list describes previous output definitions,
+                            # not population requirements for every regenerated target.
+                            # Inspect population clauses without rewriting the retained
+                            # SQL or CTE definitions. Projection-only source semantics
+                            # are admitted when the corresponding target needs them.
+                            # Keep aliases used by population clauses transitively.
+                            scopes = [tree, *(cte.this for cte in tree.find_all(exp.CTE)
+                                              if isinstance(cte.this, exp.Select))]
+                            for scope in scopes:
+                                positional = any(literal.is_int
+                                    for key in ("group", "order") if scope.args.get(key)
+                                    for literal in scope.args[key].find_all(exp.Literal))
+                                if scope.args.get("distinct") or positional:
+                                    continue  # Projection can control population or positional clauses.
+                                projections = list(scope.expressions)
+                                scope.set("expressions", [])
+                                names = {column.name.upper() for column in scope.find_all(exp.Column)
+                                         if not column.table}
+                                retained = []
+                                while True:
+                                    selected = [item for item in projections if item.alias_or_name.upper() in names
+                                                and item not in retained]
+                                    if not selected:
+                                        break
+                                    retained.extend(selected)
+                                    names.update(column.name.upper() for item in selected
+                                                 for column in item.find_all(exp.Column) if not column.table)
+                                scope.set("expressions", retained)
+                            value = tree
+                    except Exception:
+                        pass  # Unparsed shapes retain the existing conservative check.
+                predicates.append(value)
         for predicate in predicates:
             if not predicate:
                 continue
             try:
-                tree = parse_one(predicate, read="snowflake")
+                tree = predicate if isinstance(predicate, exp.Expression) else parse_one(predicate, read="snowflake")
                 for column in tree.find_all(exp.Column):
                     qualifier, name = reference_parts(column.sql(dialect="snowflake"))
                     if qualifier:

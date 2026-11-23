@@ -821,3 +821,57 @@ def test_completed_trace_does_not_charge_later_work_to_final_check(monkeypatch):
     clock=time.monotonic
     monkeypatch.setattr(time,'monotonic',lambda:clock()+100)
     assert trace.snapshot()==before
+
+
+def test_verified_background_receipt_avoids_duplicate_response_archive(harness):
+    from hashlib import sha256
+    model = build(harness)
+    request_digest_seen = []
+    reference = None
+    def committed_receipt(request, text):
+        nonlocal reference
+        request_digest_seen.append(request_digest(request))
+        body = model._archive_text({'protocol': 'automap_background_result_v2',
+            'request_digest': request_digest(request), 'status': 'completed', 'text': text}, request.generation)
+        reference = sha256(body.encode()).hexdigest()
+        model.bundle.archive.put_verified(reference, body)
+        return reference
+    model.bundle.backend.verified_result_receipt = committed_receipt
+    raw, _, payload = model.run(MESSAGES, 1)
+    assert request_digest_seen == [request_digest(model.request_for(1))]
+    assert payload['fast_diagnostics']['response_archive_ref'] == reference
+    assert payload['fast_diagnostics']['archived_responses'] == 1
+    assert not any(item.get('protocol') == 'automap_fast_model_response_v1' for item in values(harness))
+    assert raw == harness.state.answer and len(harness.state.models) == 1
+
+
+def test_background_receipt_is_available_only_after_ack_and_matches_exact_text(harness):
+    from app.core.automap_background_transport import BackgroundRunTransport
+    model = build(harness)
+    model.run(MESSAGES, 1)
+    request = model.request_for(1)
+    backend = BackgroundRunTransport.__new__(BackgroundRunTransport)
+    backend.result_archive = model.bundle.archive
+    backend._admission = model.bundle.admission
+    assert backend.verified_result_receipt(request, 'answer') is None
+    backend.save_result(request, 'answer')
+    assert len(backend.verified_result_receipt(request, 'answer')) == 64
+    assert backend.verified_result_receipt(request, 'different answer') is None
+    assert backend.verified_result_receipt(replace(request, shard_id='different-operation'), 'answer') is None
+
+
+def test_terminal_archive_uses_existing_finalization_reserve_only(harness):
+    from app.core.automap_background_transport import BackgroundRunTransport
+    model = build(harness)
+    model.run(MESSAGES, 1)
+    request = model.request_for(1)
+    backend = BackgroundRunTransport.__new__(BackgroundRunTransport)
+    backend.result_archive = model.bundle.archive
+    backend._admission = model.bundle.admission
+    backend.finalization_archive = model.bundle.archive.with_deadline(time.monotonic() + 5)
+    expired = replace(request, deadline=time.monotonic() - .01)
+    # No model request is made: only a known terminal result is persisted.
+    posts = len(harness.state.models)
+    backend.save_result(expired, 'completed before cutoff')
+    assert backend.verified_result_receipt(expired, 'completed before cutoff')
+    assert len(harness.state.models) == posts

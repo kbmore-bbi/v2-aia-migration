@@ -1286,7 +1286,7 @@ class STTMBuilderService:
                           "no_selected_mapping_precedent"}
             if retrieval_failures:
                 diagnostics.update(status='degraded', errors=retrieval_failures,
-                    warning='Historical retrieval is incomplete; review drafts against business rules.')
+                    warning='Historical evidence coverage is incomplete; mappings use the available current context.')
             diagnostics['retrieved_recipe_count'] = learning_pack_service.counts.get(target.upper(), len(pack))
             diagnostics['initial_recipe_count'] = len(pack)
             diagnostics['deferred_recipe_count'] = max(0, diagnostics['retrieved_recipe_count'] - len(pack))
@@ -1313,8 +1313,20 @@ class STTMBuilderService:
         from app.core.automap_retrieval import target_name
         target = target_name(attribute.target_attribute)
         if req.meta.get('automap_generation_policy') == 'draft-v3':
-            from app.core.automap_rule_handoff import review_optional_history_claims
+            from app.core.automap_rule_handoff import review_optional_history_claims, discard_unverified_positive_attributions
+            discard_unverified_positive_attributions(candidate, allowed_ids=store.evidence_ids(target))
             review_optional_history_claims(candidate, recipe_ids=store.recipe_ids(target), precedent_ids=store.precedent_ids(target))
+            if req.meta.get('automap_rules_policy') == 'rules-v2':
+                from app.core.automap_rule_handoff import custom_rule
+                if custom_rule(candidate):
+                    # Routing is determined by the definition, not the model's
+                    # category label. A usable custom intent must reach its
+                    # specialist rather than consuming source repair calls for
+                    # the contradictory Direct label. Binding/SQL/Value checks
+                    # below still apply to the actual expression.
+                    candidate.transformation_classification = 'complex'
+                    candidate.preprocessing_rule_type = 'Custom'
+
         missing = store.missing_reads(target, candidate.model_dump(mode="json"))
         supplied_ids = store.evidence_ids(target)
         used_ids = set(candidate.used_learning_ids + candidate.used_inference_ids
@@ -1642,6 +1654,13 @@ class STTMBuilderService:
         routes = {}
 
         def apply_rule(selected, rule):
+            # A repaired specialist's citations cannot inherit unsupported source
+            # claims. Keep the original proposal in retained candidates for audit;
+            # only authorized source citations support the new expression.
+            allowed = evidence_store.evidence_ids(target_name(rule.target_attribute)) if evidence_store else None
+            def inherited(field):
+                values = getattr(selected, field)
+                return [value for value in values if allowed is None or value in allowed]
             updated = selected.model_copy(update={
                 "preprocessing_rule": rule.rule, "preprocessing_rule_type": "Custom",
                 "transformation_confidence_score": getattr(rule, 'confidence_score', None),
@@ -1649,14 +1668,25 @@ class STTMBuilderService:
                 "source_dependencies": sorted(set(rule.source_dependencies)),
                 "source_attributes": sorted(set(rule.source_dependencies)),
                 "value_binding_ids": sorted(set(rule.value_binding_ids)),
-                "used_learning_ids": sorted({*selected.used_learning_ids, *rule.learning_evidence}),
-                "used_inference_ids": sorted({*selected.used_inference_ids, *rule.used_inference_ids}),
-                "used_recommendation_ids": sorted({*selected.used_recommendation_ids, *rule.used_recommendation_ids}),
-                "override_evidence": sorted({*selected.override_evidence, *rule.override_evidence}),
+                "used_learning_ids": sorted({*inherited("used_learning_ids"), *rule.learning_evidence}),
+                "used_inference_ids": sorted({*inherited("used_inference_ids"), *rule.used_inference_ids}),
+                "used_recommendation_ids": sorted({*inherited("used_recommendation_ids"), *rule.used_recommendation_ids}),
+                "override_evidence": sorted({*inherited("override_evidence"), *rule.override_evidence}),
             })
             if draft_rules:
+                from app.core.automap_citations import source_record_id
+                supported_citations = set(allowed or []) | {'fir:' + value for value in allowed or []}
+                for reference in rule.source_dependencies:
+                    supported_citations.add(source_record_id(reference))
+                supported_citations.update(rule.value_binding_ids)
+                basis = dict(selected.decision_basis or {})
+                basis['citations'] = sorted({citation for citation in basis.get('citations', [])
+                    if citation in supported_citations} | set(rule.learning_evidence)
+                    | set(rule.used_inference_ids) | set(rule.used_recommendation_ids) | set(rule.override_evidence))
+                if rule.description:
+                    basis['semantic_reason'] = rule.description
                 updated = updated.model_copy(update={'mapping_mode': 'source', 'constant_value': None,
-                    'attribute_name': None, 'rule_stage': selected.rule_stage,
+                    'attribute_name': None, 'rule_stage': selected.rule_stage, 'decision_basis': basis,
                     'rule_stage_reason': 'Custom expression completed by AGT_TRANSFORMATION_RULE.'})
             if draft_rules and evidence_store is not None:
                 from app.core.automap_rule_handoff import review_optional_history_claims, match_retrieved_recipe
@@ -1687,6 +1717,15 @@ class STTMBuilderService:
                            admitted_ids.get(key, set()) | set(selected.used_learning_ids)
                            | set(selected.used_inference_ids) | set(selected.used_recommendation_ids)
                            | set(selected.override_evidence))
+                if draft_rules:
+                    from app.core.automap_rule_handoff import normalize_rule_attributions
+                    removed = normalize_rule_attributions(rule, allowed_ids=allowed,
+                        current_requirements=req.data.message)
+                    if removed:
+                        basis = dict(selected.decision_basis or {})
+                        basis['unverified_rule_history_claim_count'] = removed
+                        basis['historical_attribution_verified'] = False
+                        selected.decision_basis = basis
                 cited = set(rule.learning_evidence + rule.used_inference_ids + rule.used_recommendation_ids + rule.override_evidence)
                 if not cited <= allowed:
                     return reject("invalid_evidence_citation", "rule_evidence", issues=[
@@ -1734,7 +1773,12 @@ class STTMBuilderService:
                 if specialist and evidence_store is not None:
                     attribute = next((item for item in req.data.attributes or []
                                       if identity(item.target_attribute) == key), None)
-                    missing = self._validate_auto_map_candidate(req, evidence_store, attribute, apply_rule(selected, rule)) if attribute else ["Target is outside this batch"]
+                    candidate = apply_rule(selected, rule)
+                    # Read the contracts for the rule actually returned, not just
+                    # the recipe selected earlier by AGT_SOURCE_MAPPING. Citation
+                    # authorization above must succeed before these exact reads.
+                    evidence_store.read_required_contracts(target_name(rule.target_attribute), candidate.model_dump(mode="json"))
+                    missing = self._validate_auto_map_candidate(req, evidence_store, attribute, candidate) if attribute else ["Target is outside this batch"]
                     if missing:
                         return reject("missing_required_evidence", "rule_validation", issues=missing)
                 return True
@@ -1774,13 +1818,7 @@ class STTMBuilderService:
                     evidence_store.evidence[leaf]['canonical_target_mapping_patterns'] = list(records.values())
                     # Read exact stored bodies, using the same frozen registry. No
                     # second Search, guessed bindings or model quote certification.
-                    for operation in evidence_store.required_operations(leaf, mapping.model_dump(mode='json')):
-                        query = {'tool': 'AUTO_MAP_CONTEXT', 'snapshot_hash': evidence_store.snapshot_hash, **operation}
-                        while True:
-                            page = evidence_store.read(query, max_bytes=32768)
-                            if not page.get('next_cursor'):
-                                break
-                            query = {**query, 'cursor': page['next_cursor']}
+                    evidence_store.read_required_contracts(leaf, mapping.model_dump(mode='json'))
                 except Exception as exc:
                     handoff_errors[target] = 'Exact historical evidence could not be prepared (' + type(exc).__name__ + '); other targets continue.'
         attributes_by_target = {identity(attribute.target_attribute): attribute for attribute in req.data.attributes or []}
@@ -1848,7 +1886,9 @@ class STTMBuilderService:
                     )
             transform_attributes.append(
                 original.model_copy(update={"source_mappings": source_mappings or None,
-                    "selected_mapping": mapping.model_dump(mode="json")})
+                    "selected_mapping": {**mapping.model_dump(mode="json"),
+                        # Use the checked route, not a stale source-agent label.
+                        **({'transformation_classification': 'complex'} if draft_rules else {})}})
             )
         if not transform_attributes:
             return response
@@ -1875,6 +1915,8 @@ class STTMBuilderService:
                             "Return SQL, never labels such as CAST or Concatenate. "
                             "Copy selected_mapping.rule_candidate_id into each returned rule.rule_candidate_id. "
                             "Use the supplied target-specific FIR, current bindings and approved Firm Value placeholders."
+                            + (" The original user requirements below take precedence over an inconsistent source-agent intent:\n"
+                               + (req.data.message or "") if draft_rules else "")
                         ),
                     }
                 ),
@@ -2059,7 +2101,9 @@ class STTMBuilderService:
                 for index, request in requests.items() if getattr(request, 'runtime_trace', None) is not None]
             if traces:
                 actual_posts = sum(trace.model_post_attempts for _, trace in traces)
+                from app.core.automap_batch import runtime_call_timings
                 retrieval_meta.update(planned_model_call_count=runtime.next_call_index - 1,
+                    call_phase_timings=runtime_call_timings(runtime),
                     actual_model_post_count=actual_posts, model_call_count=actual_posts,
                     completed_model_response_count=sum(trace.terminal_responses for _, trace in traces),
                     **{key:sum(trace.model_post_attempts for kind,trace in traces if kind == stage)
@@ -2159,7 +2203,7 @@ class STTMBuilderService:
                 'semantic_bundle_id': None, 'semantic_bundle_hash': None,
                 'semantic_view_name': None, 'semantic_context': None})})
             sanitized.warnings = [*sanitized.warnings, ApiWarning(code='AUTO_MAP_SEMANTIC_PREPARATION_UNAVAILABLE',
-                message='Semantic preparation is unavailable; draft generation will use the current source inventory.')]
+                message='Some published semantics are unavailable; mappings use the current source inventory.')]
             logger.warning('Auto-map semantic preparation unavailable request_id=%s error_type=%s', req.request_id, type(exc).__name__)
 
         def resolve_semantics():
@@ -2216,7 +2260,7 @@ class STTMBuilderService:
             prepared, semantic_refresh = sanitized, None
             prepared = prepared.model_copy(update={'warnings': [*prepared.warnings,
                 ApiWarning(code='AUTO_MAP_SEMANTICS_UNAVAILABLE',
-                    message='Stored semantics could not be loaded. Drafts use current source definitions and require business review.')],
+                    message='Stored semantics could not be loaded. Mappings use current source definitions and available history.')],
                 'meta': {**prepared.meta, 'automap_semantics_unavailable': True}})
             logger.warning('Auto-map semantics unavailable request_id=%s error_type=%s', req.request_id, type(exc).__name__)
 
@@ -2291,7 +2335,7 @@ class STTMBuilderService:
                         'search_diagnostics': {'status': 'degraded', 'error_type': type(exc).__name__}})
                     req = req.model_copy(update={'warnings': [*req.warnings,
                         ApiWarning(code='AUTO_MAP_FIR_CONTEXT_UNAVAILABLE',
-                            message='Some FIR context could not be loaded; review drafts against prior business decisions.')],
+                            message='Some FIR context could not be loaded; available mappings and supporting context are retained.')],
                         'meta': {**req.meta, 'automap_fir_context_unavailable': True}})
                     logger.warning('Auto-map FIR preparation unavailable request_id=%s error_type=%s', req.request_id, type(exc).__name__)
             graph = self._with_project_firm_values(req.context.relation_graph, str(req.context.project_id or ""))
@@ -5061,7 +5105,7 @@ class STTMBuilderService:
             return self._with_semantic_gap_notice(req, response)
         if semantic_refresh is not None and not getattr(semantic_refresh, "analyst_ready", True):
             response.warnings.append(ApiWarning(code="SEMANTIC_RELATIONSHIP_GAP",
-                message="Analyst execution is unavailable for the incomplete relationship graph. Review the builder draft and confirm missing join/population contracts."))
+                message="Analyst execution is unavailable because the relationship graph lacks required join or population information. Available builder results are retained."))
             response.meta = {**(response.meta or {}), "analyst_delegation_status": "relationship_gap"}
             return response
         if self._settings.agent_request_scoped_analyst_v1:

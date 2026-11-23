@@ -724,9 +724,13 @@ export default function PreProcessModal() {
 
   const availableColumnRefs = useMemo(
     () => sourceAttributeGroups.flatMap((group) =>
-      group.columns.map((column) => group.derivedSource
-        ? derivedColumnReference(group.derivedSource, column.name)
-        : `${tableAlias(group.table)}.${column.name}`),
+      group.columns.flatMap((column) => {
+        const columnName = column.name;
+        if (!columnName) return [];
+        return [group.derivedSource
+          ? derivedColumnReference(group.derivedSource, columnName)
+          : `${tableAlias(group.table)}.${columnName}`];
+      }),
     ),
     [sourceAttributeGroups],
   );
@@ -1418,7 +1422,7 @@ export default function PreProcessModal() {
                       : (viewingCurrentLibrary ? libraryRulesLoading : otherProjectRulesLoading)
                         ? 'Loading saved rules...'
                         : (viewingCurrentLibrary ? libraryRulesError : otherProjectRulesError)
-                          ? (viewingCurrentLibrary ? libraryRulesError : otherProjectRulesError)
+                          ? ((viewingCurrentLibrary ? libraryRulesError : otherProjectRulesError) ?? 'Unable to load saved rules.')
                           : projectLibraryRules.length === 0
                             ? 'No saved rules in this project yet.'
                             : 'No saved rules match your search.',

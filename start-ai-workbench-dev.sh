@@ -3,6 +3,13 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")" && pwd)"
+BACKEND_ENV_ARGS=()
+if [[ "${1:-}" == "--env-file" ]]; then
+  [[ $# -eq 2 && -f "$2" ]] || { echo "Usage: $0 [--env-file existing-config]" >&2; exit 1; }
+  BACKEND_ENV_ARGS=(--env-file "$(cd "$(dirname "$2")" && pwd)/$(basename "$2")")
+elif [[ $# -gt 0 ]]; then
+  echo "Usage: $0 [--env-file existing-config]" >&2; exit 1
+fi
 BACKEND_PORT="${BACKEND_PORT:-8000}"
 FRONTEND_PORT="${FRONTEND_PORT:-3000}"
 COCO_PORT="${COCO_PORT:-8001}"
@@ -125,7 +132,7 @@ echo "Starting backend on http://127.0.0.1:${BACKEND_PORT}"
   DEV_SNAPSHOT_CACHE_DIR="${DEV_SNAPSHOT_CACHE_DIR}" \
   COCO_SERVICE_URL="ws://127.0.0.1:${COCO_PORT}/api/v1/coco/ws" \
   CORS_ALLOWED_ORIGINS="http://127.0.0.1:${FRONTEND_PORT},http://localhost:${FRONTEND_PORT},http://127.0.0.1:8080,http://localhost:8080" \
-  ./scripts/start_sttm_backend_local.sh
+  ./scripts/start_sttm_backend_local.sh "${BACKEND_ENV_ARGS[@]}"
 ) &
 BACKEND_PID=$!
 

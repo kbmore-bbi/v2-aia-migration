@@ -50,6 +50,8 @@ async def invoke(
         len(normalized.context.source_tables or []),
     )
     response = await service.invoke_auto_map_parallel(normalized)
+    if hasattr(request.state, 'automap_worker_session_ms'):
+        response.meta['worker_session_acquisition_ms'] = request.state.automap_worker_session_ms
     if hasattr(service, '_automap_worker_hydration_ms'):
         response.meta['worker_packet_hydration_ms'] = service._automap_worker_hydration_ms
     return response

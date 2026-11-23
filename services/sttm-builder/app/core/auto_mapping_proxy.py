@@ -8,6 +8,7 @@ import time
 import uuid
 from collections.abc import Callable, Iterator
 from copy import deepcopy
+from contextlib import contextmanager
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeoutError, as_completed
 from datetime import UTC, datetime
 from typing import Any
@@ -38,7 +39,28 @@ from app.schema.sttm_builder import (
     TransformationResult,
 )
 
+
+@contextmanager
+def _measure_job_phase(timings, phase):
+    started = time.perf_counter()
+    try:
+        yield
+    finally:
+        timings[phase] = round((time.perf_counter() - started) * 1000, 2)
+
 logger = logging.getLogger(__name__)
+
+def _job_timings_ms(record, started):
+    attempt_ms = max(0.0, (time.perf_counter() - started) * 1000)
+    try:
+        accepted = datetime.fromisoformat(record["created_at"])
+        if accepted.tzinfo is None:
+            accepted = accepted.replace(tzinfo=UTC)
+        total_ms = max(attempt_ms, (datetime.now(UTC) - accepted).total_seconds() * 1000)
+    except (KeyError, TypeError, ValueError, OverflowError):
+        total_ms = attempt_ms
+    return {"total": round(total_ms, 2), "execution_attempt": round(attempt_ms, 2)}
+
 
 _AUTO_MAP_JOBS: dict[str, dict[str, Any]] = {}
 _AUTO_MAP_JOBS_LOCK = threading.Lock()
@@ -490,6 +512,8 @@ class AutoMappingProxyClient:
             result=SourceMappingResult(mappings=mappings), message=review["headline"],
             status=STTMStatus.NEEDS_INPUT if review["action_required_count"] or dispatch.get("failed_batches") else STTMStatus.COMPLETED,
             warnings=response.warnings if response else [], meta=meta)
+        if req.meta.get("automap_generation_policy") == "draft-v3":
+            meta["automap_completion"] = self._draft_completion(req, [merged])
         merged.meta = meta
         return merged
 
@@ -959,6 +983,8 @@ class AutoMappingProxyClient:
             heartbeat_stop = threading.Event()
             lease_lost = threading.Event()
             heartbeat = None
+            preparation_phases = {}
+            dispatch_state_persisted = False
             try:
                 if self._settings.auto_map_pipeline_v2:
                     durable_client = self._open_job_client(headers)
@@ -999,32 +1025,38 @@ class AutoMappingProxyClient:
                     self._update_job(job_id, headers=headers, session=durable_session,
                                      status="running", stage="preparing")
                     preparation_started = time.perf_counter()
-                    req = self._prepare_job_request(req, session=durable_session, owner=owner, headers=headers)
-                    req = self._freeze_resolution(req)
+                    with _measure_job_phase(preparation_phases, "evidence_handoff"):
+                        req = self._prepare_job_request(req, session=durable_session, owner=owner, headers=headers)
+                        req = self._freeze_resolution(req)
                     # Persist the enriched envelope before preflight can raise, so
                     # a failed job remains reproducible without logging its evidence.
-                    self._update_job(
-                        job_id, headers=headers, session=durable_session, require_persistence=True,
-                        preparation_pending=False, request_envelope=req.model_dump(mode="json"),
-                        prepared_context_hash=req.context.prepared_context_hash,
-                        context_hash=req.context.prepared_context_hash,
-                        semantic_bundle_id=req.context.semantic_bundle_id,
-                        agent_spec_hashes=dict(req.meta.get("agent_spec_hashes") or {}),
-                        preparation_diagnostics={"stage": "target_batch_preflight",
-                                                 "target_count": len(req.data.attributes or [])},
-                    )
+                    with _measure_job_phase(preparation_phases, "prepared_envelope_persistence"):
+                        self._update_job(
+                            job_id, headers=headers, session=durable_session, require_persistence=True,
+                            preparation_pending=False, request_envelope=req.model_dump(mode="json"),
+                            prepared_context_hash=req.context.prepared_context_hash,
+                            context_hash=req.context.prepared_context_hash,
+                            semantic_bundle_id=req.context.semantic_bundle_id,
+                            agent_spec_hashes=dict(req.meta.get("agent_spec_hashes") or {}),
+                            preparation_diagnostics={"stage": "target_batch_preflight",
+                                                     "target_count": len(req.data.attributes or [])},
+                        )
                     preflight = []
-                    batches = self._build_batches(req, diagnostics=preflight)
+                    with _measure_job_phase(preparation_phases, "packet_packing"):
+                        batches = self._build_batches(req, diagnostics=preflight)
                     self._quarantine_resolution_receipts(job_id, req, headers=headers, session=durable_session)
-                    self._update_job(
-                        job_id, headers=headers, session=durable_session, require_persistence=True,
-                        batch_count=len(batches),
-                        request_envelope=req.model_dump(mode="json"),
-                        batch_strategy=self._batch_identity(req, list(req.data.attributes or []))
-                            if self._settings.automap_context_retrieval_v1 or self._trusted_resolution_plan(req) else None,
-                        preparation_diagnostics={"stage": "ready", "batches": preflight},
-                        preparation_ms=round((time.perf_counter() - preparation_started) * 1000, 2),
-                    )
+                    with _measure_job_phase(preparation_phases, "ready_packet_persistence"):
+                        self._update_job(
+                            job_id, headers=headers, session=durable_session, require_persistence=True,
+                            status="running", stage="source_mapping",
+                            batch_count=len(batches),
+                            request_envelope=req.model_dump(mode="json"),
+                            batch_strategy=self._batch_identity(req, list(req.data.attributes or []))
+                                if self._settings.automap_context_retrieval_v1 or self._trusted_resolution_plan(req) else None,
+                            preparation_diagnostics={"stage": "ready", "batches": preflight},
+                            preparation_ms=round((time.perf_counter() - preparation_started) * 1000, 2),
+                        )
+                    dispatch_state_persisted = True
                     if lease_lost.is_set():
                         return
                 elif self._trusted_resolution_plan(req):
@@ -1036,14 +1068,15 @@ class AutoMappingProxyClient:
                     self._update_job(job_id, headers=headers, session=durable_session, require_persistence=True,
                         request_envelope=req.model_dump(mode="json"), batch_count=len(batches),
                         preparation_diagnostics={"stage": "ready", "batches": preflight})
-                self._update_job(
-                    job_id,
-                    headers=headers,
-                    session=durable_session,
-                    status="running",
-                    stage="finalizing" if self._trusted_resolution_plan(req) and not any(
-                        entry["status"] == "pending" for entry in self._trusted_resolution_plan(req)["targets"]) else "source_mapping",
-                )
+                if not dispatch_state_persisted:
+                    self._update_job(
+                        job_id,
+                        headers=headers,
+                        session=durable_session,
+                        status="running",
+                        stage="finalizing" if self._trusted_resolution_plan(req) and not any(
+                            entry["status"] == "pending" for entry in self._trusted_resolution_plan(req)["targets"]) else "source_mapping",
+                    )
                 try:
                     def progress(batch_index, batch_attributes, batch_response):
                         if lease_lost.is_set():
@@ -1120,7 +1153,8 @@ class AutoMappingProxyClient:
                     status="failed",
                     error=error,
                     stage="failed",
-                    timings_ms={"total": round((time.perf_counter() - started) * 1000, 2)},
+                    preparation_phase_ms=dict(preparation_phases),
+                    timings_ms=_job_timings_ms(record, started),
                 )
                 return
             else:
@@ -1135,9 +1169,13 @@ class AutoMappingProxyClient:
                             status="partial_failure" if failed_batches else "completed",
                             response=response.model_dump(mode="json"),
                             completed_batch_count=dispatch["batch_count"] - len(failed_batches),
-                            completed_attribute_count=len(plan["targets"]) - response.meta["auto_mapping_review"]["unresolved_count"],
+                            **({"completed_attribute_count": self._draft_completion(req, [response])["processed"],
+                                "completion_counts": self._draft_completion(req, [response])}
+                               if req.meta.get("automap_generation_policy") == "draft-v3" else
+                               {"completed_attribute_count": len(plan["targets"]) - response.meta["auto_mapping_review"]["unresolved_count"]}),
                             stage="partial_failure" if failed_batches else "completed",
-                            timings_ms={"total": round((time.perf_counter() - started) * 1000, 2)})
+                            preparation_phase_ms=dict(preparation_phases),
+                    timings_ms=_job_timings_ms(record, started))
                     except _AutoMapPersistenceError:
                         logger.exception("Auto-map terminal result was not durably acknowledged job_id=%s", job_id)
                     return
@@ -1156,7 +1194,8 @@ class AutoMappingProxyClient:
                     completed_attribute_count=sum(len(batch) for index, batch in enumerate(batches)
                                                   if index not in failed_batches),
                     stage="partial_failure" if failed_batches else "completed",
-                    timings_ms={"total": round((time.perf_counter() - started) * 1000, 2)},
+                    preparation_phase_ms=dict(preparation_phases),
+                    timings_ms=_job_timings_ms(record, started),
                 )
             finally:
                 heartbeat_stop.set()
@@ -1535,7 +1574,31 @@ class AutoMappingProxyClient:
                     "reason": "invalid_frozen_partition_receipt"})
         return retained, rejected
 
+    @staticmethod
+    def _draft_completion(root, responses):
+        """Count current requested outcomes independently of confidence/review gates."""
+        from app.core.automap_batch import fast_target_identity
+        requested = {fast_target_identity(item.target_attribute) for item in root.data.attributes or []}
+        outcomes = {}
+        for response in responses:
+            if not isinstance(response.result, SourceMappingResult):
+                continue
+            for target, mapping in response.result.mappings.items():
+                identity = fast_target_identity(target)
+                if identity in requested:
+                    outcomes[identity] = mapping
+        supported = sum(AutoMappingProxyClient._validated_retry_candidate(mapping)
+                        for mapping in outcomes.values())
+        return {"requested": len(requested), "processed": len(outcomes),
+                "supported_proposals": supported,
+                "without_supported_proposal": len(outcomes) - supported}
+
     def _receipt_counts(self, root, partials):
+        if root.meta.get("automap_generation_policy") == "draft-v3":
+            counts = self._draft_completion(root, [STTMBuilderResponse.model_validate(partial["response"])
+                                                   for partial in partials])
+            return {"completed_batch_count": len({partial["batch_index"] for partial in partials}),
+                    "completed_attribute_count": counts["processed"], "completion_counts": counts}
         completed = sum(entry["status"] == "definition_preserved" and not entry["unresolved_values"]
                         for entry in self._trusted_resolution_plan(root)["targets"])
         for partial in partials:
@@ -1622,7 +1685,7 @@ class AutoMappingProxyClient:
             lease_owner = (_AUTO_MAP_JOBS.get(job_id) or {}).get("dispatcher_lease_owner")
         if not lease_owner:
             return False
-        client = self._open_job_client(headers)
+        client = self._open_job_client(headers, purpose="heartbeat")
         try:
             table = self._settings.qualify_metadata_object_name("TBL_AUTO_MAP_JOBS")
             rows = client.session.sql(
@@ -1727,6 +1790,10 @@ class AutoMappingProxyClient:
                         max(0, int(item.get("attribute_count") or 0) - int(
                             ((item.get("response") or {}).get("meta", {}).get("auto_mapping_review") or {}).get("unresolved_count", 0)))
                         for item in partials)
+            envelope = record.get("request_envelope") or {}
+            if (envelope.get("meta") or {}).get("automap_generation_policy") == "draft-v3":
+                root = STTMBuilderEnvelopeRequest.model_validate(envelope)
+                record.update(self._receipt_counts(root, partials))
             record["updated_at"] = datetime.now(UTC).isoformat()
             record["state_version"] = int(record.get("state_version") or 0) + 1
             record["stage"] = "transformation" if any(
@@ -1780,7 +1847,7 @@ class AutoMappingProxyClient:
         )
         return response.model_copy(update={"context": compact_context})
 
-    def _open_job_client(self, headers: dict[str, str]) -> SnowflakeClient:
+    def _open_job_client(self, headers: dict[str, str], *, purpose: str = "request") -> SnowflakeClient:
         headers = self._fresh_worker_headers(headers)
         token = (
             headers.get("X-Workbench-OAuth-Access-Token")
@@ -1791,7 +1858,8 @@ class AutoMappingProxyClient:
         if self._settings.local_dev_auth_enabled and not token:
             # Independent exclusive sessions for dispatcher and heartbeat; reuse
             # only after release, avoiding interactive SSO on every heartbeat.
-            lease = get_local_transaction_pool(self._settings, role, WarehouseWorkload.AUTOMAP).lease()
+            lease = get_local_transaction_pool(self._settings, role, WarehouseWorkload.AUTOMAP,
+                                               purpose=purpose).lease()
             client = lease.__enter__()
             class LeasedClient:
                 session = client.session
@@ -1846,16 +1914,19 @@ class AutoMappingProxyClient:
                            ? AS CONTEXT_HASH,
                            ? AS SEMANTIC_BUNDLE_ID,
                            PARSE_JSON(?) AS AGENT_SPEC_HASHES,
+                           ? AS STATE_VERSION,
+                           ? AS ACCEPTANCE_HASH,
+                           ? AS DISPATCHER_LEASE_OWNER,
                            PARSE_JSON(?) AS JOB_STATE
                 ) source
                 ON target.JOB_ID = source.JOB_ID
                 WHEN MATCHED
-                  AND NOT (source.JOB_STATE:acceptance_hash IS NOT NULL
-                           AND source.JOB_STATE:state_version::NUMBER = 0)
+                  AND NOT (source.ACCEPTANCE_HASH IS NOT NULL
+                           AND source.STATE_VERSION = 0)
                   AND COALESCE(target.JOB_STATE:state_version::NUMBER, 0)
-                      <= COALESCE(source.JOB_STATE:state_version::NUMBER, 0)
-                  AND (source.JOB_STATE:dispatcher_lease_owner IS NULL OR (
-                      target.LEASE_OWNER = source.JOB_STATE:dispatcher_lease_owner::STRING
+                      <= COALESCE(source.STATE_VERSION, 0)
+                  AND (source.DISPATCHER_LEASE_OWNER IS NULL OR (
+                      target.LEASE_OWNER = source.DISPATCHER_LEASE_OWNER
                       AND target.LEASE_EXPIRES_AT > CURRENT_TIMESTAMP()))
                 THEN UPDATE SET
                     REQUEST_ID = source.REQUEST_ID,
@@ -1889,6 +1960,12 @@ class AutoMappingProxyClient:
                     str(record.get("context_hash") or ""),
                     str(record.get("semantic_bundle_id") or ""),
                     json.dumps(record.get("agent_spec_hashes") or {}, separators=(",", ":")),
+                    # Scalar fencing values come from the same immutable server
+                    # snapshot as JOB_STATE. Avoid repeatedly constant-folding a
+                    # multi-megabyte PARSE_JSON expression in MERGE predicates.
+                    int(record.get("state_version") or 0),
+                    record.get("acceptance_hash"),
+                    record.get("dispatcher_lease_owner"),
                     payload,
                 ],
             )
@@ -2662,7 +2739,7 @@ class AutoMappingProxyClient:
 
                 proven_results = record_attempt(response)
                 for attempt in range(self._settings.automap_run_retry_attempts):
-                    if diag.get('stop_reason')=='canceled' or diag.get('pre_submission_failure') is True:break
+                    if diag.get('stop_reason') in {'canceled', 'deadline_expired'} or diag.get('pre_submission_failure') is True:break
                     if diag.get('failure_kind') not in {'transport','stopped','admission_unavailable','admission_claim_uncertain','admission_contended'}:
                         break
                     self._remaining_worker_timeout(req)
@@ -2702,6 +2779,7 @@ class AutoMappingProxyClient:
                         merged.meta['auto_map_target_bindings'] = bindings
                     history=list(retained.meta.get('durable_transport_history') or [])
                     history.append({'attempt':attempt,'failure_kind':diag.get('failure_kind')})
+                    merged.meta['durable_attempt_diagnostics'] = [*retained.meta.get('durable_attempt_diagnostics', []), deepcopy(diag)]
                     merged.meta['durable_transport_history']=history
                     complete=isinstance(current,SourceMappingResult) and all(
                         name in current.mappings and any(
@@ -3381,7 +3459,9 @@ class AutoMappingProxyClient:
         headers: dict[str, str],
         batch_index: int,
     ) -> STTMBuilderResponse:
-        if (req._automap_durable_receipt and self._settings.automap_durable_runs_v2
+        # The acknowledged packet is already stored for either job protocol.
+        # Dispatch its same-caller reference, independently of admission mode.
+        if (req._automap_durable_receipt
                 and isinstance(req.meta.get('_automap_frozen_packet'), dict)):
             from app.core.automap_frozen_packet import worker_reference
             req = worker_reference(req)
@@ -3416,12 +3496,14 @@ class AutoMappingProxyClient:
             )
             for attempt in range(1, attempts + 1):
                 self._remaining_worker_timeout(req)
-                from contextlib import nullcontext
+                from contextlib import nullcontext, closing
                 managed_client = getattr(self, '_local_worker_client', None)
                 # Acceptance/local hosts can own one worker application lifespan
                 # for all concurrent batches, like a continuously running SPCS
                 # worker. This handle is never accepted from request metadata.
-                with (nullcontext(managed_client) if managed_client is not None else TestClient(worker_app)) as client:
+                # The host owns the in-process recovery coordinator. Do not run
+                # worker startup/shutdown for each batch and stop sibling recovery.
+                with (nullcontext(managed_client) if managed_client is not None else closing(TestClient(worker_app))) as client:
                     response = client.post(
                         "/api/v1/auto-mapping/invoke",
                         headers=self._fresh_worker_headers(headers),

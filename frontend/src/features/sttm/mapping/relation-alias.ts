@@ -118,7 +118,36 @@ export function splitSourceDisplayLabel(reference: string): { column: string; re
 
 /** Rename only known generated aliases, never physical FQNs, strings or comments. */
 export function readablePreviewSql(sql: string, nodes: Array<{ identity: string; alias: string; displaySeed?: string | null }>): string {
-  const candidates = buildRelationDisplayAliases(nodes);
+  // Match the backend compiler's readable naming: table/CTE stem, then
+  // schema and database only for collisions. Stored binding identities stay stable.
+  const stems = new Map<string, string>();
+  for (const node of nodes) {
+    const match = node.alias.match(/^([a-z_][a-z0-9_]*)_([0-9a-z]{6})$/);
+    if (match && node.alias === relationAliasFor(node.identity, node.displaySeed)) stems.set(node.alias, match[1]);
+  }
+  const counts = new Map<string, number>();
+  for (const node of nodes) {
+    const stem = (stems.get(node.alias) ?? node.alias).toLowerCase();
+    counts.set(stem, (counts.get(stem) ?? 0) + 1);
+  }
+  for (const node of nodes) {
+    const stem = stems.get(node.alias);
+    const parts = node.identity.split('.');
+    if (!stem || counts.get(stem) === 1 || parts.length !== 3 || node.identity.includes(':')) continue;
+    const safe = (value: string) => value.toLowerCase().replace(/[^a-z0-9_]/g, '_');
+    let readable = `${stem}_${safe(parts[1])}`;
+    if (nodes.filter(other => other.identity.split('.').slice(-2).join('.').toLowerCase() === parts.slice(-2).join('.').toLowerCase()).length > 1) {
+      readable += `_${safe(parts[0])}`;
+    }
+    stems.set(node.alias, readable);
+  }
+  const reserved = new Set("account all alter and any as between by case cast check column connect connection constraint create cross current current_date current_time current_timestamp current_user database delete distinct drop else except exists false following for from full grant group gscluster having ilike in increment inner insert intersect into is issue join lateral left like limit localtime localtimestamp minus natural not null of offset on or order organization over partition qualify regexp revoke right rlike row rows sample schema select set some start table tablesample then to top trigger true try_cast union unique update using values view when whenever where window with".split(" "));
+  const candidates = new Map(nodes.flatMap(node => {
+    const stem = stems.get(node.alias);
+    return stem && !reserved.has(stem.toLowerCase())
+      && nodes.filter(other => (stems.get(other.alias) ?? other.alias).toUpperCase() === stem.toUpperCase()).length === 1
+      ? [[node.alias.toUpperCase(), stem] as const] : [];
+  }));
   const tokens = /'(?:''|[^'])*'|\$\$[\s\S]*?\$\$|--[^\r\n]*|\/\*[\s\S]*?\*\/|"(?:""|[^"])*"|\b[A-Za-z_][A-Za-z0-9_$]*(?:\.[A-Za-z_][A-Za-z0-9_$]*)*/g;
   const sqlTokens = sql.match(tokens) ?? [];
   const quoted = new Set(sqlTokens.filter(token => token.startsWith('"'))

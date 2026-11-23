@@ -306,6 +306,12 @@ class WorkbenchContextSnapshotV1(BaseModel):
             ("semantic", "semantic_ref"), ("raw_mapping_sql", "mapping_sql"), ("mapping_sql", "raw_mapping_sql"),
         ):
             if key not in normalized and legacy in normalized:
+                if key == "raw_mapping_sql" and (
+                    normalized.get("publication_sql_source") == "compiled"
+                    or normalized.get("mapping_sql_variant") == "compiled"
+                    or normalized.get("mapping_sql") == normalized.get("compiled_mapping_sql")
+                ):
+                    continue  # Generated output must not become an authored SQL input on wire hydration.
                 normalized[key] = normalized[legacy]
         derived_sources: list[dict[str, Any]] = []
         for item in normalized.get("derived_sources") or []:

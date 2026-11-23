@@ -13,6 +13,7 @@ from dataclasses import asdict, replace
 from enum import Enum
 import hashlib
 import json
+import re
 import logging
 from threading import Event, Lock
 
@@ -398,13 +399,20 @@ class FastModelRuntime:
             metadata = {**self._metadata(request, call_index, request_ref, diagnostics),
                 "stage": stage, "global_admission": getattr(self.bundle.admission.store,"shared_capacity_limit",True),
                 "operation_tracking": True, "pool_capacity": self.bundle.admission.store.capacity if getattr(self.bundle.admission.store,"shared_capacity_limit",True) else None}
-            response_ref = self._save_text(self._archive_text({
-                "protocol": "automap_fast_model_response_v1", "request_archive_ref": request_ref,
-                "raw": raw, "fast_diagnostics": metadata,
-            }, request.generation), trace=trace, read_phase=RuntimePhase.RESPONSE_READBACK)
+            receipt_reader = getattr(backend, 'verified_result_receipt', None)
+            response_ref = receipt_reader(request, raw) if callable(receipt_reader) else None
+            if response_ref is None:
+                response_ref = self._save_text(self._archive_text({
+                    "protocol": "automap_fast_model_response_v1", "request_archive_ref": request_ref,
+                    "raw": raw, "fast_diagnostics": metadata,
+                }, request.generation), trace=trace, read_phase=RuntimePhase.RESPONSE_READBACK,
+                    archive=self._failure_archive)
+            elif not isinstance(response_ref, str) or not re.fullmatch('[0-9a-f]{64}', response_ref):
+                raise ValueError('Invalid verified terminal result receipt')
             trace.archived_responses = 1
             trace.enter(RuntimePhase.FINAL_CHECK)
-            request.check_active()
+            final_deadline = getattr(self._failure_archive, '_deadline', request.deadline)
+            replace(request, deadline=final_deadline).check_active()
             trace.finish()
             return raw, None, {"fast_diagnostics": {**metadata, **trace.snapshot(), "response_archive_ref": response_ref}}
         except BaseException as error:
@@ -456,11 +464,13 @@ class FastSessionModelRuntime(FastModelRuntime):
         from app.core.automap_input_budget import input_limits
         from app.core.automap_shards import MessageBudget
         self._budget = MessageBudget(*input_limits(service._settings))
-        capacity = service._settings.automap_fast_max_in_flight
-        key = (self._agent._base_url, capacity)
-        with _SESSION_GATES_LOCK:
-            self._gate = _SESSION_GATES.setdefault(key, BoundedSemaphore(capacity))
-        self.capacity = capacity
+        limited = getattr(service._settings, 'automap_shared_capacity_limit', True)
+        self.capacity = service._settings.automap_fast_max_in_flight if limited else None
+        self._gate = None
+        if limited:
+            key = (self._agent._base_url, self.capacity)
+            with _SESSION_GATES_LOCK:
+                self._gate = _SESSION_GATES.setdefault(key, BoundedSemaphore(self.capacity))
         self.snapshot_archive_ref = store.snapshot_hash
 
     def run(self, messages, call_index, *, stage='source_mapping'):
@@ -490,9 +500,10 @@ class FastSessionModelRuntime(FastModelRuntime):
                 raise AgentPayloadBudgetError('Complete Auto-map packet exceeds the input budget')
             operation = 'sttm.transform' if stage == 'transformation_rule' else self._operation
             self._service._model_guard.assert_model_target_allowed(operation=operation, target='agent', decision=self._decision)
-            acquired = self._gate.acquire(timeout=max(0, self._deadline - time.monotonic()))
-            if not acquired:
-                raise TimeoutError('Auto-map in-flight capacity deadline exceeded')
+            if self._gate is not None:
+                acquired = self._gate.acquire(timeout=max(0, self._deadline - time.monotonic()))
+                if not acquired:
+                    raise TimeoutError('Auto-map in-flight capacity deadline exceeded')
             self.check_active()
             self._requests[call_index] = _hash(wire)
             self._stage_calls[stage] += 1
@@ -507,7 +518,7 @@ class FastSessionModelRuntime(FastModelRuntime):
             self.check_active()
             return raw, thread, {**(payload or {}), 'fast_diagnostics': {
                 'call_index': call_index, 'job_id': self._job_id, 'stage': stage,
-                'global_admission': False, 'admission': 'process_semaphore',
+                'global_admission': False, 'admission': 'process_semaphore' if self._gate is not None else 'per_job_scheduler',
                 'pool_capacity': self.capacity, 'request_digest': _hash(wire)}}
         except BaseException:
             self._stop.set()
