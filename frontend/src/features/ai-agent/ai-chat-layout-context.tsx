@@ -24,11 +24,13 @@ import {
     loadSidebarWidth,
 } from '@/features/ai-agent/ai-chat-layout-constants';
 import {
-    createChatSessionId,
-    deriveSessionTitle,
     loadAllStoredChatSessions,
     loadStoredChatSessions,
     persistChatSessions,
+} from '@/features/ai-agent/ai-chat-history-store';
+import {
+    createChatSessionId,
+    deriveSessionTitle,
     type StoredChatSession,
 } from '@/features/ai-agent/ai-chat-session-utils';
 import { authService } from '@/services/authService';
@@ -113,6 +115,7 @@ export function AiChatLayoutProvider({ children }: { children: ReactNode }) {
 
     const {
         chatMessages,
+        agentLogicalConversationId,
         resetChatSession,
         restoreChatSession,
         session,
@@ -302,6 +305,7 @@ export function AiChatLayoutProvider({ children }: { children: ReactNode }) {
             messages: chatMessages.map((message) => ({ ...message })),
             updatedAt: Date.now(),
             mode: 'quick',
+            logicalConversationId: agentLogicalConversationId,
             backendConversationId: [...chatMessages].reverse().find((message) => message.conversationId)?.conversationId ?? null,
             projectId: agentPageProjectId != null ? (agentPageProjectId === 'general' ? null : agentPageProjectId) : activeProjectId,
             sttmId: agentPageProjectId != null ? null : activeSttmId,
@@ -321,7 +325,7 @@ export function AiChatLayoutProvider({ children }: { children: ReactNode }) {
             return next;
         });
         setActiveSessionId(sessionId);
-    }, [activeSessionId, agentPageProjectId, activeProjectId, activeSttmId, chatMessages, chatScope]);
+    }, [activeSessionId, agentLogicalConversationId, agentPageProjectId, activeProjectId, activeSttmId, chatMessages, chatScope]);
 
     useEffect(() => {
         if (!hasUserMessages(chatMessages)) return;
@@ -462,9 +466,8 @@ export function AiChatLayoutProvider({ children }: { children: ReactNode }) {
                                 id: turn.turn_id,
                                 role: turn.role as 'user' | 'assistant',
                                 content: turn.message,
-
                             })),
-
+                        logicalConversationId: session.logicalConversationId ?? session.backendConversationId ?? null,
                     });
                 });
                 setPanelView('chat');
@@ -472,7 +475,7 @@ export function AiChatLayoutProvider({ children }: { children: ReactNode }) {
             }
             restoreChatSession({
                 messages: session.messages,
-
+                logicalConversationId: session.logicalConversationId ?? session.backendConversationId ?? null,
             });
             setPanelView('chat');
         },
@@ -520,44 +523,23 @@ export function AiChatLayoutProvider({ children }: { children: ReactNode }) {
     const renameSession = useCallback(
         (sessionId: string, title: string) => {
             const nextTitle = title.trim();
-            if (!nextTitle) return;
             const existing = sessions.find(item => item.id === sessionId);
-            if (existing?.backendConversationId) {
-                void handleUpdateSession(existing, { title: nextTitle }).catch(error => console.warn('Could not rename conversation', error));
-                return;
-            }
-            setSessions((previous) => {
-                const next = previous.map((item) =>
-                    item.id === sessionId
-                        ? { ...item, title: nextTitle, updatedAt: Date.now() }
-                        : item,
-                );
-                persistChatSessions(chatScope, next);
-                return next;
-            });
+            if (!existing || !nextTitle) return;
+            // Use the saved conversation's own scope, including local-only history.
+            void handleUpdateSession(existing, { title: nextTitle })
+                .catch(error => console.warn('Could not rename conversation', error));
         },
-        [chatScope, sessions, handleUpdateSession],
+        [sessions, handleUpdateSession],
     );
 
     const deleteSession = useCallback(
         (sessionId: string) => {
             const existing = sessions.find(item => item.id === sessionId);
-            if (existing?.backendConversationId) {
-                void handleDeleteSession(existing).catch(error => console.warn('Could not delete conversation', error));
-                return;
-            }
-            setSessions((previous) => {
-                const next = previous.filter((item) => item.id !== sessionId);
-                persistChatSessions(chatScope, next);
-                return next;
-            });
-            if (activeSessionId === sessionId) {
-                setActiveSessionId(null);
-                resetChatSession();
-                setPanelView('chat');
-            }
+            if (!existing) return;
+            void handleDeleteSession(existing)
+                .catch(error => console.warn('Could not delete conversation', error));
         },
-        [activeSessionId, chatScope, resetChatSession, sessions, handleDeleteSession],
+        [sessions, handleDeleteSession],
     );
     const beginRailDrag = useCallback(
         (event: React.MouseEvent<HTMLDivElement>) => {

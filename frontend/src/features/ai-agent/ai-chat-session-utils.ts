@@ -11,7 +11,37 @@ export type StoredChatSession = {
   sttmId?: string | null;
   storageScope?: string;
   pinned?: boolean;
+  logicalConversationId?: string | null;
 };
+
+export type ChatSessionGroup = { label: string; sessions: StoredChatSession[] };
+
+function startOfDay(date: Date) {
+  return new Date(date.getFullYear(), date.getMonth(), date.getDate()).getTime();
+}
+
+/** Today / Yesterday / Older, newest first, empty groups left out. */
+export function groupSessionsByRecency(sessions: StoredChatSession[]): ChatSessionGroup[] {
+  const todayStart = startOfDay(new Date());
+  const yesterdayStart = startOfDay(new Date(todayStart - 1));
+
+  const today: StoredChatSession[] = [];
+  const yesterday: StoredChatSession[] = [];
+  const older: StoredChatSession[] = [];
+
+  const sorted = [...sessions].sort((a, b) => b.updatedAt - a.updatedAt);
+  for (const session of sorted) {
+    if (session.updatedAt >= todayStart) today.push(session);
+    else if (session.updatedAt >= yesterdayStart) yesterday.push(session);
+    else older.push(session);
+  }
+
+  return [
+    { label: "TODAY", sessions: today },
+    { label: "YESTERDAY", sessions: yesterday },
+    { label: "OLDER", sessions: older },
+  ].filter((group) => group.sessions.length > 0);
+}
 
 export const AI_CHAT_SESSIONS_STORAGE_KEY = "sttm-ai-chat-sessions";
 

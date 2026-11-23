@@ -415,5 +415,43 @@
     }
   },
   "native_test_branch": "codex/release-v19-service-recovery-20261122",
-  "native_test_base_commit": "709de8b2162a71cc377cbad990f227b4b79bcd15"
+  "native_test_base_commit": "709de8b2162a71cc377cbad990f227b4b79bcd15",
+  "latest_team_integration": {
+    "kalyani_commit": "aa313cfad3f79539895c09d841d8d7c7a5f49e2a",
+    "ajith_commits": [
+      "94427cf",
+      "24f6b94",
+      "7c16569"
+    ],
+    "features": [
+      "Manual CTE SQL reflected in visual builder",
+      "Selection SQL/Data Preview/Table Relationships tabs",
+      "Side-panel chat history rename, delete and date groups"
+    ],
+    "resolved_conflicts": [
+      "frontend/src/features/tour/constants/tour-targets.ts",
+      "frontend/src/features/ai-agent/ai-chat-layout-context.tsx",
+      "frontend/src/features/ai-agent/ai-chat-session-utils.ts"
+    ],
+    "preserved": [
+      "Custom-rule and function-library tour selectors",
+      "Server-backed Quick/Deep history and user/project isolation",
+      "Logical conversation continuity with fresh physical threads",
+      "Existing Auto-map/Deep/bootstrap fixes"
+    ],
+    "frontend_tests": {
+      "passed": 567,
+      "failed": 0
+    },
+    "typescript": "passed",
+    "backend_native_evidence": "The prior merged V19 backend and native evidence remains applicable to unchanged backend files; no new native/browser/SPCS run was performed for these frontend integrations.",
+    "root_scripts_in_zip": [
+      "scripts/bootstrap_sttm_metadata_infra.py",
+      "scripts/build_cumulative_overlay.py",
+      "scripts/deploy_spcs_client_direct.sh",
+      "scripts/deploy_spcs_client_snow.ps1",
+      "scripts/start_sttm_backend_local.sh"
+    ],
+    "package_scope": "All current develop source except unchanged root scripts, environment files, credentials and generated/archive artifacts. Preserve existing omitted scripts when applying."
+  }
 }

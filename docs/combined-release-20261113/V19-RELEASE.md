@@ -64,3 +64,11 @@ The merged source passed **5,390 backend tests across the suite and socket-enabl
 The actual Deep bootstrap chain (12 migrations including run knowledge) was applied **twice** to a new isolated DEV metadata schema. Both passes completed, all five procedures and two stages were present, the zero-event fenced procedure returned correctly, and sentinel lease generation, lock revision, published receipt and pinned conversation values survived. No model calls, client changes or execution-capacity rows were created. This checks repeatable installation, not client SPCS/OAuth execution.
 
 Run the existing bootstrap with your existing database, metadata schema, role, warehouse and OAuth/service settings. No new environment variable is introduced by this integration. Preserve client environment files and secrets. The package's `START-HERE.txt` and `MANIFEST.json` describe full-source installation and exclusions.
+
+## Latest team integration and revised package scope
+
+The revised ZIP includes Kalyani's manual-CTE visual-builder correction (`aa313cf`) and Ajith's table-selection tabs/data preview (`94427cf`, `24f6b94`) and side-panel history (`7c16569`). The latter feature branches were not yet on develop when fetched and have been integrated explicitly. Tour and history conflicts were resolved by retaining current custom-rule tours, server-backed Quick/Deep history, user/project scope and saved logical-conversation continuity.
+
+The combined frontend passed **567 tests** and TypeScript checking. Backend and native evidence above predates these frontend-only integrations; no new native/SPCS/browser run is claimed for them.
+
+Per the revised delivery request, only these five root scripts are included: `bootstrap_sttm_metadata_infra.py`, `build_cumulative_overlay.py`, `deploy_spcs_client_direct.sh`, `deploy_spcs_client_snow.ps1`, and `start_sttm_backend_local.sh`. Other root scripts are unchanged by our fixes and are omitted from this ZIP. Apply `files/` over the existing application checkout and retain its omitted scripts and environment settings. The outer manifest records the final develop commit, exact included files and exclusions. The agent/bootstrap deployment instructions above remain applicable.
