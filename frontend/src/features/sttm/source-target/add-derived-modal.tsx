@@ -600,8 +600,8 @@ export function AddDerivedModal({
     const scopes = response.data.query_scopes as QueryScope[];
     const root = scopes.find((scope) => !scope.parent_scope_id);
     const rootRelations = root?.relations ?? [];
-    const owned = scopes.find((scope) => scope.kind === "cte" && scope.scope_id === rootRelations[0]?.source_scope_id
-      && scope.name === editingSource?.sourceName);
+    
+    const owned = scopes.find((scope) => scope.kind === "cte" && scope.scope_id === rootRelations[0]?.source_scope_id);
     const scope = owned && rootRelations.length === 1 && root?.projection_sql === "*"
       && !root.joins.length && !Object.entries(root.clauses).some(([key, value]) => key !== "with_" && value)
       && rootRelations[0].source_scope_id === owned.scope_id ? owned : root;

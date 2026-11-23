@@ -467,13 +467,14 @@ export function FilterConditions({
       )}`;
     }
 
-    if (node.children.length === 0) return `${indent}-- (Empty Group)`;
+    const childParts = node.children
+      .map((c) => generateSQL(c, level + 1))
+      .filter((part) => part.trim() !== "");
+    if (childParts.length === 0) return "";
 
     const logicMap = { AND: " AND ", OR: " OR ", NOT: " AND NOT " };
     const joinStr = `\n${indent}${logicMap[node.logic]}\n`;
-    const childrenSql = node.children
-      .map((c) => generateSQL(c, level + 1))
-      .join(joinStr);
+    const childrenSql = childParts.join(joinStr);
 
     const logicName =
       node.logic === "AND" ? "All" : node.logic === "OR" ? "Any" : "None";
@@ -499,7 +500,7 @@ export function FilterConditions({
   React.useEffect(() => {
     if (emittedFilterRevision.current === filterEditRevision.current) return;
     emittedFilterRevision.current = filterEditRevision.current;
-    const sql = rootGroups.map((g) => generateSQL(g, 0)).join("\n\nAND\n\n");
+    const sql = rootGroups.map((g) => generateSQL(g, 0)).filter((part) => part.trim() !== "").join("\n\nAND\n\n");
     onChangeRef.current?.(rootGroups, sql);
   }, [rootGroups, generateSQL]);
 
@@ -520,7 +521,7 @@ export function FilterConditions({
   React.useEffect(() => {
     if (emittedQueryRevision.current === queryEditRevision.current) return;
     emittedQueryRevision.current = queryEditRevision.current;
-    const whereSql = rootGroups.map((g) => generateSQL(g, 0)).join("\n\nAND\n\n");
+    const whereSql = rootGroups.map((g) => generateSQL(g, 0)).filter((part) => part.trim() !== "").join("\n\nAND\n\n");
     onQueryChangeRef.current?.({
       groups: rootGroups,
       whereSql,
@@ -1038,7 +1039,7 @@ export function FilterConditions({
     );
   };
 
-  const fullSql = rootGroups.map((g) => generateSQL(g, 0)).join("\n\nAND\n\n");
+  const fullSql = rootGroups.map((g) => generateSQL(g, 0)).filter((part) => part.trim() !== "").join("\n\nAND\n\n");
   const selectedPreviewSql = previewMode === "expanded" && expandedPreviewSql
     ? expandedPreviewSql
     : previewSql;
