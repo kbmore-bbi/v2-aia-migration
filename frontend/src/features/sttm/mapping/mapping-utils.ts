@@ -1057,8 +1057,8 @@ export function buildCteDraft(params: CteDraftParams): CteDraftResult | null {
     // A conservative lexical subset, not a replacement for compiler validation.
     // Never rewrite literals/comments or accept query scopes in a row expression.
     const tokens = /'(?:''|[^'])*'|--[^\r\n]*|\/\*[\s\S]*?\*\/|(?:"(?:""|[^"])*"|[A-Za-z_][A-Za-z0-9_$]*)(?:\s*\.\s*(?:"(?:""|[^"])*"|[A-Za-z_][A-Za-z0-9_$]*))*|\$[A-Za-z_][A-Za-z0-9_]*|\d+(?:\.\d+)?|\s+|\|\||<>|!=|<=|>=|[()+*/,=<>%-]/gy;
-    const keywords = new Set(['CASE','WHEN','THEN','ELSE','END','NULL','TRUE','FALSE','AND','OR','NOT','IS','IN','LIKE','ILIKE','BETWEEN']);
-    const functions = new Set(['TRIM','LTRIM','RTRIM','UPPER','LOWER','COALESCE','NULLIF','IFF','CONCAT','CONCAT_WS','REPLACE','SUBSTR','SUBSTRING','LENGTH','ROUND','ABS']);
+    const keywords = new Set(['CASE','WHEN','THEN','ELSE','END','NULL','TRUE','FALSE','AND','OR','NOT','IS','IN','LIKE','ILIKE','BETWEEN','AS','NUMBER','DECIMAL','NUMERIC','INT','INTEGER','BIGINT','SMALLINT','FLOAT','DOUBLE','REAL','VARCHAR','TEXT','STRING','BOOLEAN','DATE','TIME','TIMESTAMP','TIMESTAMP_NTZ','TIMESTAMP_LTZ','TIMESTAMP_TZ','VARIANT','OBJECT','ARRAY']);
+    const functions = new Set(['TRIM','LTRIM','RTRIM','UPPER','LOWER','COALESCE','NULLIF','IFF','CONCAT','CONCAT_WS','REPLACE','SUBSTR','SUBSTRING','LENGTH','ROUND','ABS','CAST','TRY_CAST','TRY_TO_NUMBER','TRY_TO_DECIMAL','TRY_TO_DOUBLE','TRY_TO_BOOLEAN','TO_BOOLEAN','TO_JSON','PARSE_JSON','TRY_PARSE_JSON','LEFT','RIGHT','TO_DATE','TRY_TO_DATE','TO_TIMESTAMP','TRY_TO_TIMESTAMP','TO_TIMESTAMP_NTZ','TRY_TO_TIMESTAMP_NTZ']);
     let rendered = '', offset = 0, depth = 0;
     while (offset < raw.length) {
       tokens.lastIndex = offset;

@@ -119,17 +119,19 @@ def test_actual_governed_runtime_executes_small_project_without_migration_planni
 def test_saved_mapping_read_checks_project_membership_and_preserves_complete_sql():
     from app.agent_runs.models import ToolResult
     h=handler();reads=[]
-    h.get_project_context=lambda project:ToolResult(status='succeeded',summary='Project',data={'mappings':[{'sttm_id':'20'}]})
+    h._tool=lambda operation:None
+    h._projects.get_project=lambda project,**kwargs:SimpleNamespace(project_id=project)
+    h._projects.get_sttm_record=lambda sttm,**kw:SimpleNamespace(project_id='18' if sttm=='20' else 'other',status='DRAFT',target_table='DB.T.OUT',last_snapshot_id='s')
     def detail(sttm, operation):
         reads.append(sttm)
         return SimpleNamespace(sttm=SimpleNamespace(status='DRAFT',target_table='DB.T.OUT'),
             latest_snapshot={'mapping_sql':'SELECT CASE WHEN A = 1 THEN B ELSE NULL END FROM DB.S.T'})
-    h._precedent_detail=detail
+    h._projects._latest_snapshot=lambda sttm,**kw:detail(sttm,'read').latest_snapshot
     assert h.read_mapping_definition('18','foreign').status=='denied' and not reads
     result=h.read_mapping_definition('18','20')
     assert result.status=='succeeded' and 'CASE WHEN' in result.data['mapping_sql']
     assert result.data['status']=='DRAFT' and result.evidence_refs==['saved_mapping:20']
-    h._precedent_detail=lambda *args:SimpleNamespace(sttm=SimpleNamespace(status='DRAFT',target_table='DB.T.OUT'),latest_snapshot={'mapping_sql':'字'*20000})
+    h._projects._latest_snapshot=lambda *args,**kw:{'mapping_sql':'字'*20000}
     result=h.read_mapping_definition('18','20')
     assert result.data['sql_deferred'] and result.data['mapping_sql'] is None
 

@@ -445,7 +445,7 @@ def test_runtime_startup_failure_is_terminal_even_if_failed_step_write_fails() -
     assert any(event.event_type == "run.failed" for event in repository.list_events(run.run_id))
 
 
-def test_wrapped_query_budget_exhaustion_extends_the_durable_run_phase() -> None:
+def test_wrapped_budget_exhaustion_extends_only_after_meaningful_progress() -> None:
     class WrappedBudgetRuntime:
         def invoke(self, _invocation):
             try:
@@ -466,6 +466,7 @@ def test_wrapped_query_budget_exhaustion_extends_the_durable_run_phase() -> None
             return {
                 "elapsed_seconds": 10,
                 "category_snowflake_queries": 1500,
+                "category_meaningful_progress": 1,
             }
 
     repository = InMemoryAgentRunRepository()
@@ -488,6 +489,7 @@ def test_wrapped_query_budget_exhaustion_extends_the_durable_run_phase() -> None
     assert persisted.run_revision == 1
     assert persisted.budget_grants[-1]["category_offsets"] == {
         "snowflake_queries": 1500,
+        "meaningful_progress": 1,
     }
     assert any(
         event.event_type == "run.budget.phase_extended"
@@ -495,7 +497,7 @@ def test_wrapped_query_budget_exhaustion_extends_the_durable_run_phase() -> None
     )
 
 
-def test_query_only_progress_extends_a_second_durable_budget_phase() -> None:
+def test_query_spending_without_progress_cannot_extend_another_phase() -> None:
     class QueryOnlyProgressRuntime:
         def invoke(self, _invocation):
             raise BudgetExceededError(
@@ -541,12 +543,10 @@ def test_query_only_progress_extends_a_second_durable_budget_phase() -> None:
 
     assert worker.run_once() is True
     persisted = repository.get_run(run.run_id)
-    assert persisted.status is RunStatus.QUEUED
-    assert persisted.resume_attempt == 2
-    assert persisted.run_revision == 2
-    assert persisted.budget_grants[-1]["category_offsets"] == {
-        "snowflake_queries": 3000,
-    }
+    assert persisted.status is RunStatus.FAILED
+    assert persisted.resume_attempt == 1
+    assert len(persisted.budget_grants) == 1
+    assert persisted.budget_grants[-1]["category_offsets"] == {"snowflake_queries": 1500}
 
 
 def test_validated_high_confidence_candidate_filter_is_target_qualified() -> None:

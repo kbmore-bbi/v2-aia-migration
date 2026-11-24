@@ -60,6 +60,8 @@ class DurableTraceWriter:
             raise RuntimeError("Durable trace writer is closed")
         if self._failure is not None:
             raise RuntimeError("Durable trace writer failed") from self._failure
+        from datetime import datetime, timezone
+        data={**data,'occurred_at':data.get('occurred_at') or datetime.now(timezone.utc).isoformat()}
         if self._usage_provider is not None:
             data = {**data, "budget_usage": self._usage_provider()}
         self._queue.put(
@@ -76,7 +78,7 @@ class DurableTraceWriter:
                 span_id=str(data.get("span_id") or "") or None,
             )
         )
-        if event_type == "model.started" and self._usage_provider is not None:
+        if event_type == "model.started":
             # Commit the attempt before dispatch so a killed worker cannot
             # restart with an artificially unused model-call allowance.
             self.flush()
@@ -94,9 +96,8 @@ class DurableTraceWriter:
     def flush(self, timeout: float = 30.0) -> None:
         """Wait until every queued event and control write is committed.
 
-        ``timeout`` bounds a stall, not total work: a large backlog that keeps
-        committing is waited for, while a writer that stops making progress
-        for ``timeout`` seconds raises.
+        ``timeout`` bounds the entire barrier, including a progressing backlog.
+        A committed final queue item is followed by a final failure check.
         """
         last_remaining = self._queue.unfinished_tasks
         deadline = time.monotonic() + timeout
@@ -106,25 +107,27 @@ class DurableTraceWriter:
             remaining = self._queue.unfinished_tasks
             if remaining < last_remaining:
                 last_remaining = remaining
-                deadline = time.monotonic() + timeout
             if time.monotonic() >= deadline:
                 raise TimeoutError("Timed out while flushing durable trace events")
             time.sleep(0.01)
+        if self._failure is not None:
+            raise RuntimeError("Durable trace writer failed") from self._failure
 
     @property
     def stopped(self) -> bool:
         """True once the writer thread no longer uses the repository session."""
         return not self._thread.is_alive()
 
-    def close(self) -> None:
+    def close(self, timeout: float = 35.0) -> None:
         if self._closed:
             return
+        deadline=time.monotonic()+max(0.0,timeout)
         try:
-            self.flush()
+            self.flush(timeout=min(30.0,max(0.0,deadline-time.monotonic())))
         finally:
             self._closed = True
             self._queue.put(None)
-            self._thread.join(timeout=5)
+            self._thread.join(timeout=min(5.0,max(0.0,deadline-time.monotonic())))
         if self._failure is not None:
             raise RuntimeError("Durable trace writer failed") from self._failure
 
@@ -166,8 +169,16 @@ class DurableTraceWriter:
                     deferred = item
                     break
                 batch.append(item)
+            started=time.perf_counter()
+            from datetime import datetime, timezone
+            dequeued=datetime.now(timezone.utc)
             try:
+                for event in batch:
+                    if isinstance(event, AgentRunEvent):
+                        event.data={**event.data,'persistence_dequeued_at':dequeued.isoformat()}
                 self._service.repository.append_events(batch)
+                logger.info('Deep trace committed run_id=%s event_count=%d sql_commit_ms=%.2f committed_at=%s',
+                    self._run.run_id,len(batch),(time.perf_counter()-started)*1000,datetime.now(timezone.utc).isoformat())
             except BaseException as exc:  # surfaced synchronously at flush/next emit
                 self._failure = exc
                 logger.exception("Durable trace batch failed for run %s", self._run.run_id)

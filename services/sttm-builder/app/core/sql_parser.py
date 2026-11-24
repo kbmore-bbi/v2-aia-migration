@@ -260,7 +260,9 @@ def active_sql_lineage(sql: str, parsed: ParsedSqlDocument) -> tuple[list[str], 
     if not HAS_SQLGLOT:
         return list(parsed.source_tables), {item.name.upper() for item in parsed.ctes}
     try:
-        statements = sqlglot.parse(sql, read="snowflake")
+        # The parser's preview is the read query inside saved INSERT SQL.
+        # Inspecting the wrapper as a SELECT would miss its active CTE closure.
+        statements = sqlglot.parse(parsed.preview_sql or sql, read="snowflake")
     except Exception:
         return list(parsed.source_tables), {item.name.upper() for item in parsed.ctes}
     query = next((item for item in reversed(statements) if isinstance(item, exp.Query)), None)

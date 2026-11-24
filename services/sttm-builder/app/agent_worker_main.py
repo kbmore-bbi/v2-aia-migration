@@ -92,18 +92,27 @@ def _open_run_knowledge(settings, run, trace, session, access_scope: str, *, ena
               else "No previously verified knowledge exists for this conversation yet.",
               {"scope": knowledge.scope, "knowledge": knowledge.snapshot()})
 
+    pending = {}
+    pending_lock = threading.Lock()
+    scheduled = False
     def persist(rows: list[dict[str, Any]]) -> None:
+        nonlocal scheduled
+        with pending_lock:
+            pending.update({(str(row['kind']),str(row['key'])):row for row in rows})
+            if scheduled:return
+            scheduled=True
         def write() -> None:
+            nonlocal scheduled
+            with pending_lock:
+                batch=list(pending.values());pending.clear();scheduled=False
             try:
-                repository.write(knowledge.scope, knowledge.access_scope, run.run_id, rows)
+                repository.write(knowledge.scope, knowledge.access_scope, run.run_id, batch)
             except Exception as exc:
                 logger.warning("Run knowledge could not be saved for %s", run.run_id, exc_info=True)
-                # Stop durable writes for this claim; in-memory reuse continues.
                 knowledge.set_writer(None)
                 trace("knowledge.persist_failed", "failed",
                       "Verified knowledge could not be saved for later turns; this run continues with it in memory.",
                       {"error": type(exc).__name__, "scope": knowledge.scope})
-
         trace.submit(write)
 
     knowledge.set_writer(persist)
@@ -325,6 +334,7 @@ def main() -> None:
     client = operational_connection("run_repository")
     heartbeat_client = operational_connection("heartbeat")
     checkpoint_client = operational_connection("checkpoint")
+    delegation_client = operational_connection("delegation_check")
     repository = SnowflakeAgentRunRepository(client.session,
         database=settings.snowflake_database, schema=settings.snowflake_schema)
     heartbeat_repository = SnowflakeAgentRunRepository(heartbeat_client.session,
@@ -465,7 +475,7 @@ def main() -> None:
             from app.auth.custom_oauth import delegated_session_guard
             budget.set_authentication_check(delegated_session_guard(
                 run.actor.delegation_ref, run.actor.snowflake_username or "", user_role,
-                delegated_token, settings))
+                delegated_token, settings, record_reader=lambda session_id: read_delegation_record(session_id, run)))
         domain_session = BudgetedSession(user_client.session, budget)
         derived_source_service = DerivedSourceService(domain_session, settings)
         access_scope = (
@@ -645,6 +655,7 @@ def main() -> None:
             host_terminalization=settings.migration_agent_host_terminalization_v1,
             tool_governance=settings.migration_agent_tool_governance_v1,
             knowledge=knowledge,
+            tool_profile="read_only_qa" if read_only_qa else "full",
         )
 
         def cleanup_runtime() -> None:
@@ -668,15 +679,29 @@ def main() -> None:
             raise ExecutionLeaseLostError("Service connection recovery could not validate the run lease")
 
     def recover_service_connections(run):
-        for connection in (client, heartbeat_client, checkpoint_client, *shared_trace_client.values()):
+        for connection in (client, heartbeat_client, checkpoint_client, delegation_client, *shared_trace_client.values()):
             connection.recover()
         if run is not None:
             validate_service_lease(run)
+
+    def read_delegation_record(session_id, run):
+        from app.auth.custom_oauth import _session_record
+        started=time.perf_counter()
+        try:
+            rows=delegation_client.session.sql(
+                f"SELECT * FROM {settings.qualified_oauth_sessions_table} WHERE SESSION_ID = ? AND IS_ACTIVE = TRUE",
+                params=[session_id]).collect()
+            if not rows:return None
+            row=rows[0].as_dict() if hasattr(rows[0],'as_dict') else dict(rows[0])
+            return _session_record(row)
+        finally:
+            logger.info('Deep authentication check run_id=%s duration_ms=%.2f',run.run_id,(time.perf_counter()-started)*1000)
 
     def runtime_factory(run):
         for connection in (client, checkpoint_client, trace_session_client()):
             connection.set_lease_check(lambda: validate_service_lease(run), run.run_id)
         heartbeat_client.set_lease_check(None, run.run_id)
+        delegation_client.set_lease_check(None, run.run_id)
         # Leased sessions must return to the pool even when construction
         # fails; otherwise the pool's capacity leaks and later runs stall.
         run_sessions = ExitStack()

@@ -4,7 +4,8 @@ from typing import Any
 
 
 def declared_derived_bindings(definitions: list[dict[str, Any]], allowed_tables: set[str],
-                              allowed_functions: set[str] | None = None) -> set[str]:
+                              allowed_functions: set[str] | None = None,
+                              verified_source_columns: dict[str, dict[str, str]] | None = None) -> set[str]:
     """Expose explicit SELECT outputs after checking the entire CTE dependency SQL.
 
     This establishes proposal scope, not Snowflake compilation or row readiness.
@@ -36,30 +37,71 @@ def declared_derived_bindings(definitions: list[dict[str, Any]], allowed_tables:
             identifier = projection.args.get('alias') if isinstance(projection, exp.Alias) else projection.this if isinstance(projection, exp.Column) else None
             if isinstance(identifier, exp.Identifier):
                 outputs.add(f'{name}.{normalize_fqn(identifier.sql(dialect="snowflake"))}')
-    validate_relations('WITH ' + ', '.join(bodies) + ' SELECT * FROM ' + next(iter(names)),
-                       allowed_tables, allowed_functions=allowed_functions)
+    combined='WITH ' + ', '.join(bodies) + ' SELECT * FROM ' + next(iter(names))
+    validate_relations(combined, allowed_tables, allowed_functions=allowed_functions)
+    if verified_source_columns:
+        from sqlglot.schema import MappingSchema
+        from sqlglot.optimizer.qualify import qualify
+        from sqlglot.errors import OptimizeError, SchemaError
+        schema=MappingSchema(dialect='snowflake')
+        for table,columns in verified_source_columns.items():
+            if normalize_fqn(table) not in {normalize_fqn(value) for value in allowed_tables} or not columns:
+                continue
+            schema.add_table(table,{exp.to_identifier(name,quoted=True):kind or 'UNKNOWN'
+                                    for name,kind in columns.items()},dialect='snowflake')
+        try:
+            expanded=qualify(parse_one(combined,read='snowflake'),dialect='snowflake',schema=schema,
+                             infer_schema=False,expand_stars=True,validate_qualify_columns=True)
+        except (OptimizeError,SchemaError):
+            # No wildcard permission is inferred from incomplete contracts.
+            # Explicit outputs retain the conservative legacy behavior.
+            expanded=None
+        if expanded is not None:
+            for cte in expanded.find_all(exp.CTE):
+                name=normalize_fqn(cte.alias_or_name)
+                if name not in names:continue
+                for projection in cte.this.selects:
+                    identifier=projection.args.get('alias') if isinstance(projection,exp.Alias) else projection.this if isinstance(projection,exp.Column) else None
+                    if isinstance(identifier,exp.Identifier):outputs.add(f'{name}.{normalize_fqn(identifier.sql(dialect="snowflake"))}')
+    aliases={}
+    for definition in definitions:
+        name=normalize_fqn(definition.get('name'))
+        for value in (definition.get('name'),definition.get('id'),definition.get('alias')):
+            if value:aliases.setdefault(normalize_fqn(value),set()).add(name)
+    for alias,owners in aliases.items():
+        if len(owners)==1:
+            owner=next(iter(owners))
+            outputs.update(alias+value[len(owner):] for value in list(outputs) if value.startswith(owner+'.'))
     return outputs
 
 
-def proposal_reference_in_scope(reference: str, tables: set[str], derived_outputs: set[str]) -> bool:
+def resolve_proposal_reference(reference: str, tables: set[str], derived_outputs: set[str]) -> str | None:
+    """Resolve SQL-aware current names/aliases; evidence IDs never grant scope."""
     from sqlglot import exp, parse_one
     from app.agent_tools.catalog_discovery import identifier_parts
     from app.agent_tools.contract_reader import normalize_fqn
+    from app.core.workspace_snapshot import relation_alias_for
+    if not isinstance(reference,str):return None
+    candidate=reference[4:] if reference.startswith('src:') else reference
     try:
-        column = parse_one(reference, into=exp.Column, dialect='snowflake')
+        column = parse_one(candidate, into=exp.Column, dialect='snowflake')
     except Exception:
-        return False
+        return None
     if not isinstance(column, exp.Column) or len(column.parts) < 2:
-        return False
+        return None
     relation = normalize_fqn('.'.join(part.sql(dialect='snowflake') for part in column.parts[:-1]))
     field = normalize_fqn(column.this.sql(dialect='snowflake'))
     if f'{relation}.{field}' in derived_outputs:
-        return True
+        return f'{relation}.{field}'
     normalized = {normalize_fqn(table) for table in tables}
-    if relation in normalized:
-        return True
     parts = identifier_parts(relation)
-    return len(parts) == 1 and sum(identifier_parts(table)[-1:] == parts for table in normalized) == 1
+    matches=[table for table in normalized if relation==table or len(parts)==1 and (
+        identifier_parts(table)[-1:]==parts or normalize_fqn(relation_alias_for(table))==relation)]
+    return f'{matches[0]}.{field}' if len(matches)==1 else None
+
+
+def proposal_reference_in_scope(reference: str, tables: set[str], derived_outputs: set[str]) -> bool:
+    return resolve_proposal_reference(reference,tables,derived_outputs) is not None
 
 
 def disconnected_plan_sources(driving_source: str | None, supporting_sources: list[str],
@@ -134,17 +176,14 @@ def resolve_visible_references(references: list[str], visible_tables: list[str],
     A single already-verified source from the selected precedent disambiguates
     it; a genuinely ambiguous reference still requires review.
     """
+    from app.agent_tools.catalog_discovery import identifier_parts
     selected, unresolved = [], []
-    preferred = {table.replace('"', '').upper() for table in preferred_tables or []}
+    preferred = {tuple(identifier_parts(value)) for value in preferred_tables or []}
     for reference in references:
-        normalized = reference.replace('"','').upper()
-        candidates = sorted({table for table in visible_tables
-                             if table.upper() == normalized or table.upper().endswith('.'+normalized)})
-        preferred_candidates = [table for table in candidates if table.upper() in preferred]
-        if len(preferred_candidates) == 1:
-            selected.append(preferred_candidates[0])
-        elif len(candidates) == 1:
-            selected.append(candidates[0])
-        else:
-            unresolved.append(reference)
+        parts=tuple(identifier_parts(reference))
+        candidates=sorted({table for table in visible_tables if parts and tuple(identifier_parts(table))[-len(parts):]==parts})
+        preferred_candidates=[table for table in candidates if tuple(identifier_parts(table)) in preferred]
+        if len(preferred_candidates)==1:selected.append(preferred_candidates[0])
+        elif len(candidates)==1:selected.append(candidates[0])
+        else:unresolved.append(reference)
     return list(dict.fromkeys(selected)), unresolved

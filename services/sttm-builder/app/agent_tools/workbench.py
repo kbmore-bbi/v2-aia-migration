@@ -157,33 +157,28 @@ _GENERIC_REQUEST_WORDS = frozenset({
 })
 
 
+def _plan_evidence_pattern(item: dict[str, Any], mapping_key: str) -> dict[str, Any]:
+    """Do not promote inherited history into a mandatory current instruction."""
+    origin = str(item.get("evidence_source") or "current_plan")
+    inherited = origin in {"historical_precedent", "history", "retained_precedent", "fir"}
+    mandatory = item.get("mandatory")
+    if mandatory is None:
+        mandatory = not inherited and item.get("approval_state") != "candidate"
+    return {**item, "pattern_id": f"current-plan:{mapping_key}:{item.get('target_column')}",
+            "evidence_source": origin, "mandatory": bool(mandatory)}
+
+
 def _historical_sql_driving_source(sql: str, verified_sources: list[str]) -> str | None:
-    """Trace the final query's FROM through CTEs to an unambiguous physical source."""
+    """Use the upload/compiler parser for SELECT and saved INSERT query bodies."""
+    from app.agent_tools.catalog_discovery import identifier_parts
     try:
-        statements = parse(sql, read="snowflake")
+        physical = _parse_sql_document(sql).driving_physical_table
     except Exception:
         return None
-    statement = next((item for item in reversed(statements) if isinstance(item, exp.Query)), None)
-    if statement is None:
-        return None
-    ctes = {cte.alias_or_name.upper(): cte.this for cte in statement.find_all(exp.CTE)}
-
-    def trace(query: exp.Expression, seen: frozenset[str]) -> str | None:
-        select = query if isinstance(query, exp.Select) else query.find(exp.Select)
-        from_clause = (select.args.get("from_") or select.args.get("from")) if select else None
-        table = from_clause.this if from_clause else None
-        if not isinstance(table, exp.Table):
-            return None
-        reference = ".".join(part for part in (table.catalog, table.db, table.name) if part).upper()
-        matches = [source for source in verified_sources
-                   if source.upper() == reference or source.upper().endswith(f".{reference}")]
-        if len(matches) == 1:
-            return matches[0]
-        if table.name.upper() in ctes and table.name.upper() not in seen:
-            return trace(ctes[table.name.upper()], seen | {table.name.upper()})
-        return None
-
-    return trace(statement, frozenset())
+    parts = tuple(identifier_parts(physical)) if physical else ()
+    matches = [source for source in verified_sources
+               if parts and tuple(identifier_parts(source))[-len(parts):] == parts]
+    return matches[0] if len(matches) == 1 else None
 
 
 def _scoped_precedent_query(
@@ -191,7 +186,7 @@ def _scoped_precedent_query(
 ) -> dict[str, Any]:
     """Verify a completed precedent's CTE scopes without flattening its joins."""
     parsed = parse_sql_document(sql)
-    statements = parse(sql, read="snowflake")
+    statements = parse(parsed.preview_sql or sql, read="snowflake")
     query = next((item for item in reversed(statements) if isinstance(item, exp.Query)), None)
     if query is None:
         raise ValueError("The precedent has no final SELECT query")
@@ -2920,6 +2915,9 @@ class WorkbenchWorkflowHandlers:
             if project.status != "succeeded":
                 continue
             for mapping in project.data.get("mappings") or []:
+                from app.agent_tools.source_orientation import unpublished_agent_draft
+                if unpublished_agent_draft(mapping):
+                    continue
                 if str(mapping.get("target_table") or "").strip().upper() != target_table.strip().upper():
                     continue
                 exact_precedents.append({
@@ -2960,6 +2958,7 @@ class WorkbenchWorkflowHandlers:
                 "coverage_percent": detail.sttm.coverage_percent,
                 "source_tables": snapshot.get("source_tables") or detail.sources,
                 "driving_table": snapshot.get("driving_table"),
+                "driving_relation_id": snapshot.get("driving_relation_id"),
                 "relationships": snapshot.get("relationships") or [],
                 "derived_sources": snapshot.get("derived_sources") or [],
                 "filters": snapshot.get("filters") or {},
@@ -3149,33 +3148,27 @@ class WorkbenchWorkflowHandlers:
         }
 
         def within_run_scope(value: str) -> bool:
-            normalized = value.strip('"').upper()
-            # An empty schema list means the user has not narrowed discovery
-            # in the UI. The delegated Snowflake session's visible catalog
-            # remains authoritative; a selected target alone is not a source
-            # schema restriction.
-            if not authorized_schemas:
-                return True
-            if normalized in explicitly_authorized:
-                return True
-            if normalized in precedent_source_allowlist:
-                return True
-            parts = normalized.split(".")
-            return len(parts) == 3 and ".".join(parts[:2]) in authorized_schemas
+            from app.agent_tools.catalog_discovery import authorized_scope
+            return authorized_scope(normalize_fqn(value), state)
 
         out_of_scope_sources = [value for value in proposed_sources if not within_run_scope(value)]
         proposed_sources = [value for value in proposed_sources if within_run_scope(value)]
         # Validate recovered precedent tables against the authenticated caller's
         # current catalog.  A historical snapshot never grants authorization.
         self._tool("snowflake.verify_precedent_tables")
-        with self._domain_lock:
-            visible_rows = self._session.sql("SHOW TERSE TABLES IN ACCOUNT").collect()
+        from app.agent_tools.catalog_discovery import discover, identifier_parts
+        references = list(dict.fromkeys([*proposed_sources, *lineage_sources, *active_sql_references]))
+        # Out-of-scope history stays evidence of a missing dependency; it may
+        # not authorize a read or abort verification of usable current sources.
+        references = [value for value in references if len(identifier_parts(value)) != 3 or within_run_scope(value)]
+        # Verify exact candidate references before collecting rows; never scan account tables.
         visible_tables = set()
-        for raw in visible_rows:
-            row = raw.as_dict() if hasattr(raw, "as_dict") else dict(raw)
-            fqn = ".".join(str(row.get(key) or row.get(key.upper()) or "") for key in ("database_name", "schema_name", "name"))
-            if fqn.count(".") == 2:
-                visible_tables.add(fqn.upper())
+        verification_context = {**state, 'source_tables': proposed_sources}
+        for offset in range(0, len(references), 12):
+            result = discover(self, references[offset:offset+12], 25, context=verification_context)
+            if result.status != 'succeeded':
+                return result
+            visible_tables.update(normalize_fqn(value) for value in result.data.get('candidates', []))
         from app.agent_tools.source_readiness import resolve_visible_references
         sql_references = active_sql_references
         recovered, unresolved_references = resolve_visible_references(sql_references,
@@ -3745,6 +3738,12 @@ class WorkbenchWorkflowHandlers:
                     references_verified = True
             if references_verified and (value.get("base_source_tables") or cte.dependencies):
                 safe_derived_sources.append(value)
+        from app.agent_tools.source_orientation import preserve_saved_driver
+        preserve_saved_driver(safe_derived_sources,
+            saved_driver=best_precedent.get('driving_relation_id'),
+            parsed_driver=parsed_precedent.driving_relation if parsed_precedent else None,
+            physical_driver_matches=bool(verified_sources and historical_driver
+                and normalize_fqn(verified_sources[0])==normalize_fqn(historical_driver)))
         # The first caller-selected source is the requested row grain. A
         # precedent may explain its supporting graph, but cannot silently
         # replace that grain with the driver saved in a different project.
@@ -4620,17 +4619,16 @@ class WorkbenchWorkflowHandlers:
             metrics={"project_count": len(ranked)},
         )
 
-    def list_projects(self) -> ToolResult:
-        self._tool("project.list")
+    def list_projects(self, query: str = "", limit: int = 25, offset: int = 0) -> ToolResult:
+        self._tool('project.list')
+        limit=max(1,min(int(limit),100));offset=max(0,int(offset))
         with self._domain_lock:
-            projects = self._projects.list_projects()
-        values = [project.model_dump(mode="json") for project in projects]
-        return ToolResult(
-            status="succeeded",
-            summary=f"Found {len(values)} caller-visible migration project(s).",
-            data={"projects": values},
-            metrics={"project_count": len(values)},
-        )
+            projects=self._projects.find_projects(query,limit+1,offset)
+        values=[project.model_dump(mode='json') for project in projects]
+        has_more=len(values)>limit
+        return ToolResult(status='succeeded',summary=f'Found {min(len(values),limit)} caller-visible project matches.',
+            data={'projects':values[:limit],'offset':offset,'next_offset':offset+limit if has_more else None,'coverage':'bounded page'},
+            metrics={'project_count':min(len(values),limit)})
 
     def _precedent_detail(self, sttm_id: str, operation: str = "project.get_sttm_detail") -> Any:
         """A precedent STTM's detail, read once per run.
@@ -4776,16 +4774,17 @@ class WorkbenchWorkflowHandlers:
 
     def read_mapping_definition(self, project_id: str, sttm_id: str) -> ToolResult:
         """Read a mapping in a caller-visible project without migration preparation."""
-        project = self.get_project_context(project_id)
-        if project.status != 'succeeded':
-            return project
-        allowed = {str(row.get('sttm_id') or '') for row in project.data.get('mappings') or []}
-        if sttm_id not in allowed:
+        self._tool('project.read_mapping_definition')
+        with self._domain_lock:
+            project = self._projects.get_project(project_id, include_counts=False)
+            record = self._projects.get_sttm_record(sttm_id, include_counts=False) if project is not None else None
+        if project is None:
+            return ToolResult(status='failed', summary='The requested project was not found.', error_code='project_not_found')
+        if record is None or str(record.project_id) != str(project_id):
             return ToolResult(status='denied', summary='The mapping is not in the requested accessible project.', error_code='mapping_project_mismatch')
-        detail = self._precedent_detail(sttm_id, 'project.read_mapping_definition')
-        if detail is None:
-            return ToolResult(status='failed', summary='The saved mapping is unavailable.', error_code='mapping_not_found')
-        snapshot = dict(detail.latest_snapshot or {})
+        with self._domain_lock:
+            snapshot = dict(self._projects._latest_snapshot(sttm_id, snapshot_id=record.last_snapshot_id) or {})
+        detail = SimpleNamespace(sttm=record)
         sql = str(snapshot.get('mapping_sql') or snapshot.get('raw_mapping_sql') or '')
         fits = len(sql) <= 48000 and len(sql.encode('utf-8')) <= 48000
         return ToolResult(status='succeeded', summary='Read the saved mapping definition; no migration preparation or SQL execution occurred.',
@@ -4803,12 +4802,20 @@ class WorkbenchWorkflowHandlers:
                 return ToolResult(status="failed", summary="The requested project was not found.", error_code="project_not_found")
             mappings = self._projects.list_sttms(project_id)
             precedents = self._projects.list_project_links(project_id)
+        from app.agent_tools.source_orientation import unpublished_agent_draft
+        mapping_records = [value.model_dump(mode="json") for value in mappings]
+        # Keep every accessible mapping visible, while orienting research toward
+        # accepted/manual definitions before unfinished generated working copies.
+        mapping_records.sort(key=lambda value: (
+            unpublished_agent_draft(value),
+            str(value.get("status") or "").upper() not in {"COMPLETE", "PUBLISHED"},
+        ))
         return ToolResult(
             status="succeeded",
             summary=f"Read project context with {len(mappings)} mapping(s) and {len(precedents)} precedent link(s).",
             data={
                 "project": project.model_dump(mode="json"),
-                "mappings": [value.model_dump(mode="json") for value in mappings],
+                "mappings": mapping_records,
                 "precedents": [value.model_dump(mode="json") for value in precedents],
             },
             metrics={"mapping_count": len(mappings), "precedent_count": len(precedents)},
@@ -5797,7 +5804,7 @@ class WorkbenchWorkflowHandlers:
             "parity_warnings": lifted["warnings"],
         }
 
-    def _contract_cache_columns(self, table: str) -> dict[str, str]:
+    def _contract_cache_columns(self, table: str, *, preserve_case: bool = False) -> dict[str, str]:
         """Column types from contracts already read in this run; never a new query."""
         key = normalize_fqn(table)
         with self._domain_lock:
@@ -5805,10 +5812,14 @@ class WorkbenchWorkflowHandlers:
         if not isinstance(cached, dict):
             return {}
         return {
-            str(item.get("name") or "").upper(): str(item.get("type") or "")
+            (str(item.get("name") or "") if preserve_case else str(item.get("name") or "").upper()): str(item.get("type") or "")
             for item in cached.get("column_contracts") or []
             if isinstance(item, dict) and item.get("name")
         }
+
+    def plan_source_columns(self, tables: set[str]) -> dict[str, dict[str, str]]:
+        """Read already verified column contracts for wildcard projection; no SQL."""
+        return {table:self._contract_cache_columns(table,preserve_case=True) for table in tables}
 
     def _compiler_graph(
         self,
@@ -7904,8 +7915,7 @@ class WorkbenchWorkflowHandlers:
             learning_cards=learning_cards,
             target_mapping_patterns=[
                 *list(specialist_learning.get("target_mapping_patterns") or []),
-                *[{**item, "pattern_id": f"current-plan:{mapping['mapping_key']}:{item.get('target_column')}",
-                   "evidence_source": "current_plan", "mandatory": True}
+                *[_plan_evidence_pattern(item, str(mapping["mapping_key"]))
                   for spec in [next((item for item in (state.get("migration_plan") or {}).get("mapping_specs") or []
                                      if item.get("mapping_key") == mapping.get("mapping_key")), None)
                                or {"auto_map": (state.get("migration_plan") or {}).get("auto_map") or {}}]
@@ -7936,10 +7946,15 @@ class WorkbenchWorkflowHandlers:
                     decision_from_durable_row, complete_transformation_response,
                 )
                 try:
-                    self._model("cortex_agent.transformation_rule")
-                    self._tool("cortex_agent.transformation_rule")
-                    transform_response = self._specialists.transformation_rule(request.model_copy(update={
-                        "target_columns": complex_targets, "current_mapping_rows": rows}))
+                    from app.agent_tools.specialists import CortexSpecialistAdapter
+                    scoped=request.model_copy(update={"target_columns":complex_targets,"current_mapping_rows":rows})
+                    if isinstance(self._specialists,CortexSpecialistAdapter):
+                        transform_response=self._specialists.transformation_rule(scoped,
+                            before_call=lambda operation:(self._model(operation),self._tool(operation)))
+                    else:
+                        self._model("cortex_agent.transformation_rule")
+                        self._tool("cortex_agent.transformation_rule")
+                        transform_response=self._specialists.transformation_rule(scoped)
                     transform_response = complete_transformation_response(transform_response, complex_targets)
                 except MalformedAgentResultError:
                     transform_response = SpecialistResponse(decisions=[SpecialistDecision(

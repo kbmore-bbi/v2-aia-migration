@@ -253,12 +253,12 @@ function findStatusPanel(node) {
   ts.forEachChild(node, findStatusPanel);
 }
 findStatusPanel(pageSource);
-assert.ok(statusPanelSource.includes("cteDraft.status === 'complete' ? 'info' : 'warning'"));
-assert.ok(statusPanelSource.includes("fontSize: '0.8rem'"));
-assert.ok(statusPanelSource.includes('component="details"'));
-assert.ok(statusPanelSource.includes('SQL details'));
-assert.ok(!pageSource.text.includes('<AiaBox role="status" sx={{px: 2, py: 1'));
-console.log('Draft notices use the shared compact status panel with expandable issues.');
+assert.equal(statusPanelSource, 'statusPanel={sqlReviewStatusPanel}');
+assert.ok(pageSource.text.includes('View in AI Assistant'));
+assert.ok(pageSource.text.includes('recordSqlAssistantSummary'));
+assert.ok(!pageSource.text.includes('<summary>SQL details'));
+assert.ok(!pageSource.text.includes('CTE executable binding adaptations'));
+console.log('SQL responses and diagnostic details use the existing AI Assistant, with one brief SQL status.');
 let projectCompilerRow;
 function visitCompilerRow(node) {
   if (ts.isCallExpression(node) && node.expression.getText(pageSource).startsWith('activeMappings.map')

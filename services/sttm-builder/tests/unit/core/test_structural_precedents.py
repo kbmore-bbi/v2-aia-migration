@@ -312,11 +312,12 @@ def test_precedent_search_fills_omitted_arguments_from_the_run() -> None:
     registry._catalog_lock = threading.Lock()
     registry._catalog_candidates = {"DB.TGT.HOUSEHOLD", "DB.SRC.CONTACTS", "DB.OTHER.HOUSEHOLD"}
     registry._context_provider = lambda: {"prompt": "Map HOUSEHOLD from SRC like the Evernest work",
-                                          "prompt_named_targets": ["TGT.HOUSEHOLD"]}
-    query, sources, targets = registry._precedent_search_defaults("", [], [])
+                                          "prompt_named_targets": ["TGT.HOUSEHOLD"], "authorized_source_scope":["DB.SRC.CONTACTS"],"authorized_target_scope":["DB.TGT.HOUSEHOLD"]}
+    query, sources, targets = registry._precedent_search_defaults("", None, None)
     assert query.startswith("Map HOUSEHOLD")
     assert targets == ["DB.TGT.HOUSEHOLD"]
     assert sources == ["DB.SRC.CONTACTS"]
+    assert registry._precedent_search_defaults("", [], [])[1:] == ([], [])
     # Explicit arguments are never replaced.
     assert registry._precedent_search_defaults("x", ["A.B.C"], ["A.B.T"]) == ("x", ["A.B.C"], ["A.B.T"])
 

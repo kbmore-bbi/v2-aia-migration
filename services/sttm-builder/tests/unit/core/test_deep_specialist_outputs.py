@@ -43,7 +43,7 @@ def test_source_sql_proposals_still_reach_rule_specialist():
     ]
     adapter.source_mapping = lambda scoped: SpecialistResponse(decisions=[d for d in decisions if d.target_column in scoped.target_columns])
     calls = []
-    def transform(scoped):
+    def transform(scoped, **kwargs):
         calls.append(scoped)
         return SpecialistResponse(decisions=[d for d in decisions if d.target_column in scoped.target_columns])
     adapter.transformation_rule = transform
@@ -295,3 +295,123 @@ def test_rule_batches_submit_in_parallel_with_exact_target_scopes():
     assert sorted(map(len,calls))==[1,8,8]
     assert [decision.target_column for decision in result.decisions]==columns
     assert len(result.raw_trace_ids)==3
+
+
+def test_rule_parser_accepts_provider_text_blocks_and_prose_wrapped_json():
+    import json
+    request=SpecialistRequest(run_id='r',step_id='s',project_id='p',sttm_id='m',snapshot_id='snap',
+        target_contract={},target_columns=['A','B'],allowed_source_tables=[],actor_user_id='u',effective_role='R',tenant_id='t')
+    rules={'data':{'result':{'rules':[{'target_attribute':'A','rule':'COALESCE(S.A, 0)','confidence_score':'unknown'},
+                                   {'target_attribute':'B','rule':'S.B','confidence_score':0.8}]}}}
+    for raw,text in [({'content':[{'type':'text','text':json.dumps(rules)}]},''), (None,'Here are the requested rules:\n'+json.dumps(rules)+'\nDone.')]:
+        result=CortexSpecialistAdapter._parse_transformation_response(raw,text,request)
+        assert len(result.decisions)==2
+        assert result.decisions[0].expression=='COALESCE(S.A, 0)'
+        assert result.decisions[1].confidence==0.8
+
+
+def test_rule_repair_is_focused_once_and_preserves_successful_siblings():
+    from app.agent_tools.specialists import SpecialistResponse,SpecialistDecision
+    from unittest.mock import Mock
+    request=SpecialistRequest(run_id='r',step_id='s',project_id='p',sttm_id='m',snapshot_id='snap',
+        target_contract={},target_columns=['A','B'],allowed_source_tables=[],actor_user_id='u',effective_role='R',tenant_id='t')
+    adapter=CortexSpecialistAdapter(Mock(),source_mapping_agent='src',transformation_rule_agent='rule')
+    good=lambda name:SpecialistDecision(target_column=name,decision='mapped',expression='S.'+name,confidence=.8,decision_reason='evidence')
+    adapter._invoke=Mock(side_effect=[SpecialistResponse(decisions=[good('A')]),SpecialistResponse(decisions=[good('B')])])
+    submitted=[];result=adapter.transformation_rule(request,before_call=submitted.append)
+    assert {d.target_column for d in result.decisions}=={'A','B'}
+    assert adapter._invoke.call_args_list[1].args[2].target_columns==['B']
+    assert submitted==['cortex_agent.transformation_rule','cortex_agent.transformation_rule.repair']
+
+
+def test_rule_transport_uncertainty_is_never_repaired_or_replayed():
+    from unittest.mock import Mock
+    import pytest
+    request=SpecialistRequest(run_id='r',step_id='s',project_id='p',sttm_id='m',snapshot_id='snap',
+        target_contract={},target_columns=['A'],allowed_source_tables=[],actor_user_id='u',effective_role='R',tenant_id='t')
+    adapter=CortexSpecialistAdapter(Mock(),source_mapping_agent='src',transformation_rule_agent='rule')
+    adapter._invoke=Mock(side_effect=TimeoutError('unknown provider outcome'))
+    with pytest.raises(TimeoutError):adapter.transformation_rule(request)
+    assert adapter._invoke.call_count==1
+
+
+def test_model_constant_classification_keeps_intentional_null_and_good_siblings():
+    import json
+    from app.routers.auto_mapping import _parse_mapping_response
+    mappings={'NULL_FIELD':{'source_attributes':[],'mapping_mode':'constant','constant_value':'NULL','transformation_classification':'constant','confidence_score':.9},
+              'GOOD':{'source_attributes':['S.ID'],'confidence_score':.8},
+              'BAD':{'source_attributes':['S.ID'],'transformation_classification':'not_a_known_classification'}}
+    parsed,_,warnings,error=_parse_mapping_response(json.dumps({'data':{'result':{'mappings':mappings}}}))
+    assert error is None and set(parsed)=={'NULL_FIELD','GOOD'}
+    assert parsed['NULL_FIELD'].constant_value=='NULL' and parsed['NULL_FIELD'].transformation_classification=='value'
+    assert warnings[0].code=='AGENT_TARGET_FORMAT_INVALID' and warnings[0].field=='BAD'
+
+
+def test_optional_model_suggestion_shape_cannot_discard_supported_null_definition():
+    import json
+    from app.routers.auto_mapping import _parse_mapping_response
+    body={'source_attributes':[],'mapping_mode':'constant','constant_value':'NULL',
+          'transformation_classification':'value','confidence_score':.9,
+          'suggestions':[{'type':'business_review_required','description':'Supported historical NULL assignment.'},
+                         {'options':[]} ]}
+    mappings,_,warnings,error=_parse_mapping_response(json.dumps({'data':{'result':{'mappings':{'DOCUMENT':body}}}}))
+    assert error is None and mappings['DOCUMENT'].constant_value=='NULL'
+    assert mappings['DOCUMENT'].suggestions[0].message=='Supported historical NULL assignment.'
+    assert [warning.code for warning in warnings]==['AGENT_SUGGESTION_FORMAT_INVALID']
+
+
+def test_historical_plan_evidence_does_not_become_a_mandatory_user_rule():
+    from app.agent_tools.workbench import _plan_evidence_pattern
+    historical={'target_column':'TYPE','evidence_source':'historical_precedent','approval_state':'candidate',
+                'transformation':"CASE WHEN FLAG THEN 'old' ELSE 'legacy' END"}
+    assert not _plan_evidence_pattern(historical,'map')['mandatory']
+    assert _plan_evidence_pattern(historical,'map')['evidence_source']=='historical_precedent'
+    assert _plan_evidence_pattern({**historical,'mandatory':True},'map')['mandatory']
+    assert _plan_evidence_pattern({'target_column':'TYPE','transformation':"'current'"},'map')['mandatory']
+    assert 'mandatory' not in historical
+
+
+def test_current_physical_alias_and_citation_resolve_before_rule_handoff():
+    import json
+    request=SpecialistRequest(run_id='r',step_id='s',project_id='p',sttm_id='m',snapshot_id='s',
+        target_contract={},target_columns=['DOC'],allowed_source_tables=['DB.S.NOTE'],
+        allowed_source_columns={'DB.S.NOTE':['ACTIVITY','NOTE_TEXT']},
+        compiler_relation_graph={'nodes':[{'relation_id':'DB.S.NOTE','kind':'PHYSICAL_TABLE','alias':'note_current'}]},
+        actor_user_id='u',effective_role='r',tenant_id='t')
+    body={'source_attributes':['src:note_current.ACTIVITY','note_current.NOTE_TEXT'],
+          'confidence_score':.9,'transformation_classification':'complex',
+          'rule_intent':{'required_columns':['note_current.ACTIVITY'],'description':'Return matching documentation notes.'}}
+    response=CortexSpecialistAdapter._parse_source_mapping_response({},json.dumps({'data':{'result':{'mappings':{'DOC':body}}}}),request)
+    row=response.decisions[0]
+    assert row.decision=='mapped' and not row.missing_dependencies and row.requires_transformation
+    assert row.source_columns==['DB.S.NOTE.ACTIVITY','DB.S.NOTE.NOTE_TEXT']
+    bad={**body,'source_attributes':['src:foreign.ACTIVITY'],'rule_intent':None}
+    denied=CortexSpecialistAdapter._parse_source_mapping_response({},json.dumps({'data':{'result':{'mappings':{'DOC':bad}}}}),request)
+    assert denied.decisions[0].decision=='unresolved'
+
+
+def test_quoted_column_case_and_source_free_custom_intent_remain_distinct():
+    import json
+    request=SpecialistRequest(run_id='r',step_id='s',project_id='p',sttm_id='m',snapshot_id='s',
+        target_contract={},target_columns=['OUT'],allowed_source_tables=['DB.S.T'],
+        allowed_source_columns={'DB.S.T':['MiXeD']},compiler_relation_graph={'nodes':[{'relation_id':'DB.S.T','kind':'PHYSICAL_TABLE','alias':'t_current'}]},
+        actor_user_id='u',effective_role='r',tenant_id='t')
+    def read(body):return CortexSpecialistAdapter._parse_source_mapping_response({},json.dumps({'data':{'result':{'mappings':{'OUT':body}}}}),request).decisions[0]
+    assert read({'source_attributes':['t_current."MiXeD"'],'confidence_score':.8}).source_columns==['DB.S.T."MiXeD"']
+    assert read({'source_attributes':['t_current.MiXeD'],'confidence_score':.8}).decision=='unresolved'
+    custom=read({'source_attributes':[],'mapping_mode':'constant','confidence_score':.8,
+        'transformation_classification':'complex','rule_intent':{'description':'CASE using supplied approved Values'}})
+    assert custom.requires_transformation and custom.decision=='mapped' and not custom.missing_dependencies
+
+
+def test_self_join_alias_keeps_the_exact_table_instance_and_fqn_stays_ambiguous():
+    import json
+    request=SpecialistRequest(run_id='r',step_id='s',project_id='p',sttm_id='m',snapshot_id='s',
+        target_contract={},target_columns=['OUT'],allowed_source_tables=['DB.S.ACCOUNTS'],
+        allowed_source_columns={'DB.S.ACCOUNTS':['ID']},compiler_relation_graph={'nodes':[
+            {'relation_id':'instance:left','kind':'PHYSICAL_TABLE','alias':'left_account','table':{'database':'DB','schema':'S','table':'ACCOUNTS'}},
+            {'relation_id':'instance:right','kind':'PHYSICAL_TABLE','alias':'right_account','table':{'database':'DB','schema':'S','table':'ACCOUNTS'}}]},
+        actor_user_id='u',effective_role='r',tenant_id='t')
+    def read(ref):return CortexSpecialistAdapter._parse_source_mapping_response({},json.dumps({'data':{'result':{'mappings':{'OUT':{'source_attributes':[ref],'confidence_score':.9}}}}}),request).decisions[0]
+    assert read('left_account.ID').source_columns==['left_account.ID']
+    assert read('DB.S.ACCOUNTS.ID').decision=='unresolved'

@@ -159,6 +159,16 @@ class ExecutionBudget:
         with self._lock:
             self._category_usage['persistence_cleanup_queries'] = self._category_usage.get('persistence_cleanup_queries', 0) + 1
 
+    def record_execution_marker(self, name: str) -> None:
+        """Monotonic control counters share mandatory usage receipts across resumes."""
+        with self._lock:
+            self._category_usage[name]=self._category_usage.get(name,0)+1
+
+    def record_progress(self) -> None:
+        """Record a completed advancement; never reject it after the operation."""
+        with self._lock:
+            self._category_usage['meaningful_progress'] = self._category_usage.get('meaningful_progress',0)+1
+
     def consume_category(self, category: str, operation: str) -> None:
         self.ensure_active(operation)
         with self._lock:
@@ -456,7 +466,7 @@ class SharedBudgetMiddleware(AgentMiddleware):
                 "The host retains and validates the complete candidate. Do not copy unchanged mapping_evidence, "
                 "semantic records, precedent SQL or explanations into the submission. Include the corrected "
                 "source graph, requested CTE, project decision and execution steps where needed. "
-                "A supplied array replaces that whole array, so retain every required item in any array you change. "
+                "Mapping-evidence changes merge by exact current target identity. Other supplied arrays replace the whole array, so retain every required item in those arrays. "
                 "This compact submission does not waive validation or Plan-mode approval."
             ))]
         return request.override(**overrides)
@@ -471,8 +481,11 @@ class SharedBudgetMiddleware(AgentMiddleware):
             "The supervisor is analyzing verified evidence and deciding the next action.",
             {"trace_id": trace_id, "kind": "model", "label": "Analyze evidence"},
         )
+        provider_started=time.perf_counter()
+        receipt_ms=round((provider_started-started_at)*1000)
         try:
             response = handler(request)
+            provider_finished=time.perf_counter()
         except Exception as exc:
             if (getattr(request, 'tool_choice', None) == {'type': 'function', 'function': {'name': 'validate_migration_plan'}}
                     or (model_failure_diagnostics(exc)['category'] in {'model_timeout', 'model_connection_failure'}
@@ -487,7 +500,7 @@ class SharedBudgetMiddleware(AgentMiddleware):
                     "kind": "model",
                     "label": "Analyze evidence",
                     "failure": model_failure_diagnostics(exc),
-                    "metrics": {"duration_ms": round((time.perf_counter() - started_at) * 1000)},
+                    "metrics": {"duration_ms": round((time.perf_counter() - provider_started) * 1000), "pre_dispatch_persistence_ms":receipt_ms},
                 },
             )
             raise
@@ -503,7 +516,7 @@ class SharedBudgetMiddleware(AgentMiddleware):
                 "trace_id": trace_id,
                 "kind": "model",
                 "label": "Analyze evidence",
-                "metrics": {"duration_ms": round((time.perf_counter() - started_at) * 1000), **tokens},
+                "metrics": {"duration_ms": round((provider_finished - provider_started) * 1000), "pre_dispatch_persistence_ms":receipt_ms, **tokens},
             },
         )
         self._check_complete_output(response, trace_id)
@@ -519,8 +532,11 @@ class SharedBudgetMiddleware(AgentMiddleware):
             "The supervisor is analyzing verified evidence and deciding the next action.",
             {"trace_id": trace_id, "kind": "model", "label": "Analyze evidence"},
         )
+        provider_started=time.perf_counter()
+        receipt_ms=round((provider_started-started_at)*1000)
         try:
             response = await handler(request)
+            provider_finished=time.perf_counter()
         except Exception as exc:
             if (getattr(request, 'tool_choice', None) == {'type': 'function', 'function': {'name': 'validate_migration_plan'}}
                     or (model_failure_diagnostics(exc)['category'] in {'model_timeout', 'model_connection_failure'}
@@ -535,7 +551,7 @@ class SharedBudgetMiddleware(AgentMiddleware):
                     "kind": "model",
                     "label": "Analyze evidence",
                     "failure": model_failure_diagnostics(exc),
-                    "metrics": {"duration_ms": round((time.perf_counter() - started_at) * 1000)},
+                    "metrics": {"duration_ms": round((time.perf_counter() - provider_started) * 1000), "pre_dispatch_persistence_ms":receipt_ms},
                 },
             )
             raise
@@ -551,7 +567,7 @@ class SharedBudgetMiddleware(AgentMiddleware):
                 "trace_id": trace_id,
                 "kind": "model",
                 "label": "Analyze evidence",
-                "metrics": {"duration_ms": round((time.perf_counter() - started_at) * 1000), **tokens},
+                "metrics": {"duration_ms": round((provider_finished - provider_started) * 1000), "pre_dispatch_persistence_ms":receipt_ms, **tokens},
             },
         )
         self._check_complete_output(response, trace_id)

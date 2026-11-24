@@ -1,0 +1,251 @@
+{
+  "release": "v20",
+  "status": "functional_native_passed_performance_limits_remaining",
+  "date": "2026-11-24",
+  "base_develop_commit": "27c27a39a7dc0f0529cf06e445bfaf5bda0eaef2",
+  "regressions": {
+    "backend": {
+      "passed": 5449,
+      "skipped": 31,
+      "failed": 0,
+      "seconds": 292.34
+    },
+    "frontend": {
+      "passed": 568,
+      "failed": 0
+    },
+    "typescript": "passed",
+    "sql_upload_and_insert_driver": {
+      "passed": 208
+    },
+    "final_orientation": {
+      "passed": 78
+    },
+    "final_plan_checkpoint_and_instruction": {
+      "passed": 147,
+      "failed": 0,
+      "seconds": 11.18
+    },
+    "bootstrap_parity": "passed",
+    "agent_spec_manifest": "passed",
+    "shell_syntax": "passed"
+  },
+  "native_environment": {
+    "mode": "local native Snowflake with isolated operational run metadata and existing synthetic Loan Income fixtures",
+    "production_spcs": false,
+    "delegated_oauth_acceptance": false,
+    "client_mapping_changes": false,
+    "source_target_business_dml": false,
+    "factory": "Real API routes, durable repository, AgentWorker and native agents; test dependency factory opens fresh local native connections."
+  },
+  "native_tools": {
+    "passed": true,
+    "checks": {
+      "unknown_estate": {
+        "seconds": 0.011,
+        "status": "failed",
+        "error_code": "catalog_scope_required"
+      },
+      "selected_source_scope": {
+        "seconds": 0.001,
+        "status": "succeeded",
+        "error_code": null
+      },
+      "batched_catalog": {
+        "seconds": 1.395,
+        "status": "succeeded",
+        "error_code": null,
+        "sql_operations": 1
+      },
+      "bounded_project_lookup": {
+        "seconds": 3.361,
+        "status": "succeeded",
+        "error_code": null
+      }
+    },
+    "model_calls": 0,
+    "source_dml": 0,
+    "client_changes": false,
+    "limitation": "Native tool/SQL smoke, not durable worker acceptance."
+  },
+  "recovery": {
+    "passed": true,
+    "seconds": 8.78,
+    "real_timeout": {
+      "native_code": "630",
+      "query_id": "01c89bff-020a-1268-0004-c62a0c3c030a",
+      "sql_state": "57014"
+    },
+    "repeat_broad_sql_calls": 0,
+    "narrow_exact_sql_calls": 1,
+    "service_read_reconnected": true,
+    "lease_rechecked": true,
+    "knowledge_restored": true,
+    "no_progress_counters_retained": true,
+    "model_posts": 0,
+    "business_dml": false,
+    "limit": "SQL timeout was real Snowflake. Session-expiry error was fault-injected; replacement SQL connection was real. This is not mounted SPCS-token or delegated OAuth rotation acceptance."
+  },
+  "preparation_replay": {
+    "status": "succeeded",
+    "seconds": 33.19,
+    "derived": [
+      {
+        "name": "PARSED_INCOME_CENTS",
+        "is_driving_source": true,
+        "driver_evidence": "saved_mapping_driving_output"
+      }
+    ],
+    "model_posts": 0,
+    "business_dml": false
+  },
+  "measured_cases": {
+    "saved_sql_question": {
+      "seconds": 64.34,
+      "model_calls": 2,
+      "tools": 2,
+      "domain_sql": 10,
+      "status": "COMPLETED",
+      "45_second_target": "not_demonstrated"
+    },
+    "ambiguous_estates": {
+      "seconds": 75.63,
+      "model_calls": 1,
+      "tools": 2,
+      "domain_sql": 2,
+      "status": "AWAITING_INPUT",
+      "choices": "two actual discovered estates, plus existing UI Other input"
+    },
+    "earlier_natural_plan": {
+      "seconds": 502.12,
+      "model_calls": 13,
+      "status": "AWAITING_CONFIRMATION",
+      "implementation": "Not accepted: disconnected driving CTE"
+    },
+    "improved_natural_plan": {
+      "seconds": 390.54,
+      "model_calls": 7,
+      "status": "AWAITING_CONFIRMATION",
+      "implementation": "Not accepted: INSERT wrapper prevented driver role propagation"
+    },
+    "pre_final_binding_run": {
+      "seconds": 381.59,
+      "model_calls": 7,
+      "status": "AWAITING_CONFIRMATION",
+      "implementation_seconds": 359,
+      "source_submissions": 4,
+      "transformation_submissions": 2,
+      "saved_rows": 33,
+      "sql_columns": 30,
+      "accepted": false,
+      "reason": "Three valid physical-alias note expressions lost their current bindings; fixed before the current run."
+    }
+  },
+  "current_acceptance": {
+    "run_id": "run_fdb3f719e3d3449695e71b47b92b2808",
+    "status": "COMPLETED_WITH_REVIEW_ITEMS",
+    "functional_passed": true,
+    "requirements": "Natural-language planning, implementation, 33 targets and explicit calculation-type CASE",
+    "plan": {
+      "seconds": 354.79,
+      "status": "AWAITING_CONFIRMATION",
+      "model_calls": 7,
+      "domain_sql": 83,
+      "explicit_case_preserved": true,
+      "source_scope_resolved_without_exact_prompt_names": true,
+      "tool_seconds": {
+        "project_context": 7.55,
+        "catalog_batch": 4.51,
+        "saved_graph": 8.05,
+        "current_contracts": 1.22,
+        "evidence_preparation": 27.64,
+        "join_verification": 0.87
+      },
+      "performance_target_180_seconds": "not_met_in_this_local_new_chat_run",
+      "provider_seconds": 67.84,
+      "mandatory_receipt_barrier_seconds": 37.58,
+      "timing_note": "Provider timing excludes its durable attempt receipt. Tool durations and other activity are reported separately; these figures are not an additive wall-clock decomposition."
+    },
+    "implementation": {
+      "seconds": 347.46,
+      "source_submissions": 4,
+      "transformation_submissions": 2,
+      "supervisor_model_calls": 0,
+      "repeated_supervisor_discovery": false,
+      "saved_mapping_id": "8202"
+    },
+    "saved_mapping_verification": {
+      "mapping_id": "8202",
+      "project_id": "3601",
+      "saved_rows": 33,
+      "positive_confidence_rows": 33,
+      "confidence_range": [
+        0.441,
+        0.88
+      ],
+      "compile": "passed",
+      "preview_rows": 3,
+      "baseline_preview_rows": 3,
+      "target_columns": 33,
+      "case_mismatch_rows": 0,
+      "case_values": [
+        "Automatic",
+        "Manual"
+      ],
+      "matching_baseline_columns": [
+        "AGENT_EMAIL",
+        "AUTO_CALCULATED",
+        "CALCULATED_MNI_AMOUNT",
+        "CREATED_TIME",
+        "CUSTOMER_CLAIMED_INCOME_AMOUNT",
+        "CUSTOMER_ID",
+        "CUSTOMER_UUID",
+        "DATA",
+        "DOCUMENTATION_ERROR_NOTE",
+        "DOC_ERROR_FLAG",
+        "ERROR_REASON",
+        "ERROR_REASON_FLAG",
+        "INCOME_REVIEW_DOCUMENT",
+        "LOAN_CUSTOMER_APPLICATION_ID",
+        "LOAN_CUSTOMER_APPLICATION_UUID",
+        "LOAN_ID",
+        "LOAN_INCOME_AMOUNT_CALCULATION_UUID",
+        "LOAN_UUID",
+        "NOTE_ID",
+        "ORIGINAL_APR_PERCENTAGE",
+        "ORIGINAL_LOAN_AMOUNT",
+        "ORIGINAL_TERM",
+        "OUTCOME",
+        "PARTNER",
+        "PORTAL_USER_ID",
+        "REJECTED_FLAG",
+        "REVIEWED_BY_CALCULATION_ID",
+        "REVIEWED_CALCULATION_ID",
+        "SIMULATED_TERMS_FLAG",
+        "SIMULATED_TERMS_TABLE",
+        "TEAM_LEAD_INCOME_DISCREPANCY_ERROR_NOTE",
+        "UPDATED_TIME"
+      ],
+      "different_baseline_columns": [],
+      "read_query_sha256": "be7c2541e61e5624b1640fe80fa161098e8f9d32b5161a5c90ec6898e1ab15fd",
+      "source_target_business_dml": false,
+      "limited_sample": 20,
+      "passed": true,
+      "verified_after_browser_autosave": true
+    },
+    "browser": {
+      "mapping_reopened": true,
+      "displayed_rows": 33,
+      "numeric_confidence_visible": true,
+      "note_custom_fields_visible": true,
+      "final_sql_status_visual_recheck": "unavailable: browser access ended after the SQL status follow-up; functional frontend regressions run separately"
+    }
+  },
+  "performance_note": "These new-chat local tests include fresh native worker connections. The 180-second warm planning and 45-second short-action targets are not proven. Domain SQL counters exclude separate trace/checkpoint/heartbeat sessions; overlapping work is not added as wall time.",
+  "remaining_limits": [
+    "Measured local new-chat planning took 354.79 seconds and implementation took 347.46 seconds; warm 180-second planning/45-second short answer targets remain unproven.",
+    "Deployed SPCS concurrent-worker and real mounted-service-token/delegated OAuth rotation acceptance remain untested.",
+    "The three-row synthetic preview verifies this fixture; it does not prove every business rule or production data population.",
+    "Final compact SQL-status browser recheck could not be completed because browser access became unavailable."
+  ]
+}

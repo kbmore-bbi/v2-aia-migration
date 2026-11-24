@@ -49,11 +49,11 @@ def test_timeout_is_not_repeated_for_reworded_same_scope_but_exact_lookup_can_pr
 
 
 def test_same_query_is_cached_and_rotation_is_not_cached():
-    w=workbench();discover(w,['SC.ACCOUNTS'],8);discover(w,['SC.ACCOUNTS'],8)
-    assert w._session.sql.call_count==2  # One cached schema inventory plus one table query.
+    w=workbench();discover(w,['SC.ACCOUNTS'],8,database='DB');discover(w,['SC.ACCOUNTS'],8,database='DB')
+    assert w._session.sql.call_count==1
     w=workbench(error=DelegatedCredentialsRotated('rotate'))
-    with pytest.raises(DelegatedCredentialsRotated):discover(w,['SC.ACCOUNTS'],8)
-    assert not getattr(w, "_scoped_catalog_cache", {})
+    with pytest.raises(DelegatedCredentialsRotated):discover(w,['SC.ACCOUNTS'],8,database='DB')
+    assert not getattr(w, '_scoped_catalog_cache', {})
 
 
 def test_scope_missing_does_not_scan_account():
@@ -130,9 +130,9 @@ def test_shared_discovery_bound_includes_empty_and_reworded_batch_searches():
     assert r.data['coverage']['discovery_allowance_exhausted']
     assert r.data['coverage']['deferred_scopes']==[{'database':'DB','schema':'SC'}]
     assert not r.data['coverage']['exhaustive']
-    # A specific verified identity remains inspectable after broad discovery ends.
+    # Discovery SQL stays bounded; direct contract inspection has its own budget.
     discover(w,['DB.SC.LOAN'],8)
-    assert w._session.sql.call_count==25
+    assert w._session.sql.call_count==24
 
 
 def test_schema_inventory_never_broadens_declared_run_scope():
@@ -146,8 +146,8 @@ def test_plural_business_names_find_singular_current_tables():
     w=workbench()
     discover(w,['notes','portal_users'],8,database='DATA',schema='DW')
     calls=w._session.sql.call_args_list
-    assert calls[0].kwargs['params']==['DW','%note%',8]
-    assert calls[1].kwargs['params']==['DW','%portal%','%user%',8]
+    assert len(calls)==1 and 'UNION ALL' in calls[0].args[0]
+    assert calls[0].kwargs['params']==['notes','DW','%note%',8,'portal_users','DW','%portal%','%user%',8]
 
 
 def test_unqualified_terms_use_prompt_schema_hints_not_metadata_database():

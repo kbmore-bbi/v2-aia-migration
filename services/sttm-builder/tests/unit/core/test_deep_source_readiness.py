@@ -291,9 +291,9 @@ def test_evidence_preparation_discovers_precedents_and_sql_sources_without_model
         ]}))
     handler._session=Mock()
     handler._session.sql.return_value.collect.return_value=[
-        {'database_name':'DB','schema_name':'SRC','name':'KEY_MAP'},
-        {'database_name':'DB','schema_name':'SRC','name':'SMALL_MAP'},
-        {'database_name':'DB','schema_name':'SRC','name':'PARTY'}]
+        {'TABLE_CATALOG':'DB','TABLE_SCHEMA':'SRC','TABLE_NAME':'KEY_MAP'},
+        {'TABLE_CATALOG':'DB','TABLE_SCHEMA':'SRC','TABLE_NAME':'SMALL_MAP'},
+        {'TABLE_CATALOG':'DB','TABLE_SCHEMA':'SRC','TABLE_NAME':'PARTY'}]
     handler.retrieve_fir_evidence=Mock(return_value=ToolResult(status='succeeded',summary='FIR',data={'cards':[]}))
     handler.read_stored_semantic_context=Mock(return_value=ToolResult(status='succeeded',summary='No registry',data={'status':'unavailable'}))
     handler.search_workbench_rag=Mock(return_value=ToolResult(status='succeeded',summary='No documents',data={'hits':[]}))
@@ -380,7 +380,7 @@ def test_named_driver_expands_exact_target_precedent_and_keeps_firm_value_unreso
     }))
     handler._session = Mock()
     handler._session.sql.return_value.collect.return_value = [
-        {'database_name': 'DB', 'schema_name': 'SRC', 'name': name}
+        {'TABLE_CATALOG': 'DB', 'TABLE_SCHEMA': 'SRC', 'TABLE_NAME': name}
         for name in ('CONTACTS', 'ADDRESSES')
     ]
     join = {'left_table': 'DB.SRC.CONTACTS', 'right_table': 'DB.SRC.ADDRESSES',
@@ -552,7 +552,7 @@ def test_precedent_lookup_join_candidates_follow_cte_lineage_without_named_table
     }))
     handler._session = Mock()
     handler._session.sql.return_value.collect.return_value = [
-        {'database_name': 'DB', 'schema_name': 'SRC', 'name': name}
+        {'TABLE_CATALOG': 'DB', 'TABLE_SCHEMA': 'SRC', 'TABLE_NAME': name}
         for name in ('EVENTS', 'LOCATIONS', 'REGION_LOOKUP', 'USER_MAP')
     ]
     handler.retrieve_fir_evidence = Mock(return_value=ToolResult(status='succeeded', summary='FIR', data={'cards': []}))
@@ -606,8 +606,8 @@ def test_verified_semantic_graph_reaches_plan_and_analyst_before_column_mapping(
     handler._projects = SimpleNamespace(find_target_precedent_projects=Mock(return_value=[]))
     handler._session = Mock()
     handler._session.sql.return_value.collect.return_value = [
-        {'database_name':'DB','schema_name':'SRC','name':'FAMILIES'},
-        {'database_name':'DB','schema_name':'SRC','name':'CONTACTS'},
+        {'TABLE_CATALOG':'DB','TABLE_SCHEMA':'SRC','TABLE_NAME':'FAMILIES'},
+        {'TABLE_CATALOG':'DB','TABLE_SCHEMA':'SRC','TABLE_NAME':'CONTACTS'},
     ]
     join = {
         'left_table': {'database':'DB','schema':'SRC','table':'FAMILIES'},
@@ -1065,3 +1065,18 @@ def test_a_fanout_from_a_duplicated_lookup_still_blocks() -> None:
             {'left_table': activities.qualified_name, 'right_table': codes.qualified_name, 'join_type': 'LEFT',
              'conditions': [{'left_column': 'ID', 'right_column': 'ACTIVITY_ID', 'operator': '='}]}])
     assert any(item['category'] == 'join_fanout' and item['blocking'] for item in findings)
+
+
+@pytest.mark.parametrize('wrapper',['{query}','INSERT INTO DW.TARGET (ID) {query}'])
+def test_saved_insert_preserves_historical_driver_and_active_cte_closure(wrapper):
+    from app.agent_tools.workbench import _historical_sql_driving_source,_active_sql_lineage,_scoped_precedent_query
+    from app.core.sql_parser import parse_sql_document
+    query=('WITH UNUSED AS (SELECT ID FROM DB.SRC.OLD), SOURCE AS '
+           '(SELECT c.ID FROM DB.SRC.CONTACTS c JOIN DB.SRC.ADDRESSES a ON c.ID=a.CONTACT_ID) '
+           'SELECT ID FROM SOURCE')
+    sql=wrapper.format(query=query)
+    sources=['DB.SRC.CONTACTS','DB.SRC.ADDRESSES']
+    assert _historical_sql_driving_source(sql,sources)=='DB.SRC.CONTACTS'
+    refs,ctes=_active_sql_lineage(sql,parse_sql_document(sql))
+    assert set(refs)==set(sources) and ctes=={'SOURCE'}
+    assert _scoped_precedent_query(sql,allowed_sources=sources,target_columns=['ID'])['active_ctes']==['SOURCE']

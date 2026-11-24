@@ -516,3 +516,15 @@ assert.equal(buildWorkbenchContextSnapshot({...publicationState,compiledMappingR
   compiledMappingPreviewSql:'SELECT 1'}).publication_sql_source,'compiled');
 assert.equal(buildWorkbenchContextSnapshot({...publicationState,compiledMappingReady:false,
   compiledMappingContextHash:'sha256:old'}).publication_sql_source,'authored');
+
+// Native Loan Income scalar rules remain readable before a compiler response.
+const scalarGraph={nodes:[{relation_id:'current',kind:'DERIVED_SOURCE',alias:'parsed_current',original_cte_name:'parsed',
+ sql_text:'SELECT FLAG, AMOUNT, CREATED FROM D.S.T', output_columns:['FLAG','AMOUNT','CREATED'].map(name=>({name}))}],edges:[]};
+const scalarRows=[
+ {targetColumn:'TYPE',expression:"CASE WHEN TRY_TO_BOOLEAN(TRIM(parsed.FLAG)) = TRUE THEN 'Automatic' ELSE 'Manual' END"},
+ {targetColumn:'AMOUNT',expression:'CAST(parsed.AMOUNT / 100.0 AS NUMBER(15,2))'},
+ {targetColumn:'CREATED',expression:'TRY_CAST(parsed.CREATED AS TIMESTAMP_NTZ(9))'},
+].map((row,index)=>({id:String(index),mappingMode:'source',status:'MAPPED',rule:'Custom',...row}));
+const scalarDraft=buildCteDraft({graph:scalarGraph,drivingId:'current',mappings:scalarRows});
+assert.equal(scalarDraft.status,'complete');assert.equal(scalarDraft.shownCount,3);
+assert.match(scalarDraft.sql,/parsed_current\."FLAG"/);assert.doesNotMatch(scalarDraft.sql,/parsed\.FLAG/);

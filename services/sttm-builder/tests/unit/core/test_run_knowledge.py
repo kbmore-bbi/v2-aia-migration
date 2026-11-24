@@ -380,7 +380,7 @@ def test_trace_writer_runs_control_writes_in_order_with_events_and_survives_thei
     assert order == ["event.one", "knowledge.write", "event.two"]
 
 
-def test_trace_flush_waits_for_a_progressing_backlog_but_fails_on_a_stall() -> None:
+def test_trace_flush_bounds_total_backlog_and_also_detects_a_stall() -> None:
     import threading
     import time
     from types import SimpleNamespace
@@ -395,8 +395,10 @@ def test_trace_flush_waits_for_a_progressing_backlog_but_fails_on_a_stall() -> N
     writer = DurableTraceWriter(service, SimpleNamespace(run_id="run-1"), batch_size=1, flush_interval_seconds=0.01)
     for index in range(20):
         writer(f"event.{index}", "running", "E", {})
-    # About 1s of work, twice the stall timeout, but always progressing.
-    writer.flush(timeout=0.5)
+    # Overall cleanup deadline also applies to a progressing backlog.
+    with pytest.raises(TimeoutError):
+        writer.flush(timeout=0.5)
+    writer.flush(timeout=2)
     assert writer._queue.unfinished_tasks == 0
 
     release = threading.Event()

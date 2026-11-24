@@ -1371,7 +1371,18 @@ class ProjectService:
         counts = self._project_counts()
         return [self._project_from_row(row, counts=counts.get(str(row.get("PROJECT_ID")), {})) for row in projects]
 
-    def get_project(self, project_id: str) -> ProjectRecord | None:
+    def find_projects(self, query: str = '', limit: int = 25, offset: int = 0) -> list[ProjectRecord]:
+        """Bounded project-identity lookup without account-wide mapping counts."""
+        self.ensure_storage_exists()
+        limit=max(1,min(int(limit),101));offset=max(0,int(offset));query=query.strip()
+        rows=self._session.sql(f"SELECT * FROM {self._projects_table} "
+            "WHERE COALESCE(STATUS,'ACTIVE') NOT IN ('ARCHIVED','DELETED') "
+            "AND (? = '' OR POSITION(LOWER(?) IN LOWER(PROJECT_NAME)) > 0) "
+            "ORDER BY CASE WHEN LOWER(PROJECT_NAME)=LOWER(?) THEN 0 ELSE 1 END, PROJECT_NAME, PROJECT_ID LIMIT ? OFFSET ?",
+            params=[query,query,query,limit,offset]).collect()
+        return [self._project_from_row(row.as_dict(),counts={}) for row in rows]
+
+    def get_project(self, project_id: str, *, include_counts: bool = True) -> ProjectRecord | None:
         self.ensure_storage_exists()
         rows = self._session.sql(
             f"SELECT * FROM {self._projects_table} "
@@ -1380,7 +1391,7 @@ class ProjectService:
         ).collect()
         if not rows:
             return None
-        return self._project_from_row(rows[0].as_dict(), counts=self._project_counts().get(project_id, {}))
+        return self._project_from_row(rows[0].as_dict(), counts=self._project_counts().get(project_id, {}) if include_counts else {})
 
     def list_project_attributes(self, project_id: str) -> list[ProjectAttributeRecord]:
         self.ensure_storage_exists()

@@ -92,6 +92,7 @@ class ServiceConnection:
         self._lock = threading.RLock()
         self._client = None
         self._closed = False
+        self._close_lock = threading.Lock()
         self._transaction = False
         self._failed: ServiceConnectionError | None = None
         self._lease_check: Callable[[], None] | None = None
@@ -145,6 +146,17 @@ class ServiceConnection:
             self._failed = None
 
     def execute(self, operation_fn, *, operation: str, read_only: bool = False, transaction_command: str = ''):
+        started=time.perf_counter()
+        with self._lock:
+            acquired=time.perf_counter()
+            try:
+                return self._execute(operation_fn,operation=operation,read_only=read_only,transaction_command=transaction_command)
+            finally:
+                self.last_timing={'session_queue_ms':round((acquired-started)*1000,2),
+                                  'execution_ms':round((time.perf_counter()-acquired)*1000,2)}
+                logger.info('Deep control timing purpose=%s operation=%s run_id=%s timings=%s',self.purpose,operation,self.run_id,self.last_timing)
+
+    def _execute(self, operation_fn, *, operation: str, read_only: bool = False, transaction_command: str = ''):
         with self._lock:
             if self._closed:
                 raise ServiceConnectionError(self.purpose, operation)
@@ -182,8 +194,21 @@ class ServiceConnection:
     def _put_stream(self, *args, **kwargs):
         return self.execute(lambda session: session.file.put_stream(*args, **kwargs), operation='stage_write')
 
-    def close(self):
-        # Wait for the current operation. Never close a session in use.
-        with self._lock:
-            self._closed = True
-            self._discard()
+    def close(self, timeout: float = 5.0):
+        # Mark unusable immediately. A daemon owns final closure after active I/O
+        # releases the lock; the worker never closes a session concurrently.
+        with self._close_lock:
+            done = getattr(self, '_close_done', None)
+            if done is None:
+                done = threading.Event()
+                self._close_done = done
+                self._closed = True
+                def finish():
+                    try:
+                        with self._lock:
+                            self._discard()
+                    finally:
+                        done.set()
+                threading.Thread(target=finish, name='deep-service-close', daemon=True).start()
+        done.wait(max(0.0, timeout))
+        return done.is_set()

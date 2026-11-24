@@ -814,7 +814,7 @@ def resolve_worker_oauth_context(
         raise
 
 
-def delegated_session_guard(session_id, owner, role, token, settings, *, interval_seconds=5):
+def delegated_session_guard(session_id, owner, role, token, settings, *, interval_seconds=5, record_reader=None):
     """Bounded revocation checks at model/tool boundaries; no token fallback.
 
     A rotated token requires rebuilding caller clients at the retained checkpoint,
@@ -831,7 +831,7 @@ def delegated_session_guard(session_id, owner, role, token, settings, *, interva
             now = time.monotonic()
             if checked_at is not None and now - checked_at < interval_seconds:
                 return
-            current = _session_select_row(session_id, settings)
+            current = record_reader(session_id) if record_reader is not None else _session_select_row(session_id, settings)
             if (current is None or not current.is_active
                     or current.snowflake_user.casefold() != owner.casefold()
                     or current.snowflake_role != role

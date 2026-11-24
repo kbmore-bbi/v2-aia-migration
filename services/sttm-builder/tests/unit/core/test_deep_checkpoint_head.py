@@ -29,15 +29,18 @@ def test_pending_plan_evidence_survives_restart_without_becoming_validated():
         item=object.__new__(CapabilityRegistry)
         item._knowledge=knowledge;item._active_run_id='run'
         item._validated_supervisor_plan=None;item._prepared_plan_candidate=None
+        item._pending_supervisor_plan=None
         item._prepared_plan_candidates={};item._prepared_plan_review=None
         return item
     before=registry()
     before._prepared_plan_candidate={'source_preparation':{'driving_source':'DB.S.T'}}
+    before._pending_supervisor_plan={'source_preparation':{'driving_source':'DB.S.T'},'auto_map':{'mapping_evidence':[{'target_column':'TYPE','transformation':"'Automatic'"}]}}
     before._prepared_plan_review={'unresolved':['missing approved Value'],'plan_candidate':before._prepared_plan_candidate}
     before._persist_plan_state()
     after=registry();after._restore_plan_state('run')
     assert after._prepared_plan_candidate==before._prepared_plan_candidate
     assert after._prepared_plan_review==before._prepared_plan_review
+    assert after._pending_supervisor_plan==before._pending_supervisor_plan
     assert after._validated_supervisor_plan is None
     foreign=registry();foreign._restore_plan_state('another-run')
     assert foreign._prepared_plan_candidate is None

@@ -35,15 +35,9 @@ def _exception_chain_contains(error: BaseException, expected: type[BaseException
 
 def _budget_phase_made_progress(run: Any) -> bool:
     grant = run.budget_grants[-1] if run.budget_grants else {}
-    if run.model_calls_used > int(grant.get("model_offset", 0)):
-        return True
-    if run.tool_calls_used > int(grant.get("tool_offset", 0)):
-        return True
-    category_offsets = dict(grant.get("category_offsets") or {})
-    return any(
-        int(used or 0) > int(category_offsets.get(category, 0) or 0)
-        for category, used in dict(run.category_usage or {}).items()
-    )
+    prior = int(dict(grant.get('category_offsets') or {}).get('meaningful_progress',0))
+    return int(dict(run.category_usage or {}).get('meaningful_progress',0)) > prior
+
 
 
 def _validated_high_confidence_candidates(
@@ -460,6 +454,12 @@ class AgentWorker:
                 "manifest_version": run.manifest_version,
                 "cancel_requested": bool(run.cancel_requested_at),
             }
+            if answered:
+                # This provenance comes from the stored question/choices, never
+                # a browser-supplied context field or free-text answer.
+                trusted_workflow_input['answered_question']={
+                    'category':answered.category,'subject_keys':list(answered.subject_keys),
+                    'choices':[choice.model_dump(mode='json') for choice in answered.choices]}
             if runtime is not None:
                 runtime_result = runtime.invoke(
                     RuntimeInvocation(
@@ -497,6 +497,22 @@ class AgentWorker:
                 run.completed_at = datetime.now(UTC)
                 self.repository.save_run_owned(run)
                 self.service.emit(run, "run.cancelled", "cancelled", "Migration run cancelled at a safe boundary.")
+                return True
+            if str(result.get('status') or '') == 'FAILED':
+                # Runtime preparation failures are not successful review results.
+                # The runtime checkpoint and trace retain completed research.
+                run.status = RunStatus.FAILED
+                run.error_code = str(result.get('error_code') or 'deep_preparation_failed')
+                run.safe_error = str(result.get('assistant_message') or 'Preparation failed; completed findings are retained.')[:1000]
+                run.completed_at = datetime.now(UTC)
+                step.status = StepStatus.FAILED
+                step.error_code = run.error_code
+                step.safe_summary = run.safe_error
+                step.completed_at = run.completed_at
+                self.repository.save_step(step)
+                self.repository.save_run_owned(run)
+                self.service.emit(run, 'run.failed', 'failed', run.safe_error,
+                    data={'error_code':run.error_code,'diagnostic_ref':f'run:{run.run_id}'})
                 return True
             interrupts = result.get("__interrupt__") if isinstance(result, dict) else None
             # A read-only explanation cannot enqueue draft commands.
@@ -865,7 +881,12 @@ class AgentWorker:
             service_error = next((item for item in exception_chain(exc) if isinstance(item, ServiceConnectionError)), None)
             if service_error is not None or service_failure:
                 heartbeat_stop.set()
-                heartbeat_thread.join()
+                heartbeat_thread.join(timeout=2)
+                if heartbeat_thread.is_alive():
+                    # The connection remains owned by the active heartbeat.
+                    # Do not recover/close it concurrently with its SQL.
+                    raise ServiceConnectionError('heartbeat','shutdown',uncertain=True)
+
                 if self._service_connection_recovery is None:
                     raise
                 self._service_connection_recovery(run)

@@ -71,8 +71,10 @@ function load(context) {
   const one = projects.listProjectAttributes('P');
   const two = projects.listProjectAttributes('P');
   assert.equal(requests.length,1);
+  const freshConcurrent = projects.listProjectAttributes('P', undefined, {bypassCache:true});
+  assert.equal(requests.length,1,'Fresh readers must coalesce the same in-flight request');
   requests[0].resolve([{attribute_name:'VALUE'}]);
-  const [first,second] = await Promise.all([one,two]);
+  const [first,second] = await Promise.all([one,two,freshConcurrent]);
   first[0].attribute_name = 'modified';
   assert.equal(second[0].attribute_name,'VALUE');
   const refreshed = projects.listProjectAttributes('P');

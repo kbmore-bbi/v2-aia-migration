@@ -115,4 +115,27 @@ def test_proposal_scope_preserves_cte_outputs_quoted_case_and_ambiguous_tables()
     assert not proposal_reference_in_scope('DB.S."mixed.table".ID',tables,set())
     assert proposal_reference_in_scope('C.NUMERIC_CENTS',tables,{'C.NUMERIC_CENTS'})
     assert not proposal_reference_in_scope('C.UNKNOWN',tables,{'C.NUMERIC_CENTS'})
-    assert not proposal_reference_in_scope('src:DB.S.T.ID',tables,set())
+    assert proposal_reference_in_scope('src:DB.S.T.ID',tables,set())
+    assert not proposal_reference_in_scope('src:OTHER.S.T.ID',tables,set())
+
+
+def test_current_verified_columns_expand_only_real_cte_wildcard_outputs():
+    from app.agent_tools.source_readiness import declared_derived_bindings,proposal_reference_in_scope
+    definition={'name':'PARSED','id':'cte_current','alias':'parsed_current',
+                'sql':'SELECT t.*, TRY_TO_NUMBER(t.CENTS) AS AMOUNT FROM DB.S.T t'}
+    columns={'DB.S.T':{'ID':'NUMBER','AUTO_CALCULATED':'VARCHAR','CENTS':'VARCHAR'}}
+    outputs=declared_derived_bindings([definition],{'DB.S.T'},verified_source_columns=columns)
+    assert 'PARSED.AUTO_CALCULATED' in outputs
+    assert proposal_reference_in_scope('parsed_current.AUTO_CALCULATED',{'DB.S.T'},outputs)
+    assert not proposal_reference_in_scope('PARSED.INVENTED',{'DB.S.T'},outputs)
+    assert 'PARSED.AUTO_CALCULATED' not in declared_derived_bindings([definition],{'DB.S.T'})
+
+
+def test_plan_proposals_resolve_current_alias_and_citation_without_foreign_rebinding():
+    from app.agent_tools.source_readiness import resolve_proposal_reference
+    from app.core.workspace_snapshot import relation_alias_for
+    table='DB.S.NOTE';alias=relation_alias_for(table)
+    assert resolve_proposal_reference(alias+'.ACTIVITY',{table},set())==table+'.ACTIVITY'
+    assert resolve_proposal_reference('src:'+alias+'.ACTIVITY',{table},set())==table+'.ACTIVITY'
+    assert resolve_proposal_reference('src:foreign.ACTIVITY',{table},set()) is None
+    assert resolve_proposal_reference('NOTE.ID',{'DB.S.NOTE','DB.OTHER.NOTE'},set()) is None

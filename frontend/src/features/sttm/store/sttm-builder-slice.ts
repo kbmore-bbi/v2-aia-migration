@@ -140,6 +140,15 @@ function authoredSqlKeyFromState(state: SttmBuilderState): string {
   });
 }
 
+/** Display-only baseline. Never an execution/validation proof. */
+export function compiledSqlDisplayKey(state: SttmBuilderState): string {
+  return JSON.stringify([state.activeProjectId, state.activeSttmId, state.sourceQuerySql, authoredSqlKeyFromState(state)]);
+}
+export function selectRetainedCompiledSql(state: SttmBuilderState): string | null {
+  return state.compiledMappingDisplayKey === compiledSqlDisplayKey(state)
+    ? state.compiledMappingScriptSql || state.compiledMappingPreviewSql || null : null;
+}
+
 /** Authored SQL is authoritative only while the workspace still matches its key. */
 export function selectAuthoredSqlIsCurrent(state: SttmBuilderState): boolean {
   return authoredSqlIsCurrent(state.mappingSql, state.authoredSqlSemanticKey, {
@@ -1857,6 +1866,7 @@ export type SttmBuilderState = {
   compiledMappingSql: string;
   compiledMappingPreviewSql: string;
   compiledMappingContextHash: string | null;
+  compiledMappingDisplayKey?: string | null;
   // Workspace signature (see mapping-validation.ts) of the last Compile & Validate that
   // the backend reported as execution-ready. Publishing requires it to match the current
   // workspace. Persisted through the snapshot's validation_history.
@@ -2134,6 +2144,7 @@ export type PersistedSttmBuilderSession = {
   compiledMappingSql: string;
   compiledMappingPreviewSql: string;
   compiledMappingContextHash: string | null;
+  compiledMappingDisplayKey?: string | null;
   sqlValidatedSignature?: string | null;
   sourceValidation?: SourceValidation | null;
   validationValuesSignature?: string | null;
@@ -4650,6 +4661,15 @@ export const sttmBuilderSlice = createSlice({
   name: "sttmBuilder",
   initialState,
   reducers: {
+    recordSqlAssistantSummary: (state, action: PayloadAction<{id: string; content: string}>) => {
+      if (!action.payload.content.trim()) return;
+      const existing = state.chatMessages.find(message => message.id === action.payload.id);
+      const latestSqlMessage = [...state.chatMessages].reverse().find(message => message.id?.startsWith("sql-result:"));
+      if (existing?.content === action.payload.content || action.payload.id.startsWith("sql-result:") && latestSqlMessage?.content === action.payload.content) return;
+      if (existing) { existing.content = action.payload.content; existing.status = "completed"; }
+      else state.chatMessages.push({id: action.payload.id, role: "assistant", content: action.payload.content, status: "completed"});
+      state.assistantUnreadCount += 1;
+    },
     clearAssistantSignalsForContext: (state) => {
       state.assistantSignals = [];
       state.assistantInferences = [];
@@ -5879,6 +5899,7 @@ export const sttmBuilderSlice = createSlice({
       state.compiledMappingReady = action.payload.ready ?? false;
       state.compiledMappingPreviewSql = action.payload.previewSql;
       state.compiledMappingContextHash = action.payload.contextHash;
+      state.compiledMappingDisplayKey = compiledSqlDisplayKey(state);
       if (action.payload.explainValidated && action.payload.ready && action.payload.validationContext === selectionValidationSignature(state)) {
         for (const proof of action.payload.validatedRows ?? []) {
           const row = state.mappings.find(item => item.id === proof.id);
@@ -6188,8 +6209,8 @@ export const sttmBuilderSlice = createSlice({
                     t.row_count !== null && t.row_count !== undefined
                       ? String(t.row_count)
                       : "--",
-                  columns: t.column_count ?? hydrated?.columns ?? 0,
-                  columnItems: existing?.columnItems ?? hydrated?.columnItems ?? [],
+                  columns: t.column_count && t.column_count > 0 ? t.column_count : Math.max(existing?.columns ?? 0, hydrated?.columns ?? 0),
+                  columnItems: existing?.columnItems?.length ? existing.columnItems : hydrated?.columnItems ?? [],
                 };
               },
             );
@@ -6234,7 +6255,11 @@ export const sttmBuilderSlice = createSlice({
               ? [...flatTables, selectedTarget]
               : flatTables;
           state.targetInfo = { dbName: databaseName, schemaName };
-          state.targetAttributeGroup = null;
+          // A catalog listing may finish after the selected target's column
+          // request. Keep that current contract instead of blanking it again.
+          if (!selectedTarget || state.targetAttributeGroup?.qualifiedName !== selectedTarget.qualifiedName) {
+            state.targetAttributeGroup = null;
+          }
           state.mappingSuggestions = [];
           state.agentThreadId = null;
           state.agentPhysicalThreadSegment = null;
@@ -7536,6 +7561,7 @@ export const sttmBuilderSlice = createSlice({
             ? `${routeBase}/mapping`
             : routeBase;
 
+        state.compiledMappingDisplayKey = state.compiledMappingPreviewSql.trim() ? compiledSqlDisplayKey(state) : null;
         state.openSttmStatus = 'success';
         state.openSttmTargetPage = targetPage;
         state.openSttmErrorMessage = null;
@@ -7555,6 +7581,7 @@ export const sttmBuilderSlice = createSlice({
 });
 
 export const {
+  recordSqlAssistantSummary,
   setSourceValidation,
   setValidationValuesSignature,
   clearAssistantSignalsForContext,

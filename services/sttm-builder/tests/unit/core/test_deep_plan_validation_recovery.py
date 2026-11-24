@@ -69,11 +69,11 @@ def test_three_rejected_plan_corrections_stop_before_another_model_turn():
         effort=EffortLevel.MEDIUM, workflow_input={"run_mode": "plan", "intent": "NEW_MIGRATION_TASK"},
     ))
     assert repeating.calls == 3
-    assert result.status == "NEEDS_REVIEW"
+    assert result.status == "FAILED"
     assert "plan.validation_stalled" in traces
     assert runtime._workflow_result is None
     assert runtime._registry.validated_supervisor_plan is None
-    assert result.workflow_state["review_items"][0]["details"]["attempts"] == 3
+    assert result.workflow_state["error_details"]["attempts"] == 3
 
 
 def test_successful_validation_clears_the_failure_boundary():
@@ -195,7 +195,9 @@ def test_explicit_single_target_and_its_alias_reach_governed_handoff():
     )
     source = 'DB.SRC.SOURCE'
     target = 'DB.TGT.TARGET'
-    runtime._registry.validate_prepared_plan = lambda: {"status": "succeeded"}
+    def redundant_validation():
+        raise AssertionError('The already validated server plan must not repeat current-contract SQL')
+    runtime._registry.validate_prepared_plan = redundant_validation
     calls = []
     def governed(_):
         calls.append('governed')
@@ -438,7 +440,7 @@ def test_idle_decisions_without_provider_message_ids_are_still_bounded():
     runtime._agent=Agent()
     runtime.invoke(RuntimeInvocation(run_id='no-message-id',thread_id='no-message-id',prompt='Prepare the mapping plan',
         effort=EffortLevel.MEDIUM,workflow_input={'run_mode':'plan','intent':'NEW_MIGRATION_TASK'}))
-    assert lengths==[3]
+    assert lengths==[2]
 
 
 def test_user_plan_edit_restores_legacy_text_and_structured_feedback():
@@ -448,3 +450,102 @@ def test_user_plan_edit_restores_legacy_text_and_structured_feedback():
     current = {"category": "user_alternative", "feedback": "Use the second verified join"}
     assert _revision_request(current) == current
     assert _revision_request(None) == {}
+
+
+def test_complete_plan_retires_checkpointed_join_research_request():
+    from types import SimpleNamespace
+    seen=[]
+    graph=SimpleNamespace(invoke=lambda value, **kwargs: seen.append(value) or {'status':'AWAITING_CONFIRMATION'})
+    runtime=DeepAgentsRuntime(model=Model(responses=[AIMessage(content='unused')]),
+        migration_graph=graph, budget=ExecutionBudget(model_limit=8,tool_limit=20))
+    runtime._active_invocation=RuntimeInvocation(run_id='full-plan',thread_id='full-plan',
+        prompt='Plan the mapping',effort=EffortLevel.MEDIUM,workflow_input={
+            'run_mode':'plan','authorized_source_scope':['DB.S.SOURCE'],
+            'research_clarification':{'require_supervisor_completion':True}})
+    runtime._execute_workflow_with_scope(['DB.T.TARGET'],[],{
+        '_deep_supervisor_validated':True,'source_preparation':{
+            'driving_source':'DB.S.SOURCE','target_table':'DB.T.TARGET'}})
+    assert seen[0]['research_clarification']=={}
+    assert seen[0]['run_mode']=='plan'
+
+
+def test_synchronously_resolved_join_advances_updated_candidate_to_plan_checkpoint():
+    from types import SimpleNamespace
+    runtime=DeepAgentsRuntime(model=Model(responses=[AIMessage(content='unused')]),
+        migration_graph=build_migration_graph(),budget=ExecutionBudget(model_limit=8,tool_limit=30))
+    runtime._active_invocation=RuntimeInvocation(run_id='join-complete',thread_id='join-complete',
+        prompt='Plan the full mapping',effort=EffortLevel.MEDIUM,
+        workflow_input={'run_mode':'plan','authorized_source_scope':['DB.S.SOURCE']})
+    review={'target_table':'DB.T.TARGET','unresolved':['Current relationship evidence has no join path: DB.S.USERS'],
+        'plan_candidate':{'source_preparation':{'driving_source':'DB.S.SOURCE','supporting_sources':['DB.S.USERS']}}}
+    calls=[]
+    def clarify(*args):
+        calls.append('clarify')
+        # The existing graph resolved and checked the join, but requires the
+        # complete candidate to pass the normal host validator before handoff.
+        runtime._workflow_result=None
+        return {'status':'PLAN_REVISION_REQUIRED','plan_revision_request':{'category':'complete_requested_design'}}
+    runtime._execute_workflow_with_scope=clarify
+    def validate():
+        calls.append('validate')
+        runtime._registry._prepared_plan_review=None
+        return {'status':'succeeded'}
+    runtime._registry.validate_prepared_plan=validate
+    def checkpoint(_):
+        calls.append('checkpoint')
+        runtime._workflow_result={'status':'AWAITING_CONFIRMATION','__interrupt__':[{'category':'plan_approval'}]}
+    runtime._invoke_compiled_workflow=checkpoint
+    assert runtime._offer_source_research_checkpoint(review)
+    assert calls==['clarify','validate','checkpoint']
+    assert runtime._workflow_result['__interrupt__'][0]['category']=='plan_approval'
+    assert runtime._budget.snapshot()[0]==0
+
+
+@pytest.mark.parametrize('change,expected',[({},True),({'is_driving_source':False},False),({'sql':'SELECT ID FROM DB.S.BASE WHERE ACTIVE'},None)])
+def test_unchanged_prepared_cte_keeps_its_known_driver_role(change,expected):
+    from app.agent_tools.capability_registry import _normalize_source_preparation
+    cte={'id':'cte-one','name':'PREPARED','sql':'SELECT ID FROM DB.S.BASE','base_source_tables':['DB.S.BASE']}
+    prepared={'driving_source':'DB.S.BASE','derived_sources':[{**cte,'is_driving_source':True}]}
+    submitted={'driving_source':'DB.S.BASE','derived_sources':[{**cte,**change}]}
+    actual=_normalize_source_preparation(submitted,prepared_source=prepared)
+    assert actual['derived_sources'][0].get('is_driving_source') is expected
+    assert 'is_driving_source' not in cte
+
+
+def test_readable_current_target_reference_preserves_changed_rule_and_other_targets():
+    registry=CapabilityRegistry(context_provider=lambda:{},workflow_executor=lambda *_:{},workbench=None,
+        budget=ExecutionBudget(model_limit=8,tool_limit=20))
+    registry._active_run_id='current'
+    original={'source_preparation':{'target_table':'DB.T.TARGET'},'auto_map':{'target_columns':['ID','TYPE'],
+        'mapping_evidence':[{'target_column':'ID','source_columns':['DB.S.BASE.ID']},
+            {'target_column':'TYPE','source_columns':['DB.S.BASE.FLAG'],'evidence_source':'historical_precedent',
+             'transformation':"CASE WHEN FLAG THEN 'old' ELSE 'legacy' END"}]}}
+    registry._prepared_plan_candidate=original
+    registry._prepared_plan_candidates={'DB.T.TARGET':{**original}}
+    rule="CASE WHEN FLAG THEN 'Automatic' ELSE 'Manual' END"
+    complete=registry._materialize_plan_submission({'prepared_plan_ref':'prepared_evidence:DB.T.TARGET',
+        'changes':{'auto_map':{'mapping_evidence':[{'target_column':'TYPE','transformation':rule}]}}})
+    assert len(complete['auto_map']['mapping_evidence'])==2
+    assert complete['auto_map']['mapping_evidence'][0]==original['auto_map']['mapping_evidence'][0]
+    assert complete['auto_map']['mapping_evidence'][1]['transformation']==rule
+    assert complete['auto_map']['mapping_evidence'][1]['mandatory'] is True
+    assert complete['auto_map']['mapping_evidence'][1]['evidence_source']=='current_plan'
+    assert original['auto_map']['mapping_evidence'][1]['transformation']!=rule
+    with pytest.raises(ValueError):
+        registry._materialize_plan_submission({'prepared_plan_ref':'prepared_evidence:OTHER.T.TARGET'})
+    with pytest.raises(ValueError):
+        registry._materialize_plan_submission({'prepared_plan_ref':'prepared_evidence:DB.T.TARGET',
+            'changes':{'auto_map':{'mapping_evidence':[{'target_column':'FOREIGN'}]}}})
+
+
+def test_join_repair_preserves_pending_model_choices_only_for_the_same_current_scope():
+    from copy import deepcopy
+    registry=CapabilityRegistry(context_provider=lambda:{},workflow_executor=lambda *_:{},workbench=None,
+        budget=ExecutionBudget(model_limit=8,tool_limit=20))
+    source={'target_table':'DB.T.TARGET','driving_source':'DB.S.BASE','supporting_sources':['DB.S.NOTE']}
+    registry._prepared_plan_candidate={'source_preparation':source,'auto_map':{'mapping_evidence':[{'transformation':"'old'"}]}}
+    proposed={'source_preparation':deepcopy(source),'auto_map':{'mapping_evidence':[{'transformation':"'Automatic'"}]}}
+    registry._pending_supervisor_plan=proposed
+    assert registry._candidate_for_join_repair()['auto_map']==proposed['auto_map']
+    proposed['source_preparation']['target_table']='OTHER.T.TARGET'
+    assert registry._candidate_for_join_repair()['auto_map']==registry._prepared_plan_candidate['auto_map']

@@ -204,7 +204,7 @@ class CortexSpecialistAdapter:
     def source_mapping(self, request: SpecialistRequest) -> SpecialistResponse:
         return self._invoke(self._source_mapping_agent, "source_mapping", request)
 
-    def transformation_rule(self, request: SpecialistRequest) -> SpecialistResponse:
+    def transformation_rule(self, request: SpecialistRequest, *, before_call=None) -> SpecialistResponse:
         from concurrent.futures import ThreadPoolExecutor
         from app.core.agent_payload_budget import AgentPayloadBudgetError
         groups = [request.target_columns[index:index + 8] for index in range(0, len(request.target_columns), 8)]
@@ -218,7 +218,36 @@ class CortexSpecialistAdapter:
                 'target_mapping_patterns': [row for row in request.target_mapping_patterns if str(row.get('target_column') or '').upper() in selected],
             })
             try:
-                return self._invoke(self._transformation_rule_agent, 'transformation_rule', scoped)
+                if before_call:before_call('cortex_agent.transformation_rule')
+                try:
+                    response=self._invoke(self._transformation_rule_agent,'transformation_rule',scoped)
+                except MalformedAgentResultError:
+                    response=SpecialistResponse()
+                requested={column.upper():column for column in columns}
+                from collections import Counter
+                counts=Counter(item.target_column.upper() for item in response.decisions)
+                good=[item.model_copy(update={'target_column':requested[item.target_column.upper()]})
+                      for item in response.decisions if item.target_column.upper() in requested
+                      and counts[item.target_column.upper()]==1]
+                returned={item.target_column for item in good}
+                missing=[column for column in columns if column not in returned]
+                if missing:
+                    # A returned malformed/omitted answer is a known completed
+                    # operation. Repair only these targets once; transport errors
+                    # remain outside this handler and never authorize replay.
+                    repair=scoped.model_copy(update={'target_columns':missing,
+                        'current_mapping_rows':[row for row in scoped.current_mapping_rows if str(row.get('target_column') or '').upper() in {name.upper() for name in missing}],
+                        'original_request':(scoped.original_request or '')+' Return only a valid JSON data.result.rules array for the requested targets, with exact target_attribute, scalar SQL rule, rule_candidate_id and numeric confidence_score. No prose-only answer.'})
+                    if before_call:before_call('cortex_agent.transformation_rule.repair')
+                    try:
+                        fixed=self._invoke(self._transformation_rule_agent,'transformation_rule',repair)
+                        repaired=Counter(item.target_column.upper() for item in fixed.decisions)
+                        good.extend(item.model_copy(update={'target_column':requested[item.target_column.upper()]})
+                            for item in fixed.decisions if item.target_column.upper() in {name.upper() for name in missing}
+                            and repaired[item.target_column.upper()]==1)
+                        response.raw_trace_ids.extend([ref for ref in [fixed.raw_trace_id,*fixed.raw_trace_ids] if ref])
+                    except MalformedAgentResultError:pass
+                return complete_transformation_response(response.model_copy(update={'decisions':good}),columns)
             except AgentPayloadBudgetError:
                 # This exception precedes POST. Only undispatched work splits;
                 # uncertain transport/model calls are never replayed here.
@@ -327,11 +356,10 @@ class CortexSpecialistAdapter:
         transformed = SpecialistResponse()
         if complex_columns and transform:
             try:
-                before_call("cortex_agent.transformation_rule")
                 transformed = self.transformation_rule(request.model_copy(update={"target_columns": complex_columns,
                     "target_mapping_patterns": [item for item in request.target_mapping_patterns
                         if str(item.get("target_column") or "").upper() in {c.upper() for c in complex_columns}],
-                    "current_mapping_rows": [d.model_dump(mode="json") for d in merged.decisions]}))
+                    "current_mapping_rows": [d.model_dump(mode="json") for d in merged.decisions]}), before_call=before_call)
                 transformed = complete_transformation_response(transformed, complex_columns)
             except MalformedAgentResultError:
                 transformed = SpecialistResponse(decisions=[SpecialistDecision(
@@ -408,9 +436,12 @@ class CortexSpecialistAdapter:
                         if specialty == "source_mapping" else
                         self._parse_transformation_response(raw, text, request))
         except (MalformedAgentResultError, TypeError, ValidationError) as exc:
-            raise MalformedAgentResultError(
-                f"{specialty} agent returned invalid structured output"
-            ) from exc
+            error=MalformedAgentResultError(f"{specialty} agent returned invalid structured output")
+            error.diagnostic_ref=thread_id
+            import logging
+            logging.getLogger(__name__).warning('Deep specialist response invalid specialty=%s targets=%s thread_ref=%s response_type=%s text_chars=%d reason=%s',
+                specialty,len(request.target_columns),thread_id,type(raw).__name__,len(text or ''),type(exc).__name__)
+            raise error from exc
         if response.raw_trace_id is None:
             response.raw_trace_id = thread_id
         return response
@@ -512,21 +543,32 @@ class CortexSpecialistAdapter:
             pass
         candidates: list[Any] = [raw, text]
         rules: list[dict[str, Any]] = []
-        for _ in range(16):
-            if not candidates:
-                break
-            candidate = candidates.pop(0)
-            if isinstance(candidate, str):
-                try:
-                    candidates.append(json.loads(candidate))
-                except json.JSONDecodeError:
-                    for block in re.findall(r"```(?:json)?\s*([\s\S]*?)```", candidate, re.I):
-                        candidates.append(block)
-            elif isinstance(candidate, dict):
-                if isinstance(candidate.get("rules"), list):
-                    rules = [item for item in candidate["rules"] if isinstance(item, dict)]
+        inspected=0
+        while candidates and inspected<64:
+            candidate=candidates.pop(0)
+            if candidate is None:continue
+            inspected+=1
+            if isinstance(candidate,str):
+                blocks=re.findall(r"```(?:json)?\s*([\s\S]*?)```",candidate,re.I)
+                parsed=False
+                for block in [candidate,*blocks]:
+                    try:value=json.loads(block)
+                    except (ValueError,TypeError):continue
+                    candidates.append(value);parsed=True
+                if not parsed and len(candidate)<2_000_000:
+                    decoder=json.JSONDecoder()
+                    for match in re.finditer(r"\{",candidate):
+                        try:value,_=decoder.raw_decode(candidate,match.start())
+                        except ValueError:continue
+                        if isinstance(value,dict) and any(key in value for key in ('rules','data','result')):
+                            candidates.append(value);break
+            elif isinstance(candidate,list):candidates.extend(candidate)
+            elif isinstance(candidate,dict):
+                if isinstance(candidate.get('rules'),list):
+                    rules=[item for item in candidate['rules'] if isinstance(item,dict)]
                     break
-                candidates.extend(candidate.get(key) for key in ("data", "result", "response", "output"))
+                candidates.extend(candidate.get(key) for key in
+                    ('structured_output','data','result','response','output','content','text'))
         if not rules:
             raise MalformedAgentResultError("Transformation agent returned no Workbench rules")
         requested = {column.upper(): column for column in request.target_columns}
@@ -537,12 +579,16 @@ class CortexSpecialistAdapter:
             expression = str(item.get("rule") or "").strip()
             if not target or not expression:
                 continue
+            try:
+                confidence=float(item.get('confidence') if item.get('confidence') is not None else
+                    item.get('confidence_score') if item.get('confidence_score') is not None else 0.5)
+                if not 0<=confidence<=1:confidence=0.5
+            except (ValueError,TypeError):confidence=0.5
             decisions.append(SpecialistDecision(
                 target_column=target, decision="mapped", expression=expression,
                 # The Workbench rule contract carries no score; start neutral and
                 # let evidence scoring (column_confidence) decide.
-                confidence=float(item.get("confidence") if item.get("confidence") is not None else
-                                 item.get("confidence_score") if item.get("confidence_score") is not None else 0.5),
+                confidence=confidence,
                 source_columns=list(item.get("source_dependencies") or []),
                 decision_reason=str(item.get("description") or "Workbench transformation rule candidate"),
                 evidence_ids_used=list(item.get("used_inference_ids") or [])
@@ -628,44 +674,60 @@ class CortexSpecialistAdapter:
         mappings, _message, _warnings, error = _parse_mapping_response(text)
         if error or not mappings:
             raise MalformedAgentResultError("Source mapping agent returned no Workbench mappings")
-        allowed = {table.upper(): {str(column).split(".")[-1].upper() for column in columns}
-                   for table, columns in request.allowed_source_columns.items()}
-
-        # Only persisted, validated derived outputs present in the compiler
-        # graph may extend the physical contracts. A proposed CTE name alone
-        # is never evidence that its columns exist.
+        from app.core.automap_fast_context import _reference_key
         from app.core.workspace_snapshot import derived_reference_prefix
-        derived_aliases: dict[str, str] = {}
-        graph_nodes = {str(node.get("relation_id")): node
-                       for node in request.compiler_relation_graph.get("nodes") or []}
+        from app.agent_tools.catalog_discovery import identifier_parts, quote_identifier
+
+        def key(value):
+            from sqlglot import parse, exp
+            from sqlglot.errors import ParseError, TokenError
+            try:
+                trees=parse(value,read='snowflake')
+                if len(trees)==1 and isinstance(trees[0],exp.Column) and len(trees[0].parts)==1:
+                    part=trees[0].parts[0]
+                    return (part.name if part.args.get('quoted') else part.name.upper(),) if isinstance(part,exp.Identifier) else ()
+                return tuple(_reference_key(value))
+            except (ValueError,TypeError,ParseError,TokenError):return ()
+        def column_sql(value):
+            text=str(value)
+            return text if re.fullmatch(r"[A-Z_][A-Z0-9_$]*",text) else quote_identifier(text)
+        graph_nodes=list(request.compiler_relation_graph.get("nodes") or [])
+        bindings=[]
+        for table,columns in request.allowed_source_columns.items():
+            table_key=tuple(identifier_parts(table))
+            nodes=[node for node in graph_nodes if node.get('kind')=='PHYSICAL_TABLE'
+                   and ((tuple(identifier_parts(node['table'])) if node.get('table') else ()) or tuple(identifier_parts(node.get('relation_id'))))==table_key]
+            for node in nodes or [{}]:
+                qualifier=str(node.get('alias') or table) if len(nodes)>1 else table
+                aliases={value for value in (table,node.get('relation_id'),node.get('alias')) if value}
+                alias_keys={key(alias+'.__COL')[:-1] for alias in aliases}
+                for column in columns:
+                    ref=f"{qualifier}.{column_sql(column)}"
+                    bindings.append((ref,key(ref)[-1:],alias_keys))
         for derived in request.derived_outputs:
-            node = graph_nodes.get(str(derived.get("id")))
-            if not node or node.get("kind") != "DERIVED_SOURCE":
-                continue
-            prefix = derived_reference_prefix(str(derived.get("name") or ""))
-            if not prefix:
-                continue
-            outputs = {str(column.get("name") or "").upper()
-                       for column in node.get("output_columns") or [] if isinstance(column, dict)} - {""}
-            allowed[prefix.upper()] = outputs
-            for alias in (prefix, derived.get("id"), derived.get("alias"), node.get("alias"), derived.get("physical_view_name")):
-                if alias:
-                    derived_aliases[str(alias).upper()] = prefix.upper()
+            node=next((node for node in graph_nodes if str(node.get('relation_id'))==str(derived.get('id'))
+                       and node.get('kind')=='DERIVED_SOURCE'),None)
+            if not node:continue
+            prefix=derived_reference_prefix(str(derived.get('name') or ''))
+            if not prefix:continue
+            prefix=prefix.upper()
+            aliases={str(value) for value in (prefix,derived.get('id'),derived.get('alias'),node.get('alias'),derived.get('physical_view_name')) if value}
+            alias_keys={key(alias+'.__COL')[:-1] for alias in aliases}
+            for column in node.get('output_columns') or []:
+                if not isinstance(column,dict) or not column.get('name'):continue
+                ref=f"{prefix}.{column_sql(column['name'])}"
+                bindings.append((ref,key(ref)[-1:],alias_keys))
 
         def resolve(ref: str) -> str | None:
-            token = ref.strip().strip('"').upper()
-            if not token:
-                return None
-            parts = token.split(".")
-            column = parts[-1]
-            table_hint = ".".join(parts[:-1])
-            if table_hint in derived_aliases:
-                prefix = derived_aliases[table_hint]
-                return f"{prefix}.{column}" if column in allowed[prefix] else None
-            matches = [f"{table}.{column}" for table, names in allowed.items()
-                       if column in names and (not table_hint or table == table_hint or
-                                               table.endswith("." + table_hint))]
-            return matches[0] if len(matches) == 1 else None
+            if not isinstance(ref,str):return None
+            citation=ref.startswith('src:')
+            parts=key(ref[4:] if citation else ref)
+            if not parts or citation and len(parts)<2:return None
+            qualifier=parts[:-1]
+            matches=[canonical for canonical,column,aliases in bindings
+                     if column==parts[-1:] and (not qualifier or any(
+                         alias and alias[-len(qualifier):]==qualifier for alias in aliases))]
+            return matches[0] if len(matches)==1 else None
 
         decisions: list[SpecialistDecision] = []
         reviews: list[dict[str, Any]] = []
@@ -679,6 +741,7 @@ class CortexSpecialistAdapter:
             rule = str(mapping.preprocessing_rule or "").strip()
             complex_rule = bool((rule and rule.lower() not in {"direct", "source", "value", "none"})
                                 or mapping.rule_intent or mapping.preprocessing_nl_rule
+                                or mapping.transformation_classification in {'complex','simple_multi_source'}
                                 or str(mapping.preprocessing_rule_type or '').lower() == 'custom')
             if mapping.mapping_mode == "constant" and mapping.constant_value is not None and not complex_rule:
                 from app.core.mapping_sql import MappingSqlService
@@ -703,7 +766,8 @@ class CortexSpecialistAdapter:
                     evidence_ids_used=list(mapping.used_inference_ids) + list(mapping.used_recommendation_ids),
                     learning_ids_used=list(mapping.used_learning_ids), mapping_classification="constant"))
                 continue
-            source_refs = list(mapping.source_attributes)
+            source_refs = list(dict.fromkeys([*mapping.source_attributes,
+                *list((mapping.rule_intent or {}).get('required_columns') or [])]))
             resolved = [resolve(value) for value in source_refs]
             valid_sources = bool(source_refs) and all(resolved)
             if not valid_sources and mapping.candidate_source_attributes:
@@ -726,9 +790,12 @@ class CortexSpecialistAdapter:
                 "NULL", "TRUE", "FALSE", "CURRENT_DATE", "CURRENT_TIMESTAMP"}
             value_rule = bool(firm_value and mapping.mapping_mode == "attribute" and not source_refs and complex_rule)
             missing = [] if valid_sources else ["current_source_contract"] if source_refs else []
-            if mode != "source" and not valid_sources and not value_rule:
+            if mode != "source" and not valid_sources and not value_rule and not complex_rule:
                 missing.append("value_or_attribute_binding")
-            mapped = (valid_sources or value_rule) and confidence > 0
+            # Scalar rules can depend only on approved Values/literals. The
+            # specialist and normal SQL/Value checks still decide readiness.
+            source_free_rule = bool(complex_rule and not source_refs)
+            mapped = (valid_sources or value_rule or source_free_rule) and confidence > 0
             reason = str(mapping.confidence_reason or mapping.unmatched_reason or
                          "Workbench source mapping candidate")
             if complex_rule and rule_is_label:
@@ -737,7 +804,7 @@ class CortexSpecialistAdapter:
                 reason = f"Provisional best candidate from Auto Map. {reason}"
             decisions.append(SpecialistDecision(target_column=target,
                 decision="mapped" if mapped else "unresolved",
-                source_columns=[str(value) for value in resolved if value],
+                source_columns=list(dict.fromkeys(str(value) for value in resolved if value)),
                 expression=rule if complex_rule and not rule_is_label else None,
                 confidence=confidence, decision_reason=reason,
                 evidence_ids_used=list(mapping.used_inference_ids) + list(mapping.used_recommendation_ids),

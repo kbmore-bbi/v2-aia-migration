@@ -29,11 +29,12 @@ import { useProjectAttributes } from '@/features/sttm/mapping/use-project-attrib
 import { buildRelationDiagnosticAliases, readablePreviewSql, formatRelationDisplayText, formatDiagnosticDisplayText, splitSourceDisplayLabel } from '@/features/sttm/mapping/relation-alias';
 import { useStore } from 'react-redux';
 import type { RootState } from '@/store/store';
-import { useAppDispatch } from '@/store/hooks';
+import { useAppDispatch, useAppSelector } from '@/store/hooks';
+import { useAiChatLayout } from '@/features/ai-agent/ai-chat-layout-context';
 import { hasMappingDefinition, rowDefinitionSignature } from '@/features/sttm/shared/row-validation-state';
 import { selectionValidationSignature } from '@/features/sttm/shared/validation-context';
 import { computeMappingValidationSignature } from '@/features/sttm/shared/mapping-validation';
-import { fetchAttributes, setSqlValidatedSignature } from '@/features/sttm/store/sttm-builder-slice';
+import { fetchAttributes, setSqlValidatedSignature, recordSqlAssistantSummary, selectRetainedCompiledSql } from '@/features/sttm/store/sttm-builder-slice';
 import { OPEN_MAPPING_TAB_STORAGE_KEY } from '@/features/sttm/shared/mapping-validation';
 import { useMappingValidationStatus } from '@/features/sttm/shared/use-mapping-validation-status';
 import { SttmNoticeDialog } from '@/features/sttm/shared/sttm-notice-dialog';
@@ -961,6 +962,10 @@ function MappingPageContent() {
     }),
     [authoredSqlContextHash, authoredSqlIsCurrent, compiledMappingContextHash, compiledMappingPreviewSql, compiledMappingSql, compiledMappingScriptSql, compiledMappingReady, compilerContextHash, generatedInsertSql, mappingPreviewSql, mappingSql, previewSql],
   );
+  // Keep the exact saved compiler SQL visible while metadata is hydrated.
+  // This display baseline does not enable execution, preview or publication.
+  const retainedCompiledSql = useAppSelector(state => selectRetainedCompiledSql(state.sttmBuilder));
+  const { openChat, setPanelView } = useAiChatLayout();
   const canonicalOrGeneratedPreviewSql = currentSqlArtifact.previewSql;
   const canonicalOrGeneratedExecutionSql = currentSqlArtifact.generatedSql;
   // Display only: never pass this draft into artifacts, persistence or execution.
@@ -976,7 +981,7 @@ function MappingPageContent() {
   const provisionalRawSql = !draftCount ? '-- Map a target column to see SQL here.'
     : isLoadingProjectAttributes || savedWorkspaceHydrating ? '-- Loading source context and project values...'
     : provisionalSupported ? buildWorkingMappingSql({mappings, sourceQuerySql: resolvedSourceQuerySql, sourceFilterSql, sourceGroupBySql, sourceOrderBySql})
-    : cteDraft?.status === 'complete' ? cteDraft.sql : buildWorkingMappingSql({mappings, sourceQuerySql: resolvedSourceQuerySql, sourceFilterSql, sourceGroupBySql, sourceOrderBySql});
+    : cteDraft ? cteDraft.sql : buildWorkingMappingSql({mappings, sourceQuerySql: resolvedSourceQuerySql, sourceFilterSql, sourceGroupBySql, sourceOrderBySql});
   const provisionalSql = useMemo(() => readablePreviewSql(provisionalRawSql,
     compilerRelationGraph.nodes.map(node => ({identity: node.relation_id, alias: node.alias,
       displaySeed: node.table?.table ?? selectedDerivedSourceRecords.find(source => source.id === node.relation_id)?.sourceName}))),
@@ -1815,171 +1820,52 @@ function MappingPageContent() {
     return { removals, additions };
   }, [reviewDiffDocument]);
 
-  const sqlReviewStatusPanel = useMemo(() => {
-    if ((!reviewError && !reviewStage && !reviewResult && !previewError) || reviewBannerDismissed) {
-      return null;
+  const sqlResponseSummary = useMemo(() => {
+    const parts = [
+      reviewError ? `SQL review: ${reviewError}` : null,
+      previewError ? `SQL preview: ${previewError}` : null,
+      compilerError ? `SQL compilation: ${compilerError}` : null,
+      reviewResult ? [reviewResult.review_summary, ...(reviewResult.warnings ?? []),
+        ...(reviewResult.repair_options ?? []).map(option => `${option.title}: ${option.description}`)].filter(Boolean).join('\n\n') : null,
+      compilerBindingNotes.length ? `Source bindings\n${compilerBindingNotes.map(note => `- ${note}`).join('\n')}` : null,
+    ].filter(Boolean).join('\n\n');
+    return formatDiagnosticDisplayText(parts, previewRelationLabels);
+  }, [reviewError, previewError, compilerError, reviewResult, compilerBindingNotes, previewRelationLabels]);
+  useEffect(() => {
+    if (!sqlResponseSummary || reviewLoading || previewLoading || isCompilingSql) return;
+    dispatch(recordSqlAssistantSummary({id: `sql-result:${activeSttmId ?? 'new'}:${compilerContextHash}`, content: sqlResponseSummary}));
+  }, [sqlResponseSummary, reviewLoading, previewLoading, isCompilingSql, dispatch, activeSttmId, compilerContextHash]);
+  const showSqlAssistant = () => {
+    if (!sqlResponseSummary && cteDraft && (cteDraft.diagnostics.length || cteDraft.blockers.length)) {
+      const details = ['SQL preparation', ...cteDraft.blockers,
+        ...cteDraft.diagnostics.map(item => `${item.targetColumn}: ${item.reason}`)].join('\n\n');
+      dispatch(recordSqlAssistantSummary({id: `sql-preparation:${activeSttmId ?? 'new'}:${compilerContextHash}`,
+        content: formatDiagnosticDisplayText(details, previewRelationLabels)}));
     }
-
-    const tone = reviewError
-      ? 'error'
-      : previewError
-        ? 'warning'
-        : reviewResult && !reviewResult.execution_ready
-          ? 'error'
-        : reviewResult?.requires_approval
-          ? 'warning'
-          : reviewLoading || previewLoading
-            ? 'info'
-            : 'success';
-
-    const primaryMessage = reviewError
-      ? reviewError
-      : previewError
-        ? previewError
-        : reviewResult
-          ? compactReviewSummary || reviewResult.review_summary
-          : reviewStage;
-
-    const secondaryMessage =
-      !reviewError && !previewError && reviewResult?.warnings?.length
-        ? reviewResult.warnings.join(' ')
-        : null;
-
-    return (
-      <AiaStack spacing={1.25}>
-        {primaryMessage ? (
-          <AiaAlert
-            severity={tone}
-            sx={{ borderRadius: 2, py: 0.25 }}
-            action={
-              reviewLoading || previewLoading ? (
-                <AiaCircularProgress size={18} color="inherit" />
-              ) : reviewResult?.requires_approval ? (
-                <AiaBox sx={{ display: 'flex', gap: 0.5, alignItems: 'center' }}>
-                  <AiaButton
-                    color="inherit"
-                    size="small"
-                    sx={{ textTransform: 'none', fontWeight: 700 }}
-                    onClick={() => setReviewDialogOpen(true)}
-                  >
-                    View diff
-                  </AiaButton>
-                  <AiaButton
-                    color="inherit"
-                    size="small"
-                    disabled={reviewSelectionVariant === 'optimized'}
-                    sx={{ textTransform: 'none', fontWeight: 700 }}
-                    onClick={() => {
-                      void handleApproveReviewedSql('optimized');
-                    }}
-                  >
-                    {reviewSelectionVariant === 'optimized' ? 'Applied' : 'Apply'}
-                  </AiaButton>
-                  <AiaIconButton size="small" color="inherit" onClick={() => setReviewBannerDismissed(true)}>
-                    <CloseRoundedIcon fontSize="small" />
-                  </AiaIconButton>
-                </AiaBox>
-              ) : (
-                <AiaBox sx={{ display: 'flex', gap: 1, alignItems: 'center' }}>
-                  {reviewResult && !reviewError && !previewError && !reviewLoading && !previewLoading ? (
-                    <AiaText sx={{ fontSize: '0.76rem', fontWeight: 700, opacity: 0.9 }}>
-                      {!reviewResult.execution_ready
-                        ? 'Fix required'
-                        : reviewResult.requires_approval
-                          ? 'Review required'
-                          : 'No changes required'}
-                    </AiaText>
-                  ) : null}
-                  <AiaIconButton size="small" color="inherit" onClick={() => setReviewBannerDismissed(true)}>
-                    <CloseRoundedIcon fontSize="small" />
-                  </AiaIconButton>
-                </AiaBox>
-              )
-            }
-          >
-            {reviewResult && !reviewError && !previewError ? (
-              <AiaText sx={{ fontSize: '0.82rem', fontWeight: 700, mb: 0.4 }}>
-                Reviewed by {getReviewAgentLabel(reviewResult.review_agent)}
-              </AiaText>
-            ) : null}
-            <AiaText sx={{ fontSize: '0.8rem', lineHeight: 1.5 }}>
-              {primaryMessage}
-            </AiaText>
-            {secondaryMessage ? (
-              <AiaText sx={{ fontSize: '0.76rem', lineHeight: 1.45, mt: 0.5 }}>
-                {secondaryMessage}
-              </AiaText>
-            ) : null}
-            {reviewResult && !reviewResult.execution_ready && reviewResult.repair_options?.length ? (
-              <AiaBox sx={{ mt: 1.25, display: 'grid', gap: 0.75 }}>
-                <AiaText sx={{ fontSize: '0.78rem', fontWeight: 800 }}>
-                  Ways to fix this
-                </AiaText>
-                {reviewResult.repair_options.map((option) => (
-                  <AiaBox
-                    key={`${option.code}-${option.identifier ?? ''}`}
-                    sx={{
-                      minWidth: 0,
-                      p: 1,
-                      border: '1px solid currentColor',
-                      borderRadius: 1.5,
-                      opacity: 0.95,
-                    }}
-                  >
-                    <AiaBox sx={{ display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: 1, flexWrap: 'wrap' }}>
-                      <AiaBox sx={{ minWidth: 0, flex: '1 1 280px' }}>
-                        <AiaText sx={{ fontSize: '0.76rem', fontWeight: 800, overflowWrap: 'anywhere' }}>
-                          {option.title}
-                        </AiaText>
-                        <AiaText sx={{ mt: 0.25, fontSize: '0.73rem', lineHeight: 1.45, overflowWrap: 'anywhere', wordBreak: 'break-word' }}>
-                          {option.description}
-                        </AiaText>
-                      </AiaBox>
-                      {option.action === 'review_suggested_sql' ? (
-                        <AiaButton color="inherit" size="small" sx={{ textTransform: 'none', fontWeight: 700 }} onClick={() => setReviewDialogOpen(true)}>
-                          Compare repair
-                        </AiaButton>
-                      ) : option.action === 'request_ai_repair' ? (
-                        <AiaButton
-                          color="inherit"
-                          size="small"
-                          disabled={reviewLoading}
-                          sx={{ textTransform: 'none', fontWeight: 700 }}
-                          onClick={() => { void handleAiSqlRepair(); }}
-                        >
-                          {reviewLoading ? 'Repairing…' : 'Fix with AI'}
-                        </AiaButton>
-                      ) : option.action === 'open_mapping' ? (
-                        <AiaButton color="inherit" size="small" sx={{ textTransform: 'none', fontWeight: 700 }} onClick={() => setActiveTab('mapping')}>
-                          Open mapping
-                        </AiaButton>
-                      ) : (
-                        <AiaText sx={{ fontSize: '0.7rem', fontWeight: 800, opacity: 0.85 }}>
-                          Use Edit SQL above
-                        </AiaText>
-                      )}
-                    </AiaBox>
-                  </AiaBox>
-                ))}
-              </AiaBox>
-            ) : null}
-          </AiaAlert>
-        ) : null}
-      </AiaStack>
-    );
-  }, [
-    compactReviewSummary,
-    previewError,
-    previewLoading,
-    reviewBannerDismissed,
-    reviewError,
-    reviewLoading,
-    reviewResult,
-    reviewSelectionVariant,
-    reviewStage,
-    handleApproveReviewedSql,
-    handleAiSqlRepair,
-  ]);
+    setPanelView('chat'); openChat();
+  };
+  const sqlReviewStatusPanel = reviewBannerDismissed ? null : (
+    <AiaBox sx={{display: 'flex', gap: 1, alignItems: 'center', flexWrap: 'wrap', fontSize: '0.8rem'}}>
+      <AiaText sx={{fontSize: 'inherit'}}>
+        {reviewLoading || previewLoading ? reviewStage || 'Processing SQL…'
+          : compilerError || reviewError || previewError ? 'SQL check needs attention.'
+          : reviewResult ? 'SQL check finished.'
+          : isMappingSqlValidated && currentSqlArtifact.source !== 'generated' ? 'SQL compiled successfully.'
+          : retainedCompiledSql ? 'Saved SQL · Compile to check current inputs.' : `SQL for ${draftCount} mapped targets.`}
+      </AiaText>
+      <AiaButton size="small" onClick={showSqlAssistant}>View in AI Assistant</AiaButton>
+      {reviewResult?.requires_approval && !reviewLoading ? <>
+        <AiaButton size="small" onClick={() => setReviewDialogOpen(true)}>View diff</AiaButton>
+        <AiaButton size="small" disabled={reviewSelectionVariant === 'optimized'}
+          onClick={() => { void handleApproveReviewedSql('optimized'); }}>
+          {reviewSelectionVariant === 'optimized' ? 'Applied' : 'Apply'}
+        </AiaButton>
+      </> : null}
+      {reviewResult?.repair_options?.some(option => option.action === 'request_ai_repair') ? (
+        <AiaButton size="small" disabled={reviewLoading} onClick={() => { void handleAiSqlRepair(); }}>Fix with AI</AiaButton>
+      ) : null}
+    </AiaBox>
+  );
 
   return (
     <div className="flex h-full min-h-0 w-full min-w-0 flex-1 flex-col overflow-hidden bg-white">
@@ -2150,7 +2036,7 @@ function MappingPageContent() {
               provisional={currentSqlArtifact.source === 'generated'}
               sqlTitle={
                 currentSqlArtifact.source === 'generated'
-                  ? isCompilingSql ? 'Mapping SQL · Compiling' : cteDraft?.status === 'partial' ? 'Mapping SQL · Some columns unavailable'
+                  ? retainedCompiledSql ? 'Saved SQL' : isCompilingSql ? 'Mapping SQL · Compiling' : cteDraft?.status === 'partial' ? 'Mapping SQL'
                     : cteDraft?.status === 'blocked' ? 'Mapping SQL · Source context needed' : 'Mapping SQL'
                   : currentSqlArtifact.source === 'authored' ? 'Imported SQL' : 'Compiled SQL'
               }
@@ -2160,7 +2046,7 @@ function MappingPageContent() {
               filterCount={filterCount}
               joinCount={relationships.length}
               generatedSql={
-                currentSqlArtifact.source === 'generated' ? provisionalSql : currentSqlArtifact.scriptSql
+                currentSqlArtifact.source === 'generated' ? retainedCompiledSql || provisionalSql : currentSqlArtifact.scriptSql
               }
               suggestions={sqlCompletionCandidates}
               onCompile={() => {
@@ -2195,56 +2081,7 @@ function MappingPageContent() {
               }
               runLoading={previewLoading}
               runLabel={previewLoading ? 'Running...' : 'Run Preview'}
-              statusPanel={
-                <>
-                  {currentSqlArtifact.source === 'generated' && cteDraft && !savedWorkspaceHydrating ? (
-                    <AiaAlert severity={cteDraft.status === 'complete' ? 'info' : 'warning'} sx={{ mb: 1 }}>
-                      <AiaText sx={{ fontSize: '0.8rem', fontWeight: 700 }}>
-                        SQL for {draftCount} mapped targets.
-                      </AiaText>
-                      {cteDraft.diagnostics.length > 0 || cteDraft.blockers.length > 0 ? (
-                        <AiaBox component="details" sx={{ mt: 0.35, fontSize: '0.76rem', lineHeight: 1.5, overflowWrap: 'anywhere' }}>
-                          <summary>SQL details ({cteDraft.diagnostics.length + cteDraft.blockers.length})</summary>
-                          <AiaBox sx={{ maxHeight: 180, overflow: 'auto' }}>
-                            <AiaText sx={{ fontSize: 'inherit', mt: 0.5 }}>All mapped rows remain included in compilation.</AiaText>
-                            {cteDraft.diagnostics.map(item => <AiaText key={item.targetColumn} sx={{ fontSize: 'inherit', mt: 0.5 }}>
-                              {item.targetColumn}: {item.reference} — {item.reason}
-                            </AiaText>)}
-                            {cteDraft.blockers.map(reason => <AiaText key={reason} sx={{ fontSize: 'inherit', mt: 0.5 }}>{reason}</AiaText>)}
-                          </AiaBox>
-                        </AiaBox>
-                      ) : null}
-                    </AiaAlert>
-                  ) : null}
-                  {isMappingSqlValidated && currentSqlArtifact.source !== 'generated' && !compilerError && !reviewLoading ? (
-                    <AiaAlert severity="success" sx={{ mb: 1 }}>
-                      <AiaText sx={{ fontSize: '0.8rem', fontWeight: 700 }}>
-                        SQL compiled successfully for the mapped columns.
-                      </AiaText>
-                    </AiaAlert>
-                  ) : null}
-                  {compilerBindingNotes.length > 0 && !compilerError ? (
-                    <details className="rounded-lg border border-slate-200 p-3 text-sm text-slate-600">
-                      <summary>CTE executable binding adaptations ({compilerBindingNotes.length})</summary>
-                      {compilerBindingNotes.map(note => <p key={note} className="mt-2 break-words">{note}</p>)}
-                    </details>
-                  ) : null}
-                  {compilerError ? (
-                    <AiaAlert severity="warning" sx={{ mb: 1 }}>
-                      <AiaText sx={{ fontSize: '0.8rem', fontWeight: 800 }}>
-                        SQL graph needs attention
-                      </AiaText>
-                      <AiaText sx={{ mt: 0.35, fontSize: '0.76rem', lineHeight: 1.5, overflowWrap: 'anywhere' }}>
-                        {compilerError ? formatDiagnosticDisplayText(compilerError, previewRelationLabels) : null}
-                      </AiaText>
-                      <AiaText sx={{ mt: 0.35, fontSize: '0.73rem', lineHeight: 1.45 }}>
-                        The mapping results are retained. Update the affected SQL or source binding, then compile again.
-                      </AiaText>
-                    </AiaAlert>
-                  ) : null}
-                  {sqlReviewStatusPanel}
-                </>
-              }
+              statusPanel={sqlReviewStatusPanel}
               editableSql={editableSql}
               editRequestId={sqlEditRequestId}
               onEditableSqlChange={(sql) => {

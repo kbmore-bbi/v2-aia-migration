@@ -1626,8 +1626,8 @@ def test_configured_target_recovers_full_precedent_graph_without_source_guessing
     result = registry.prepare_configured_target()
 
     assert result and result["status"] == "succeeded"
-    assert evidence_calls == [([], "DB.TGT.HOUSEHOLD")]
-    assert registry.prepared_plan_candidate["source_preparation"]["supporting_sources"] == ["DB.SRC.CONTACTS"]
+    assert evidence_calls == []  # Target discovery is not source selection.
+    assert registry.prepared_plan_candidate is None
 
 
 def test_project_target_and_contract_trigger_one_evidence_package_in_either_order() -> None:
@@ -1649,7 +1649,7 @@ def test_project_target_and_contract_trigger_one_evidence_package_in_either_orde
                 return ToolResult(status="succeeded", summary="Evidence", data={"source_tables": ["DB.SRC.FAMILIES"]})
 
         registry = CapabilityRegistry(
-            context_provider=lambda: {"intent": "NEW_MIGRATION_TASK", "authorized_schemas": ["DB.TGT", "DB.SRC"]},
+            context_provider=lambda: {"intent": "NEW_MIGRATION_TASK", "authorized_schemas": ["DB.TGT", "DB.SRC"], "authorized_source_scope":["DB.SRC.FAMILIES"]},
             workflow_executor=lambda _targets, _mappings, _plan=None: {},
             workbench=_Workbench(), budget=ExecutionBudget(model_limit=5, tool_limit=20),
         )
@@ -1690,7 +1690,7 @@ def test_configured_multi_mapping_plan_keeps_distinct_target_and_source_specs() 
             })
 
     context = {"intent": "NEW_MIGRATION_TASK", "requested_mappings": names,
-               "authorized_schemas": ["DB.TGT", "DB.SRC"]}
+               "authorized_schemas": ["DB.TGT", "DB.SRC"], "authorized_source_scope": ["DB.SRC.ALPHA"]}
     registry = CapabilityRegistry(
         context_provider=lambda: context,
         workflow_executor=lambda _targets, _mappings, _plan=None: {},
@@ -1756,7 +1756,7 @@ def test_incomplete_configured_mapping_cannot_execute_an_earlier_valid_partition
             })
 
     context = {"intent": "NEW_MIGRATION_TASK", "requested_mappings": ["ALPHA", "BETA"],
-               "authorized_schemas": ["DB.TGT", "DB.SRC"]}
+               "authorized_schemas": ["DB.TGT", "DB.SRC"], "authorized_source_scope": ["DB.SRC.ALPHA"]}
     registry = CapabilityRegistry(
         context_provider=lambda: context,
         workflow_executor=lambda _targets, _mappings, _plan=None: {},
@@ -2235,11 +2235,11 @@ def test_plan_mode_cannot_terminalize_with_prose_only_approval_request() -> None
         workflow_input={**_workflow_input(), "run_mode": "plan"},
     ))
 
-    assert stub.calls == 3
-    assert result.status == "NEEDS_REVIEW"
-    assert "required governed migration checkpoint was not created" in result.assistant_message.lower()
-    assert traces.count("plan.checkpoint_required") == 2
-    assert "plan.checkpoint_missing" in traces
+    assert stub.calls == 2
+    assert result.status == "FAILED"
+    assert "No draft migration was executed" in result.assistant_message
+    assert traces.count("plan.checkpoint_required") == 1
+    assert result.workflow_state["error_code"] == "DEEP_PLAN_STALLED"
 
 
 def test_auto_migration_cannot_claim_completion_without_workflow_result() -> None:
@@ -2270,8 +2270,8 @@ def test_auto_migration_cannot_claim_completion_without_workflow_result() -> Non
         },
     ))
 
-    assert stub.calls == 3
-    assert result.status == "NEEDS_REVIEW"
+    assert stub.calls == 2
+    assert result.status == "FAILED"
     assert "No draft migration was executed" in result.assistant_message
 
 
@@ -2372,13 +2372,13 @@ def test_open_deep_request_that_entered_governed_flow_still_requires_checkpoint(
         },
     ))
 
-    assert stub.calls == 3
-    assert result.status == "NEEDS_REVIEW"
+    assert stub.calls == 2
+    assert result.status == "FAILED"
     assert "No draft migration was executed" in result.assistant_message
     # Auto mode must not describe the failure as a Plan-mode checkpoint.
     assert "plan mode" not in result.assistant_message.lower()
     categories = [item.get("category") for item in result.workflow_state.get("review_items") or []]
-    assert "migration_checkpoint_missing" in categories
+    assert result.workflow_state["error_code"] == "DEEP_PLAN_STALLED"
     assert "plan_checkpoint_missing" not in categories
 
 

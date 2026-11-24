@@ -652,7 +652,9 @@ export async function listProjectAttributes(
   // Re-read completed requests: Values may change in another tab or session.
   // Cancelable callers own their request. SSR and unknown identities never share.
   const share = typeof window !== "undefined" && scope !== null && !signal;
-  const existing = share && !options?.bypassCache ? projectAttributeRequests.get(key) : undefined;
+  // A fresh read bypasses completed caches, but identical in-flight reads
+  // still share one caller-scoped request (several workspace hooks mount together).
+  const existing = share ? projectAttributeRequests.get(key) : undefined;
   if (existing) return existing.then(records => records.map(record => ({ ...record })));
   const pending = getApiData<unknown>(API_ROUTES.projects.attributes(projectId), {
     skipGlobalError: true,

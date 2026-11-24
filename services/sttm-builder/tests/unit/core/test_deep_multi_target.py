@@ -320,6 +320,7 @@ def test_host_applies_the_precedent_design_after_a_stalled_source_decision() -> 
     registry._catalog_candidates.update({"DB.TGT.HOUSEHOLD", "DB.TGT.NOTES"})  # verified targets
     registry._prepared_plan_review = {"target_table": "DB.TGT.HOUSEHOLD",
                                       "research_summary": {"output_equivalent_precedents": [{"sttm_id": "101"}]}}
+    registry._source_resolution = {'resolution':'resolved','recommended_scopes':[{'database':'DB','schema':'SRC'}]}
     result = registry.prepare_evidence_from_precedent_design()
     assert result is not None and result["status"] == "succeeded"
     assert workbench.prepared[-1] == ("DB.TGT.HOUSEHOLD", ["DB.SRC.CONTACTS", "DB.SRC.FAMILIES"])

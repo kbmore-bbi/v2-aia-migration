@@ -3,7 +3,7 @@ from enum import Enum
 import math
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, PrivateAttr, field_validator, model_serializer, model_validator
+from pydantic import AliasChoices, BaseModel, Field, PrivateAttr, field_validator, model_serializer, model_validator
 
 from app.schema.common import AttributeRef, TableRef
 from app.schema.contracts import CONTRACT_VERSION, ApiActor, ApiError, ApiWarning, OperationContext
@@ -1160,6 +1160,8 @@ class MappingOption(BaseModel):
             "multi_source": "simple_multi_source",
             "simple_multi_source": "simple_multi_source",
             "value": "value",
+            "constant": "value",
+            "literal": "value",
             "direct": "direct",
             "reused": "reused",
             "complex": "complex",
@@ -1188,7 +1190,7 @@ class MappingSuggestion(BaseModel):
     origin: Literal["model", "validation", "history"] | None = None
     suggestion_id: str = ""
     kind: Literal["relationship", "value", "business_rule", "source_data", "outside_selection", "evidence", "cte", "transformation"] = "evidence"
-    message: str
+    message: str = Field(validation_alias=AliasChoices("message", "description"))
     source_references: list[str] = Field(default_factory=list)
     join_recommendation: JoinRecommendation | None = None
     dependency_proposal: MappingDependencyProposal | None = None
