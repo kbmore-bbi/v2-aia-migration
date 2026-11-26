@@ -1625,6 +1625,9 @@ export function AddDerivedModal({
       onClose={onClose}
       maxWidth="xl"
       fullWidth
+      // The dialog's focus trap pulls focus back from the docked chat panel, so the
+      // chat could not be typed in. Let focus leave the dialog while the chat is open.
+      disableEnforceFocus={isAssistantOpen}
       sx={{
         right: `${assistantDockWidth}px`,
         transition: "right 220ms ease",
