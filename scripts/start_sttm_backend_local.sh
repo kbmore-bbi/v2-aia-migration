@@ -259,6 +259,11 @@ start_backend() {
   fi
 
   cd "${SERVICE_DIR}"
+  # The Deep API only queues runs; its durable worker must also be present.
+  # Load the same existing environment without copying or changing it.
+  APP_ENV="${APP_ENV:-local}" "${venv_python}" -c 'import os,runpy,sys; from dotenv import load_dotenv; load_dotenv(sys.argv[1],override=False); runpy.run_module("app.agent_worker_main",run_name="__main__")' "${ENV_FILE}" &
+  local deep_worker_pid=$!
+  trap 'kill "${deep_worker_pid}" 2>/dev/null || true' EXIT
   if (( ${#reload_args[@]} > 0 )); then
     APP_ENV="${APP_ENV:-local}" \
     APP_NAME="${APP_NAME:-BBI AI Migration Workbench API}" \

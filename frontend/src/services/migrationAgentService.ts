@@ -271,14 +271,19 @@ export function getDiagnosticsErrorMessage(diagnostics: MigrationAgentDiagnostic
 
 export async function importLegacyQuickHistory(
   browserMigrationId: string,
-  sessions: Array<{ id: string; title: string; projectId?: string | null; sttmId?: string | null; messages: MigrationConversationMessage[] }>,
+  sessions: Array<{ id: string; title: string; mode?: "quick" | "deep"; backendConversationId?: string | null; projectId?: string | null; sttmId?: string | null; messages: MigrationConversationMessage[] }>,
 ): Promise<boolean> {
-  if (!sessions.length) return true;
+  // Server-owned chats and Deep transcripts are already durable. Reimporting
+  // them as legacy Quick chats duplicates history and serializes needless DML.
+  const legacy = sessions.filter(session => !session.backendConversationId
+    && !session.id.startsWith("conv_") && session.mode !== "deep"
+    && session.messages.some(message => message.role === "user" && message.content.trim()));
+  if (!legacy.length) return true;
   const result = await api<{ confirmed: boolean }>("/api/v1/assistant-conversations/import", {
     method: "POST",
     body: JSON.stringify({
       browser_migration_id: browserMigrationId,
-      sessions: sessions.map((session) => ({
+      sessions: legacy.map((session) => ({
         legacy_id: session.id,
         title: session.title,
         project_id: session.projectId ?? null,
@@ -313,6 +318,12 @@ export async function fetchAssistantConversationHistory(scope?: { projectId?: st
   return history;
 }
 
+export async function suggestAssistantConversationTitle(conversationId: string, expectedTitle: string): Promise<ServerAssistantConversation> {
+  return api<ServerAssistantConversation>(`/api/v1/assistant-conversations/${encodeURIComponent(conversationId)}/suggest-title`, {
+    method: 'POST', body: JSON.stringify({expected_title: expectedTitle}),
+  });
+}
+
 export async function updateAssistantConversation(
   conversationId: string,
   changes: { title?: string; project_id?: string | null; pinned?: boolean },
@@ -335,6 +346,24 @@ export async function fetchAssistantConversation(conversationId: string): Promis
 }> {
   return api(`/api/v1/assistant-conversations/${encodeURIComponent(conversationId)}`);
 }
+
+export type PendingDeepMessage = {
+  id: string;
+  message: string;
+  run_id: string;
+  mode: "queue" | "steer";
+  status: "pending" | "steering" | "submitting";
+};
+
+type DeepTurnReceipt = {
+  plan_offer?: { reason: string; recommended_mode: string } | null;
+  turn_id: string;
+  intent: string;
+  execution_path: "fast_path" | "plan_offer" | "new_run" | "resume" | "control";
+  message?: string | null;
+  question?: { prompt: string; options: Array<{ label: string; description: string }> } | null;
+  run?: { run_id: string; status: string } | null;
+};
 
 export class MigrationAgentSessionClient {
   private runId: string | null = null;
@@ -361,6 +390,89 @@ export class MigrationAgentSessionClient {
   private connectionReady: Promise<void> | null = null;
   private conversationCreationPromise: Promise<string> | null = null;
   private conversationCreationKey = crypto.randomUUID();
+  private inboxDelivery = false;
+  private answerKeys = new Map<string, string>();
+  private pendingMessageKeys = new Map<string, string>();
+  private lastSnapshot: WorkbenchContextSnapshotV1 | null = null;
+
+  get canQueueMessage(): boolean {
+    return Boolean(this.useConversationApi && this.conversationId && this.runId);
+  }
+
+  private inboxPath(): string {
+    return `/api/v1/assistant-conversations/${encodeURIComponent(this.conversationId ?? "")}/pending-messages`;
+  }
+
+  async queueMessage(message: string, mode: "queue" | "steer", snapshot: WorkbenchContextSnapshotV1,
+    options: { effort: MigrationEffort; modelName: string | null; runMode: MigrationRunMode }): Promise<void> {
+    if (!this.canQueueMessage) throw new Error("Wait for the current request to be saved.");
+    const generation = this.streamGeneration;
+    const key = JSON.stringify([this.runId, mode, message, options]);
+    const messageId = this.pendingMessageKeys.get(key) ?? crypto.randomUUID();
+    this.pendingMessageKeys.set(key, messageId);
+    const rows = await api<PendingDeepMessage[]>(this.inboxPath(), {
+      method: "POST",
+      body: JSON.stringify({
+        message_id: messageId, run_id: this.runId, mode,
+        turn: {
+          message, idempotency_key: messageId, effort: options.effort,
+          model_name: options.modelName, run_mode: options.runMode,
+          project_id: snapshot.project_id, page_context: snapshot,
+          attachment_ids: this.attachmentIds,
+          source_scope: snapshot.source_tables.map(table => `${table.database}.${table.schema}.${table.table}`),
+          target_scope: snapshot.target_table ? [`${snapshot.target_table.database}.${snapshot.target_table.schema}.${snapshot.target_table.table}`] : [],
+        },
+      }),
+    });
+    this.pendingMessageKeys.delete(key);
+    if (generation === this.streamGeneration) this.emit("inbox.updated", snapshot.context_hash, { rows });
+    if (this.terminalEventReceived) void this.refreshInbox(true);
+  }
+
+  async removeQueuedMessage(id: string): Promise<void> {
+    const generation = this.streamGeneration;
+    const rows = await api<PendingDeepMessage[]>(`${this.inboxPath()}/${encodeURIComponent(id)}`, { method: "DELETE" });
+    if (generation === this.streamGeneration) this.emit("inbox.updated", this.lastSnapshot?.context_hash ?? "", { rows });
+  }
+
+  async refreshInbox(deliver = false): Promise<void> {
+    const snapshot = this.lastSnapshot;
+    if (!this.canQueueMessage || !snapshot || this.closed || this.inboxDelivery) return;
+    const generation = this.streamGeneration;
+    this.inboxDelivery = true;
+    let deliveryAttempted = false;
+    try {
+      const rows = await api<PendingDeepMessage[]>(this.inboxPath());
+      if (generation !== this.streamGeneration || this.closed) return;
+      this.emit("inbox.updated", snapshot.context_hash, { rows });
+      if (!deliver || !rows.length || this.reviewItemId || this.cancellationRequested) return;
+      deliveryAttempted = true;
+      const turn = await api<DeepTurnReceipt | null>(`${this.inboxPath()}/deliver`, { method: "POST" });
+      if (generation !== this.streamGeneration || this.closed || !turn) return;
+      this.emit("inbox.delivered", snapshot.context_hash, { message: rows[0].message, id: rows[0].id });
+      this.streamGeneration += 1;
+      this.streamAbort?.abort();
+      await this.acceptTurn(turn, snapshot);
+    } catch (error) {
+      if (deliver && generation === this.streamGeneration) {
+        if (deliveryAttempted && this.conversationId && this.onMessage && this.onDisconnect) {
+          // The server may have dispatched the next turn before the response
+          // was lost. Restore from the conversation before showing a retry.
+          const before = this.runId;
+          try {
+            await this.restoreConversation(this.conversationId, snapshot, this.onMessage, this.onDisconnect);
+            if (this.runId !== before) return;
+          } catch {
+            // Keep the queued record available for a later reconnect.
+          }
+        }
+        this.emit("inbox.error", snapshot.context_hash, { message: error instanceof Error ? error.message : "Could not deliver the queued message." });
+      }
+    } finally {
+      this.inboxDelivery = false;
+    }
+  }
+
 
   getConversationId(): string | null {
     return this.conversationId;
@@ -441,6 +553,10 @@ export class MigrationAgentSessionClient {
     this.streamGeneration += 1;
     this.streamAbort?.abort();
     this.runId = null;
+    this.pendingMessageKeys.clear();
+    this.answerKeys.clear();
+    this.lastSnapshot = null;
+    this.emit("inbox.updated", "", { rows: [] });
     this.pendingPlanOffer = null;
     this.reviewItemId = null;
     this.pendingInterruptId = null;
@@ -462,6 +578,8 @@ export class MigrationAgentSessionClient {
     onMessage: (message: MigrationAgentServerMessage) => void,
     onDisconnect: () => void,
   ): Promise<void> {
+    this.lastSnapshot = snapshot;
+    this.useConversationApi = true;
     this.closed = false;
     this.onMessage = onMessage;
     this.onDisconnect = onDisconnect;
@@ -540,8 +658,10 @@ export class MigrationAgentSessionClient {
       }
       this.terminalEventReceived = true;
       this.emit("session.caught_up", snapshot.context_hash, { run_id: latest.run_id, cursor: this.cursor, terminal: true, status });
+      void this.refreshInbox(["COMPLETED", "READY_FOR_REVIEW", "COMPLETED_WITH_REVIEW_ITEMS"].includes(status));
     } else if (latest) {
       const generation = ++this.streamGeneration;
+      void this.refreshInbox();
       void this.stream(snapshot.context_hash, latest.run_id, generation);
     }
   }
@@ -575,6 +695,7 @@ export class MigrationAgentSessionClient {
     conversationHistory: MigrationConversationMessage[],
     planOfferDecision?: "continue_auto",
   ): Promise<void> {
+    this.lastSnapshot = snapshot;
     const generation = ++this.streamGeneration;
     this.streamAbort?.abort();
     this.terminalEventReceived = false;
@@ -619,16 +740,12 @@ export class MigrationAgentSessionClient {
         await this.stream(snapshot.context_hash, legacyRun.run_id, generation);
         return;
       }
+      if (!this.conversationId) {
+        this.emit("assistant.status", snapshot.context_hash, {status: "Saving chat…"});
+      }
       const conversationId = await this.ensureConversation(snapshot);
-      const turn = await api<{
-        turn_id: string;
-        intent: string;
-        execution_path: "fast_path" | "plan_offer" | "new_run" | "resume" | "control";
-        message?: string | null;
-        question?: { prompt: string; options: Array<{ label: string; description: string }> } | null;
-        plan_offer?: { reason: string; recommended_mode: string } | null;
-        run?: { run_id: string; status: string } | null;
-      }>(`/api/v1/assistant-conversations/${encodeURIComponent(conversationId)}/turns`, {
+      this.emit("assistant.status", snapshot.context_hash, {status: "Submitting message…"});
+      const turn = await api<DeepTurnReceipt>(`/api/v1/assistant-conversations/${encodeURIComponent(conversationId)}/turns`, {
         method: "POST",
         body: JSON.stringify({
           message,
@@ -651,33 +768,37 @@ export class MigrationAgentSessionClient {
         this.emit("plan.mode.recommended", snapshot.context_hash, turn.plan_offer);
         return;
       }
-      this.activeTurnId = turn.turn_id;
-      if (turn.execution_path === "fast_path" || !turn.run) {
-        this.runId = null;
-        this.terminalEventReceived = true;
-        if (turn.message) {
-          this.emit("assistant.final", snapshot.context_hash, {
-            text: turn.message,
-            question: turn.question ?? null,
-            turn_id: turn.turn_id,
-            intent: turn.intent,
-            execution_path: turn.execution_path,
-          });
-        }
-        return;
-      }
-      this.runId = turn.run.run_id;
-      this.cursor = 0;
-      this.terminalEventReceived = false;
-      this.cancellationRequested = false;
-      this.emit("assistant.status", snapshot.context_hash, {
-        status: "Starting agent…",
-        message: "Execution continues safely if this browser disconnects.",
-      });
-      await this.stream(snapshot.context_hash, turn.run.run_id, generation, turn.execution_path !== "new_run");
+      await this.acceptTurn(turn, snapshot);
+
     } catch (error) {
       this.emitError(error);
     }
+  }
+
+  private async acceptTurn(turn: DeepTurnReceipt, snapshot: WorkbenchContextSnapshotV1): Promise<void> {
+    this.activeTurnId = turn.turn_id;
+    if (turn.turn_id && typeof window !== "undefined") {
+      window.dispatchEvent(new Event("aia:refresh-assistant-history"));
+    }
+    if (turn.execution_path === "fast_path" || !turn.run) {
+      this.terminalEventReceived = true;
+      this.emit("assistant.final", snapshot.context_hash, {
+        text: turn.message ?? "", question: turn.question ?? null, turn_id: turn.turn_id,
+        intent: turn.intent, execution_path: turn.execution_path,
+      });
+      return;
+    }
+    this.runId = turn.run.run_id;
+    this.cursor = 0;
+    this.terminalEventReceived = false;
+    this.cancellationRequested = false;
+    this.emit("assistant.status", snapshot.context_hash, {
+      status: "Starting agent…",
+      message: "Execution continues safely if this browser disconnects.",
+    });
+    const generation = this.streamGeneration;
+    void this.stream(snapshot.context_hash, turn.run.run_id, generation, turn.execution_path !== "new_run")
+      .catch(error => this.emitError(error));
   }
 
   private async stream(contextHash: string, runId: string, generation: number, catchUp = true): Promise<void> {
@@ -796,6 +917,13 @@ export class MigrationAgentSessionClient {
     this.handleRunEvent(event, contextHash);
     if (["assistant.final", "run.failed", "run.cancelled"].includes(event.event_type)) {
       this.terminalEventReceived = true;
+      if (event.event_type === "assistant.final" && event.data?.response_kind !== "research_question") {
+        void this.refreshInbox(true);
+      }
+    }
+    if (event.event_type === "supervisor.steered") {
+      this.emit("inbox.steered", contextHash, { id: event.data?.message_id, message: event.data?.message });
+      void this.refreshInbox();
     }
   }
 
@@ -905,7 +1033,8 @@ export class MigrationAgentSessionClient {
     if (event.event_type === "assistant.final") {
       this.emit("assistant.final", contextHash, {
         text: String(event.data?.text ?? event.safe_summary),
-        status: event.data?.status,
+        status: event.data?.status ?? event.status,
+        response_kind: event.data?.response_kind,
         run_id: this.runId,
         durable_event_id: event.event_id,
       });
@@ -1036,19 +1165,33 @@ export class MigrationAgentSessionClient {
     const state = await api<RunState>(`/api/v1/agent-runs/${encodeURIComponent(runId)}`);
     const item = state.review_items.find(value => value.review_item_id === reviewItemId && value.status === 'OPEN');
     if (!item) throw new Error('This question has changed. Refresh the conversation.');
-    await api(`/api/v1/agent-runs/${encodeURIComponent(runId)}/answer`, {
-      method: "POST",
-      body: JSON.stringify({ review_item_id: reviewItemId, choice_id: choiceId, answer,
-        interrupt_id: item.interrupt_id, action_digest: item.action_digest,
-        artifact_revision: item.artifact_revision, idempotency_key: crypto.randomUUID() }),
-    });
-    await this.refreshReviewItems(contextHash, runId);
+    const payloadKey = JSON.stringify([runId, reviewItemId, choiceId, answer]);
+    const key = this.answerKeys.get(payloadKey) ?? crypto.randomUUID();
+    this.answerKeys.set(payloadKey, key);
+    try {
+      await api(`/api/v1/agent-runs/${encodeURIComponent(runId)}/answer`, {
+        method: "POST",
+        body: JSON.stringify({ review_item_id: reviewItemId, choice_id: choiceId, answer,
+          interrupt_id: item.interrupt_id, action_digest: item.action_digest,
+          artifact_revision: item.artifact_revision, idempotency_key: key }),
+      });
+    } catch (error) {
+      const current = await api<RunState>(`/api/v1/agent-runs/${encodeURIComponent(runId)}`);
+      const saved = current.review_items.find(value => value.review_item_id === reviewItemId);
+      if (!saved || saved.status === "OPEN") throw error;
+    }
+    this.answerKeys.delete(payloadKey);
+    if (this.closed || this.runId !== runId) return;
+    this.emit("permission.resolved", contextHash, { permission_id: reviewItemId, run_id: runId });
     if (['AWAITING_INPUT', 'AWAITING_CONFIRMATION'].includes(state.run.status)) {
       this.terminalEventReceived = false;
       this.reviewItemId = null;
       const generation = ++this.streamGeneration;
+      this.streamAbort?.abort();
+      this.emit("assistant.status", contextHash, { status: "Answer recorded. Resuming…" });
       void this.stream(contextHash, runId, generation).catch(error => this.emitError(error));
     }
+    void this.refreshReviewItems(contextHash, runId).catch(() => undefined);
   }
 
   /** The run's tiered review table: planning questions, confidence rows, blockers. */

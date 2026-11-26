@@ -9,7 +9,7 @@ export function validationDigest(value: unknown): string {
 }
 export type SourceValidation = {contextSignature:string; previewKey:string; valid:boolean; synced:boolean};
 /** Executable dependencies only: navigation, review flags and model prose are irrelevant. */
-export function selectionValidationSignature(state: SttmBuilderState): string {
+export function selectionValidationSignature(state: SttmBuilderState, includeProjectValues = true): string {
   const tables=resolveSelectedSourceTables({...state,sources:state.sources??[],sourceDatabases:state.sourceDatabases??[]});
   const identity=(id:string|null|undefined)=>{
     const source=tables.find(table=>table.tableId===id);
@@ -21,7 +21,7 @@ export function selectionValidationSignature(state: SttmBuilderState): string {
     derived:(state.derivedSources??[]).filter(item=>item.isSelected).map(item=>({id:item.id,sql:item.sqlText??'',definition:item.definitionSql??'',scope:item.queryScope??{},view:item.physicalViewName??null})).sort((a,b)=>String(a.id).localeCompare(String(b.id))),
     joins:(state.relationships??[]).map(item=>({left:identity(item.leftTableId),right:identity(item.rightTableId),type:item.joinType??'INNER',conditions:(item.conditions??[]).map((condition,index)=>({left:condition.leftColumn??'',right:condition.rightColumn??'',operator:condition.operator??'=',connector:index?condition.connector??'AND':null})),predicate:item.sqlPredicate??null})).sort((a,b)=>JSON.stringify(a).localeCompare(JSON.stringify(b))),
     sql:state.sourceQuerySql??'',filters:state.sourceFilterSql??'',groupBy:state.sourceGroupBySql??'',orderBy:state.sourceOrderBySql??'',modifiers:state.sourceQueryModifiers??{},
-    values:state.validationValuesSignature??firmValuesSignature([]),
+    values:includeProjectValues ? (state.validationValuesSignature??firmValuesSignature([])) : undefined,
   });
 }
 export function readSourceValidation(history: unknown): SourceValidation|null {

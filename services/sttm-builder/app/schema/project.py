@@ -147,6 +147,7 @@ class ProjectAttributeCreateRequest(BaseModel):
 
 
 class ProjectAttributeBatchUpsertRequest(BaseModel):
+    on_conflict: Literal["error", "review", "keep", "replace"] = "error"
     attributes: list[ProjectAttributeCreateRequest] = Field(
         default_factory=list,
         max_length=500,
@@ -157,6 +158,8 @@ class ProjectAttributeBatchUpsertResponse(BaseModel):
     attributes: list["ProjectAttributeRecord"] = Field(default_factory=list)
     created_count: int = 0
     unchanged_count: int = 0
+    updated_count: int = 0
+    conflicting_names: list[str] = Field(default_factory=list)
 
 
 class ProjectAttributeUpdateRequest(BaseModel):

@@ -6,6 +6,7 @@ import {
   AiaBox,
   AiaDivider,
   AiaIconButton,
+  AiaButton,
   AiaMenu,
   AiaMenuItem,
   AiaStack,
@@ -107,9 +108,25 @@ export function AiAgentPageComposer({
   const api = useAiAgentSendApi();
   const assistantMode = api.assistantMode ?? "deep";
   const deepMode = assistantMode === "deep";
-  const submit = () => onSend(execution);
+  const [queueBusy, setQueueBusy] = useState(false);
+  const [queueError, setQueueError] = useState<string | null>(null);
+  const queueMode = deepMode && Boolean(api.canQueue) && (loading || api.waitingForAnswer);
+  const queue = async (mode: 'queue' | 'steer') => {
+    if (!api.queueMessage || queueBusy || !value.trim()) return;
+    setQueueBusy(true);
+    setQueueError(null);
+    try {
+      await api.queueMessage(value.trim(), mode, execution);
+      onChange("");
+    } catch (error) {
+      setQueueError(error instanceof Error ? error.message : "Could not save the message.");
+    } finally {
+      setQueueBusy(false);
+    }
+  };
+  const submit = () => queueMode ? void queue('queue') : onSend(execution);
   const modelOptions = (api.modelOptions ?? []).map(id => ({ id, label: id }));
-  const canSend = !loading && !disabled && (!deepMode || api.deepAvailable !== false) && !api.attachmentUploading && !api.inputBlocked && value.trim().length > 0;
+  const canSend = (!loading || queueMode) && !queueBusy && !disabled && (!deepMode || api.deepAvailable !== false) && !api.attachmentUploading && !api.inputBlocked && value.trim().length > 0;
   const selectedEffort = EFFORT_OPTIONS.find((option) => option.id === effortId);
   const selectedModel = modelOptions.find((option) => option.id === modelId);
   const selectionLabel = selectedModel?.label ?? selectedEffort?.label ?? "Auto";
@@ -128,6 +145,19 @@ export function AiAgentPageComposer({
       }}
     >
       <AiaBox sx={{ width: "100%", maxWidth: contentMaxWidth, mx: "auto" }}>
+        {deepMode && api.pendingMessages?.map(item => (
+          <AiaStack key={item.id} direction="row" sx={{ alignItems: 'center', gap: 1, px: 1, py: 0.5 }}>
+            <AiaText noWrap sx={{ flex: 1, minWidth: 0, fontSize: 12 }}>
+              {item.status === 'submitting' ? 'Submitting' : item.status === 'steering' ? 'Applying guidance'
+                : item.mode === 'steer' ? 'Waiting for a safe step' : 'Queued'} · {item.message}
+            </AiaText>
+            {item.status === 'pending' && <AiaIconButton title="Remove queued message" aria-label="Remove queued message"
+              onClick={() => void api.removeQueuedMessage?.(item.id)}><CloseRoundedIcon sx={{ fontSize: 16 }} /></AiaIconButton>}
+          </AiaStack>
+        ))}
+        {deepMode && (queueError || api.inboxError) && <AiaText role="alert" sx={{ color: '#b91c1c', fontSize: 12, mb: 0.5 }}>
+          {queueError || api.inboxError}
+        </AiaText>}
         <AiaBox
           sx={{
             display: "flex",
@@ -154,8 +184,8 @@ export function AiAgentPageComposer({
                 if (canSend) submit();
               }
             }}
-            placeholder={placeholder}
-            disabled={disabled || loading}
+            placeholder={queueMode ? "Queue a follow-up or steer this run…" : placeholder}
+            disabled={disabled || queueBusy || (!deepMode && loading)}
             fullWidth
             sx={{
               ...textStyleCssVars("body"),
@@ -198,6 +228,7 @@ export function AiAgentPageComposer({
             </AiaIconButton>
 
             <AiaStack direction="row" spacing={0.75} sx={{ alignItems: "center", flexWrap: "wrap" }}>
+              {assistantMode === 'deep' && api.contextUsage ? <ContextMeter usage={api.contextUsage} /> : null}
               <AiaSelect
                 value={assistantMode}
                 options={api.deepAvailable === true || assistantMode === 'deep'
@@ -243,6 +274,15 @@ export function AiAgentPageComposer({
                 <KeyboardArrowDownRoundedIcon sx={{ fontSize: 18, color: "#94A3B8" }} />
               </AiaBox>}
 
+              {queueMode && api.isRunning && !api.waitingForAnswer && (
+                <AiaButton size="small" variant="outlined" disabled={!canSend} onClick={() => void queue('steer')}
+                  sx={{ fontSize: 12, borderRadius: 1, textTransform: "none" }}>Steer current run</AiaButton>
+              )}
+              {queueMode && (
+                <AiaButton size="small" variant="outlined" disabled={!canSend} onClick={submit}
+                  sx={{ fontSize: 12, borderRadius: 1, textTransform: "none" }}>Queue message</AiaButton>
+              )}
+              {(!queueMode || api.isRunning) && (
               <AiaIconButton
                 aria-label={api.isRunning ? "Stop agent" : "Send message"}
                 onClick={api.isRunning ? api.cancel : submit}
@@ -264,12 +304,12 @@ export function AiAgentPageComposer({
               >
                 {api.isRunning ? <CloseRoundedIcon sx={{ fontSize: 20 }} /> : <NorthIcon sx={{ fontSize: 20 }} />}
               </AiaIconButton>
+              )}
             </AiaStack>
           </AiaStack>
         </AiaBox>
 
         {api.attachments?.map(file => <AiaText key={file.id} sx={{ fontSize: 12, px: 2 }}>{file.name}</AiaText>)}
-        {api.contextUsage ? <ContextMeter usage={api.contextUsage} /> : null}
         <input
           ref={fileInputRef}
           type="file"

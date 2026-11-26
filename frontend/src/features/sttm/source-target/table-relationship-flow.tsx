@@ -1040,7 +1040,7 @@ export default function SttmTableRelationshipFlow({
   const projectionRevision = JSON.stringify([activeTables.map(table=>table.id), currentJoins.map(join=>({left:join.leftTableId,right:join.rightTableId,type:join.joinType,conditions:join.conditions,predicate:join.sqlPredicate})), effectiveDrivingTableId,
     derivedSources.filter(source=>source.isSelected).map(source=>({id:source.id,sql:source.sqlText,view:source.physicalViewName})),sourceQueryModifiers]);
   const lastProjectionRevision = useRef(projectionRevision);
-  useEffect(() => {
+  useLayoutEffect(() => {
     const changed = lastProjectionRevision.current !== projectionRevision;
     lastProjectionRevision.current = projectionRevision;
     // Mounting, inspecting, and returning from Mapping do not author new SQL.
@@ -1370,7 +1370,7 @@ export default function SttmTableRelationshipFlow({
           visibleSection={section}
           onPreviewRun={onPreviewRun}
           onOpenQueryPreview={onOpenQueryPreview}
-          previewRevision={JSON.stringify([activeSttmId, activeTables.map((table) => table.id), currentJoins, effectiveDrivingTableId])}
+          previewRevision={JSON.stringify([activeSttmId, projectionRevision, queryPreviewSql])}
           onChange={(groups, sql) =>
             setSourceFilterConditions({
               groups,

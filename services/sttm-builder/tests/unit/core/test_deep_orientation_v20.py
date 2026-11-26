@@ -436,3 +436,323 @@ def test_source_estate_uses_only_active_published_semantic_registry_rows():
     result=resolve(w,{},hint='firm')
     assert result.data['resolution']=='resolved'
     assert "UPPER(STATUS) = 'ACTIVE'" in w._session.sql.call_args.args[0]
+
+
+def test_unresolved_business_scope_is_a_resumable_question_without_fabricated_choices():
+    from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
+    from langchain_core.messages import AIMessage
+    from app.agent_runtime.deepagents_runtime import DeepAgentsRuntime
+    from app.agent_runtime.interface import RuntimeInvocation
+    from app.agent_runs.models import EffortLevel
+    from app.migration_workflow.graph import build_migration_graph
+    class Model(FakeMessagesListChatModel):
+        def bind_tools(self,*args,**kwargs):return self
+    model=Model(responses=[AIMessage(content='',tool_calls=[{'id':'estate','name':'resolve_source_scope','args':{'hint':'loan income'}}])])
+    runtime=DeepAgentsRuntime(model=model,migration_graph=build_migration_graph(),workbench=bench(),budget=ExecutionBudget(model_limit=8,tool_limit=20))
+    result=runtime.invoke(RuntimeInvocation(run_id='missing-estate',thread_id='missing-estate',prompt='Plan loan income mapping',effort=EffortLevel.MEDIUM,
+        workflow_input={'run_mode':'plan','intent':'NEW_MIGRATION_TASK'}))
+    assert result.status=='AWAITING_INPUT'
+    assert not result.workflow_state.get('error_code')
+    payload=result.workflow_state['__interrupt__'][0]
+    assert payload['allow_free_text'] and payload['choices']==[]
+    assert payload['subject_keys']==['source_estate']
+    assert 'Which project or source database/schema' in payload['question']
+    assert 'tables are absent' not in result.assistant_message
+    assert runtime._registry.plan_validation_failure is None
+
+
+def test_unresolved_estate_question_resumes_other_answer_without_workflow_checkpoint():
+    from app.agent_runtime.deepagents_runtime import DeepAgentsRuntime
+    from app.agent_runtime.interface import RuntimeInvocation
+    from app.agent_runs.models import EffortLevel
+    reg=registry(bench(),{'run_id':'r'})
+    runtime=SimpleNamespace(_registry=reg,_workflow_checkpoint_started=lambda _:False)
+    question={'category':'confidence_gate','subject_keys':['source_estate'],'choices':[]}
+    invocation=RuntimeInvocation(run_id='r',thread_id='r',prompt='Plan it',effort=EffortLevel.LIGHT,
+        resume_value={'decision':'other','feedback':'Use our Loan Income project'},workflow_input={'answered_question':question})
+    assert DeepAgentsRuntime._resume_source_scope(runtime,invocation)
+    assert invocation.workflow_input['source_estate_answered']
+    assert reg._source_resolution['resolution']=='researching_alternative'
+
+
+def test_scope_summary_only_claims_verified_contracts_and_retains_lookup_gaps():
+    from app.agent_runtime.deepagents_runtime import DeepAgentsRuntime
+    runtime=SimpleNamespace(_registry=SimpleNamespace(_inspected_contracts={'DB.DW.TARGET'}))
+    resolution={'resolution':'unresolved','checked_scopes':[{'database':'DB','schema':'RAW'}],
+                'coverage_gaps':[{'operation':'schema_inventory','diagnostics':{'native_code':'630'}}]}
+    result=DeepAgentsRuntime._source_scope_question(runtime,{},resolution)
+    assert result['status']=='AWAITING_INPUT'
+    assert 'DB.DW.TARGET' in result['assistant_message']
+    assert '"DB"."RAW"' in result['assistant_message']
+    assert result['source_resolution']==resolution
+    assert 'does not mean the tables are absent' in result['assistant_message']
+
+
+def test_source_history_recovery_preserves_prerequisites_and_is_durably_bounded():
+    from app.agent_runtime.deepagents_runtime import DeepAgentsRuntime
+    reg=registry(bench(),{'run_id':'r'})
+    runtime=SimpleNamespace(_registry=reg)
+    reg._source_resolution={'resolution':'unresolved','candidates':[]}
+    reg._inspected_contracts={'DB.DW.TARGET'}
+    message=DeepAgentsRuntime._begin_source_history_recovery(runtime)
+    assert 'search_precedents' in message and 'DB.DW.TARGET' in message
+    assert reg._recovery_state['source_history_attempted']
+    assert reg._source_resolution['resolution']=='researching_history'
+    assert DeepAgentsRuntime._begin_source_history_recovery(runtime) is None
+
+
+def test_new_history_projects_count_as_progress_but_reordering_and_duplicates_do_not():
+    reg=registry(bench(),{'run_id':'r'})
+    result=ToolResult(status='succeeded',summary='Projects',data={'projects':[{'project_id':'1'},{'project_id':'2'}]})
+    assert reg._meaningful_progress('search_precedents',result,{})
+    assert not reg._meaningful_progress('search_precedents',result.model_copy(update={'data':{'projects':[{'project_id':'2'},{'project_id':'1'},{'project_id':'1'}]}}),{})
+    assert reg._meaningful_progress('search_precedents',result.model_copy(update={'data':{'projects':[{'project_id':'3'}]}}),{})
+
+
+def test_saved_definition_reuses_compiled_sql_without_substituting_preview():
+    from app.agent_tools.source_orientation import saved_definition_sql
+    assert saved_definition_sql({'mapping_sql':'','compiled_mapping_sql':'WITH C AS (SELECT ID FROM DB.S.T) SELECT ID FROM C','mapping_preview_sql':'SELECT 1 LIMIT 3'})==('WITH C AS (SELECT ID FROM DB.S.T) SELECT ID FROM C','compiled_mapping_sql')
+    assert saved_definition_sql({'mapping_sql':'SELECT ID FROM DB.S.T','compiled_mapping_sql':'SELECT OLD FROM DB.S.T'})==('SELECT ID FROM DB.S.T','mapping_sql')
+    assert saved_definition_sql({'mapping_preview_sql':'SELECT 1'})==('',None)
+    w=bench();w.get_project_context=lambda _:ToolResult(status='succeeded',summary='p',data={'mappings':[{'sttm_id':'1'}]})
+    w._precedent_detail=lambda *args:SimpleNamespace(latest_snapshot={'mapping_sql':'','compiled_mapping_sql':'SELECT ID FROM CRM.S.T'},sources=['CRM.S.T'],mapping_rows=[],sttm=SimpleNamespace(status='DRAFT',target_table='DW.S.T'))
+    data=mapping_graph(w,'p','1').data
+    assert data['mapping_sql']=='SELECT ID FROM CRM.S.T'
+    assert data['sql_source']=='compiled_mapping_sql' and data['historical']
+
+
+def test_resolved_scope_preparation_has_own_bounded_prerequisite_receipts():
+    from app.agent_runtime.deepagents_runtime import DeepAgentsRuntime
+    reg=registry(bench(),{'run_id':'r'})
+    reg._source_resolution={'resolution':'resolved','recommended_scopes':[{'database':'DB','schema':'RAW'}]}
+    reg._recovery_state={'source_history_attempted':True,'nudges':1}
+    runtime=SimpleNamespace(_registry=reg)
+    for i in range(3):
+        reg._inspected_contracts={f'DB.RAW.T{n}' for n in range(i)}
+        message=DeepAgentsRuntime._begin_resolved_scope_preparation(runtime)
+        assert 'prepare_migration_evidence' in message
+        assert DeepAgentsRuntime._begin_resolved_scope_preparation(runtime) is None
+    reg._inspected_contracts={'DB.RAW.NEW'}
+    assert DeepAgentsRuntime._begin_resolved_scope_preparation(runtime) is None
+    assert reg._recovery_state['source_history_attempted']
+
+
+def test_natural_language_plan_request_honors_plan_mode_when_ui_is_auto():
+    from app.agent_runtime.deepagents_runtime import _effective_run_mode
+    from app.agent_runtime.interface import RuntimeInvocation
+    from app.agent_runs.models import EffortLevel
+    invocation=RuntimeInvocation(run_id='r',thread_id='r',prompt='Create relationships and give me the plan to generate this query',effort=EffortLevel.LIGHT,workflow_input={'run_mode':'auto'})
+    assert _effective_run_mode(invocation)=='plan'
+    invocation.prompt='Create the mappings and implement the plan now'
+    assert _effective_run_mode(invocation)=='auto'
+
+
+def test_saved_definition_tool_returns_complete_compiled_sql_with_provenance_and_owner_check():
+    from app.agent_tools.workbench import WorkbenchWorkflowHandlers
+    w=SimpleNamespace(_tool=lambda name:None,_domain_lock=RLock())
+    snapshot={'mapping_sql':'','compiled_mapping_sql':'SELECT ID FROM DB.S.T'}
+    w._projects=SimpleNamespace(get_project=lambda *a,**k:object(),
+        get_sttm_record=lambda *a,**k:SimpleNamespace(project_id='p',last_snapshot_id='snapshot',status='DRAFT',target_table='DB.DW.T'),
+        _latest_snapshot=lambda *a,**k:snapshot)
+    result=WorkbenchWorkflowHandlers.read_mapping_definition(w,'p','m')
+    assert result.status=='succeeded'
+    assert result.data['mapping_sql']==snapshot['compiled_mapping_sql']
+    assert result.data['sql_source']=='compiled_mapping_sql'
+    assert WorkbenchWorkflowHandlers.read_mapping_definition(w,'foreign','m').status=='denied'
+    snapshot['compiled_mapping_sql']='SELECT '+"'"+'a'*49000+"'"
+    result=WorkbenchWorkflowHandlers.read_mapping_definition(w,'p','m')
+    assert result.data['mapping_sql'] is None and result.data['sql_deferred']
+
+
+def test_zero_source_evidence_does_not_suppress_resolved_scope_preparation():
+    from app.agent_runtime.deepagents_runtime import DeepAgentsRuntime
+    reg=registry(bench(),{'run_id':'r'})
+    reg._prepared_plan_candidate={'source_preparation':{'target_table':'DB.DW.TARGET','driving_source':None},'auto_map':{'target_columns':['ID']}}
+    reg._source_resolution={'resolution':'resolved','recommended_scopes':[{'database':'DB','schema':'RAW'}]}
+    runtime=SimpleNamespace(_registry=reg)
+    assert 'prepare_migration_evidence' in DeepAgentsRuntime._begin_resolved_scope_preparation(runtime)
+    assert 'Source scope is resolved' in reg.prerequisite_recovery()
+    assert reg._prepared_plan_candidate['auto_map']['target_columns']==['ID']
+    reg._prepared_plan_candidate['source_preparation']['driving_source']='DB.RAW.SOURCE'
+    assert DeepAgentsRuntime._begin_resolved_scope_preparation(runtime) is None
+
+
+@pytest.mark.parametrize('target,expected',[
+    ('"DB"."DW"."TARGET"','DB.DW.TARGET'),
+    ('"Db"."Mixed.Schema"."Target"','"Db"."Mixed.Schema"."Target"'),
+])
+def test_evidence_preparation_resolves_quoted_target_before_precedent_lookup(target,expected):
+    from app.agent_tools.workbench import WorkbenchWorkflowHandlers
+    class StopAfterLookup(Exception):pass
+    seen=[]
+    def lookup(value,**kwargs):
+        seen.append(value)
+        raise StopAfterLookup()
+    w=SimpleNamespace(_describe_tables=lambda values:None,
+        _describe_table=lambda value:{'columns':['ID'],'column_contracts':[]},
+        _related_saved_plans=lambda state, value: [],
+        _tool=lambda *args:None,_settings=SimpleNamespace(migration_agent_precedent_project_limit=5),
+        _domain_lock=RLock(),_projects=SimpleNamespace(find_target_precedent_projects=lookup))
+    with pytest.raises(StopAfterLookup):
+        WorkbenchWorkflowHandlers.prepare_migration_evidence(w,{},source_tables=[],target_table=target)
+    assert seen==[expected]
+
+
+def test_fir_lookup_uses_the_same_exact_identity_as_catalog_and_preparation():
+    from app.agent_tools.workbench import WorkbenchWorkflowHandlers
+    calls=[]
+    def cards(**kwargs):calls.append(kwargs);return [],[]
+    w=SimpleNamespace(_learning_cards=cards)
+    result=WorkbenchWorkflowHandlers.retrieve_fir_evidence(w,{},'"DB"."DW"."TARGET"',['ID'])
+    assert result.status=='succeeded'
+    assert calls[0]['target_table']=='DB.DW.TARGET'
+
+
+def test_target_only_evidence_points_to_source_inspection_instead_of_plan_validation():
+    w=bench()
+    w.prepare_migration_evidence=lambda *a,**k:ToolResult(status='succeeded',summary='Target research',data={
+        'plan_candidate':{'source_preparation':{'target_table':'DB.DW.TARGET','driving_source':None},'auto_map':{'target_columns':['ID']}},
+        'historical_source_candidates':['DB.RAW.SOURCE']})
+    reg=registry(w,{'run_id':'r','authorized_schemas':['DB.DW','DB.RAW'],'authorized_target_scope':['DB.DW.TARGET']})
+    tool=next(tool for tool in reg.tools() if tool.name=='prepare_migration_evidence')
+    result=tool.invoke({'source_tables':[],'target_table':'"DB"."DW"."TARGET"'})
+    assert result['data']['source_preparation_status']=='sources_not_selected'
+    assert result['data']['next_action']=='inspect_current_sources_before_plan_submission'
+    assert result['data']['next_tool']['arguments']['table_fqns']==['DB.RAW.SOURCE']
+    assert 'before submitting a plan' in result['data']['plan_submission_hint']
+    assert not reg.validated_supervisor_plan
+
+
+def test_same_join_from_history_and_current_verification_is_one_contract_with_both_receipts():
+    join={'left_table':{'database':'DB','schema':'RAW','table':'LOAN'},'right_table':'DB.DW.USER',
+          'join_type':'LEFT JOIN','conditions':[{'left_column':'ADMIN_ID','right_column':'ID','operator':'='}],
+          'source':'PRECEDENT_SQL','evidence_refs':['saved:1']}
+    current={**join,'left_table':'"DB"."RAW"."LOAN"','join_type':'LEFT','source':'RELATIONSHIP_GRAPH','evidence_refs':['query:2']}
+    merged=CapabilityRegistry._merge_join_evidence([join],[current])
+    assert len(merged)==1
+    assert merged[0]['evidence_refs']==['saved:1','query:2']
+    assert merged[0]['evidence_sources']==['PRECEDENT_SQL','RELATIONSHIP_GRAPH']
+    for changed in [{**current,'join_type':'INNER'},{**current,'conditions':[{'left_column':'OTHER_ID','right_column':'ID'}]},
+                    {**current,'literal_filters':[{'side':'right','column':'ACTIVE','value':True}]}]:
+        assert len(CapabilityRegistry._merge_join_evidence([join,changed]))==2
+
+
+def test_target_only_research_verifies_saved_draft_sources_before_asking():
+    workbench = bench()
+    workbench.inspect_table_contract = Mock(side_effect=lambda table: ToolResult(
+        status='succeeded', summary='contract', data={'table': table, 'columns': ['ID']}
+    ))
+    reg = registry(workbench, {'run_id': 'r', 'authorized_schemas': ['CRM.S', 'DW.S']})
+    design = {
+        'project_id': 'earlier', 'sttm_id': 'saved-draft', 'driver': 'CRM.S.CURRENT',
+        'source_tables': ['CRM.S.CURRENT', 'CRM.S."Lookup.V1"'],
+        'working_copy': True, 'has_mapping_sql': True, 'relationship_count': 1,
+        'column_lineage': {'ID': ['CRM.S.CURRENT.ID', 'CRM.S."Lookup.V1".ID']},
+    }
+    reviewed = {'precedents': [
+        {**design, 'sttm_id': 'inaccessible', 'driver': 'OTHER.S.PRIVATE'},
+        {**design, 'sttm_id': 'obsolete', 'driver': 'CRM.S.OLD',
+         'source_tables': ['CRM.S.OLD'], 'column_lineage': {'ID': ['CRM.S.OLD.REMOVED']}},
+        design,
+    ]}
+    verified = reg.verify_retained_source_designs('DW.S.TARGET', reviewed)
+    assert [item['sttm_id'] for item in verified] == ['saved-draft']
+    assert verified[0]['working_copy'] and not verified[0]['published']
+    assert verified[0]['tables'] == ['CRM.S.CURRENT', 'CRM.S."Lookup.V1"']
+    assert 'OTHER.S.PRIVATE' not in [call.args[0] for call in workbench.inspect_table_contract.call_args_list]
+    workbench.inspect_table_contract.reset_mock()
+    assert reg.verify_retained_source_designs('DW.S.TARGET', reviewed) == verified
+    workbench.inspect_table_contract.assert_not_called()
+
+
+def test_steering_waits_until_every_parallel_tool_receipt_is_present():
+    from langchain_core.messages import AIMessage, ToolMessage
+    from app.agent_runtime.deepagents_runtime import DeepAgentsRuntime
+
+    request = AIMessage(content='', tool_calls=[
+        {'id': 'first', 'name': 'inspect_table_contract', 'args': {}},
+        {'id': 'second', 'name': 'inspect_table_contract', 'args': {}},
+    ])
+    first = ToolMessage(content='verified', tool_call_id='first')
+    second = ToolMessage(content='verified', tool_call_id='second')
+    assert not DeepAgentsRuntime._steering_boundary([request])
+    assert not DeepAgentsRuntime._steering_boundary([request, first])
+    assert DeepAgentsRuntime._steering_boundary([request, first, second])
+
+
+def test_host_researches_verified_target_before_asking_about_an_ambiguous_estate():
+    from app.agent_runtime.deepagents_runtime import DeepAgentsRuntime
+
+    runtime = object.__new__(DeepAgentsRuntime)
+    runtime._trusted_context = lambda: {'authorized_target_scope': ['"DW"."OPS"."LOAN"']}
+    reg = SimpleNamespace(
+        _precedent_targets={'DW.OPS.LOAN'}, _inspected_contracts={'DW.OPS.LOAN'},
+        _multi_target_active=False, _recovery_state={},
+        prepared_plan_candidate=None, prepared_plan_review=None,
+        _save_discovery_state=Mock(),
+    )
+    runtime._registry = reg
+
+    def prepare(*, source_tables, target_table):
+        assert not source_tables and target_table == 'DW.OPS.LOAN'
+        reg.prepared_plan_review = {'target_table': target_table, 'precedents': [{'sttm_id': 'old-draft'}]}
+
+    reg._prepare_evidence = Mock(side_effect=prepare)
+    design = {'sttm_id': 'old-draft', 'project_id': 'project', 'tables': ['DATA.RAW.LOAN'], 'strength': (1,)}
+    reg.verify_retained_source_designs = Mock(return_value=[design])
+    reg.prepare_verified_source_design = Mock(return_value={'status': 'succeeded'})
+
+    assert runtime._check_retained_source_design({}) == (None, True)
+    reg._prepare_evidence.assert_called_once()
+    reg.prepare_verified_source_design.assert_called_once_with('DW.OPS.LOAN', design)
+    assert runtime._check_retained_source_design({}) == (None, False)
+
+
+def test_steering_reconciles_a_lost_receipt_without_appending_the_guidance_twice():
+    from app.agent_runtime.deepagents_runtime import DeepAgentsRuntime
+
+    runtime = object.__new__(DeepAgentsRuntime)
+    saved = []
+    runtime._agent = SimpleNamespace(
+        get_state=lambda _: SimpleNamespace(values={'messages': saved}),
+        update_state=Mock(side_effect=lambda _, update: saved.extend(update['messages'])),
+    )
+    runtime._registry = SimpleNamespace(
+        _validated_supervisor_plan={'old': True}, _pending_supervisor_plan=None, _persist_plan_state=Mock(),
+    )
+    runtime._trace = Mock()
+    runtime._acknowledge_steering = Mock(side_effect=[TimeoutError(), None])
+    queued = SimpleNamespace(turn_id='inbox_1', message='Keep the current source and explain the join.')
+    with pytest.raises(TimeoutError):
+        runtime._checkpoint_steer({}, queued)
+    assert runtime._registry._validated_supervisor_plan is None
+    runtime._checkpoint_steer({}, queued)
+    assert [message.id for message in saved] == ['inbox_1']
+    runtime._agent.update_state.assert_called_once()
+    runtime._trace.assert_called_once()
+
+
+def test_unowned_project_pauses_before_plan_approval_or_draft_writes():
+    from app.agent_runtime.deepagents_runtime import DeepAgentsRuntime
+    from app.agent_runtime.interface import RuntimeInvocation
+
+    runtime = object.__new__(DeepAgentsRuntime)
+    runtime._active_invocation = RuntimeInvocation(
+        run_id='r', thread_id='r', prompt='Plan a mapping in Test Map', effort='medium',
+        workflow_input={'project_id': 'shared-project', 'run_mode': 'plan'},
+    )
+    runtime._workflow_result = None
+    runtime._workbench = SimpleNamespace(
+        require_draft_project_owner=Mock(side_effect=PermissionError('not owned')),
+    )
+    runtime._migration_graph = Mock()
+    result = runtime._execute_workflow_with_scope(
+        ['DW.OPS.TARGET'], [], {'_deep_supervisor_validated': True, 'source_preparation': {
+            'driving_source': 'DATA.RAW.SOURCE', 'target_table': 'DW.OPS.TARGET',
+        }},
+    )
+    assert result['status'] == 'AWAITING_INPUT'
+    question = result['__interrupt__'][0]
+    assert question['subject_keys'] == ['destination_project']
+    assert question['choices'][0]['selection_payload'] == {'destination_project': 'create'}
+    runtime._migration_graph.invoke.assert_not_called()

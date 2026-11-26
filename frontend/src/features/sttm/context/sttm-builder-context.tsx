@@ -8,7 +8,6 @@ import { createContext, useContext, useEffect, useMemo, useRef, useState, useCal
 import { usePathname } from "next/navigation";
 import { useStore } from "react-redux";
 import type { RootState } from "@/store/store";
-import { workbenchService } from "@/services/workbenchService";
 import { dbService } from "@/services/dbService";
 import { preparedContextService } from "@/services/preparedContextService";
 import { authService, getAuthenticatedReadScope } from "@/services/authService";
@@ -489,17 +488,6 @@ export function SttmBuilderProvider({
   const semanticRefreshInFlightSignatureRef = useRef<string | null>(null);
   const lastSemanticRefreshSignatureRef = useRef<string | null>(null);
   const backendHydrationAttemptRef = useRef<string | null>(null);
-  const [autoMapAdvancedEnabled, setAutoMapAdvancedEnabled] = useState(false);
-  useEffect(() => {
-    let current = true;
-    setAutoMapAdvancedEnabled(false);
-    if (state.activeProjectId) {
-      void workbenchService.getAutoMapCapabilities(state.activeProjectId).then(capabilities => {
-        if (current) setAutoMapAdvancedEnabled(capabilities.selected_scope && capabilities.reevaluation);
-      }).catch(() => { if (current) setAutoMapAdvancedEnabled(false); });
-    }
-    return () => { current = false; };
-  }, [state.activeProjectId]);
   const [sessionHydrated, setSessionHydrated] = useState(false);
   const sourceValidationSignature = useMemo(() => selectionValidationSignature(state), [state]);
   const [editorGate, setEditorGate] = useState<{contextSignature:string;validated:boolean;synced:boolean}|null>(null);
@@ -1870,7 +1858,6 @@ export function SttmBuilderProvider({
       clearTargets: () => dispatch(clearTargetsAction()),
 
       // Actions — AI
-      autoMapAdvancedEnabled,
       runAutoMap: (options) => {
         if (state.autoMapBlockedByManualEdits) {
           return;
@@ -2132,7 +2119,6 @@ export function SttmBuilderProvider({
     workspacePersistenceStatus,
     autoMapCompletionNotice,
     showAutoMapCompletionNotice,
-    autoMapAdvancedEnabled
   ]);
 
   return (

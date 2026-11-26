@@ -10,6 +10,7 @@ from typing import Any
 from functools import wraps
 
 from app.agent_runs.models import (
+    AgentActor,
     AgentCommandReceipt,
     AgentReviewItem,
     AgentRun,
@@ -679,6 +680,8 @@ class SnowflakeAgentRunRepository(AgentRunRepository):
                    RUN_PAYLOAD:error_code::STRING ERROR_CODE,
                    RUN_PAYLOAD:request:attachment_ids::STRING ATTACHMENT_IDS,
                    RUN_PAYLOAD:safe_error::STRING SAFE_ERROR,
+                   RUN_PAYLOAD:cancel_requested_at::TIMESTAMP_TZ CANCEL_REQUESTED_AT,
+                   COALESCE(RUN_PAYLOAD:policy:max_resume_attempts::INTEGER,1) MAX_RESUME_ATTEMPTS,
                    COALESCE(RUN_PAYLOAD:request:prompt::STRING, '') PROMPT,
                    CREATED_AT, UPDATED_AT
             FROM {self._table('TBL_AGENT_RUNS')}
@@ -921,11 +924,56 @@ class SnowflakeAgentRunRepository(AgentRunRepository):
     def latest_event_by_type(self, run_id: str, event_type: str, *, turn_id: str | None = None) -> AgentRunEvent | None:
         rows = self._session.sql(
             f"SELECT * FROM {self._table('TBL_AGENT_RUN_EVENTS')} WHERE RUN_ID=? AND EVENT_TYPE=? "
-            "AND (TURN_ID=? OR (TURN_ID IS NULL AND ? IS NULL)) ORDER BY EVENT_SEQ DESC LIMIT 1",
-            [run_id, event_type, turn_id, turn_id],
+            "AND EQUAL_NULL(NULLIF(EVENT_DATA:turn_id::VARCHAR,'null'), ?) ORDER BY EVENT_SEQ DESC LIMIT 1",
+            [run_id, event_type, turn_id],
         ).collect()
         events = self._events_from_rows(rows)
         return events[0] if events else None
+
+    def find_related_plan_artifacts(
+        self, actor: AgentActor, target: str, *, run_id: str, project_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Look up bounded same-target designs in this caller's durable plan history."""
+        from app.agent_tools.catalog_discovery import identifier_parts, quote_identifier
+
+        parts = identifier_parts(target)
+        if len(parts) != 3 or not actor.user_id or not actor.effective_role:
+            return []
+        quoted = ".".join(quote_identifier(part) for part in parts)
+        rows = self._session.sql(
+            f"""SELECT r.RUN_ID, r.STATUS, r.PROJECT_ID, e.EVENT_DATA:plan:plan_id::STRING AS PLAN_ID,
+                       e.EVENT_DATA:plan:revision::INTEGER AS REVISION,
+                       m.VALUE:source_preparation AS SOURCE_PREPARATION
+                FROM {self._table('TBL_AGENT_RUN_EVENTS')} e
+                JOIN {self._table('TBL_AGENT_RUNS')} r ON r.RUN_ID = e.RUN_ID,
+                LATERAL FLATTEN(INPUT => ARRAY_CAT(
+                    ARRAY_CONSTRUCT(OBJECT_CONSTRUCT(
+                        'target_table', e.EVENT_DATA:plan:source_preparation:target_table,
+                        'source_preparation', e.EVENT_DATA:plan:source_preparation)),
+                    COALESCE(AS_ARRAY(e.EVENT_DATA:plan:mapping_specs), ARRAY_CONSTRUCT())
+                )) m
+                WHERE r.ACTOR_USER_ID = ? AND r.TENANT_ID = ?
+                  AND r.RUN_PAYLOAD:actor:effective_role::STRING = ?
+                  AND r.RUN_ID <> ?
+                  AND r.STATUS IN ('AWAITING_CONFIRMATION','COMPLETED','READY_FOR_REVIEW','COMPLETED_WITH_REVIEW_ITEMS')
+                  AND e.EVENT_TYPE = 'plan.updated'
+                  AND e.EVENT_DATA:plan:plan_hash::STRING IS NOT NULL
+                  AND m.VALUE:target_table::STRING IN (?, ?)
+                QUALIFY ROW_NUMBER() OVER (
+                    PARTITION BY r.RUN_ID ORDER BY e.EVENT_SEQ DESC, m.INDEX DESC
+                ) = 1
+                ORDER BY IFF(EQUAL_NULL(r.PROJECT_ID, ?), 0, 1), e.CREATED_AT DESC
+                LIMIT 3""",
+            [actor.user_id, actor.tenant_id, actor.effective_role, run_id, target, quoted, project_id],
+        ).collect()
+        return [
+            {
+                "run_id": row["RUN_ID"], "status": row["STATUS"], "project_id": row["PROJECT_ID"],
+                "plan_id": row["PLAN_ID"], "revision": row["REVISION"],
+                "source_preparation": self._variant(row["SOURCE_PREPARATION"]),
+            }
+            for row in map(self._row, rows)
+        ]
 
     def _events_from_rows(self, rows: list[Any]) -> list[AgentRunEvent]:
         events: list[AgentRunEvent] = []

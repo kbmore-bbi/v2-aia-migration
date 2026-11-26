@@ -140,9 +140,13 @@ test('real thunk sends only checked pending targets with explicit scope and pres
   assert.equal(t.state.mappings[0].sourceColumn,null);assert.equal(t.state.mappings[1].sourceColumn,'src.NewName');
 });
 
-test('non-fast capability cannot silently turn selected completion into a full run',async()=>{
+test('standard engine receives exactly the checked targets',async()=>{
   const t=harness({options:{checked:['NEW']},advanced:false});const result=await t.run();
-  assert.match(result.error,/not enabled/);assert.equal(t.requests.length,0);
+  assert.equal(result.error,undefined);assert.equal(t.requests.length,1);
+  assert.deepEqual(t.requests[0].attributes.map(item=>item.target_attribute),['NEW']);
+  assert.equal(t.requests[0].meta.auto_map_resolution_mode,undefined);
+  assert.equal(t.requests[0].meta.auto_map_target_scope,undefined);
+  assert.equal(t.state.mappings[0].sourceColumn,null);assert.equal(t.state.mappings[1].sourceColumn,'src.NewName');
 });
 
 test('project Values changed during a run hold results without another POST',async()=>{

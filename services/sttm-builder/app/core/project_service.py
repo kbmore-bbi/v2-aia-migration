@@ -1460,7 +1460,9 @@ class ProjectService:
             details=[{"field": "attribute_value", "message": message}],
         )
 
-    def _reject_new_attribute_values(self, project_id: str, pending: list[dict[str, str]]) -> None:
+    def _reject_new_attribute_values(
+        self, project_id: str, pending: list[dict[str, str]], *, replacing: set[str] | None = None,
+    ) -> None:
         by_value: dict[str, list[str]] = {}
         for item in pending:
             trimmed = item["attribute_value"].strip()
@@ -1494,7 +1496,7 @@ class ProjectService:
             values = row.as_dict()
             stored = str(values.get("ATTRIBUTE_VALUE") or "").strip()
             name = str(values.get("ATTRIBUTE_NAME") or "").strip()
-            if stored in by_value and name:
+            if stored in by_value and name and name.upper() not in (replacing or ()):
                 found.setdefault(stored, []).append(name)
         for names in found.values():
             message = self._duplicate_stored_value_message(names)
@@ -1664,20 +1666,39 @@ class ProjectService:
                 str(values.get("ATTRIBUTE_TYPE") or "").upper(),
                 str(values.get("ATTRIBUTE_VALUE") or ""),
             )
-        conflicts = [
-            value["attribute_name"]
-            for key, value in normalized.items()
-            if key in existing
+        conflicts = {
+            key for key, value in normalized.items() if key in existing
             and existing[key] != (value["attribute_type"], value["attribute_value"])
-        ]
-        if conflicts:
+        }
+        if conflicts and payload.on_conflict == "review":
+            self._session.sql("ROLLBACK").collect()
+            return ProjectAttributeBatchUpsertResponse(
+                conflicting_names=[value["attribute_name"] for key, value in normalized.items() if key in conflicts],
+            )
+        if conflicts and payload.on_conflict == "error":
+            first = next(value["attribute_name"] for key, value in normalized.items() if key in conflicts)
             raise AppValidationError(
-                message=f"Project value {conflicts[0]} already exists with a different value.",
+                message=f"Project value {first} already exists with a different value.",
                 details=[{"field": "attributes", "message": "Existing project values are not overwritten."}],
             )
+        replacing = conflicts if payload.on_conflict == "replace" else set()
+        if payload.on_conflict == "keep":
+            for key in conflicts:
+                normalized[key]["attribute_type"], normalized[key]["attribute_value"] = existing[key]
         pending = [value for key, value in normalized.items() if key not in existing]
-        if pending:
-            self._reject_new_attribute_values(project_id, pending)
+        updates = [
+            {**value, "previous_type": existing[key][0], "previous_value": existing[key][1]}
+            for key, value in normalized.items() if key in replacing
+        ]
+        if pending or updates:
+            self._reject_new_attribute_values(project_id, [*pending, *updates], replacing=replacing)
+            update_sql = f"""
+                WHEN MATCHED AND UPPER(target.ATTRIBUTE_TYPE) = source.PREVIOUS_TYPE
+                    AND COALESCE(target.ATTRIBUTE_VALUE, '') = source.PREVIOUS_VALUE
+                THEN UPDATE SET ATTRIBUTE_TYPE = source.ATTRIBUTE_TYPE,
+                    ATTRIBUTE_VALUE = source.ATTRIBUTE_VALUE,
+                    UPDATED_BY = {self._quote_literal(user_id or '')}, UPDATED_AT = CURRENT_TIMESTAMP()
+            """ if updates else ""
             self._session.sql(
                 f"""
                 MERGE INTO {self._project_attributes_table} target
@@ -1687,13 +1708,16 @@ class ProjectService:
                         {self._quote_literal(project_id)} AS PROJECT_ID,
                         value:attribute_name::STRING AS ATTRIBUTE_NAME,
                         value:attribute_type::STRING AS ATTRIBUTE_TYPE,
-                        value:attribute_value::STRING AS ATTRIBUTE_VALUE
+                        value:attribute_value::STRING AS ATTRIBUTE_VALUE,
+                        value:previous_type::STRING AS PREVIOUS_TYPE,
+                        value:previous_value::STRING AS PREVIOUS_VALUE
                     FROM TABLE(FLATTEN(INPUT => PARSE_JSON(?)))
                 ) source
                 ON TO_VARCHAR(target.PROJECT_ID) = source.PROJECT_ID
                    AND UPPER(target.ATTRIBUTE_NAME) = UPPER(source.ATTRIBUTE_NAME)
                    AND COALESCE(target.STATUS, 'ACTIVE') = 'ACTIVE'
-                WHEN NOT MATCHED THEN INSERT (
+                {update_sql}
+                WHEN NOT MATCHED AND source.PREVIOUS_TYPE IS NULL THEN INSERT (
                     ATTRIBUTE_ID, PROJECT_ID, ATTRIBUTE_NAME, ATTRIBUTE_TYPE,
                     ATTRIBUTE_VALUE, STATUS, CREATED_BY, UPDATED_BY
                 ) VALUES (
@@ -1703,7 +1727,7 @@ class ProjectService:
                     {self._quote_literal(user_id or '')}
                 )
                 """,
-                [json.dumps(pending)],
+                [json.dumps([*pending, *updates])],
             ).collect()
         names = set(normalized)
         try:
@@ -1747,7 +1771,8 @@ class ProjectService:
         response = ProjectAttributeBatchUpsertResponse(
             attributes=list(returned_by_name.values()),
             created_count=len(pending),
-            unchanged_count=len(normalized) - len(pending),
+            unchanged_count=len(normalized) - len(pending) - len(updates),
+            updated_count=len(updates),
         )
         self._session.sql("COMMIT").collect()
         return response
@@ -4948,12 +4973,13 @@ class ProjectService:
         return ranked
 
 
-    def find_target_precedent_projects(self, target_table: str, *, limit: int = 20) -> list[str]:
+    def find_target_precedent_projects(self, target_table: str, *, limit: int = 20, include_working_copies: bool = False) -> list[str]:
         """Read exact-target precedent identities under the delegated Snowflake role."""
+        predicate = "TRUE" if include_working_copies else self._reviewed_mapping_predicate('s')
         rows = self._session.sql(
             f"""SELECT TO_VARCHAR(PROJECT_ID) PROJECT_ID FROM {self._sttm_table} s
                 WHERE UPPER(TARGET_TABLE)=UPPER(?) AND COALESCE(STATUS,'ACTIVE') <> 'ARCHIVED'
-                  AND {self._reviewed_mapping_predicate('s')}
+                  AND {predicate}
                 GROUP BY TO_VARCHAR(PROJECT_ID)
                 ORDER BY MIN(CASE WHEN UPPER(COALESCE(STATUS,'')) IN ('PUBLISHED','COMPLETE')
                                   THEN 0 ELSE 1 END), PROJECT_ID DESC

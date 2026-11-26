@@ -26,7 +26,8 @@ import {
   SettingsOutlinedIcon,
 } from "@/utils/icons";
 
-export const GENERAL_PROJECT_VALUE = "general";
+import { GENERAL_PROJECT_VALUE } from "./ai-chat-layout-constants";
+export { GENERAL_PROJECT_VALUE } from "./ai-chat-layout-constants";
 
 const PROJECT_PREVIEW_LIMIT = 5;
 const PINNED_PROJECTS_STORAGE_KEY = "ai-agent-pinned-project-ids";
@@ -543,7 +544,10 @@ export function AiAgentProjectTree({
         activeSessionId={activeSessionId}
         onToggle={() => toggleExpanded(node.projectId)}
         onTogglePin={() => togglePinned(node.projectId)}
-        onNewChat={()=>onNewChatUnderProject(node.projectId)}
+        onNewChat={() => {
+          setExpandedIds((current) => new Set(current).add(node.projectId));
+          onNewChatUnderProject(node.projectId);
+        }}
         onViewProjectChats={() => onViewProjectChats(node.projectId)}
         onSelectSession={(session) => onSelectSession(node.projectId, session)}
         onEditProject={

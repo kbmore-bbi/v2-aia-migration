@@ -12,7 +12,8 @@ function sender(active){
  const ctx={currentSendRef:{current:message=>{quick.push(message);return true;}},migrationAgentState:state,
   migrationAgentAvailable:true,migrationAttachmentUploading:false,pendingPlanOffer:null,
   connectAndSendMigrationAgentMessage:(...args)=>deep.push(args),chatLoading:false,chatMessages:[],migrationAgentMessages:[],
-  activeProjectId:'project',migrationModelOptions:[],migrationAttachments:[],migrationContextUsage:null,
+  queueDeepMessage:()=>{},removeQueuedMessage:()=>{},pendingDeepMessages:[],inboxError:null,
+  chatProjectId:'project',migrationModelOptions:[],migrationAttachments:[],migrationContextUsage:null,
   handleMigrationAttachment:()=>{},toggleMigrationAgentMode:()=>switched++,setMigrationAgentState:()=>{},migrationAgentClientRef:{current:null}};
  return{ctx,quick,deep,api:()=>compile('('+callback('deepSendApi')+')',ctx)(),switched:()=>switched};
 }
@@ -45,7 +46,11 @@ test('live durable progress is visible on dedicated page and replay deduplicates
 test('sidebar and dedicated page use the same panel with plan, SQL and results pane',()=>{
  assert.match(fs.readFileSync(path.join(root,'ai-chat-shell-host.tsx'),'utf8'),/import AIAgentPanel from .*deep-agent-panel/);
  assert.match(source,/<AgentArtifactPane/);assert.match(source,/onClose=\{\(\) => setPlanSidebarOpen\(false\)\}/);
- assert.match(source,/View plan revision/);assert.match(source,/View extraction SQL/);
+ assert.equal((source.match(/aria-label="Expand plan"/g) ?? []).length, 1);
+ assert.equal((source.match(/openReviewArtifact\('results'\)/g) ?? []).length, 1);
+ assert.doesNotMatch(source, /View plan revision|View extraction SQL|Open sample results/);
+ const pane = fs.readFileSync(path.join(root, 'agent-artifact-pane.tsx'), 'utf8');
+ assert.doesNotMatch(pane, /<Tabs?\b|role="tabpanel"/);
  assert.match(source,/return <AssistantMarkdown content=\{normalized\}/);
 });
 

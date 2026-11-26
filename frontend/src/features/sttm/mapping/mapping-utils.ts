@@ -3,6 +3,7 @@ import type { ColumnGroup, DerivedSource, MappingMode, MappingState } from '@/fe
 import type { RelationGraphContext, RelationshipContextItem, SemanticContextItem, TableRef } from '@/types/api-contract';
 import type { JoinConfig } from '@/features/sttm/types/sttm.types';
 import { relationAliasFor } from '@/features/sttm/mapping/relation-alias';
+import { appendPreviewClauses } from "@/features/sttm/source-target/query-preview-clauses";
 import { joinConnectorPayload, joinOnPredicate } from '@/features/sttm/source-target/join-predicate';
 import { isValuePlaceholder, resolveProjectValuePlaceholders } from '@/features/sttm/mapping/project-attribute-utils';
 import { sqlIdentifierParts, sqlIdentifierKey } from '@/features/sttm/shared/sql-identifiers';
@@ -1023,7 +1024,7 @@ export function buildCteDraft(params: CteDraftParams): CteDraftResult | null {
     diagnostics, blockers, sql: ['-- SQL unavailable for this source configuration; mapping rows are retained.',
       ...blockers.map(comment), ...diagnostics.map(item => comment(`${item.targetColumn}: check ${item.reference}. ${item.reason}`))].join('\n')});
   if (Object.keys(graph.query_modifiers ?? {}).some(key => !['distinct','having','qualify','limit','offset'].includes(key))) {
-    return blocked(['This CTE uses query modifiers that require scope-aware compilation. Select Compile & Validate.']);
+    return blocked(['This CTE uses query modifiers that require scope-aware compilation. Select Validate SQL.']);
   }
   const pending = [...graph.edges];
   const joins: string[] = [];
@@ -1135,9 +1136,10 @@ export function buildCteDraft(params: CteDraftParams): CteDraftResult | null {
 }
 
 /** Working text only. Missing rules stay visibly incomplete, never invented NULL/direct mappings. */
-export function buildWorkingMappingSql(params: Parameters<typeof buildMappingSelectSql>[0]): string {
+export function buildWorkingMappingSql(params: Parameters<typeof buildMappingSelectSql>[0] & {
+  sourceQueryModifiers?: Record<string, string>;
+}): string {
   const rows = params.mappings.filter(hasMappingDefinition);
-  if (!rows.length) return '-- Map a target column to see SQL here.';
   const comment = (value: string) => value.replace(/[\r\n]/g, ' ');
   const pending: string[] = [];
   const definitions = rows.flatMap(row => {
@@ -1158,13 +1160,32 @@ export function buildWorkingMappingSql(params: Parameters<typeof buildMappingSel
     return [`  ${expression} AS ${target}`];
   });
   const {withBlock, fromTail} = splitBaseQuerySql(params.sourceQuerySql);
-  if (!fromTail || !definitions.length) return ['-- Working definitions - SQL requires source bindings and expressions.', ...pending, ...definitions.map(comment).map(line => `-- ${line}`)].join('\n');
-  return ['-- Working SQL - not validated; execution requires current checks.',
-    ...(pending.length ? ['-- Partial projection: pending targets remain in the mapping for review.', ...pending] : []), withBlock,
-    'SELECT', definitions.join(',\n'), fromTail,
-    params.sourceFilterSql ? `WHERE ${params.sourceFilterSql}` : '',
-    params.sourceGroupBySql ? `GROUP BY ${params.sourceGroupBySql}` : '',
-    params.sourceOrderBySql ? `ORDER BY ${params.sourceOrderBySql}` : ''].filter(Boolean).join('\n');
+  if (!/^FROM\b/i.test(fromTail) || (rows.length && !definitions.length)) {
+    return [
+      '-- Select source tables and map target columns to generate SQL.',
+      ...pending, ...definitions.map(comment).map(line => `-- ${line}`),
+    ].join('\n');
+  }
+  // After SQL-to-UI sync the saved base may already include its outer clauses.
+  // Rebuild that single clause list in SQL order using the current workspace values.
+  const clauses = ['WHERE', 'GROUP BY', 'HAVING', 'QUALIFY', 'ORDER BY', 'LIMIT', 'OFFSET'];
+  const boundaries = clauses.map(keyword => ({keyword, index: findTopLevelKeyword(fromTail, keyword)}))
+    .filter(clause => clause.index >= 0).sort((a, b) => a.index - b.index);
+  const existing = new Map(boundaries.map(({keyword, index}, position) => [
+    keyword, fromTail.slice(index, boundaries[position + 1]?.index ?? fromTail.length).trim(),
+  ]));
+  const modifiers = params.sourceQueryModifiers ?? {};
+  const source = fromTail.slice(0, boundaries[0]?.index ?? fromTail.length).trimEnd();
+  const projection = [withBlock, modifiers.distinct ? 'SELECT DISTINCT' : 'SELECT',
+    definitions.length ? definitions.join(',\n') : '  *', source].filter(Boolean).join('\n');
+  const sql = appendPreviewClauses(projection, {
+    whereSql: params.sourceFilterSql ?? existing.get('WHERE')?.slice('WHERE'.length).trim(),
+    groupBySql: params.sourceGroupBySql ?? existing.get('GROUP BY')?.slice('GROUP BY'.length).trim(),
+    orderBySql: params.sourceOrderBySql ?? existing.get('ORDER BY')?.slice('ORDER BY'.length).trim(),
+    modifiers: Object.fromEntries(['having', 'qualify', 'limit', 'offset']
+      .map(key => [key, modifiers[key] || existing.get(key.toUpperCase()) || ''])),
+  });
+  return [...pending, sql].join('\n');
 }
 
 export function buildMappingSelectSql(params: {

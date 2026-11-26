@@ -1,13 +1,12 @@
 'use client';
 
-import { useEffect, useMemo, useState, type MouseEvent, type ReactNode } from 'react';
-import { Tab, Tabs } from '@mui/material';
+import { useEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode } from 'react';
 import CloseIcon from '@mui/icons-material/Close';
 import ContentCopyIcon from '@mui/icons-material/ContentCopy';
 import WrapTextIcon from '@mui/icons-material/WrapText';
 import OpenInFullIcon from '@mui/icons-material/OpenInFull';
 import CloseFullscreenIcon from '@mui/icons-material/CloseFullscreen';
-import { AiaBox, AiaButton, AiaIconButton, AiaInput, AiaStack } from '@/components/ui';
+import { AiaBox, AiaButton, AiaIconButton, AiaInput, AiaSelect, AiaStack } from '@/components/ui';
 import { AiaText } from '@/components/ui/aia-text';
 import { SqlHighlight } from '@/components/sql/sql-highlight';
 import type { AgentSqlArtifact } from '@/features/ai-agent/agent-artifact-text';
@@ -16,12 +15,9 @@ import { TARGET_STATUS_LABELS } from '@/features/ai-agent/agent-artifact-text';
 export type AgentArtifactTab = 'research' | 'plan' | 'review' | 'sql' | 'results';
 export type { AgentSqlArtifact } from '@/features/ai-agent/agent-artifact-text';
 
-type PlanChoice = { id?: string; label: string };
-
 type AgentArtifactPaneProps = {
   pageMode: boolean;
   tab: AgentArtifactTab;
-  onTabChange: (tab: AgentArtifactTab) => void;
   onClose: () => void;
   plan: Record<string, unknown> | null;
   planContent: ReactNode;
@@ -30,18 +26,11 @@ type AgentArtifactPaneProps = {
   hasResearch: boolean;
   sqlArtifact: AgentSqlArtifact | null;
   sqlArtifacts?: AgentSqlArtifact[];
-  planChoices: PlanChoice[];
-  planEditQuestion: string | null;
-  busy: boolean;
   sqlActionDisabled: boolean;
   sqlActionBlockReason?: string | null;
-  onPlanChoice: (id: string, label: string) => void;
-  onPlanFeedback: (feedback: string) => void;
   onSqlRevision: (sql: string, note: string, mappingName?: string) => void;
   onSqlReject: (reason: string, mappingName?: string) => void;
-  /** Open review items, answered in the "Needs review" tab. */
   reviewContent?: ReactNode;
-  reviewCount?: number;
 };
 
 function resultCells(rows: string[], configuredColumns: string[]) {
@@ -83,15 +72,14 @@ function clampPaneWidth(width: number) {
 }
 
 export function AgentArtifactPane({
-  pageMode, tab, onTabChange, onClose, plan, planContent, researchContent, researchText, hasResearch, sqlArtifact, sqlArtifacts,
-  planChoices, planEditQuestion, busy, sqlActionDisabled, sqlActionBlockReason, onPlanChoice, onPlanFeedback,
-  onSqlRevision, onSqlReject, reviewContent, reviewCount = 0,
+  pageMode, tab, onClose, plan, planContent, researchContent, researchText, hasResearch, sqlArtifact, sqlArtifacts,
+  sqlActionDisabled, sqlActionBlockReason,
+  onSqlRevision, onSqlReject, reviewContent,
 }: AgentArtifactPaneProps) {
   const [wordWrap, setWordWrap] = useState(true);
   const [sqlMode, setSqlMode] = useState<'read' | 'edit' | 'reject'>('read');
   const [sqlDraft, setSqlDraft] = useState(sqlArtifact?.sql ?? '');
   const [sqlNote, setSqlNote] = useState('');
-  const [planFeedback, setPlanFeedback] = useState('');
   const [copyStatus, setCopyStatus] = useState('');
   const [selectedSqlIndex, setSelectedSqlIndex] = useState(() => tab === 'results'
     ? Math.max(0, sqlArtifacts?.findIndex((artifact) => artifact.previewRows.length > 0) ?? 0) : 0);
@@ -126,24 +114,17 @@ export function AgentArtifactPane({
     window.addEventListener('mousemove', move);
     window.addEventListener('mouseup', stop);
   };
-  const availableTabs: AgentArtifactTab[] = [
-    ...(hasResearch ? ['research' as const] : []),
-    ...(plan ? ['plan' as const] : []),
-    ...(reviewCount ? ['review' as const] : []),
-    ...(availableSqlArtifacts.length ? ['sql' as const] : []),
-    ...(activeSqlArtifact?.previewRows.length ? ['results' as const] : []),
-  ];
-  const selectedTab = availableTabs.includes(tab) ? tab : availableTabs[0];
+  const showingPlan = tab === 'plan' && Boolean(plan);
+  const showingResults = !showingPlan;
+  const planContentRef = useRef<HTMLDivElement>(null);
   const preview = useMemo(
     () => resultCells(activeSqlArtifact?.previewRows ?? [], activeSqlArtifact?.previewColumns ?? []),
     [activeSqlArtifact],
   );
 
   const copyCurrent = async () => {
-    const text = selectedTab === 'sql' ? activeSqlArtifact?.sql ?? ''
-      : selectedTab === 'results' ? activeSqlArtifact?.previewRows.join('\n') ?? ''
-        : selectedTab === 'research' ? researchText
-          : selectedTab === 'review' ? '' : JSON.stringify(plan, null, 2);
+    const text = showingPlan ? planContentRef.current?.innerText ?? ''
+      : activeSqlArtifact?.sql || researchText;
     try {
       await navigator.clipboard.writeText(text);
       setCopyStatus('Copied');
@@ -175,58 +156,33 @@ export function AgentArtifactPane({
       }} sx={{ position: 'absolute', top: 0, left: -4, bottom: 0, width: 8, zIndex: 2, cursor: 'col-resize', '&:hover': { backgroundColor: '#bfdbfe' }, '&:focus-visible': { outline: '2px solid #2563eb' }, '@media (max-width: 1100px)': { display: 'none' } }} /> : null}
       <AiaStack direction="row" sx={{ px: 1.75, py: 1, alignItems: 'center', justifyContent: 'space-between', borderBottom: '1px solid #e2e8f0', minHeight: 53 }}>
         <AiaBox>
-          <AiaText sx={{ fontSize: 14, fontWeight: 800, color: '#0f172a' }}>Plan and results</AiaText>
-          <AiaText sx={{ fontSize: 11, color: '#64748b' }}>Research, execution plan, generated SQL, and sample results</AiaText>
+          <AiaText sx={{ fontSize: 15, fontWeight: 650, color: '#0f172a' }}>{showingPlan ? 'Plan' : 'Results'}</AiaText>
         </AiaBox>
         <AiaStack direction="row" spacing={0.25} sx={{ alignItems: 'center' }}>
           {pageMode ? <AiaIconButton size="small" aria-label={expandedWidth ? 'Restore review workspace width' : 'Expand review workspace'} title={expandedWidth ? 'Restore width' : 'Expand'} onClick={() => setExpandedWidth((current) => !current)}><AiaBox component={expandedWidth ? CloseFullscreenIcon : OpenInFullIcon} sx={{ fontSize: 17 }} /></AiaIconButton> : null}
           <AiaIconButton size="small" aria-label={wordWrap ? 'Turn word wrap off' : 'Turn word wrap on'} title={wordWrap ? 'Turn word wrap off' : 'Turn word wrap on'} aria-pressed={wordWrap} onClick={() => setWordWrap((current) => !current)} sx={{ color: wordWrap ? '#2563eb' : '#64748b' }}><WrapTextIcon fontSize="small" /></AiaIconButton>
-          <AiaIconButton size="small" aria-label="Copy current tab" title="Copy current tab" onClick={() => void copyCurrent()}><ContentCopyIcon sx={{ fontSize: 18 }} /></AiaIconButton>
+          <AiaIconButton size="small" aria-label="Copy content" title="Copy content" onClick={() => void copyCurrent()}><ContentCopyIcon sx={{ fontSize: 18 }} /></AiaIconButton>
           <AiaIconButton size="small" aria-label="Close review workspace" title="Close" onClick={onClose}><CloseIcon fontSize="small" /></AiaIconButton>
         </AiaStack>
       </AiaStack>
-      <Tabs value={selectedTab} onChange={(_, next: AgentArtifactTab) => onTabChange(next)} variant="scrollable" scrollButtons="auto" aria-label="Result artifacts" sx={{ minHeight: 42, borderBottom: '1px solid #e2e8f0', '& .MuiTab-root': { minHeight: 42, textTransform: 'none', fontSize: 12, fontWeight: 700 } }}>
-        {hasResearch ? <Tab value="research" label="Research and gaps" /> : null}
-        {plan ? <Tab value="plan" label={plan.working_plan ? "Working plan" : `Plan · revision ${String(plan.revision ?? 1)}`} /> : null}
-        {reviewCount ? <Tab value="review" label={`Findings and next steps · ${reviewCount}`} /> : null}
-        {availableSqlArtifacts.length ? <Tab value="sql" label={availableSqlArtifacts.some((artifact) => artifact.status) ? 'Targets and SQL' : 'SQL preview'} /> : null}
-        {activeSqlArtifact?.previewRows.length ? <Tab value="results" label={`Sample results · ${activeSqlArtifact.previewRowCount}`} /> : null}
-      </Tabs>
-      {availableSqlArtifacts.length > 1 && (selectedTab === 'sql' || selectedTab === 'results') ? <Tabs value={selectedSqlIndex} onChange={(_, index: number) => {
-        setSelectedSqlIndex(index);
-        setSqlDraft(availableSqlArtifacts[index].sql);
-        setSqlMode('read');
-        setSqlNote('');
-      }} variant="scrollable" scrollButtons="auto" aria-label="Mapping SQL artifacts" sx={{ minHeight: 36, borderBottom: '1px solid #e2e8f0', '& .MuiTab-root': { minHeight: 36, textTransform: 'none', fontSize: 11 } }}>
-        {availableSqlArtifacts.map((artifact, index) => <Tab key={`${artifact.mappingName ?? 'mapping'}:${index}`} label={`${artifact.mappingName ?? `Mapping ${index + 1}`}${artifact.status ? ` · ${TARGET_STATUS_LABELS[artifact.status] ?? artifact.status}` : ''}`} />)}
-      </Tabs> : null}
+      {availableSqlArtifacts.length > 1 && showingResults ? <AiaBox sx={{px:2,py:1,borderBottom:'1px solid #e2e8f0'}}>
+        <AiaSelect value={String(selectedSqlIndex)} options={availableSqlArtifacts.map((artifact,index)=>({value:String(index),label:artifact.mappingName || `Mapping ${index+1}`}))}
+          onChange={value=>{const index=Number(Array.isArray(value)?value[0]:value);setSelectedSqlIndex(index);setSqlDraft(availableSqlArtifacts[index].sql);setSqlMode('read');setSqlNote('');}} />
+      </AiaBox> : null}
       {copyStatus ? <AiaText role="status" sx={{ px: 2, pt: 0.5, fontSize: 11, color: copyStatus === 'Copied' ? '#047857' : '#b91c1c' }}>{copyStatus}</AiaText> : null}
 
-      {selectedTab === 'research' && hasResearch ? <AiaBox role="tabpanel" aria-label="Migration research and evidence gaps" sx={{ flex: 1, minHeight: 0, overflow: 'auto', p: 2 }}>
-        <AiaText sx={{ mb: 1.25, fontSize: 12, color: '#64748b' }}>Research findings and missing evidence. Generated SQL and sample results appear as the agent completes the mapping.</AiaText>
-        {researchContent}
-      </AiaBox> : null}
-
-      {selectedTab === 'plan' && plan ? <>
-        <AiaBox role="tabpanel" aria-label="Migration plan" sx={{ flex: 1, minHeight: 0, overflow: 'auto', p: 1.5, '& pre': { whiteSpace: wordWrap ? 'pre-wrap !important' : 'pre !important', overflowWrap: wordWrap ? 'anywhere !important' : 'normal !important' } }}>
+      {showingPlan && plan ? <>
+        <AiaBox ref={planContentRef} role="region" aria-label="Migration plan" sx={{ flex: 1, minHeight: 0, overflow: 'auto', p: 1.5, '& pre': { whiteSpace: wordWrap ? 'pre-wrap !important' : 'pre !important', overflowWrap: wordWrap ? 'anywhere !important' : 'normal !important' } }}>
           {planContent}
         </AiaBox>
-        {planEditQuestion ? <AiaBox sx={{ p: 1.5, borderTop: '1px solid #e2e8f0' }}>
-          <AiaText sx={{ fontSize: 12, fontWeight: 700, mb: 0.75 }}>{planEditQuestion}</AiaText>
-          <AiaInput multiline minRows={2} value={planFeedback} onChange={setPlanFeedback} placeholder="Describe the change to sources, joins, mappings, or validation" sx={{ '& .MuiInputBase-input': { fontSize: 13, lineHeight: 1.5 }, '& .MuiInputBase-input::placeholder': { fontSize: 13, opacity: 1, color: '#94a3b8' } }} />
-          <AiaButton size="small" variant="contained" disabled={!planFeedback.trim() || busy} onClick={() => { onPlanFeedback(planFeedback.trim()); setPlanFeedback(''); }} sx={{ mt: 1, textTransform: 'none' }}>Submit plan changes</AiaButton>
-        </AiaBox> : planChoices.length ? <AiaStack direction="row" spacing={0.75} sx={{ p: 1.5, borderTop: '1px solid #e2e8f0', flexWrap: 'wrap', rowGap: 0.75 }}>
-          {planChoices.filter((choice) => ['approve', 'edit', 'reject'].includes(String(choice.id))).map((choice) => <AiaButton key={choice.id} size="small" variant={choice.id === 'approve' ? 'contained' : 'outlined'} disabled={busy} onClick={() => onPlanChoice(String(choice.id), choice.label)} sx={{ textTransform: 'none', color: choice.id === 'reject' ? '#b91c1c' : undefined, borderColor: choice.id === 'reject' ? '#fecaca' : undefined }}>
-            {choice.id === 'approve' ? 'Implement plan' : choice.id === 'edit' ? 'Edit plan' : 'Reject'}
-          </AiaButton>)}
-        </AiaStack> : null}
       </> : null}
 
-      {selectedTab === 'review' && reviewCount ? <AiaBox role="tabpanel" aria-label="Review items" sx={{ flex: 1, minHeight: 0, overflow: 'auto', p: 1.5 }}>
+      {showingResults ? <AiaBox role="region" aria-label="Result details"
+        sx={{ flex: activeSqlArtifact ? '0 0 auto' : 1, maxHeight: activeSqlArtifact ? '25%' : undefined, minHeight: 0, overflow: 'auto', px: 2 }}>
+        {!activeSqlArtifact && hasResearch ? researchContent : null}
         {reviewContent}
       </AiaBox> : null}
-
-      {selectedTab === 'sql' && activeSqlArtifact && !activeSqlArtifact.sql ? <AiaBox role="tabpanel" aria-label="Target status" sx={{ flex: 1, minHeight: 0, overflow: 'auto', p: 2 }}>
+      {showingResults && activeSqlArtifact && !activeSqlArtifact.sql ? <AiaBox role="region" aria-label="Target status" sx={{ flex: 1, minHeight: 0, overflow: 'auto', p: 2 }}>
         <AiaText sx={{ fontSize: 13, fontWeight: 700, mb: 0.75 }}>
           {activeSqlArtifact.mappingName} · {TARGET_STATUS_LABELS[activeSqlArtifact.status ?? ''] ?? 'Not mapped'}
         </AiaText>
@@ -234,7 +190,7 @@ export function AgentArtifactPane({
           {activeSqlArtifact.reason || activeSqlArtifact.error || 'No SQL was generated for this target.'}
         </AiaText>
       </AiaBox> : null}
-      {selectedTab === 'sql' && activeSqlArtifact && activeSqlArtifact.sql ? <>
+      {showingResults && activeSqlArtifact && activeSqlArtifact.sql ? <>
         <AiaStack direction="row" spacing={1} sx={{ px: 1.75, py: 1, alignItems: 'center', borderBottom: '1px solid #e2e8f0', flexWrap: 'wrap' }}>
           <AiaText sx={{ fontSize: 11, fontWeight: 700, color: activeSqlArtifact.compileValid ? '#047857' : '#b45309' }}>Compile {activeSqlArtifact.compileValid ? 'passed' : 'not passed'}</AiaText>
           <AiaText sx={{ fontSize: 11, color: '#94a3b8' }}>·</AiaText>
@@ -242,7 +198,7 @@ export function AgentArtifactPane({
           {activeSqlArtifact.mappedCount || activeSqlArtifact.unresolvedCount ? <AiaText sx={{ fontSize: 11, color: '#64748b' }}>· {activeSqlArtifact.mappedCount} mapped · {activeSqlArtifact.unresolvedCount} unresolved</AiaText> : null}
           {activeSqlArtifact.error && !activeSqlArtifact.previewValid ? <AiaText sx={{ fontSize: 11, color: '#b91c1c', flexBasis: '100%' }}>{activeSqlArtifact.error}</AiaText> : null}
         </AiaStack>
-        {sqlMode === 'edit' ? <AiaBox component="textarea" aria-label="Edit SQL preview" value={sqlDraft} onChange={(event: React.ChangeEvent<HTMLTextAreaElement>) => setSqlDraft(event.target.value)} wrap={wordWrap ? 'soft' : 'off'} sx={{ flex: 1, minHeight: 0, width: '100%', p: 2, resize: 'none', outline: 'none', border: 0, backgroundColor: '#0b1220', color: '#e5e7eb', fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace', fontSize: 12, lineHeight: 1.65, whiteSpace: wordWrap ? 'pre-wrap' : 'pre', overflowWrap: wordWrap ? 'anywhere' : 'normal' }} /> : <AiaBox role="tabpanel" aria-label="Generated SQL" sx={{ flex: 1, minHeight: 0, overflow: 'auto', backgroundColor: '#0b1220' }}>
+        {sqlMode === 'edit' ? <AiaBox component="textarea" aria-label="Edit SQL preview" value={sqlDraft} onChange={(event: React.ChangeEvent<HTMLTextAreaElement>) => setSqlDraft(event.target.value)} wrap={wordWrap ? 'soft' : 'off'} sx={{ flex: 1, minHeight: 0, width: '100%', p: 2, resize: 'none', outline: 'none', border: 0, backgroundColor: '#0b1220', color: '#e5e7eb', fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace', fontSize: 12, lineHeight: 1.65, whiteSpace: wordWrap ? 'pre-wrap' : 'pre', overflowWrap: wordWrap ? 'anywhere' : 'normal' }} /> : <AiaBox role="region" aria-label="Generated SQL" sx={{ flex: 1, minHeight: 0, overflow: 'auto', backgroundColor: '#0b1220' }}>
           <AiaBox component="pre" sx={{ m: 0, p: 2, width: wordWrap ? '100%' : 'max-content', minWidth: '100%', color: '#e5e7eb', fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace', fontSize: 12, lineHeight: 1.65 }}>
             {activeSqlArtifact.sql.split('\n').map((line, index) => <AiaBox key={index} sx={{ display: 'grid', gridTemplateColumns: '35px minmax(0, 1fr)' }}>
               <AiaBox component="span" aria-hidden sx={{ pr: 1, mr: 1, textAlign: 'right', color: '#64748b', borderRight: '1px solid #334155', userSelect: 'none' }}>{index + 1}</AiaBox>
@@ -268,7 +224,13 @@ export function AgentArtifactPane({
         <AiaText sx={{ px: 1.5, pb: 1, fontSize: 10.5, color: '#64748b' }}>Edits and rejection feedback return to the agent for a new validated revision. The saved draft is not changed here.</AiaText>
       </> : null}
 
-      {selectedTab === 'results' && activeSqlArtifact ? <AiaBox role="tabpanel" aria-label="Sample results" sx={{ flex: 1, minHeight: 0, overflow: 'auto', p: 1.5 }}>
+      {showingResults && activeSqlArtifact?.sttmId ? (
+        <AiaBox component="a" href={`/sttm/builder/${encodeURIComponent(activeSqlArtifact.sttmId)}/mapping`}
+          sx={{ px: 1.75, py: 0.75, fontSize: 12, fontWeight: 700, color: '#1d4ed8' }}>
+          Open saved mapping
+        </AiaBox>
+      ) : null}
+      {showingResults && activeSqlArtifact?.previewRows.length ? <AiaBox role="region" aria-label="Sample results" sx={{ flex: '0 1 auto', maxHeight: '35%', minHeight: 80, overflow: 'auto', p: 1.5 }}>
         <AiaText sx={{ fontSize: 12, color: '#475569', mb: 1 }}>Bounded sample · {activeSqlArtifact.previewRowCount} rows</AiaText>
         {preview.columns.length && preview.parsed.every(Boolean) ? <AiaBox sx={{ overflow: 'auto', maxHeight: '100%', border: '1px solid #e2e8f0', borderRadius: 1.5 }}>
           <AiaBox component="table" sx={{ borderCollapse: 'separate', borderSpacing: 0, minWidth: '100%', width: 'max-content', fontSize: 12, fontVariantNumeric: 'tabular-nums' }}>

@@ -142,12 +142,6 @@ export function readablePreviewSql(sql: string, nodes: Array<{ identity: string;
     stems.set(node.alias, readable);
   }
   const reserved = new Set("account all alter and any as between by case cast check column connect connection constraint create cross current current_date current_time current_timestamp current_user database delete distinct drop else except exists false following for from full grant group gscluster having ilike in increment inner insert intersect into is issue join lateral left like limit localtime localtimestamp minus natural not null of offset on or order organization over partition qualify regexp revoke right rlike row rows sample schema select set some start table tablesample then to top trigger true try_cast union unique update using values view when whenever where window with".split(" "));
-  const candidates = new Map(nodes.flatMap(node => {
-    const stem = stems.get(node.alias);
-    return stem && !reserved.has(stem.toLowerCase())
-      && nodes.filter(other => (stems.get(other.alias) ?? other.alias).toUpperCase() === stem.toUpperCase()).length === 1
-      ? [[node.alias.toUpperCase(), stem] as const] : [];
-  }));
   const tokens = /'(?:''|[^'])*'|\$\$[\s\S]*?\$\$|--[^\r\n]*|\/\*[\s\S]*?\*\/|"(?:""|[^"])*"|\b[A-Za-z_][A-Za-z0-9_$]*(?:\.[A-Za-z_][A-Za-z0-9_$]*)*/g;
   const sqlTokens = sql.match(tokens) ?? [];
   const quoted = new Set(sqlTokens.filter(token => token.startsWith('"'))
@@ -155,12 +149,19 @@ export function readablePreviewSql(sql: string, nodes: Array<{ identity: string;
   const occupied = new Set(sqlTokens
     .filter(token => !/^['"$]|^--|^\/\*/.test(token))
     .map(token => token.split('.')[0].toUpperCase()));
-  const renames = new Map(nodes.flatMap(node => {
-    const label = candidates.get(node.alias.toUpperCase());
-    return label && !occupied.has(label.toUpperCase()) && !quoted.has(label.toUpperCase())
-      && !quoted.has(node.alias.toUpperCase())
-      ? [[node.alias.toUpperCase(), label] as const] : [];
-  }));
+  for (const node of nodes) occupied.add(node.alias.toUpperCase());
+  const renames = new Map<string, string>();
+  for (const [alias, stem] of stems) {
+    // A quoted occurrence needs lexical scope information to rename safely.
+    if (quoted.has(alias.toUpperCase())) continue;
+    let label = stem;
+    for (let suffix = 1; reserved.has(label.toLowerCase()) || occupied.has(label.toUpperCase())
+      || quoted.has(label.toUpperCase()); suffix++) {
+      label = `${stem}_${suffix}`;
+    }
+    occupied.add(label.toUpperCase());
+    renames.set(alias.toUpperCase(), label);
+  }
   return sql.replace(tokens, token => {
     if (/^['"$]|^--|^\/\*/.test(token)) return token;
     const [qualifier, ...parts] = token.split('.');

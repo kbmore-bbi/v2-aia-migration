@@ -577,6 +577,14 @@ class AgentWorker:
                         "artifact_revision": str(payload.get("artifact_revision") or run.manifest_version),
                     },
                 )
+                if ({'source_estate', 'destination_project'}.intersection(payload.get('subject_keys') or [])
+                        and result.get('assistant_message')):
+                    # Persist the research summary in the same chat. A business
+                    # question pauses work; it must not leave a stale progress
+                    # sentence as the only answer, including after reopening.
+                    self.service.emit(run, 'assistant.final', 'awaiting_input',
+                        str(result['assistant_message']), step_id=step.step_id,
+                        data={'text':str(result['assistant_message']), 'response_kind':'research_question'})
                 return True
 
             if answered:

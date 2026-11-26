@@ -21,6 +21,7 @@ type SqlEditorSurfaceProps = {
   value: string;
   onChange?: (next: string) => void;
   readOnly?: boolean;
+  formatOnDisplay?: boolean;
   placeholder?: string;
   emptyText?: string;
   showLineNumbers?: boolean;
@@ -69,6 +70,7 @@ export function SqlEditorSurface({
   value: sourceValue,
   onChange: onSourceChange,
   readOnly = false,
+  formatOnDisplay = true,
   placeholder = '-- Write SQL here',
   emptyText = '-- No SQL to display',
   showLineNumbers = true,
@@ -80,8 +82,8 @@ export function SqlEditorSurface({
 }: SqlEditorSurfaceProps) {
   const [lastEditedValue, setLastEditedValue] = useState<string | null>(null);
   const value = useMemo(
-    () => !readOnly && sourceValue === lastEditedValue ? sourceValue : formatSqlForDisplay(sourceValue),
-    [sourceValue, lastEditedValue, readOnly],
+    () => !formatOnDisplay || (!readOnly && sourceValue === lastEditedValue) ? sourceValue : formatSqlForDisplay(sourceValue),
+    [sourceValue, lastEditedValue, readOnly, formatOnDisplay],
   );
   const handleChange = useCallback((next: string) => {
     setLastEditedValue(next);

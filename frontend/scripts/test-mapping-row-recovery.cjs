@@ -14,7 +14,7 @@ function compile(filename, source) {
   return loaded.exports;
 }
 function load(filename) { return compile(filename, fs.readFileSync(filename, 'utf8')); }
-const {missingTargetMappings, savedMappingEvidence, savedRunBlockers} = load(path.resolve(__dirname, '../src/features/sttm/shared/mapping-row-recovery.ts'));
+const {missingTargetMappings, reconcileUploadedTargets, savedMappingEvidence, savedRunBlockers} = load(path.resolve(__dirname, '../src/features/sttm/shared/mapping-row-recovery.ts'));
 const blank = (targetColumn, id = targetColumn) => ({id, targetColumn, status: 'UNMAPPED', sourceColumn: null});
 const saved = {...blank('NAME', 'saved'), status:'UNMAPPED', sourceColumn:'cte."Name"',
   unmatchedReason:'Required relations are disconnected', transformationClassification:'unresolved'};
@@ -54,7 +54,9 @@ visit(slice);
 assert.ok(recoveryReducer);
 assert.ok(restoreRow);
 assert.ok(libraryRuleNoteSource);
-const ensure = compile(slicePath, `module.exports = missingTargetMappings => (${recoveryReducer});`)(missingTargetMappings);
+const ensure = compile(slicePath, `module.exports = (missingTargetMappings, reconcileUploadedTargets, sqlIdentifierKey, hasMappingDefinition) => (${recoveryReducer});`)(
+  missingTargetMappings, reconcileUploadedTargets, value => value, row => !!row.sourceColumn,
+);
 const state = {mappings:existing, selectedMappingIds:['saved'], pendingManualEditSnapshots:{saved:{...saved}}, pendingAiMappingReviews:[{mappingId:'saved'}]};
 ensure(state, {payload:targets});
 assert.equal(state.mappings.length, 3);
@@ -142,40 +144,11 @@ console.log('Mixed Auto-map failure preserves mapped expressions, clears process
 
 const pagePath = path.resolve(__dirname, '../src/app/sttm/builder/new/mapping/page.tsx');
 const page = ts.createSourceFile(pagePath, fs.readFileSync(pagePath, 'utf8'), ts.ScriptTarget.Latest, true);
-let autoCompileEffect;
-function visitPage(node) {
-  if (ts.isCallExpression(node) && node.expression.getText(page) === 'useEffect'
-    && node.arguments[0]?.getText(page).includes('lastAutomaticCompileHash.current === compilerContextHash')) autoCompileEffect = node.arguments[0].getText(page);
-  ts.forEachChild(node, visitPage);
-}
-visitPage(page);
-assert.ok(autoCompileEffect);
-const runEffect = compile(pagePath, `module.exports = context => { const {
-  autoCompile, mappingLoading, currentSqlArtifact, isCompilingSql, reviewLoading,
-  savedWorkspaceHydrating, isLoadingProjectAttributes, pendingManualEditSnapshots,
-  draftCount, lastAutomaticCompileHash, compilerContextHash, window, compileCurrentMappingSql
-} = context; return (${autoCompileEffect})(); };`);
-const timers = [];
-let compiles = 0;
-const input = {autoCompile:false, mappingLoading:false, currentSqlArtifact:{source:'generated'}, savedWorkspaceHydrating:false,
-  isLoadingProjectAttributes:false, pendingManualEditSnapshots:{},
-  activeTab:'mapping', isCompilingSql:false, reviewLoading:false, draftCount:1,
-  lastAutomaticCompileHash:{current:null}, compilerContextHash:'current',
-  window:{setTimeout:callback=>{timers.push(callback);return 1;},clearTimeout:()=>{}},
-  compileCurrentMappingSql:()=>{compiles++;}};
-runEffect(input);
-assert.equal(timers.length, 0);
-input.autoCompile = true;
-runEffect(input);
-assert.equal(timers.length, 1);
-timers.shift()();
-assert.equal(compiles, 1);
-assert.equal(input.lastAutomaticCompileHash.current, 'current');
-input.compilerContextHash = 'blocked';
-input.draftCount = 0;
-runEffect(input);
-assert.equal(timers.length, 0);
-console.log('Settled concrete drafts compile independently of validation counts; empty rows do not trigger compilation.');
+const pageText = page.getFullText();
+assert.doesNotMatch(pageText, /lastAutomaticCompileHash|setAutoCompile/);
+assert.match(pageText, /buildWorkingMappingSql\(\{mappings, sourceQuerySql: resolvedSourceQuerySql/);
+assert.match(pageText, /generatedSql=\{generatedEditorSql\}/);
+console.log('Workspace SQL is generated from live inputs without automatic compile.');
 
 const reducers = {};
 let captureSource, cloneSource;
@@ -243,3 +216,32 @@ for(const field of ['sources','targets']) {
   assert.notEqual(key('DB.SCHEMA."lower"'),key('DB.SCHEMA."LOWER"'));
 }
 console.log('Real Immer edit/commit invalidates exact literal, escaped quote, quoted identifier and comment newline SQL; legacy keys fail closed.');
+const imported = (name, index = 0) => ({
+  ...blank(name, `upload:${name}:${index}`), targetSqlName: `"${name}"`,
+  status: 'MAPPED', sourceColumn: 'S.VALUE', expression: 'UPPER(S.VALUE)',
+});
+const catalog = [{...blank('TargetColumn'), targetType: 'VARCHAR'}];
+const fromSql = imported('xxxTargetColumn');
+const resolve = (rows, columns = catalog) => reconcileUploadedTargets(rows, columns, row => !!row.sourceColumn);
+const corrected = resolve([fromSql, blank('TargetColumn'), imported('UnknownAlias')]);
+assert.equal(corrected.length, 1);
+assert.equal(corrected[0].targetColumn, 'TargetColumn');
+assert.equal(corrected[0].targetSqlName, undefined);
+assert.equal(corrected[0].expression, 'UPPER(S.VALUE)');
+assert.equal(corrected[0].targetType, 'VARCHAR');
+const exact = imported('TargetColumn');
+assert.deepEqual(resolve([fromSql, exact]), [exact]);
+assert.equal(resolve([fromSql], [blank('TARGETCOLUMN')])[0].targetColumn, 'TARGETCOLUMN');
+assert.deepEqual(resolve([fromSql], [...catalog, blank('TARGETCOLUMN')]), []);
+assert.deepEqual(resolve([fromSql, imported('xxxTargetColumn', 1)]), []);
+const edited = {...blank('TargetColumn'), sourceColumn: 'S.MANUAL'};
+assert.deepEqual(resolve([fromSql, edited]), [edited]);
+const openedUpload = {
+  targets: [{qualifiedName:'D.S.TARGET', isSelected:true}],
+  targetAttributeGroup: {qualifiedName:'D.S.TARGET'},
+  mappings: [fromSql, imported('UnknownAlias')],
+  selectedMappingIds: [fromSql.id, 'upload:UnknownAlias:0'],
+};
+ensure(openedUpload, {payload:catalog});
+assert.deepEqual(openedUpload.mappings.map(row => row.targetColumn), ['TargetColumn']);
+assert.deepEqual(openedUpload.selectedMappingIds, [fromSql.id]);

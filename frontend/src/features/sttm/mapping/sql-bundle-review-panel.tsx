@@ -273,14 +273,12 @@ function GraphNode({
 
 export function SqlBundleReviewPanel({
   result,
-  onApplyDraft,
   selectedProjectValueNames = [],
   onProjectValueSelectionChange,
   onReferencesChange,
   onUploadStatusChange,
 }: {
   result: SqlUploadResult;
-  onApplyDraft?: () => void;
   selectedProjectValueNames?: string[];
   onProjectValueSelectionChange?: (names: string[]) => void;
   onUploadStatusChange?: (result: SqlUploadResult) => void;
@@ -309,10 +307,7 @@ export function SqlBundleReviewPanel({
     let attempts = 0;
     let referencesReady = false;
     const deadline = Date.now() + 60000;
-    const deadlineTimer = setTimeout(() => {
-      setReferenceWarning('Background status observation timed out. Your preview and verified references are retained; reopen to resume.');
-      controller.abort();
-    },60000);
+    const deadlineTimer = setTimeout(() => controller.abort(), 60000);
     const refresh = async () => {
       attempts += 1;
       try {
@@ -353,10 +348,12 @@ export function SqlBundleReviewPanel({
           if (!response.ok) throw new Error(`Reference lookup failed (${response.status})`);
           const body = await response.json();
           if (controller.signal.aborted) return;
-          if (Array.isArray(body.table_references) && body.table_references.length) {
-            setReferenceWarning(null);
-            setTableReferences(body.table_references);
-            onReferencesChangeRef.current?.(result.asset_id, body.table_references);
+          if (Array.isArray(body.table_references)) {
+            if (body.table_references.length) {
+              setReferenceWarning(null);
+              setTableReferences(body.table_references);
+              onReferencesChangeRef.current?.(result.asset_id, body.table_references);
+            }
             if (body.status === "ready") {
               referencesReady = true;
               if (receiptTerminal) { clearTimeout(deadlineTimer); return; }
@@ -367,7 +364,7 @@ export function SqlBundleReviewPanel({
         if (controller.signal.aborted) return;
       }
       if (attempts < 20 && Date.now() < deadline) timer = setTimeout(refresh, 1500);
-      else setReferenceWarning("Background identity and semantic checks have not completed. The initial verified results are retained; no missing-semantics conclusion was made.");
+      else clearTimeout(deadlineTimer);
     };
     void refresh();
     return () => { controller.abort(); clearTimeout(deadlineTimer); if (timer) clearTimeout(timer); };
@@ -391,6 +388,11 @@ export function SqlBundleReviewPanel({
       project_value_candidate: true,
       approval_status: "draft",
     }));
+  const unresolvedRows = result.learning_coverage?.unresolved_rows ?? [];
+  const unresolvedByTarget = new Map(unresolvedRows.map(row => [
+    String(row.target_column ?? ""), row,
+  ]));
+  const parserWarnings = result.parsed_summary?.parse_warnings ?? [];
   const selectedProjectValueKeys = new Set(
     selectedProjectValueNames.map((name) => name.toUpperCase()),
   );
@@ -426,7 +428,7 @@ export function SqlBundleReviewPanel({
       <AiaBox
         sx={{
           display: "grid",
-          gridTemplateColumns: { xs: "1fr 1fr", sm: "repeat(5, 1fr)" },
+          gridTemplateColumns: { xs: "1fr 1fr", sm: "repeat(4, 1fr)" },
           gap: 1,
         }}
       >
@@ -435,7 +437,6 @@ export function SqlBundleReviewPanel({
           ["Physical lineage", coverage.physical_lineage_resolved ?? 0],
           ["CTEs", coverage.ctes ?? result.parsed_summary?.ctes?.length ?? 0],
           ["Firm values", coverage.project_value_candidates ?? variableBindings.filter((item) => item.project_value_candidate).length],
-          ["Warnings", result.import_preview?.diagnostics?.length ?? 0],
         ].map(([name, value]) => (
           <AiaBox key={String(name)} sx={{ p: 1.1, bgcolor: "#f8fafc", borderRadius: 2 }}>
             <AiaText sx={{ fontSize: 11, color: "#64748b" }}>{name}</AiaText>
@@ -471,7 +472,7 @@ export function SqlBundleReviewPanel({
       </AiaBox>
 
       <AiaBox sx={{ width: "100%", minWidth: 0, maxHeight: "min(360px, 42vh)", overflow: "auto", border: "1px solid #e2e8f0", borderRadius: 2, p: 1.5 }}>
-        {referenceWarning ? <AiaText role="status" sx={{ color: "warning.main", fontSize: 12 }}>{referenceWarning}</AiaText> : null}
+        {section === "Tables" && referenceWarning ? <AiaText role="status" sx={{ color: "#475569", fontSize: 12 }}>{referenceWarning}</AiaText> : null}
         {section === "Tables" &&
           tableReferences.map((item, index) => (
             <AiaBox key={index} sx={{ py: 0.55, borderBottom: "1px solid #f1f5f9" }}>
@@ -488,37 +489,65 @@ export function SqlBundleReviewPanel({
             </AiaBox>
           ))}
 
-        {section === "Columns" &&
-          mappings.map((item, index) => (
-            <AiaBox key={index} sx={{ py: 0.65, borderBottom: "1px solid #f1f5f9" }}>
-              <AiaText sx={{ fontSize: 12.5, fontWeight: 700 }}>
-                {label(item.target_alias ?? item.target_column)}
+        {section === "Columns" && (
+          <>
+            {unresolvedRows.length > 0 && (
+              <AiaText sx={{ fontSize: 12, color: "#475569", mb: 1 }}>
+                Source lineage needs checking for {unresolvedRows.length} of {result.learning_coverage?.parsed_mapping_rows} parsed columns.
+                The SQL expressions remain available to edit.
               </AiaText>
-              <AiaText sx={{ fontSize: 11.5, color: "#64748b", overflowWrap: "anywhere" }}>
-                {list(item.physical_source_columns).join(", ") || "Constant / unresolved"}
-              </AiaText>
-              {item.transformation ? (
-                <AiaText sx={{ fontSize: 11, color: "#475569", overflowWrap: "anywhere" }}>
-                  Rule: {String(item.transformation)}
-                </AiaText>
-              ) : null}
-            </AiaBox>
-          ))}
+            )}
+            {mappings.map((item, index) => {
+              const name = label(item.target_alias ?? item.target_column);
+              const unresolved = unresolvedByTarget.get(name);
+              const references = list(item.unresolved_references ?? unresolved?.references).map(reference => {
+                if (reference.startsWith("unresolved_cte_output:")) return `${reference.split(":")[1]} (CTE output could not be traced)`;
+                if (reference.startsWith("unresolved_column:")) return `${reference.split(":")[1]} (source could not be identified)`;
+                if (reference.startsWith("ambiguous_wildcard:")) return "Wildcard spans multiple sources";
+                if (reference.startsWith("cyclic_lineage:")) return `${reference.split(":")[1]} (recursive lineage)`;
+                return reference;
+              });
+              const physical = list(item.physical_source_columns);
+              return (
+                <AiaBox key={index} sx={{ py: 0.65, borderBottom: "1px solid #f1f5f9", overflowWrap: "anywhere" }}>
+                  <AiaText sx={{ fontSize: 12.5, fontWeight: 700 }}>{name}</AiaText>
+                  {physical.length > 0 && (
+                    <AiaText sx={{ fontSize: 11.5, color: "#64748b" }}>{physical.join(", ")}</AiaText>
+                  )}
+                  {references.length > 0 || unresolved ? (
+                    <AiaText sx={{ fontSize: 11.5, color: "#475569" }}>
+                      {references.length ? `Check source lineage for ${references.join(", ")}.` : "The parser could not identify a complete target and source expression."}
+                    </AiaText>
+                  ) : null}
+                  {item.transformation ? (
+                    <AiaText sx={{ fontSize: 11, color: "#475569" }}>Rule: {String(item.transformation)}</AiaText>
+                  ) : null}
+                </AiaBox>
+              );
+            })}
+            {parserWarnings.length > 0 && (
+              <AiaBox component="details" sx={{ fontSize: 12, mt: 1 }}>
+                <summary>SQL parser details ({parserWarnings.length})</summary>
+                <ul>{parserWarnings.map((warning, index) => <li key={index}>{warning}</li>)}</ul>
+              </AiaBox>
+            )}
+          </>
+        )}
 
         {section === "Firm Values" && (
           <AiaStack spacing={1}>
             <AiaBox sx={{ p: 1, bgcolor: "#eff6ff", border: "1px solid #bfdbfe", borderRadius: 2 }}>
               <AiaText sx={{ fontSize: 11.5, color: "#1e3a8a", lineHeight: 1.45 }}>
-                SET variables are parsed deterministically. Selected mapping values become project-scoped
-                Firm Values when you continue; environment identifiers remain SQL evidence only.
+                Select the declared values you want to add to the project, including values that this SQL does not use.
               </AiaText>
             </AiaBox>
             {variableBindings.length ? variableBindings.map((item) => {
               const eligible = Boolean(item.project_value_candidate);
               const selected = eligible && selectedProjectValueKeys.has(item.name.toUpperCase());
-              const disposition = eligible
-                ? selected ? "Selected for project" : "Draft"
-                : item.classification === "declared_unused" ? "Declared, not used" : "Environment only";
+              const disposition = selected ? "Selected for project"
+                : item.classification === "declared_unused" ? "Declared, not used"
+                : eligible ? "Available to add"
+                : item.classification === "environment_identifier" ? "Environment identifier" : "Value could not be evaluated";
               return (
                 <AiaBox
                   key={item.evidence_id ?? item.name}
@@ -738,15 +767,6 @@ export function SqlBundleReviewPanel({
         )}
       </AiaBox>
 
-      {onApplyDraft && (
-        <AiaBox sx={{ display: "flex", justifyContent: "flex-end" }}>
-          <AiaButton variant="outlined" onClick={onApplyDraft} sx={{ textTransform: "none" }}>
-            {result.parsed_summary?.target_table
-              ? "Apply preview to mapping"
-              : "Apply preview and select target"}
-          </AiaButton>
-        </AiaBox>
-      )}
     </AiaStack>
   );
 }

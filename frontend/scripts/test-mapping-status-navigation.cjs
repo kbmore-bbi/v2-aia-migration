@@ -440,10 +440,10 @@ test('opening the real recommendation hook only stores a scoped navigation inten
 });
 const filterFile=path.join(root,'features/sttm/source-target/filter-conditions.tsx');
 const filters=ts.createSourceFile(filterFile,fs.readFileSync(filterFile,'utf8'),ts.ScriptTarget.Latest,true,ts.ScriptKind.TSX);
-function selectionValidator(){
- let resolve;const gates=[];const latest={current:'revision'};
- const bindings={validationRevision:'revision',validationSequence:{current:0},latestValidationRevision:latest,setValidatedGateKey:()=>{},requireSyncForNext:true,setSourcePreviewGate:gate=>gates.push(gate),isLoadingProjectAttributes:false,projectAttributesError:null,editablePreviewSql:'SELECT 1',setPreviewValidation:()=>{},setValidatedPreview:()=>{},effectiveSqlCatalog:[],drivingTableId:null,relationships:[],rootGroups:[],setIsValidatingPreview:()=>{},dbService:{validateDerivedSource:()=>new Promise(done=>{resolve=done;})},sourceValidationSignature:'context',previewGateKey:'preview',hasPreviewChanges:false,getApiErrorMessage:error=>error.message};
- const validate=evaluate(expression(filters,'handleValidatePreviewSql'),bindings);return{validate,gates,latest,complete:result=>resolve(result)};
+function selectionValidator(overrides = {}){
+ let resolve;const gates=[];const messages=[];const submitted=[];const latest={current:'revision'};
+ const bindings={validationRevision:'revision',validationSequence:{current:0},latestValidationRevision:latest,setValidatedGateKey:()=>{},requireSyncForNext:true,setSourcePreviewGate:gate=>gates.push(gate),requiresProjectValues:false,isLoadingProjectAttributes:false,projectAttributesError:null,editablePreviewSql:'SELECT 1',setPreviewValidation:message=>messages.push(message),setValidatedPreview:()=>{},effectiveSqlCatalog:[],drivingTableId:null,relationships:[],rootGroups:[],setIsValidatingPreview:()=>{},dbService:{validateDerivedSource:payload=>{submitted.push(payload.sql_text);return new Promise(done=>{resolve=done;});}},latestReceipt:{current:{contextSignature:'context',previewKey:'preview'}},hasPreviewChanges:false,getApiErrorMessage:error=>error.message,...load(path.join(root,'features/sttm/mapping/project-attribute-utils.ts')),...overrides};
+ const validate=evaluate(expression(filters,'handleValidatePreviewSql'),bindings);return{validate,gates,latest,messages,submitted,complete:result=>resolve(result)};
 }
 test('the real selection validator ignores a late successful response from an older SQL/dependency revision',async()=>{
  const validator=selectionValidator();const request=validator.validate();validator.latest.current='newer-revision';validator.complete({valid:true,preview_rows:[]});assert.equal(await request,false);assert.equal(validator.gates.some(gate=>gate.persist&&gate.validated),false);
@@ -452,10 +452,25 @@ test('selection validation persists its exact successful revision and stores fai
  for(const valid of [true,false]){const validator=selectionValidator();const request=validator.validate();validator.complete({valid,preview_rows:[]});assert.equal(await request,valid);const receipt=validator.gates.findLast(gate=>gate.persist);assert.deepEqual(receipt,{validated:valid,synced:valid,contextSignature:'context',previewKey:'preview',persist:true});}
 });
 
+test('plain Selection SQL validates during a Values failure; named Values bind only in executable SQL',async()=>{
+ const plain=selectionValidator({isLoadingProjectAttributes:true,projectAttributesError:'offline'});
+ const request=plain.validate();assert.deepEqual(plain.submitted,['SELECT 1']);
+ plain.complete({valid:true});assert.equal(await request,true);
+ const values=[{attribute_name:'NAME',attribute_type:'VARCHAR',attribute_value:"O'Malley"}];
+ const sql="SELECT $name, '$other' -- $ignored";
+ const bound=selectionValidator({requiresProjectValues:true,projectAttributes:values,editablePreviewSql:sql});
+ const checked=bound.validate();assert.deepEqual(bound.submitted,["SELECT 'O''Malley', '$other' -- $ignored"]);
+ bound.complete({valid:true});assert.equal(await checked,true);
+ const missing=selectionValidator({requiresProjectValues:true,projectAttributes:[],editablePreviewSql:sql});
+ assert.equal(await missing.validate(),false);assert.equal(missing.submitted.length,0);
+ assert.match(missing.messages.at(-1).message,/\$NAME/);assert.doesNotMatch(missing.messages.at(-1).message,/OTHER|IGNORED/);
+});
+
+
 function effectContaining(source,text){let result;function visit(node){if(ts.isCallExpression(node)&&/^(React\.)?useEffect$/.test(node.expression.getText(source))&&node.arguments[0]?.getText(source).includes(text))result=node.arguments[0].getText(source);ts.forEachChild(node,visit);}visit(source);assert.ok(result,text);return result;}
 test('the selection gate restores a saved valid context on navigation and cancel, and rejects changed dependencies or failures',()=>{
  const effect=effectContaining(filters,'const restored');
- const run=changes=>{const gates=[];const keys=[];evaluate(effect,{requireSyncForNext:true,syncApplied:false,sourceValidationSignature:'current',previewGateKey:'preview',isSyncingPreview:false,hasPreviewChanges:false,isLoadingProjectAttributes:false,projectAttributesError:null,sourceValidation:{contextSignature:'current',valid:true,synced:true},validatedGateKey:null,setValidatedGateKey:key=>keys.push(key),setSourcePreviewGate:gate=>gates.push(gate),setSyncApplied:()=>{},...changes})();return{gates,keys};};
+ const run=changes=>{const gates=[];const keys=[];evaluate(effect,{requireSyncForNext:true,syncApplied:false,sourceValidationSignature:'current',previewGateKey:'preview',isSyncingPreview:false,hasPreviewChanges:false,requiresProjectValues:true,isLoadingProjectAttributes:false,projectAttributesError:null,sourceValidation:{contextSignature:'current',valid:true,synced:true},validatedGateKey:null,setValidatedGateKey:key=>keys.push(key),setSourcePreviewGate:gate=>gates.push(gate),setSyncApplied:()=>{},...changes})();return{gates,keys};};
  assert.equal(run({}).gates.at(-1).validated,true);
  assert.equal(run({hasPreviewChanges:true}).gates.at(-1).validated,false);
  assert.equal(run({sourceValidationSignature:'edited'}).gates.at(-1).validated,false);
@@ -553,6 +568,38 @@ test('working SQL keeps unresolved evidence IDs out of projections while preserv
   {...blankRow('ready','READY'),sourceColumns:['a.NAME']} ]});
  assert.match(sql,/-- Pending ID:/);assert.doesNotMatch(sql,/src:unknown\.NAME AS/);
  assert.match(sql,/'src:customer' AS LITERAL/);assert.match(sql,/a.NAME AS READY/);
+});
+
+test('working SQL combines live mappings with the selected CTEs, joins and a single outer clause list',()=>{
+ const utils=load(path.join(root,'features/sttm/mapping/mapping-utils.ts'));
+ const sourceQuerySql="WITH prepared AS (SELECT * FROM D.S.SOURCE WHERE ID > 0)\nSELECT * FROM prepared src LEFT JOIN D.S.LOOKUP l ON src.ID = l.ID WHERE src.ID > 1 LIMIT 7";
+ const params={sourceQuerySql,sourceFilterSql:'src.ID > 2',sourceOrderBySql:'src.ID',sourceQueryModifiers:{distinct:'DISTINCT',limit:'LIMIT 10'}};
+ const sql=utils.buildWorkingMappingSql({...params,mappings:[{...row(),expression:'CASE WHEN l.ID IS NULL THEN src.NAME ELSE l.NAME END'}]});
+ assert.match(sql,/WITH prepared AS/);
+ assert.match(sql,/SELECT DISTINCT\s+CASE WHEN l.ID IS NULL THEN src.NAME ELSE l.NAME END AS NAME/);
+ assert.match(sql,/LEFT JOIN D.S.LOOKUP l ON src.ID = l.ID/);
+ assert.match(sql,/WHERE\s+src.ID > 2\s+ORDER BY\s+src.ID\s+LIMIT 10/);
+ assert.doesNotMatch(sql,/src.ID > 1|LIMIT 7/);
+ assert.match(utils.buildWorkingMappingSql({...params,mappings:[]}),/SELECT DISTINCT\s+\*\s+FROM prepared/);
+});
+
+test('assistant requests use current relationships and mappings after the stored SQL becomes stale',()=>{
+ const initial=state();
+ initial.sourceQuerySql='SELECT * FROM D.S.SOURCE src';
+ initial.mappingSql='SELECT OLD_NAME FROM D.S.SOURCE';
+ initial.compiledMappingSql=initial.mappingSql;
+ initial.compiledMappingScriptSql=initial.mappingSql;
+ initial.compiledMappingReady=true;
+ initial.compiledMappingDisplayKey=slice.compiledSqlDisplayKey(initial);
+ assert.equal(slice.selectAssistantMappingSql(initial).mappingSql,initial.mappingSql);
+ const changed={...initial, sourceQuerySql:'SELECT * FROM D.S.SOURCE src LEFT JOIN D.S.LOOKUP l ON src.ID = l.ID',
+  mappings:[{...row(),expression:'COALESCE(l.NAME, src.NAME)'}]};
+ const snapshot=slice.snapshotFromState(changed,'assistant.requested');
+ assert.match(snapshot.mapping_sql,/COALESCE\(l.NAME, src.NAME\) AS NAME/);
+ assert.match(snapshot.mapping_sql,/LEFT JOIN D.S.LOOKUP l ON src.ID = l.ID/);
+ assert.doesNotMatch(snapshot.mapping_sql,/OLD_NAME/);
+ assert.equal(snapshot.compiled_mapping_sql,null);
+ assert.equal(snapshot.compiled_mapping_ready,false);
 });
 
 test('calculated confidence survives local revalidation without repeated caps or a model score',()=>{

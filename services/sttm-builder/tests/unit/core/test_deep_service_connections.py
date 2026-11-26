@@ -241,3 +241,19 @@ def test_heartbeat_reconnect_with_moved_lease_prevents_another_renewal():
     worker.run_once()
     assert heartbeat.renew_lease.call_count == 1
     assert repo.get_run(run.run_id).status is not RunStatus.COMPLETED
+
+
+def test_expired_session_close_cannot_mask_startup_or_original_work_error():
+    from app.core.snowflake import SnowflakeClient
+    from snowflake.snowpark.exceptions import SnowparkSessionException
+
+    owner = object.__new__(SnowflakeClient)
+    owner._session = Mock()
+    owner._session.close.side_effect = SnowparkSessionException(
+        "Failed to close session: 390114 (08001) Authentication token has expired.", error_code="1405",
+    )
+    owner.close()
+
+    owner._session.close.side_effect = SnowparkSessionException("Close failed", error_code="1405")
+    with pytest.raises(SnowparkSessionException, match="Close failed"):
+        owner.close()

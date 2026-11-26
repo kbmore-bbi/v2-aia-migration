@@ -5,11 +5,12 @@ import { AiaText } from '@/components/ui/aia-text';
 import { useRegisterAiAgentSend, type AiAgentSendOptions } from "./use-ai-agent-send";
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { updateAssistantScroll, type AssistantScrollEvent, type AssistantScrollState } from "./assistant-scroll";
-import { AI_AGENT_PAGE_CONTENT_MAX_WIDTH } from './ai-chat-layout-constants';
+import { AI_AGENT_PAGE_CONTENT_MAX_WIDTH, GENERAL_PROJECT_VALUE } from './ai-chat-layout-constants';
 import { AssistantMarkdown } from "@/features/ai-agent/assistant-markdown";
 import {
   AutoAwesomeRoundedIcon,
   BoltIcon,
+  CloseIcon,
   ContentCopyRoundedIcon,
   EditNoteRoundedIcon,
   HelpOutlineOutlinedIcon,
@@ -23,7 +24,7 @@ import {
   VolumeUpIcon,
   WarningAmberRoundedIcon,
 } from '@/utils/icons';
-import { MigrationAgentSessionClient, type MigrationAgentServerMessage, type MigrationAgentPermissionRequest, type MigrationEffort, type MigrationRunMode, type MigrationConversationMessage, type ReviewTable, fetchMigrationAgentDiagnostics } from '@/services/migrationAgentService';
+import { MigrationAgentSessionClient, type MigrationAgentServerMessage, type MigrationAgentPermissionRequest, type PendingDeepMessage, type MigrationEffort, type MigrationRunMode, type MigrationConversationMessage, type ReviewTable, fetchMigrationAgentDiagnostics } from '@/services/migrationAgentService';
 import { AgentReviewTable } from "@/features/ai-agent/agent-review-table";
 import { AgentLearnedList, learnedItems } from "@/features/ai-agent/agent-learned-list";
 import { recommendationService } from "@/services/recommendationService";
@@ -47,6 +48,9 @@ import type {
 
 
 
+import { useStore } from "react-redux";
+import type { RootState } from "@/store/store";
+import { selectAssistantMappingSql } from "@/features/sttm/store/sttm-builder-slice";
 import { useSttmBuilderContext } from "@/features/sttm/context/sttm-builder-context";
 import type { StreamingStatusPhase } from "@/features/sttm/types/sttm.types";
 import { usePathname, useRouter } from "next/navigation";
@@ -106,6 +110,7 @@ type MigrationAgentMessage = {
   content: string;
   id: string;
   kind?: 'progress' | 'final';
+  researchQuestion?: boolean;
   // A supervisor heartbeat: live status that the next heartbeat replaces.
   heartbeat?: boolean;
   animate?: boolean;
@@ -364,6 +369,18 @@ function planTableLabel(value: unknown): string {
   return [table.database, table.schema, table.table].filter(Boolean).map(String).join(".");
 }
 
+function migrationPlanTitle(plan: Record<string, unknown>): string {
+  const mappings = planRecords(plan.mapping_specs);
+  if (mappings.length > 1) return `Migration plan for ${mappings.length} mappings`;
+  const target = planTableLabel(planRecord(plan.source_preparation).target_table);
+  const name = target.split('.').at(-1)?.replace(/^"|"$/g, '').replace(/_/g, ' ').trim();
+  if (!name || name.length > 72) return 'Migration plan';
+  const readable = name === name.toUpperCase()
+    ? name.toLowerCase().replace(/\b\w/g, letter => letter.toUpperCase())
+    : name;
+  return `${readable} mapping plan`;
+}
+
 function PlanName({ value, fallback = "—" }: { value: unknown; fallback?: string }) {
   const full = planTableLabel(value);
   const parts = full.split(".");
@@ -471,13 +488,13 @@ function MigrationPlanApprovalSummary({ plan }: { plan: Record<string, unknown> 
       sx={{
         mt: 1,
         overflow: "hidden",
-        border: "1px solid #fde68a",
+        border: "1px solid #e2e8f0",
         borderRadius: 1.5,
         backgroundColor: "#ffffff",
       }}
     >
-      <AiaBox sx={{ px: 1.25, py: 0.8, borderBottom: "1px solid #fef3c7", backgroundColor: "#fffbeb" }}>
-        <AiaText sx={{ fontSize: 11.5, fontWeight: 800, color: "#78350f" }}>
+      <AiaBox sx={{ px: 1.25, py: 0.8, borderBottom: "1px solid #e2e8f0", backgroundColor: "#f8fafc" }}>
+        <AiaText sx={{ fontSize: 11.5, fontWeight: 800, color: "#475569" }}>
           Plan revision {String(plan.revision ?? 1)}
         </AiaText>
       </AiaBox>
@@ -490,56 +507,6 @@ function MigrationPlanApprovalSummary({ plan }: { plan: Record<string, unknown> 
           Sources, joins, mappings, and execution steps below define this plan. {specialists.length ? `Specialists: ${specialists.join(", ")}.` : ""}
         </AiaText>
       </AiaBox>
-      <PlanDataTable title="Source tables" headers={["Role", "Table", "Selected columns", "Reason"]} rows={sourceRows} empty="No sources selected" />
-      <PlanDataTable title="Result table" headers={["Target", "Columns", "Mappings", "Readiness"]} rows={resultRows} empty="No result table selected" />
-      <PlanDataTable title={`Column mappings · ${targetColumns.length}`} headers={["Target column", "Source columns", "Rule or Firm Value", "Classification", "Confidence", "Reason", "Evidence"]} rows={mappingRows} empty="Target columns will be researched" />
-      <PlanDataTable title={`Joins · ${relationships.length}`} headers={["From table", "Join keys", "To table", "Type"]} rows={joinRows} empty="No verified joins in this plan" />
-      <PlanDataTable title={`Derived CTEs · ${derivedSources.length}`} headers={["CTE", "Source tables", "Purpose"]} rows={cteRows} empty="No derived CTE is planned" />
-      {derivedSources.some((derived) => typeof derived.sql === "string" && derived.sql.trim()) &&
-        <AiaBox sx={{ px: 1.25, pb: 1 }}>
-          {derivedSources.filter((derived) => typeof derived.sql === "string" && derived.sql.trim()).map((derived, index) =>
-            <AiaBox component="details" key={`${String(derived.name ?? "cte")}-${index}`} sx={{ mt: 0.5, fontSize: 11 }}>
-              <AiaBox component="summary" sx={{ cursor: "pointer", fontWeight: 700 }}>{String(derived.name ?? "CTE")} SQL</AiaBox>
-              <AiaBox component="pre" sx={{ p: 1, maxHeight: 200, overflow: "auto", whiteSpace: "pre-wrap", backgroundColor: "#0f172a", color: "#e2e8f0", fontSize: 10 }}>{String(derived.sql)}</AiaBox>
-            </AiaBox>)}
-        </AiaBox>}
-      {valueBindings.length > 0 ? <AiaBox sx={{ px: 1.25, py: 1, borderTop: "1px solid #f1f5f9" }}>
-        <AiaText sx={{ fontSize: 11, fontWeight: 800, color: "#475569" }}>Firm and project values · {valueBindings.length}</AiaText>
-        {valueBindings.map((binding) => <AiaText key={String(binding.name)} sx={{ mt: 0.45, fontSize: 10.5, lineHeight: 1.45, overflowWrap: "anywhere" }}>
-          {String(binding.name)} → {planList(binding.target_columns).join(", ")} · {String(binding.resolution_status ?? "unresolved")}
-          {binding.resolved_value != null ? ` · current value ${String(binding.resolved_value)}` : binding.candidate_value != null ? " · historical candidate requires review" : " · value required"}
-          {` · ${String(binding.source ?? "unknown source")}`}
-        </AiaText>)}
-      </AiaBox> : null}
-      <AiaBox sx={{ px: 1.25, py: 1, borderTop: "1px solid #f1f5f9" }}>
-        <AiaText sx={{ fontSize: 11, fontWeight: 800, color: "#475569" }}>
-          Derived CTE candidates · {derivedSources.length}
-        </AiaText>
-        {derivedSources.length ? derivedSources.map((derived, index) => (
-          <AiaBox key={`${String(derived.name ?? "cte")}-${index}`} sx={{ mt: 0.6 }}>
-            <AiaText sx={{ fontSize: 10.75, fontWeight: 700, color: "#334155" }}>
-              {String(derived.name ?? "Unnamed CTE")} · {String(derived.purpose ?? "Historical candidate")}
-            </AiaText>
-            {typeof derived.sql === "string" && derived.sql.trim() ? (
-              <AiaBox component="pre" sx={{ mt: 0.35, mb: 0, p: 0.75, maxHeight: 160, overflow: "auto", whiteSpace: "pre-wrap", overflowWrap: "anywhere", backgroundColor: "#0f172a", color: "#e2e8f0", fontSize: 9.5 }}>
-                {derived.sql}
-              </AiaBox>
-            ) : null}
-          </AiaBox>
-        )) : <AiaText sx={{ mt: 0.3, fontSize: 10.5, color: "#64748b" }}>No derived CTE is planned.</AiaText>}
-      </AiaBox>
-      {writes.length ? (
-        <AiaBox sx={{ px: 1.25, py: 0.8, borderBottom: risks.length ? "1px solid #f1f5f9" : "none" }}>
-          <AiaText sx={{ fontSize: 11, fontWeight: 800, color: "#475569" }}>Planned draft writes</AiaText>
-          <AiaText sx={{ mt: 0.2, fontSize: 11, lineHeight: 1.45, color: "#334155" }}>{writes.join(" · ")}</AiaText>
-        </AiaBox>
-      ) : null}
-      {validation.length ? (
-        <AiaBox sx={{ px: 1.25, py: 0.8, borderTop: "1px solid #f1f5f9" }}>
-          <AiaText sx={{ fontSize: 11, fontWeight: 800, color: "#475569" }}>Validation gates</AiaText>
-          <AiaText sx={{ mt: 0.2, fontSize: 11, lineHeight: 1.45, color: "#334155" }}>{validation.join(" · ")}</AiaText>
-        </AiaBox>
-      ) : null}
       {executionSteps.length ? (
         <AiaBox sx={{ px: 1.25, py: 1, borderTop: "1px solid #f1f5f9" }}>
           <AiaText sx={{ fontSize: 11, fontWeight: 800, color: "#475569" }}>Step-by-step execution plan</AiaText>
@@ -566,11 +533,14 @@ function MigrationPlanApprovalSummary({ plan }: { plan: Record<string, unknown> 
                     </AiaText>
                   </AiaBox>
                   {sql ? (
-                    <AiaBox
-                      component="pre"
-                      sx={{ m: 0, px: 1, py: 0.8, overflowX: "auto", whiteSpace: "pre-wrap", overflowWrap: "anywhere", backgroundColor: "#0f172a", color: "#e2e8f0", fontSize: 10, lineHeight: 1.45, fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace" }}
-                    >
-                      {sql}
+                    <AiaBox component="details" sx={{ px: 1, py: 0.5 }}>
+                      <AiaBox component="summary" sx={{ cursor: "pointer", fontSize: 11, color: "#475569" }}>View SQL</AiaBox>
+                      <AiaBox
+                        component="pre"
+                        sx={{ m: 0, px: 1, py: 0.8, overflowX: "auto", whiteSpace: "pre-wrap", overflowWrap: "anywhere", backgroundColor: "#0f172a", color: "#e2e8f0", fontSize: 10, lineHeight: 1.45, fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace" }}
+                      >
+                        {sql}
+                      </AiaBox>
                     </AiaBox>
                   ) : null}
                 </AiaBox>
@@ -582,7 +552,9 @@ function MigrationPlanApprovalSummary({ plan }: { plan: Record<string, unknown> 
       {risks.length ? (
         <AiaBox sx={{ px: 1.25, py: 0.8, borderTop: "1px solid #fef3c7", backgroundColor: "#fffbeb" }}>
           <AiaText sx={{ fontSize: 11, fontWeight: 800, color: "#92400e" }}>Risks requiring attention</AiaText>
-          <AiaText sx={{ mt: 0.2, fontSize: 11, lineHeight: 1.45, color: "#78350f" }}>{risks.join(" · ")}</AiaText>
+          <AiaBox component="ul" sx={{ mt: 0.35, mb: 0, pl: 2, fontSize: 12, lineHeight: 1.55, color: "#78350f" }}>
+            {risks.map((item, index) => <li key={index}>{item}</li>)}
+          </AiaBox>
         </AiaBox>
       ) : null}
       <AiaBox sx={{ px: 1.25, py: 0.8, borderTop: "1px solid #bbf7d0", backgroundColor: "#f0fdf4" }}>
@@ -590,6 +562,44 @@ function MigrationPlanApprovalSummary({ plan }: { plan: Record<string, unknown> 
           Approval does not publish the STTM and does not permit target-table DML.
         </AiaText>
       </AiaBox>
+      <PlanDataTable title="Source tables" headers={["Role", "Table", "Selected columns", "Reason"]} rows={sourceRows} empty="No sources selected" />
+      <PlanDataTable title="Result table" headers={["Target", "Columns", "Mappings", "Readiness"]} rows={resultRows} empty="No result table selected" />
+      <PlanDataTable title={`Column mappings · ${targetColumns.length}`} headers={["Target column", "Source columns", "Rule or Firm Value", "Classification", "Confidence", "Reason", "Evidence"]} rows={mappingRows} empty="Target columns will be researched" />
+      <PlanDataTable title={`Joins · ${relationships.length}`} headers={["From table", "Join keys", "To table", "Type"]} rows={joinRows} empty="No verified joins in this plan" />
+      <PlanDataTable title={`Derived CTEs · ${derivedSources.length}`} headers={["CTE", "Source tables", "Purpose"]} rows={cteRows} empty="No derived CTE is planned" />
+      {derivedSources.some((derived) => typeof derived.sql === "string" && derived.sql.trim()) &&
+        <AiaBox sx={{ px: 1.25, pb: 1 }}>
+          {derivedSources.filter((derived) => typeof derived.sql === "string" && derived.sql.trim()).map((derived, index) =>
+            <AiaBox component="details" key={`${String(derived.name ?? "cte")}-${index}`} sx={{ mt: 0.5, fontSize: 11 }}>
+              <AiaBox component="summary" sx={{ cursor: "pointer", fontWeight: 700 }}>{String(derived.name ?? "CTE")} SQL</AiaBox>
+              <AiaBox component="pre" sx={{ p: 1, maxHeight: 200, overflow: "auto", whiteSpace: "pre-wrap", backgroundColor: "#0f172a", color: "#e2e8f0", fontSize: 10 }}>{String(derived.sql)}</AiaBox>
+            </AiaBox>)}
+        </AiaBox>}
+      {valueBindings.length > 0 ? <AiaBox sx={{ px: 1.25, py: 1, borderTop: "1px solid #f1f5f9" }}>
+        <AiaText sx={{ fontSize: 11, fontWeight: 800, color: "#475569" }}>Firm and project values · {valueBindings.length}</AiaText>
+        {valueBindings.map((binding) => <AiaText key={String(binding.name)} sx={{ mt: 0.45, fontSize: 10.5, lineHeight: 1.45, overflowWrap: "anywhere" }}>
+          {String(binding.name)} → {planList(binding.target_columns).join(", ")} · {String(binding.resolution_status ?? "unresolved")}
+          {binding.resolved_value != null ? ` · current value ${String(binding.resolved_value)}` : binding.candidate_value != null ? " · historical candidate requires review" : " · value required"}
+          {` · ${String(binding.source ?? "unknown source")}`}
+        </AiaText>)}
+      </AiaBox> : null}
+      {writes.length ? (
+        <AiaBox sx={{ px: 1.25, py: 0.8, borderBottom: risks.length ? "1px solid #f1f5f9" : "none" }}>
+          <AiaText sx={{ fontSize: 11, fontWeight: 800, color: "#475569" }}>Planned draft writes</AiaText>
+          <AiaBox component="ul" sx={{ mt: 0.35, mb: 0, pl: 2, fontSize: 12, lineHeight: 1.55, color: "#334155" }}>
+            {writes.map((item, index) => <li key={index}>{item}</li>)}
+          </AiaBox>
+        </AiaBox>
+      ) : null}
+      {validation.length ? (
+        <AiaBox sx={{ px: 1.25, py: 0.8, borderTop: "1px solid #f1f5f9" }}>
+          <AiaText sx={{ fontSize: 11, fontWeight: 800, color: "#475569" }}>Validation gates</AiaText>
+          <AiaBox component="ul" sx={{ mt: 0.35, mb: 0, pl: 2, fontSize: 12, lineHeight: 1.55, color: "#334155" }}>
+            {validation.map((item, index) => <li key={index}>{item}</li>)}
+          </AiaBox>
+        </AiaBox>
+      ) : null}
+
     </AiaBox>
   );
 }
@@ -597,12 +607,14 @@ function MigrationPlanApprovalSummary({ plan }: { plan: Record<string, unknown> 
 function MigrationPlanStatusChip({
   event,
   running,
+  waitingForAnswer,
   needsReview,
   hasDraft,
   activeLabel,
 }: {
   event: MigrationAgentTraceEvent;
   running: boolean;
+  waitingForAnswer: boolean;
   needsReview: boolean;
   hasDraft: boolean;
   activeLabel: string;
@@ -675,7 +687,7 @@ function MigrationPlanStatusChip({
             Step {currentStep} / {todos.length}
           </AiaText>
           <AiaText noWrap sx={{ minWidth: 0, maxWidth: 190, fontSize: 11, color: "#64748b" }}>
-            · {running ? activeLabel : needsReview ? (hasDraft ? "Draft results" : "Research findings") : allComplete ? "Complete" : "Stopped"}
+            · {running ? activeLabel : waitingForAnswer ? "Waiting for your answer" : needsReview ? (hasDraft ? "Draft results" : "Research findings") : allComplete ? "Complete" : "Stopped"}
           </AiaText>
         </AiaStack>
       </AiaButton>
@@ -704,7 +716,7 @@ function MigrationPlanStatusChip({
         <AiaBox sx={{ px: 1.5, pt: 1.25 }}>
           <AiaText sx={{ fontSize: 12, fontWeight: 800, color: "#0f172a" }}>Execution plan</AiaText>
           <AiaText sx={{ mt: 0.15, fontSize: 10.5, color: "#64748b" }}>
-            {running ? `Currently working on ${activeLabel}` : needsReview ? "Execution stopped for review; remaining steps were not run." : allComplete ? "All planned steps are complete." : "Execution stopped before all steps completed."}
+            {running ? `Currently working on ${activeLabel}` : waitingForAnswer ? "The agent will continue from this step after your answer." : needsReview ? "Execution stopped for review; remaining steps were not run." : allComplete ? "All planned steps are complete." : "Execution stopped before all steps completed."}
           </AiaText>
         </AiaBox>
         <MigrationPlanRows event={event} running={running} />
@@ -776,10 +788,12 @@ function TraceDetailValue({ value, depth = 0 }: { value: unknown; depth?: number
 
 function MigrationTraceTree({
   events,
+  running,
   parentTraceId = null,
   depth = 0,
 }: {
   events: MigrationAgentTraceEvent[];
+  running: boolean;
   parentTraceId?: string | null;
   depth?: number;
 }) {
@@ -806,7 +820,7 @@ function MigrationTraceTree({
               sx={{ cursor: expandable ? "pointer" : "default", listStyle: "none", py: 0.5 }}
             >
               <AiaStack direction="row" spacing={0.8} sx={{ alignItems: "center" }}>
-                {event.status === "running" ? (
+                {event.status === "running" && running ? (
                   <AiaBox
                     sx={{
                       width: 8,
@@ -831,7 +845,7 @@ function MigrationTraceTree({
                 <TraceDetailValue value={Object.fromEntries(detailEntries)} />
               </AiaBox>
             )}
-            {children && <MigrationTraceTree events={events} parentTraceId={event.traceId} depth={depth + 1} />}
+            {children && <MigrationTraceTree events={events} running={running} parentTraceId={event.traceId} depth={depth + 1} />}
           </AiaBox>
         );
       })}
@@ -1163,15 +1177,15 @@ export default function AIAgentPanel({
     sourceQuerySql,
     sourceGroupBySql,
     sourceOrderBySql,
-    mappingSql,
-    mappingPreviewSql,
     activeMappingId,
   } = useSttmBuilderContext();
+  const store = useStore<RootState>();
   const {
     selectedRecommendationId,
     resolvedRecommendationIds,
     markRecommendationResolved,
     newChatVersion,
+    agentPageProjectId,
     sessions,
     activeSessionId,
   } = useAiChatLayout();
@@ -1257,6 +1271,10 @@ export default function AIAgentPanel({
   const [publishBusy, setPublishBusy] = useState(false);
   const [publishMessage, setPublishMessage] = useState<{ ok: boolean; text: string } | null>(null);
   const [reviewDecisionBusy, setReviewDecisionBusy] = useState(false);
+  const reviewAnswerInFlight = useRef(false);
+  const lastQuestionIdRef = useRef<string | null>(null);
+  const [pendingDeepMessages, setPendingDeepMessages] = useState<PendingDeepMessage[]>([]);
+  const [inboxError, setInboxError] = useState<string | null>(null);
   const [reviewDecisionError, setReviewDecisionError] = useState<string | null>(null);
   const [reviewTable, setReviewTable] = useState<ReviewTable | null>(null);
   const [selectedReviewItemId, setSelectedReviewItemId] = useState<string | null>(null);
@@ -1281,6 +1299,10 @@ export default function AIAgentPanel({
   const [migrationEffortModels, setMigrationEffortModels] = useState<Record<string, string>>({});
   const [migrationRunMode, setMigrationRunMode] = useState<MigrationRunMode>("auto");
   const [planDocument, setPlanDocument] = useState<Record<string, unknown> | null>(null);
+  const [dismissedPlanKey, setDismissedPlanKey] = useState<string | null>(null);
+  const planKey = planDocument ? String(planDocument.plan_hash || planDocument.plan_id || planDocument.revision || '') : null;
+  const planTitle = planDocument ? migrationPlanTitle(planDocument) : '';
+  const showPlanPreview = dismissedPlanKey !== planKey;
   const [planSidebarOpen, setPlanSidebarOpen] = useState(false);
   const [artifactTab, setArtifactTab] = useState<AgentArtifactTab>('plan');
   const [sqlArtifact, setSqlArtifact] = useState<AgentSqlArtifact | null>(null);
@@ -1290,29 +1312,24 @@ export default function AIAgentPanel({
     (message) => message.role === 'assistant' && message.kind === 'final',
   )?.content?.replace(/Questions to resolve/g, 'Remaining research')
     .replace(/The plan needs at least one in-scope mapping candidate\. Set allow_partial_coverage to present the remaining columns explicitly for review\./g, 'The agent has not finished preparing supported column mappings. The researched tables are saved.') ?? '', [migrationAgentMessages]);
-  const workingPlanEvent = useMemo(() => latestPlanEvent(migrationAgentState.traceEvents), [migrationAgentState.traceEvents]);
-  const workingPlanTodos = planTodosFromEvent(workingPlanEvent);
-  const displayedPlan = planDocument ?? (workingPlanTodos.length ? { working_plan: true } : null);
-  const workingPlanOpenedRef = useRef(false);
-  useEffect(() => {
-    if (!migrationAgentState.traceEvents.length) workingPlanOpenedRef.current = false;
-    if (pageMode && workingPlanTodos.length && !workingPlanOpenedRef.current) {
-      workingPlanOpenedRef.current = true;
-      setArtifactTab('plan');
-      setPlanSidebarOpen(true);
-    }
-  }, [pageMode, workingPlanTodos.length, migrationAgentState.traceEvents.length]);
-  useEffect(() => {
-    if (pageMode && researchReport && !planDocument && !workingPlanTodos.length) {
-      setArtifactTab('research');
-      setPlanSidebarOpen(true);
-    }
-  }, [pageMode, researchReport, planDocument, workingPlanTodos.length]);
+  const projectCreation = [...migrationAgentState.traceEvents].reverse().find((event) =>
+    event.status === 'succeeded' && event.traceId.startsWith('tool:create_project_setup:'),
+  );
+  const createdProject = planRecord(planRecord(projectCreation?.details.result_preview).project);
+  const createdProjectId = String(createdProject.project_id ?? '');
   const finalSqlArtifacts = useMemo(() => [...migrationAgentMessages].reverse()
     .filter((message) => message.role === 'assistant' && message.kind === 'final')
     .map((message) => separateSqlPreview(message.content).artifacts)
     .find((artifacts) => artifacts.length > 0) ?? [], [migrationAgentMessages]);
-  const visibleSqlArtifact = sqlArtifact ?? finalSqlArtifacts[0] ?? null;
+  const standaloneSql = researchReport.match(/```sql\s*\n([\s\S]+?)```/i)?.[1]?.trim();
+  const visibleSqlArtifact = useMemo<AgentSqlArtifact | null>(() => {
+    if (sqlArtifact || finalSqlArtifacts.length) return sqlArtifact ?? finalSqlArtifacts[0];
+    if (!standaloneSql) return null;
+    return {
+      sql: standaloneSql, compileValid: false, previewValid: false,
+      previewColumns: [], previewRows: [], previewRowCount: 0, mappedCount: 0, unresolvedCount: 0,
+    };
+  }, [sqlArtifact, finalSqlArtifacts, standaloneSql]);
   const openReviewArtifact = useCallback((tab: AgentArtifactTab) => {
     if (pageMode) {
       setArtifactTab(tab);
@@ -1666,22 +1683,7 @@ export default function AIAgentPanel({
     const isLoading = migrationAgentState.isActive
       ? migrationAgentState.isConnecting || (migrationAgentState.isRunning && !migrationAgentState.pendingPermission)
       : chatLoading;
-    if (isLoading || pendingPlanOffer || migrationAgentState.pendingPermission?.allow_free_text === false) return false;
-
-    if (migrationAgentState.isActive && migrationAgentState.pendingPermission) {
-      migrationAgentClientRef.current?.answerQuestion(
-        migrationAgentState.pendingPermission.contextHash,
-        migrationAgentState.pendingPermission.permission_id,
-        { answer: message },
-      );
-      setMigrationAgentMessages((messages) => [
-        ...messages,
-        { role: "user", content: message, id: `answer-${Date.now()}` },
-      ]);
-      setMigrationAgentState((state) => ({ ...state, pendingPermission: null, isRunning: true }));
-      setDraft("");
-      return true;
-    }
+    if (isLoading || pendingPlanOffer || migrationAgentState.pendingPermission) return false;
 
     // If Migration Agent mode is active, use Migration Agent
     if (migrationAgentState.isActive) {
@@ -1720,29 +1722,33 @@ export default function AIAgentPanel({
     syncMessageScroll();
   }, [chatLoading, chatMessages, migrationAgentMessages, migrationAgentState.streamingText, migrationAgentState.traceEvents.length]);
 
+  const projectChat = pageMode || (pathname?.startsWith('/ai-agent') ?? false);
+  const selectedChatProjectId = agentPageProjectId === GENERAL_PROJECT_VALUE ? null : agentPageProjectId;
+  const chatProjectId = projectChat ? selectedChatProjectId : activeProjectId;
+
   // Build workspace snapshot for Migration Agent
   const buildWorkspaceSnapshot = useCallback((): WorkbenchContextSnapshotV1 => {
     // The full-page agent changes projects without remounting the workbench.
     // Its saved project identity is authoritative; old in-memory table and
     // semantic selections may belong to another project.
-    const projectChat = pathname?.startsWith('/ai-agent') ?? false;
     const selectedSourceTables = projectChat ? [] : sources.filter((s) => s.isSelected);
     const selectedTargetTable = projectChat ? null : targets.find((t) => t.isSelected) ?? null;
 
     const currentPage = getSttmBuilderAssistantPage(pathname);
     const surface = currentPage === 'mapping' ? 'MAPPING' : 'SOURCE_SELECTION';
 
+    const sql = projectChat ? null : selectAssistantMappingSql(store.getState().sttmBuilder);
     const snapshot = buildWorkbenchContextSnapshot({
       action: 'assistant.requested',
       page: currentPage,
       surface,
       sessionId: session ? String(session.user_id) : null,
-      projectId: activeProjectId,
-      projectName: activeProjectName,
-      sttmId: activeSttmId,
-      sttmName: activeSttmName,
-      scopeType: projectChat && activeProjectId ? 'project' : undefined,
-      mappingLifecycle: projectChat ? (activeSttmId ? 'update' : 'new') : mappingIntent?.lifecycle ?? (activeSttmId ? 'update' : 'new'),
+      projectId: chatProjectId,
+      projectName: chatProjectId === activeProjectId ? activeProjectName : null,
+      sttmId: projectChat ? null : activeSttmId,
+      sttmName: projectChat ? null : activeSttmName,
+      scopeType: projectChat && chatProjectId ? 'project' : undefined,
+      mappingLifecycle: projectChat ? 'new' : mappingIntent?.lifecycle ?? (activeSttmId ? 'update' : 'new'),
       businessGoal: projectChat ? null : mappingIntent?.business_goal ?? mappingIntent?.target_outcome ?? null,
       sourceTables: selectedSourceTables,
       targetTable: selectedTargetTable,
@@ -1758,8 +1764,8 @@ export default function AIAgentPanel({
       mappings: projectChat ? [] : mappings,
       selectedMappingIds: projectChat ? [] : selectedMappingIds,
       activeMappingId: projectChat ? null : activeMappingId,
-      mappingSql: projectChat ? null : mappingSql,
-      mappingPreviewSql: projectChat ? null : mappingPreviewSql,
+      mappingSql: sql?.mappingSql ?? null,
+      mappingPreviewSql: sql?.mappingPreviewSql ?? null,
       mappingIntent: projectChat ? null : mappingIntent,
       semanticBundleId: projectChat ? null : semanticBundleId,
       semanticBundleLabel: projectChat ? null : semanticBundleLabel,
@@ -1786,7 +1792,8 @@ export default function AIAgentPanel({
     sources,
     targets,
     derivedSources,
-    pathname,
+    projectChat,
+    chatProjectId,
     session,
     sourceAttributeGroups,
     drivingTableId,
@@ -1816,8 +1823,7 @@ export default function AIAgentPanel({
     sourceQuerySql,
     sourceGroupBySql,
     sourceOrderBySql,
-    mappingSql,
-    mappingPreviewSql,
+    store,
     activeMappingId,
     semanticLevel,
     semanticStatus,
@@ -1826,6 +1832,32 @@ export default function AIAgentPanel({
   // Handle Migration Agent WebSocket messages
   const handleMigrationAgentMessage = useCallback((message: MigrationAgentServerMessage) => {
     switch (message.type) {
+      case 'inbox.updated':
+        setPendingDeepMessages(Array.isArray(message.data?.rows) ? message.data.rows as PendingDeepMessage[] : []);
+        break;
+      case 'inbox.steered': {
+        const id = String(message.data?.id ?? '');
+        if (id && message.data?.message) {
+          setMigrationAgentMessages(messages => messages.some(item => item.id === id) ? messages : [
+            ...messages, { id, role: 'user', content: String(message.data?.message) },
+          ]);
+        }
+        break;
+      }
+      case 'inbox.delivered':
+        setPendingDeepMessages(rows => rows.filter(row => row.id !== message.data?.id));
+        setInboxError(null);
+        setMigrationAgentMessages(messages => [
+          ...messages, { id: String(message.data?.id), role: 'user', content: String(message.data?.message ?? '') },
+        ]);
+        setMigrationAgentState(previous => ({ ...previous, traceEvents: [], toolExecutions: [], reviewItems: [], reviewArtifact: null }));
+        setPlanDocument(null);
+        setPlanSidebarOpen(false);
+        setSqlArtifact(null);
+        break;
+      case 'inbox.error':
+        setInboxError(String(message.data?.message ?? 'The queued message could not be submitted.'));
+        break;
       case 'session.ready':
         setMigrationAgentState((prev) => ({
           ...prev,
@@ -1842,7 +1874,6 @@ export default function AIAgentPanel({
           const plan = (restoredPlanEvent as Record<string, unknown>).plan;
           if (plan && typeof plan === 'object' && 'plan_hash' in plan) {
             setPlanDocument(plan as Record<string, unknown>);
-            if (pageMode) { setPlanSidebarOpen(true); setArtifactTab('plan'); }
           }
         }
         if (Array.isArray(message.data?.attachments)) {
@@ -1858,7 +1889,7 @@ export default function AIAgentPanel({
               .map((item, index) => ({
                 role: item.role === "assistant" ? "assistant" as const : "user" as const,
                 content: String(item.content ?? "").trim(),
-                id: `${runId}:history:${index}`,
+                id: String(item.turn_id || `${runId}:history:${index}`),
                 kind: item.role === "assistant" ? "final" as const : undefined,
                 question: item.question && typeof item.question === "object"
                   ? item.question as { prompt: string; options: Array<{ label: string; description: string }> }
@@ -1957,8 +1988,6 @@ export default function AIAgentPanel({
         if (nextSqlArtifact?.sql) {
           setSqlArtifact(nextSqlArtifact);
           setArtifactVersion((version) => version + 1);
-          setArtifactTab('sql');
-          if (pageMode) setPlanSidebarOpen(true);
         }
         setMigrationAgentState((prev) => ({
           ...prev,
@@ -2009,10 +2038,6 @@ export default function AIAgentPanel({
         const data = message.data ?? {};
         if (data.plan && typeof data.plan === "object" && !Array.isArray(data.plan)) {
           setPlanDocument(data.plan as Record<string, unknown>);
-          if (pageMode && migrationRunMode === "plan") {
-            setArtifactTab('plan');
-            setPlanSidebarOpen(true);
-          }
         }
         const traceId = String(data.trace_id ?? message.event_id);
         const eventDetails = { ...data };
@@ -2069,12 +2094,11 @@ export default function AIAgentPanel({
       case 'assistant.final':
         {
           window.dispatchEvent(new Event('aia:refresh-assistant-history'));
+          const researchQuestion = message.data?.response_kind === 'research_question';
           const finalText = String(message.data?.text ?? '');
           const finalArtifact = separateSqlPreview(finalText).artifact;
           if (finalArtifact) {
             setSqlArtifact((current) => current?.sql.startsWith(finalArtifact.sql) ? current : finalArtifact);
-            setArtifactTab('sql');
-            if (pageMode) setPlanSidebarOpen(true);
           }
           const durableId = String(message.data?.durable_event_id ?? message.event_id);
           const animate = animateMigrationAgentMessagesRef.current;
@@ -2089,19 +2113,21 @@ export default function AIAgentPanel({
               ));
               return withoutTransientCopy.some((item) => item.id === durableId)
                 ? withoutTransientCopy
-                : appendOrReplaceFinal(withoutTransientCopy, { role: 'assistant', content: finalText, id: durableId, kind: 'final', animate, question });
+                : appendOrReplaceFinal(withoutTransientCopy, { role: 'assistant', content: finalText, id: durableId, kind: 'final', animate, question, researchQuestion });
             });
           }
           setMigrationAgentState((prev) => ({
             ...prev,
             isRunning: false,
             isCancelling: false,
-            pendingPermission: null,
+            pendingPermission: researchQuestion ? prev.pendingPermission : null,
             streamingText: '',
-            statusMessage: null,
+            statusMessage: researchQuestion ? 'Waiting for your answer' : null,
           }));
-          setOtherAnswerOpen(false);
-          setOtherAnswer("");
+          if (!researchQuestion) {
+            setOtherAnswerOpen(false);
+            setOtherAnswer("");
+          }
         }
         break;
 
@@ -2134,19 +2160,21 @@ export default function AIAgentPanel({
       case 'permission.requested': {
         const permData = message.data as MigrationAgentPermissionRequest | undefined;
         if (permData) {
-          setOtherAnswerOpen(false);
-          setOtherAnswer("");
+          if (lastQuestionIdRef.current !== permData.permission_id) {
+            lastQuestionIdRef.current = permData.permission_id;
+            setOtherAnswer('');
+            setOtherAnswerOpen(false);
+            setReviewDecisionError(null);
+          }
           if (permData.tool === "approve_migration_plan" && permData.plan) {
             setPlanDocument(permData.plan);
             setArtifactVersion((version) => version + 1);
-            setArtifactTab('plan');
-            if (pageMode) setPlanSidebarOpen(true);
           }
           setMigrationAgentState((prev) => ({
             ...prev,
             isRunning: false,
             isConnecting: false,
-            statusMessage: null,
+            statusMessage: "Waiting for your answer",
             pendingPermission: {
               ...permData,
               contextHash: message.context_hash,
@@ -2362,10 +2390,10 @@ export default function AIAgentPanel({
     const requested = requestedArtifactRef.current;
     if (!requested) return;
     if ((requested === 'research' && researchReport)
-      || (requested === 'plan' && displayedPlan)
+      || (requested === 'plan' && planDocument)
       || (requested === 'review' && migrationAgentState.reviewItems.some((item) => item.status === 'OPEN'))
       || (requested === 'sql' && visibleSqlArtifact?.sql)
-      || (requested === 'results' && visibleSqlArtifact?.previewRows.length)) {
+      || (requested === 'results' && (visibleSqlArtifact || researchReport || migrationAgentState.reviewItems.length))) {
       setArtifactTab(requested);
       setPlanSidebarOpen(true);
       requestedArtifactRef.current = null;
@@ -2487,25 +2515,65 @@ export default function AIAgentPanel({
     [migrationAgentState.pendingPermission]
   );
 
-  const handlePermissionChoice = useCallback((choiceId: string, label: string) => {
-    const perm = migrationAgentState.pendingPermission;
-    if (!perm || !migrationAgentClientRef.current) return;
-    migrationAgentClientRef.current.chooseOption(
-      perm.contextHash,
-      perm.permission_id,
-      choiceId,
-    );
-    setMigrationAgentMessages((messages) => [
-      ...messages,
-      { role: "user", content: label, id: `choice-${Date.now()}` },
-    ]);
-    setMigrationAgentState((previous) => ({
-      ...previous,
-      pendingPermission: null,
-      isRunning: true,
-      statusMessage: "Choice recorded; resuming the durable run…",
-    }));
-  }, [migrationAgentState.pendingPermission]);
+  const submitQuestionAnswer = useCallback(async (choiceId: string | null, text: string | null, label: string) => {
+    const permission = migrationAgentState.pendingPermission;
+    const client = migrationAgentClientRef.current;
+    if (!permission || !client || reviewAnswerInFlight.current) return;
+    reviewAnswerInFlight.current = true;
+    setReviewDecisionBusy(true);
+    setReviewDecisionError(null);
+    try {
+      await client.answerReviewDecision(permission.contextHash, permission.permission_id, choiceId, text);
+      if (migrationAgentClientRef.current !== client) return;
+      if (permission.tool === 'approve_migration_plan' && choiceId === 'approve') {
+        setDismissedPlanKey(planKey);
+        if (artifactTab === 'plan') setPlanSidebarOpen(false);
+      }
+      setMigrationAgentMessages(messages => [
+        ...messages, { role: 'user', content: label, id: `answer-${permission.permission_id}` },
+      ]);
+      setOtherAnswer('');
+      setOtherAnswerOpen(false);
+    } catch (error) {
+      if (migrationAgentClientRef.current === client) {
+        setReviewDecisionError(error instanceof Error ? error.message : 'The answer could not be saved.');
+      }
+    } finally {
+      reviewAnswerInFlight.current = false;
+      setReviewDecisionBusy(false);
+    }
+  }, [migrationAgentState.pendingPermission, artifactTab, planKey]);
+
+  const handlePermissionChoice = (choiceId: string, label: string) => {
+    void submitQuestionAnswer(choiceId, null, label);
+  };
+
+  const queueDeepMessage = useCallback(async (message: string, mode: 'queue' | 'steer', options: AiAgentSendOptions) => {
+    const client = migrationAgentClientRef.current;
+    if (!client) throw new Error('Wait for the current request to be saved.');
+    setInboxError(null);
+    await client.queueMessage(message, mode, buildWorkspaceSnapshot(), options);
+  }, [buildWorkspaceSnapshot]);
+
+  const removeQueuedMessage = useCallback(async (id: string) => {
+    try {
+      await migrationAgentClientRef.current?.removeQueuedMessage(id);
+      setInboxError(null);
+    } catch (error) {
+      setInboxError(error instanceof Error ? error.message : 'Could not remove the queued message.');
+      void migrationAgentClientRef.current?.refreshInbox();
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!pendingDeepMessages.length || !migrationAgentState.isActive) return;
+    const tick = () => {
+      const mayDeliver = !migrationAgentState.isRunning && !migrationAgentState.pendingPermission && !migrationAgentState.error;
+      void migrationAgentClientRef.current?.refreshInbox(mayDeliver);
+    };
+    const timer = window.setInterval(tick, 5000);
+    return () => window.clearInterval(timer);
+  }, [pendingDeepMessages.length, migrationAgentState.isActive, migrationAgentState.isRunning, migrationAgentState.pendingPermission, migrationAgentState.error]);
 
   // The page's registered sender must use current Quick review/edit state.
   const currentSendRef = useRef(handleSend);
@@ -2514,7 +2582,7 @@ export default function AIAgentPanel({
     send: (message: string, options?: AiAgentSendOptions) => {
       if (!migrationAgentState.isActive) return currentSendRef.current(message);
       if (!message.trim() || migrationAttachmentUploading || migrationAgentState.isConnecting || migrationAgentState.isCancelling) return false;
-      if (migrationAgentState.pendingPermission) return currentSendRef.current(message);
+      if (migrationAgentState.pendingPermission) return false;
       if (migrationAgentState.isRunning || pendingPlanOffer || !migrationAgentAvailable) return false;
       void connectAndSendMigrationAgentMessage(message.trim(), options);
       return true;
@@ -2527,9 +2595,15 @@ export default function AIAgentPanel({
       ? migrationAgentState.isConnecting || migrationAgentState.isCancelling || migrationAgentState.isRunning && !migrationAgentState.pendingPermission
       : chatLoading,
     hasConversation: migrationAgentState.isActive ? migrationAgentMessages.some(message => message.role === 'user') : chatMessages.some(message => message.role === 'user'),
-    scopeProjectId: activeProjectId,
+    scopeProjectId: chatProjectId,
     isRunning: migrationAgentState.isActive && migrationAgentState.isRunning,
-    inputBlocked: migrationAgentState.isActive && (Boolean(pendingPlanOffer) || migrationAgentState.pendingPermission?.allow_free_text === false),
+    inputBlocked: migrationAgentState.isActive && Boolean(pendingPlanOffer),
+    canQueue: migrationAgentState.isActive && migrationAgentClientRef.current?.canQueueMessage === true,
+    waitingForAnswer: migrationAgentState.isActive && Boolean(migrationAgentState.pendingPermission),
+    queueMessage: queueDeepMessage,
+    removeQueuedMessage,
+    pendingMessages: pendingDeepMessages,
+    inboxError,
     deepAvailable: migrationAgentAvailable === true,
     modelOptions: migrationModelOptions,
     attachFile: (file: File) => handleMigrationAttachment(file),
@@ -2540,7 +2614,7 @@ export default function AIAgentPanel({
       setMigrationAgentState(state => ({ ...state, isCancelling: true, statusMessage: 'Stopping…' }));
       migrationAgentClientRef.current?.cancel("");
     },
-  }), [chatLoading, chatMessages, toggleMigrationAgentMode, activeProjectId, migrationAgentMessages, migrationAgentState, migrationAgentAvailable, migrationModelOptions, migrationAttachmentUploading, migrationAttachments, migrationContextUsage, pendingPlanOffer, connectAndSendMigrationAgentMessage, handleMigrationAttachment]);
+  }), [chatLoading, chatMessages, toggleMigrationAgentMode, chatProjectId, migrationAgentMessages, migrationAgentState, migrationAgentAvailable, migrationModelOptions, migrationAttachmentUploading, migrationAttachments, migrationContextUsage, pendingPlanOffer, connectAndSendMigrationAgentMessage, handleMigrationAttachment, queueDeepMessage, removeQueuedMessage, pendingDeepMessages, inboxError]);
   useRegisterAiAgentSend(deepSendApi);
 
   // Cleanup on unmount
@@ -2739,7 +2813,6 @@ export default function AIAgentPanel({
   };
 
   const openReviewItems = migrationAgentState.reviewItems.filter((item) => item.status === 'OPEN');
-  const neededReviewCount = openReviewItems.filter((item) => item.blocking).length;
   const reviewDraftId = migrationAgentState.reviewItems.find((item) => item.sttmId)?.sttmId;
   const answerReviewItem = (itemId: string, choiceId: string | null, text: string | null) => {
     const client = migrationAgentClientRef.current;
@@ -2765,6 +2838,9 @@ export default function AIAgentPanel({
     setSelectedReviewItemId((current) => current === reviewItemId ? null : reviewItemId);
   };
   const learned = learnedItems(migrationAgentState.traceEvents);
+  const hasResults = Boolean(visibleSqlArtifact || projectCreation || reviewDraftId
+    || openReviewItems.length || reviewTable?.rows.length || learned.length
+    || researchReport.startsWith('## Migration plan research'));
   // Publishing stays a user action: only targets whose SQL compiled and
   // previewed are offered, and each is published through the normal route.
   const cleanMappings = finalSqlArtifacts.filter(
@@ -3514,7 +3590,9 @@ export default function AIAgentPanel({
                     )}
                     <AiaBox sx={{ minWidth: 0, textAlign: "left" }}>
                       <AiaText noWrap sx={{ fontSize: 12, fontWeight: 750, color: "var(--aia-primary-text-color)" }}>
-                        {migrationAgentState.isRunning
+                        {migrationAgentState.pendingPermission
+                          ? "Waiting for your answer"
+                          : migrationAgentState.isRunning
                           ? migrationActiveLabel
                           : migrationAgentState.error
                             ? "Execution failed"
@@ -3568,7 +3646,8 @@ export default function AIAgentPanel({
                       WebkitOverflowScrolling: "touch",
                     }}
                   >
-                    <MigrationTraceTree events={migrationAgentState.traceEvents.filter((event) => event.traceId !== migrationPlanEvent?.traceId)} />
+                    <MigrationTraceTree running={migrationAgentState.isRunning && !migrationAgentState.pendingPermission}
+                      events={migrationAgentState.traceEvents.filter((event) => event.traceId !== migrationPlanEvent?.traceId)} />
                   </AiaBox>
                 )}
               </AiaBox>
@@ -3612,7 +3691,7 @@ export default function AIAgentPanel({
                         >
                           {isAssistant && message.kind === "final" && group.messages.length > 1 ? (
                             <AiaText sx={{ mb: 0.75, fontSize: 10.5, fontWeight: 800, letterSpacing: "0.06em", textTransform: "uppercase", color: "#64748b" }}>
-                              Result
+                              {message.researchQuestion ? "Research so far" : "Result"}
                             </AiaText>
                           ) : null}
                           {isAssistant ? (
@@ -3626,24 +3705,6 @@ export default function AIAgentPanel({
                           ) : (
                             <MessageContent content={message.content} />
                           )}
-                          {isAssistant && message.kind === 'final' && message.content.includes('## Migration plan research') ? (
-                            <AiaButton size="small" variant="outlined" onClick={() => openReviewArtifact('research')}
-                              sx={{ mt: 1, textTransform: 'none' }}>Open research and gaps in results panel</AiaButton>
-                          ) : null}
-                          {isAssistant && message.kind === 'final' && separateSqlPreview(message.content).artifact ? (
-                            <AiaStack direction="row" spacing={0.75} sx={{ mt: 1, flexWrap: 'wrap', rowGap: 0.5 }}>
-                              <AiaButton size="small" variant="outlined" onClick={() => openReviewArtifact('sql')} sx={{ textTransform: 'none' }}>Open SQL in results panel</AiaButton>
-                              {separateSqlPreview(message.content).artifact?.previewRows.length ? <AiaButton size="small" variant="outlined" onClick={() => openReviewArtifact('results')} sx={{ textTransform: 'none' }}>Open sample results</AiaButton> : null}
-                            </AiaStack>
-                          ) : null}
-                          {isAssistant && message.kind === 'final' && !separateSqlPreview(message.content).artifact && /```sql\s*\n[\s\S]+?```/i.test(message.content) ? (
-                            <AiaButton size="small" variant="outlined" onClick={() => {
-                              const sql = message.content.match(/```sql\s*\n([\s\S]+?)```/i)?.[1]?.trim();
-                              if (!sql) return;
-                              setSqlArtifact({ sql, compileValid: false, previewValid: false, previewColumns: [], previewRows: [], previewRowCount: 0, mappedCount: 0, unresolvedCount: 0 });
-                              openReviewArtifact('sql');
-                            }} sx={{ mt: 1, textTransform: 'none' }}>Open SQL in results panel</AiaButton>
-                          ) : null}
                           {isAssistant && message.question?.options?.length ? (
                             <AiaStack spacing={0.75} sx={{ mt: 1.25, width: "100%", minWidth: 0, maxWidth: "100%" }}>
                               <AiaText sx={{ fontSize: 13, fontWeight: 700, overflowWrap: "anywhere" }}>{message.question.prompt}</AiaText>
@@ -3668,63 +3729,56 @@ export default function AIAgentPanel({
               );
             })}
 
-            {(migrationAgentState.reviewItems.length > 0 || migrationAgentState.reviewArtifact) && !migrationAgentState.isRunning && (
-              <AiaPaper
-                elevation={0}
-                sx={{ p: 1.5, borderRadius: 2, border: "1px solid #cbd5e1", backgroundColor: "#ffffff", minWidth: 0 }}
-              >
-                <AiaText sx={{ fontSize: 13, fontWeight: 800, color: "#0f172a" }}>
-                  {reviewDraftId ? "Draft results and follow-up" : "Findings and follow-up"}
-                </AiaText>
-                {migrationAgentState.reviewArtifact && (
-                  <AiaBox sx={{ mt: 0.7 }}>
-                    <AiaText sx={{ fontSize: 12, color: "#78350f" }}>
-                      {migrationAgentState.reviewArtifact.mappedCount} mapped · {migrationAgentState.reviewArtifact.unresolvedCount} unresolved ·
-                      SQL compile {migrationAgentState.reviewArtifact.compileValid ? "passed" : "not passed"} ·
-                      sample preview {migrationAgentState.reviewArtifact.previewValid ? "passed" : "not passed"}
-                    </AiaText>
-                    {migrationAgentState.reviewArtifact.sql ? <AiaStack direction="row" spacing={0.75} sx={{ mt: 1, flexWrap: 'wrap', rowGap: 0.5 }}>
-                      <AiaButton size="small" variant="outlined" onClick={() => openReviewArtifact('sql')} sx={{ textTransform: 'none' }}>Open SQL preview</AiaButton>
-                      {migrationAgentState.reviewArtifact.previewRows.length > 0 ? <AiaButton size="small" variant="outlined" onClick={() => openReviewArtifact('results')} sx={{ textTransform: 'none' }}>Open sample results</AiaButton> : null}
-                    </AiaStack> : null}
-                    {cleanMappings.length ? <AiaBox sx={{ mt: 1 }}>
-                      {publishConfirmOpen ? <>
-                        <AiaText sx={{ fontSize: 12, color: "#0f172a" }}>
-                          Publish {cleanMappings.map((item) => item.mappingName).join(", ")}? Their SQL compiled and previewed; each becomes a published version you can load.
-                        </AiaText>
-                        <AiaStack direction="row" spacing={0.75} sx={{ mt: 0.75 }}>
-                          <AiaButton size="small" variant="contained" disabled={publishBusy} onClick={() => void publishCleanMappings()} sx={{ textTransform: 'none' }}>
-                            {publishBusy ? 'Publishing…' : 'Publish'}
-                          </AiaButton>
-                          <AiaButton size="small" variant="text" disabled={publishBusy} onClick={() => setPublishConfirmOpen(false)} sx={{ textTransform: 'none' }}>Cancel</AiaButton>
-                        </AiaStack>
-                      </> : <AiaButton size="small" variant="outlined" onClick={() => setPublishConfirmOpen(true)} sx={{ textTransform: 'none' }}>
-                        Publish {cleanMappings.length} clean mapping{cleanMappings.length === 1 ? '' : 's'}
-                      </AiaButton>}
-                      {publishMessage ? <AiaText sx={{ mt: 0.5, fontSize: 11, color: publishMessage.ok ? '#047857' : '#b91c1c' }}>{publishMessage.text}</AiaText> : null}
-                    </AiaBox> : null}
-                  </AiaBox>
-                )}
+            {planDocument && showPlanPreview ? (
+              <AiaPaper elevation={0} data-testid="chat-plan-artifact"
+                sx={{ border: '1px solid #dbe2ea', borderRadius: 2.5, backgroundColor: '#fff' }}>
+                <AiaStack direction="row" spacing={0.75} sx={{ px: 1.5, py: 0.75, alignItems: 'center' }}>
+                  <TipsAndUpdatesOutlinedIcon sx={{ fontSize: 18, color: '#64748b' }} />
+                  <AiaText component="h3" sx={{ flex: 1, minWidth: 0, m: 0, fontSize: 15, lineHeight: 1.4, fontWeight: 650, overflowWrap: 'anywhere' }}>
+                    {planTitle}
+                  </AiaText>
+                  <AiaIconButton size="small" aria-label="Dismiss plan preview" title="Dismiss plan preview" onClick={() => setDismissedPlanKey(planKey)}>
+                    <CloseIcon sx={{ fontSize: 17 }} />
+                  </AiaIconButton>
+                  <AiaIconButton size="small" aria-label="Expand plan" title="Expand plan" onClick={() => openReviewArtifact('plan')}>
+                    <OpenInFullIcon sx={{ fontSize: 17 }} />
+                  </AiaIconButton>
+                </AiaStack>
+                <AiaBox component="ol" sx={{ m: 0, pl: 4.75, pr: 1.5, pb: 1.25, color: '#475569', fontSize: 13, lineHeight: 1.55, overflowWrap: 'anywhere' }}>
+                  {planRecords(planDocument.execution_steps).slice(0, 4).map((step, index) => (
+                    <li key={index}>{String(step.title || step.description || 'Prepare mapping')}</li>
+                  ))}
+                </AiaBox>
+              </AiaPaper>
+            ) : null}
+            {planDocument && migrationAgentState.pendingPermission?.tool === 'approve_migration_plan' ? <AiaPaper elevation={0}
+              sx={{p:2,border:'1px solid #dbe2ea',borderRadius:2.5,backgroundColor:'#f8fafc'}}>
+              <AiaText sx={{fontSize:16,fontWeight:600,mb:1.25}}>Implement this plan?</AiaText>
+              <AiaStack spacing={.75}>
+                {(migrationAgentState.pendingPermission.questions?.[0]?.options || []).filter(option=>['approve', 'edit', 'reject', 'cancel'].includes(String(option.id))).map(option=>
+                  <AiaButton key={option.id} variant={option.id==='approve'?'contained':'text'} disabled={migrationAgentState.isRunning || migrationAgentState.isConnecting || reviewDecisionBusy}
+                    onClick={()=>handlePermissionChoice(String(option.id),option.label)}
+                    sx={{textTransform:'none',justifyContent:'flex-start',py:1,fontSize:14,borderRadius:1.5,boxShadow:'none'}}>
+                    {option.id==='approve'?'Yes, implement this plan':option.id==='edit'?'Update this plan':option.label}
+                  </AiaButton>)}
+              </AiaStack>
+              {reviewDecisionError ? <AiaText role="alert" sx={{ color: "#b91c1c", fontSize: 12 }}>{reviewDecisionError}</AiaText> : null}
+            </AiaPaper> : null}
+            {!migrationAgentState.isRunning && <>
                 {pageMode && openReviewItems.some((item) => item.choices.length || item.allowFreeText) ? <AiaBox sx={{mt:1.2}}>
-                  <AgentReviewList items={openReviewItems.filter((item) => item.choices.length || item.allowFreeText)}
+                  <AgentReviewList items={openReviewItems.filter((item) => item.id !== migrationAgentState.pendingPermission?.permission_id && (item.choices.length || item.allowFreeText))}
                     busy={reviewDecisionBusy} error={reviewDecisionError} onAnswer={answerReviewItem} />
                 </AiaBox> : null}
-                {openReviewItems.length ? <AiaStack direction="row" spacing={0.75} sx={{ mt: 1.2, alignItems: 'center', flexWrap: 'wrap', rowGap: 0.5 }}>
-                  <AiaButton size="small" variant="outlined" onClick={() => openReviewArtifact('review')} sx={{ textTransform: 'none' }}>
-                    Open {openReviewItems.length} review item{openReviewItems.length === 1 ? '' : 's'}
-                  </AiaButton>
-                  <AiaText sx={{ fontSize: 11.5, color: '#78350f' }}>
-                    {neededReviewCount ? `${neededReviewCount} needed` : 'None blocking'}
-                    {openReviewItems.length - neededReviewCount ? ` · ${openReviewItems.length - neededReviewCount} optional` : ''}
-                  </AiaText>
                   {openReviewItems.some((item) => SOURCE_RESEARCH_REVIEW_CATEGORIES.has(item.category)) ? <AiaButton size="small" variant="outlined" onClick={() => handleSend(
                     'Continue the source research from the previous run. Use the current verified table contracts and all available migration evidence to propose the supported driving source and join options. Ask me one structured question with the viable choices before drafting the mapping.'
                   )} sx={{ textTransform: 'none' }}>Continue source research</AiaButton> : null}
-                </AiaStack> : null}
-                {reviewDraftId && <AiaBox component="a" href={`/sttm/builder/${encodeURIComponent(reviewDraftId)}/mapping`}
-                  sx={{ display: "inline-block", mt: 1, fontSize: 12, fontWeight: 700, color: "#1d4ed8" }}>Open saved mapping draft</AiaBox>}
-              </AiaPaper>
-            )}
+              {hasResults && !migrationAgentState.pendingPermission ? (
+                <AiaButton variant="outlined" onClick={() => openReviewArtifact('results')}
+                  sx={{ alignSelf: 'flex-start', textTransform: 'none', borderRadius: 2, px: 2 }}>
+                  Results
+                </AiaButton>
+              ) : null}
+            </>}
 
             {/* Streaming Migration Agent response */}
             {migrationAgentState.streamingText && (
@@ -3780,23 +3834,27 @@ export default function AIAgentPanel({
                         description={option.description}
                         recommended={option.recommended}
                         confidence={option.confidence ?? null}
+                        disabled={reviewDecisionBusy}
                         onClick={() => handlePermissionChoice(String(option.id), option.label)}
                       />
                     ))}
-                    {['confidence_gate', 'confidence_gate_batch', 'source_research_choice', 'source_join_path', 'target_scope'].includes(migrationAgentState.pendingPermission.category ?? '')
-                      && (migrationAgentState.pendingPermission.questions?.[0]?.options ?? []).length >= 2 && (
-                      <AiaStack spacing={0.75} sx={{ mt: 0.5, minWidth: 0 }}>
-                        <QuestionChoiceButton label="Other" description="Describe a different option for the agent to verify and include in a revised plan" onClick={() => setOtherAnswerOpen((open) => !open)} />
-                        {otherAnswerOpen && <AiaStack spacing={0.75} sx={{ minWidth: 0 }}>
+                    {migrationAgentState.pendingPermission.allow_free_text !== false && (() => {
+                      const count = migrationAgentState.pendingPermission?.questions?.[0]?.options?.length ?? 0;
+                      return <AiaStack spacing={0.75} sx={{ minWidth: 0 }}>
+                        {count > 0 && <QuestionChoiceButton label="Other" disabled={reviewDecisionBusy}
+                          onClick={() => setOtherAnswerOpen(open => !open)} />}
+                        {(count === 0 || otherAnswerOpen) && <>
                           <AiaInput value={otherAnswer} onChange={setOtherAnswer} multiline minRows={2}
-                            placeholder="Describe the option you want the agent to check"
-                            sx={{ "& .MuiInputBase-input": { fontSize: 13, lineHeight: 1.5 } }} />
+                            placeholder={migrationAgentState.pendingPermission.answer_hint || 'Answer this question'} />
                           <AiaButton size="small" variant="outlined" disabled={!otherAnswer.trim() || reviewDecisionBusy}
-                            onClick={() => { answerReviewItem(migrationAgentState.pendingPermission!.permission_id, '__other__', otherAnswer.trim()); setOtherAnswer(''); setOtherAnswerOpen(false); }}
-                            sx={{ alignSelf: 'flex-start', textTransform: 'none', fontSize: 13 }}>Update plan</AiaButton>
-                        </AiaStack>}
-                      </AiaStack>
-                    )}
+                            onClick={() => void submitQuestionAnswer(null, otherAnswer.trim(), otherAnswer.trim())}
+                            sx={{ alignSelf: 'flex-start', textTransform: 'none' }}>
+                            {reviewDecisionBusy ? 'Saving…' : 'Send answer'}
+                          </AiaButton>
+                        </>}
+                      </AiaStack>;
+                    })()}
+                    {reviewDecisionError ? <AiaText role="alert" sx={{ color: '#b91c1c', fontSize: 12 }}>{reviewDecisionError}</AiaText> : null}
                     <AiaButton
                       size="small"
                       variant="text"
@@ -4114,7 +4172,7 @@ export default function AIAgentPanel({
             sx={{
               p: 1.5,
               borderRadius: "12px",
-              border: "1px solid #fde68a",
+              border: "1px solid #e2e8f0",
               backgroundColor: "#fffbeb",
               display: "grid",
               gap: 1,
@@ -4275,21 +4333,10 @@ export default function AIAgentPanel({
           sx={{width:'100%',textTransform:'none'}}>Jump to latest</AiaButton>
       </AiaBox> : null}
       <AiaBox sx={{ p: 1, backgroundColor: "#ffffff", borderTop: "1px solid #e2e8f0" }}>
-        {migrationAgentState.isActive && planDocument ? (
-          <AiaButton size="small" variant="outlined" onClick={() => openReviewArtifact('plan')} sx={{ mb: 0.75, mr: 0.75, textTransform: "none", borderRadius: "999px" }}>
-            View plan revision {String(planDocument.revision ?? 1)}
-          </AiaButton>
-        ) : null}
-        {migrationAgentState.isActive && visibleSqlArtifact?.sql ? (
-          <AiaButton size="small" variant="outlined" onClick={() => openReviewArtifact('sql')} sx={{ mb: 0.75, textTransform: "none", borderRadius: "999px" }}>
-            View extraction SQL
-          </AiaButton>
-        ) : null}
-        {migrationAgentState.isActive && researchReport ? <AiaButton size="small" variant="outlined" onClick={() => openReviewArtifact('research')}
-          sx={{ mb: 0.75, mr: 0.75, textTransform: 'none', borderRadius: '999px' }}>View research and gaps</AiaButton> : null}
         {migrationAgentState.isActive && migrationPlanEvent ? (
           <MigrationPlanStatusChip
             event={migrationPlanEvent}
+            waitingForAnswer={Boolean(migrationAgentState.pendingPermission)}
             hasDraft={Boolean(reviewDraftId)}
             running={migrationAgentState.isRunning}
             needsReview={migrationAgentState.traceEvents.some((event) => event.status === "needs_review")}
@@ -4313,10 +4360,26 @@ export default function AIAgentPanel({
             Attachments: {migrationAttachments.map((attachment) => attachment.name).join(", ")}
           </AiaText>
         )}
+        {!hideComposer && pendingDeepMessages.map(item => (
+          <AiaStack key={item.id} direction="row" sx={{ gap: 1, alignItems: 'center', px: 1 }}>
+            <AiaText noWrap sx={{ flex: 1, fontSize: 12 }}>{item.status === 'pending' ? 'Queued' : 'In progress'} · {item.message}</AiaText>
+            {item.status === 'pending' && <AiaButton size="small" onClick={() => void removeQueuedMessage(item.id)}
+              sx={{ textTransform: 'none' }}>Remove</AiaButton>}
+          </AiaStack>
+        ))}
+        {!hideComposer && inboxError && <AiaText role="alert" sx={{ px: 1, color: '#b91c1c', fontSize: 12 }}>{inboxError}</AiaText>}
         {!hideComposer && <AiChatComposer
           value={draft}
           onChange={setDraft}
           onSend={handleSend}
+          onQueue={deepSendApi.canQueue && (migrationAgentState.isRunning || migrationAgentState.pendingPermission) ? async (mode) => {
+            try {
+              await queueDeepMessage(draft.trim(), mode, { effort: migrationEffort, modelName: migrationModelName, runMode: migrationRunMode });
+              setDraft("");
+            } catch (error) {
+              setInboxError(error instanceof Error ? error.message : 'Could not queue the message.');
+            }
+          } : undefined}
           mode={migrationAgentState.isActive ? "deep" : "quick"}
           onModeChange={(mode) => {
             if ((mode === "deep") !== migrationAgentState.isActive) {
@@ -4348,9 +4411,8 @@ export default function AIAgentPanel({
           }}
           disabled={migrationAgentState.isActive
             ? migrationAgentState.isConnecting
-              || (migrationAgentState.isRunning && !migrationAgentState.pendingPermission)
               || Boolean(pendingPlanOffer)
-              || migrationAgentState.pendingPermission?.allow_free_text === false
+              || (Boolean(migrationAgentState.pendingPermission) && !deepSendApi.canQueue)
             : false}
           loading={migrationAgentState.isActive ? migrationAgentState.isRunning && !migrationAgentState.pendingPermission : chatLoading}
         />}
@@ -4402,38 +4464,37 @@ export default function AIAgentPanel({
         </AiaBox>
       ) : null}
     </AiaPaper>
-    {planSidebarOpen && (displayedPlan || visibleSqlArtifact || researchReport || openReviewItems.length || reviewTable || learned.length) ? <AgentArtifactPane
+    {planSidebarOpen && (planDocument || hasResults || researchReport) ? <AgentArtifactPane
       key={artifactVersion}
       pageMode={pageMode}
       tab={artifactTab}
-      onTabChange={setArtifactTab}
       onClose={() => setPlanSidebarOpen(false)}
-      plan={displayedPlan}
-      planContent={planDocument ? <MigrationPlanApprovalSummary plan={planDocument} /> : workingPlanEvent ? <>
-        <AiaText sx={{px:1.25,pt:1,fontSize:12,color:'#64748b'}}>The agent’s working plan. Steps update as research and execution progress.</AiaText>
-        <MigrationPlanRows event={workingPlanEvent} running={migrationAgentState.isRunning} />
+      plan={planDocument}
+      planContent={planDocument ? <>
+        <AiaText component="h2" sx={{ mx: 1, my: 1.5, fontSize: 18, lineHeight: 1.4, fontWeight: 650, overflowWrap: 'anywhere' }}>
+          {planTitle}
+        </AiaText>
+        <MigrationPlanApprovalSummary plan={planDocument} />
       </> : null}
       hasResearch={Boolean(researchReport)}
       researchText={researchReport}
       researchContent={researchReport ? <MessageContent content={researchReport} /> : null}
       sqlArtifact={visibleSqlArtifact}
       sqlArtifacts={finalSqlArtifacts.length > 1 ? finalSqlArtifacts : undefined}
-      planChoices={migrationAgentState.pendingPermission?.tool === 'approve_migration_plan'
-        ? migrationAgentState.pendingPermission.questions?.[0]?.options ?? [] : []}
-      planEditQuestion={migrationAgentState.pendingPermission?.category === 'plan_edit'
-        ? migrationAgentState.pendingPermission.questions?.[0]?.question || migrationAgentState.pendingPermission.reason : null}
-      busy={migrationAgentState.isRunning || migrationAgentState.isConnecting || Boolean(migrationAgentState.pendingPermission && migrationAgentState.pendingPermission.tool !== 'approve_migration_plan' && migrationAgentState.pendingPermission.category !== 'plan_edit')}
       sqlActionDisabled={migrationAgentState.isRunning || migrationAgentState.isConnecting || Boolean(migrationAgentState.pendingPermission)}
       sqlActionBlockReason={migrationAgentState.pendingPermission
         ? 'Answer the current agent question before requesting another SQL revision.'
         : migrationAgentState.isRunning || migrationAgentState.isConnecting
           ? 'You can draft feedback now. Send it after this agent run stops.' : null}
-      onPlanChoice={(id, label) => handlePermissionChoice(id, label)}
-      onPlanFeedback={(feedback) => { handleSend(feedback); }}
       onSqlRevision={(sql, note, mappingName) => { handleSend(`Revise the generated SQL for ${mappingName || 'the current mapping'} to use the following edited SQL. Compile it and run a bounded preview before returning the new SQL and results. ${note ? `Review note: ${note}\n\n` : ''}\`\`\`sql\n${sql}\n\`\`\``); }}
       onSqlReject={(reason, mappingName) => { handleSend(`I reject the generated SQL for ${mappingName || 'the current mapping'} because: ${reason}. Revise the SQL, compile it, and return a bounded sample preview for review.`); }}
-      reviewCount={reviewTable ? Math.max(reviewTable.summary.actionable, reviewTable.rows.length ? 1 : 0) : openReviewItems.length}
       reviewContent={<>
+        {createdProjectId ? (
+          <AiaBox component="a" href={`/projects/${encodeURIComponent(createdProjectId)}`}
+            sx={{ display: 'inline-block', my: 1, fontSize: 13, fontWeight: 600, color: '#1d4ed8' }}>
+            {createdProject.project_name ? `Open project: ${String(createdProject.project_name)}` : 'Open created project'}
+          </AiaBox>
+        ) : null}
         {pageMode ? <AiaStack spacing={1.25}>
           {openReviewItems.map((item) => <AiaBox key={item.id} sx={{p:1.25,border:'1px solid #e2e8f0',borderRadius:1.5}}>
             <AiaText sx={{fontSize:13,lineHeight:1.6,color:'#334155'}}>{item.summary.replace(/The plan needs at least one in-scope mapping candidate\. Set allow_partial_coverage to present the remaining columns explicitly for review\./g, 'The agent has not finished preparing supported column mappings. The researched tables are saved.')}</AiaText>
@@ -4455,9 +4516,26 @@ export default function AIAgentPanel({
         </AiaBox> : null}
         {!pageMode && !reviewTable?.rows.some((row) => row.mapping_key || row.sttm_id) ? <AgentReviewList items={openReviewItems} busy={reviewDecisionBusy || migrationAgentState.isRunning}
           error={reviewDecisionError} onAnswer={answerReviewItem} /> : null}
-        {reviewDraftId ? <AiaBox component="a" href={`/sttm/builder/${encodeURIComponent(reviewDraftId)}/mapping`}
+        {reviewDraftId && !visibleSqlArtifact?.sttmId && !finalSqlArtifacts.some((artifact) => artifact.sttmId) ? <AiaBox component="a" href={`/sttm/builder/${encodeURIComponent(reviewDraftId)}/mapping`}
           sx={{ display: 'inline-block', mt: 1, fontSize: 12, fontWeight: 600, color: '#1d4ed8' }}>Open saved mapping draft</AiaBox> : null}
         <AgentLearnedList items={learned} />
+        {cleanMappings.length ? <AiaBox sx={{ mt: 1 }}>
+          {publishConfirmOpen ? <>
+            <AiaText sx={{ fontSize: 12, color: "#0f172a" }}>
+              Publish {cleanMappings.map((item) => item.mappingName).join(", ")}? Their SQL compiled and previewed; each becomes a published version you can load.
+            </AiaText>
+            <AiaStack direction="row" spacing={0.75} sx={{ mt: 0.75 }}>
+              <AiaButton size="small" variant="contained" disabled={publishBusy} onClick={() => void publishCleanMappings()} sx={{ textTransform: 'none' }}>
+                {publishBusy ? 'Publishing…' : 'Publish'}
+              </AiaButton>
+              <AiaButton size="small" variant="text" disabled={publishBusy} onClick={() => setPublishConfirmOpen(false)} sx={{ textTransform: 'none' }}>Cancel</AiaButton>
+            </AiaStack>
+          </> : <AiaButton size="small" variant="outlined" onClick={() => setPublishConfirmOpen(true)} sx={{ textTransform: 'none' }}>
+            Publish {cleanMappings.length} clean mapping{cleanMappings.length === 1 ? '' : 's'}
+          </AiaButton>}
+          {publishMessage ? <AiaText sx={{ mt: 0.5, fontSize: 11, color: publishMessage.ok ? '#047857' : '#b91c1c' }}>{publishMessage.text}</AiaText> : null}
+        </AiaBox> : null}
+
       </>}
     /> : null}
     </AiaBox>

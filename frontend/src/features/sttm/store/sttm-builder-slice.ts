@@ -75,10 +75,12 @@ import {
 import { hydrateDerivedColumns } from "@/features/sttm/shared/derived-source-columns";
 import {
   buildWorkbenchContextSnapshot,
+  relationshipItems,
   type WorkbenchCheckpoint,
 } from "@/features/sttm/context/workbench-context";
 import {
   buildLegacyAliasRewrites,
+  readablePreviewSql,
   relationAliasFor,
   rewriteLegacyAliasReference,
 } from "@/features/sttm/mapping/relation-alias";
@@ -87,7 +89,8 @@ import {
   computeAuthoredSqlSemanticKey,
 } from "@/features/sttm/mapping/authored-sql-key";
 import { normalizeCompilerContextHash, savedCompilerSemanticContext } from "@/features/sttm/mapping/mapping-sql-artifact";
-import { missingTargetMappings, savedMappingEvidence } from "@/features/sttm/shared/mapping-row-recovery";
+import { buildCteDraft, buildFallbackSourceQuerySql, buildWorkingMappingSql } from "@/features/sttm/mapping/mapping-utils";
+import { missingTargetMappings, reconcileUploadedTargets, savedMappingEvidence } from "@/features/sttm/shared/mapping-row-recovery";
 
 export {
   collectSelectedSourceQualifiedNames,
@@ -163,6 +166,42 @@ export function selectAuthoredSqlIsCurrent(state: SttmBuilderState): boolean {
     sourceOrderBySql: state.sourceOrderBySql,
     sourceQueryModifiers: state.sourceQueryModifiers,
   });
+}
+
+/** For assistant context only. Live workspace SQL carries no validation authority. */
+export function selectAssistantMappingSql(state: SttmBuilderState) {
+  if (selectAuthoredSqlIsCurrent(state)) {
+    return { mappingSql: state.mappingSql, mappingPreviewSql: state.mappingPreviewSql };
+  }
+  const compiled = selectRetainedCompiledSql(state);
+  if (compiled && state.compiledMappingReady) {
+    return { mappingSql: compiled, mappingPreviewSql: state.compiledMappingPreviewSql };
+  }
+  const sourceTables = resolveSelectedSourceTables(state);
+  const baseSql = buildFallbackSourceQuerySql({
+    sourceQuerySql: state.sourceQuerySql,
+    sourceTables: sourceTables.map(table => makeTableRef(table.qualifiedName)),
+    derivedSources: state.derivedSources.filter(source => source.isSelected),
+    relationships: relationshipItems(state.relationships),
+    drivingTable: qualifiedTableRefOrNull(state.drivingTableId),
+  });
+  const graph = buildRelationGraph(sourceTables, state.derivedSources, state.relationships,
+    state.mappings, [], state.sourceQueryModifiers);
+  const hasMappings = state.mappings.some(hasMappingDefinition);
+  const cte = hasMappings && buildCteDraft({
+    graph, drivingId: state.drivingTableId, mappings: state.mappings,
+    filterSql: state.sourceFilterSql, groupBySql: state.sourceGroupBySql, orderBySql: state.sourceOrderBySql,
+  });
+  const sql = cte && cte.status !== 'blocked' ? cte.sql : buildWorkingMappingSql({
+    mappings: state.mappings, sourceQuerySql: baseSql, sourceQueryModifiers: state.sourceQueryModifiers,
+    sourceFilterSql: state.sourceFilterSql, sourceGroupBySql: state.sourceGroupBySql, sourceOrderBySql: state.sourceOrderBySql,
+  });
+  const mappingSql = readablePreviewSql(sql, graph.nodes.map(node => ({
+    identity: node.relation_id,
+    alias: node.alias,
+    displaySeed: node.table?.table ?? state.derivedSources.find(source => source.id === node.relation_id)?.sourceName,
+  })));
+  return { mappingSql: hasMappings ? mappingSql : null, mappingPreviewSql: (hasMappings || baseSql) ? mappingSql : null };
 }
 
 function snapshotTableFqn(value: unknown): string | null {
@@ -1926,6 +1965,9 @@ export function snapshotFromState(
 ) {
   const selectedSources = resolveSelectedSourceTables(state);
   const target = resolveSelectedTargetTable(state) ?? null;
+  const assistantRequest = action === "assistant.requested";
+  const sql = assistantRequest ? selectAssistantMappingSql(state) : state;
+  const includeCompiledSql = !assistantRequest || Boolean(selectRetainedCompiledSql(state));
   return buildWorkbenchContextSnapshot({
     action,
     milestone: options.milestone,
@@ -1954,16 +1996,16 @@ export function snapshotFromState(
     mappings: state.mappings,
     selectedMappingIds: state.selectedMappingIds,
     activeMappingId: state.activeMappingId,
-    mappingSql: state.mappingSql,
+    mappingSql: sql.mappingSql,
     authoredSqlSemanticKey: state.authoredSqlSemanticKey,
     unresolvedSourceTables: state.unresolvedSourceTables,
-    mappingPreviewSql: state.mappingPreviewSql,
+    mappingPreviewSql: sql.mappingPreviewSql,
     mappingSqlVariant: state.mappingSqlVariant,
-    compiledMappingSql: state.compiledMappingSql,
-    compiledMappingScriptSql: state.compiledMappingScriptSql,
-    compiledMappingReady: state.compiledMappingReady,
-    compiledMappingPreviewSql: state.compiledMappingPreviewSql,
-    compiledMappingContextHash: state.compiledMappingContextHash,
+    compiledMappingSql: includeCompiledSql ? state.compiledMappingSql : null,
+    compiledMappingScriptSql: includeCompiledSql ? state.compiledMappingScriptSql : null,
+    compiledMappingReady: includeCompiledSql && state.compiledMappingReady,
+    compiledMappingPreviewSql: includeCompiledSql ? state.compiledMappingPreviewSql : null,
+    compiledMappingContextHash: includeCompiledSql ? state.compiledMappingContextHash : null,
     semanticContextItems: state.semanticContextItems,
     sqlValidatedSignature: state.sqlValidatedSignature,
     sourceValidation: state.sourceValidation,
@@ -2557,8 +2599,7 @@ export function autoMapScope(state: SttmBuilderState, options?: AutoMapOptions) 
     || rows.some((row,index) => rows.some((other,j) => j !== index && normalizeTargetKey(other.targetColumn) === normalizeTargetKey(row.targetColumn))))
     throw new Error("No valid current target scope is available for Auto-map.");
   // The visible no-checkbox action reevaluates every target. Preserve-only
-  // completion/retry remain explicit compatibility operations, never a silent
-  // fallback when all-target reevaluation is unsupported by the server.
+  // completion/retry remain explicit compatibility operations.
   const reevaluateAll = options?.action === "reeval_all" || (!ids.length && options?.action == null);
   const existing = reevaluateAll || ids.length
     ? rows.filter(row => names.some(name => normalizeTargetKey(name) === normalizeTargetKey(row.targetColumn)) && autoMapHasDefinition(row)).map(row => row.targetColumn) : [];
@@ -3514,11 +3555,14 @@ export const runAutoMap = createAsyncThunk(
         if (retryPlan.blocked.length) dispatch(autoMapStreamStatus({text:
           "Holding unchanged missing-input targets: " + retryPlan.blocked.join(", ")}));
       }
-      if (scope.explicitScope || scope.mode !== "preserve_and_complete") {
-        const capabilities = await workbenchService.getAutoMapCapabilities(state.activeProjectId ?? "");
-        if (!capabilities.selected_scope || (scope.mode !== "preserve_and_complete" && !capabilities.reevaluation))
-          throw new Error("Selected-target completion or reevaluation is not enabled for this project.");
-      }
+      const capabilities = scope.explicitScope || scope.mode !== "preserve_and_complete"
+        ? await workbenchService.getAutoMapCapabilities(state.activeProjectId ?? "")
+        : null;
+      // Every engine scopes work through data.attributes. Resolution metadata
+      // is an optional contract for installations that enabled the fast path.
+      const useResolutionMetadata = !capabilities || (
+        capabilities.selected_scope && (scope.mode === "preserve_and_complete" || capabilities.reevaluation)
+      );
       const sourceColumnNames = state.sourceAttributeGroups.flatMap((group) =>
         group.columns.map((column) => String(column.name || '')).filter(Boolean),
       );
@@ -3583,7 +3627,7 @@ export const runAutoMap = createAsyncThunk(
       let preparedHandle = {workspace_context_id: state.workspaceContextId, workspace_context_hash: state.workspaceContextHash};
       if (!reusablePreparedContext) {
         dispatch(autoMapStreamStatus({text: "Loading published semantics and prepared evidence..."}));
-        const preparation = preparedWorkspaceSnapshot(snapshotFromState(state, "assistant.requested", {
+        const preparation = preparedWorkspaceSnapshot(snapshotFromState(state, "auto_map.requested", {
           page: "mapping", surface: "MAPPING",
         }) as unknown as Record<string, unknown>);
         const prepared = await preparedContextService.prepare({workspace: preparation.workspace});
@@ -3628,12 +3672,14 @@ export const runAutoMap = createAsyncThunk(
         learning_context_hash: state.learningContextHash,
         meta: {
           auto_map_sheet_review_v1: true,
-          auto_map_resolution_mode: scope.mode,
+          ...(useResolutionMetadata ? {
+            auto_map_resolution_mode: scope.mode,
+            ...(scope.explicitScope ? { auto_map_target_scope: scope.names } : {}),
+            ...(scope.mode === "reeval_selected" ? { auto_map_reevaluate_targets: scope.existing } : {}),
+          } : {}),
           ...(selectedTargetTable ? {auto_map_target_bindings: Object.fromEntries(enrichedTargetAttributes.map(attribute =>
             [attribute.target_attribute, autoMapTargetBindingId(selectedTargetTable.qualifiedName,attribute.target_attribute)]))} : {}),
-          ...(scope.explicitScope ? { auto_map_target_scope: scope.names } : {}),
           ...(retryPlan ? {auto_map_retry_outcomes: retryPlan.hints} : {}),
-          ...(scope.mode === "reeval_selected" ? { auto_map_reevaluate_targets: scope.existing } : {}),
           auto_map_shared_input_revision: autoMapRevisionHash(requestSharedInputs + valuesSignature),
         },
         thread_id: null,
@@ -5667,6 +5713,16 @@ export const sttmBuilderSlice = createSlice({
       state.autoMapBlockedByManualEdits = false;
     },
     ensureTargetMappings: (state, action: PayloadAction<MappingState[]>) => {
+      const selectedTarget = state.targetAttributeGroup && state.targets?.find(table => table.isSelected);
+      if (selectedTarget && state.targetAttributeGroup &&
+          sqlIdentifierKey(selectedTarget.qualifiedName) === sqlIdentifierKey(state.targetAttributeGroup.qualifiedName)) {
+        const reconciled = reconcileUploadedTargets(state.mappings, action.payload, hasMappingDefinition);
+        if (reconciled !== state.mappings) {
+          state.mappings = reconciled;
+          const retained = new Set(reconciled.map(row => row.id));
+          state.selectedMappingIds = state.selectedMappingIds.filter(id => retained.has(id));
+        }
+      }
       state.mappings.push(...missingTargetMappings(state.mappings, action.payload));
     },
     updateMapping: (

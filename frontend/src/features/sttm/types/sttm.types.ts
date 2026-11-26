@@ -442,7 +442,6 @@ export type SttmBuilderContextValue = {
   clearDerivedSources: () => void;
 
   // Actions — AI
-  autoMapAdvancedEnabled?: boolean;
   runAutoMap: (options?: { action?: "complete" | "retry_unresolved" | "reeval_all"; mappingIds?: string[] }) => void;
   dismissAutoMapCompletionNotice: () => void;
   sendChatMessage: (message: string) => void;

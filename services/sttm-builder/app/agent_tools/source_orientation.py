@@ -48,6 +48,21 @@ def preserve_saved_driver(derived, *, saved_driver, parsed_driver, physical_driv
     return derived
 
 
+def saved_definition_sql(snapshot):
+    """Read a complete saved definition, including UI-compiled mappings.
+
+    Preview SQL is deliberately excluded: it may contain limits/wrappers and
+    cannot replace a saved population definition. This is historical evidence,
+    never proof of freshness, authorization or execution readiness.
+    """
+    for field in ('published_mapping_sql','mapping_sql','raw_mapping_sql',
+                  'compiled_mapping_script_sql','compiled_mapping_sql'):
+        value = snapshot.get(field)
+        if isinstance(value,str) and value.strip():
+            return value, field
+    return '', None
+
+
 def mapping_graph(workbench, project_id, sttm_id, section='summary', offset=0, limit=20, *, project_context=None):
     """Section pages contain complete records, never sliced SQL strings."""
     cache = workbench.__dict__.setdefault('_orientation_graph_reads', {})
@@ -65,7 +80,7 @@ def mapping_graph(workbench, project_id, sttm_id, section='summary', offset=0, l
         if detail is not None: cache[key] = detail
     if detail is None: return ToolResult(status='failed', summary='Saved mapping unavailable.', error_code='mapping_not_found')
     snapshot = dict(detail.latest_snapshot or {})
-    sql = str(snapshot.get('mapping_sql') or snapshot.get('raw_mapping_sql') or '')
+    sql, sql_source = saved_definition_sql(snapshot)
     from app.agent_tools.workbench import parse_sql_document
     parsed = parse_sql_document(sql) if sql else None
     def data(value):
@@ -91,7 +106,7 @@ def mapping_graph(workbench, project_id, sttm_id, section='summary', offset=0, l
         'sql': [sql] if sql else [],
     }
     provenance = {'project_id':str(project_id), 'sttm_id':str(sttm_id), 'status':detail.sttm.status,
-                  'historical':True, 'unpublished_agent_working_copy':unpublished_agent_draft(detail.sttm), 'version':str(snapshot.get('snapshot_id') or snapshot.get('version_id') or snapshot.get('version') or getattr(detail.sttm,'last_snapshot_id','') or getattr(detail.sttm,'current_version','')),
+                  'historical':True, 'sql_source':sql_source, 'unpublished_agent_working_copy':unpublished_agent_draft(detail.sttm), 'version':str(snapshot.get('snapshot_id') or snapshot.get('version_id') or snapshot.get('version') or getattr(detail.sttm,'last_snapshot_id','') or getattr(detail.sttm,'current_version','')),
                   'target_table':detail.sttm.target_table, 'driving_table':snapshot.get('driving_table') or (parsed.driving_physical_table if parsed else None),
                   'driving_relation_id':snapshot.get('driving_relation_id'),
                   'driving_output':parsed.driving_relation if parsed else None,
@@ -142,6 +157,10 @@ def resolve(workbench, context, project_id=None, hint='', database=None, schema=
     project_id=project_id or context.get('project_id')
     candidates={};checked=[];gaps=[]
     known_internal=internal_tables(workbench._settings)
+    targets = {tuple(identifier_parts(value)) for value in context.get('orientation_targets', [])}
+
+    def relevant_mapping(row):
+        return not targets or tuple(identifier_parts(row.get('target_table'))) in targets
     words=[w.casefold() for w in re.findall(r'[A-Za-z0-9]+', hint) if len(w)>2 and w.casefold() not in {'sources','source','schema','schemas','database','databases','tables','table','data','project','using','from','for','the'}]
     if len(words)>1:words=[word for word in words if word!='firm']
     def add(value, provenance, rank):
@@ -169,7 +188,7 @@ def resolve(workbench, context, project_id=None, hint='', database=None, schema=
             if project.status=='succeeded':cache[('project',str(project_id))]=project
         if project.status!='succeeded':return project
         selected_metadata(project.data.get('project',{}))
-        for row in project.data.get('mappings',[])[:8]:
+        for row in [item for item in project.data.get('mappings', []) if relevant_mapping(item)][:8]:
             graph=mapping_graph(workbench,str(project_id),str(row.get('sttm_id')),project_context=project)
             if graph.status=='succeeded':
                 for source in graph.data.get('sources',[]):add(source,f"saved_mapping:{row.get('sttm_id')}",4 if unpublished_agent_draft(row) else 2)
@@ -178,7 +197,7 @@ def resolve(workbench, context, project_id=None, hint='', database=None, schema=
             if not linked_id:continue
             linked=workbench.get_project_context(str(linked_id))
             if linked.status!='succeeded':continue
-            for row in linked.data.get('mappings',[])[:4]:
+            for row in [item for item in linked.data.get('mappings', []) if relevant_mapping(item)][:4]:
                 graph=mapping_graph(workbench,str(linked_id),str(row.get('sttm_id')),project_context=linked)
                 if graph.status=='succeeded':
                     for source in graph.data.get('sources',[]):add(source,f"linked_mapping:{row.get('sttm_id')}",4 if unpublished_agent_draft(row) else 2)

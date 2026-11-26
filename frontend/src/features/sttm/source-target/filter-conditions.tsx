@@ -1,5 +1,6 @@
 "use client";
 import { useProjectAttributes } from "../mapping/use-project-attributes";
+import { referencedSqlProjectValues, resolveProjectValuePlaceholders } from "../mapping/project-attribute-utils";
 import { AiaBox } from '@/components/ui';
 import { AiaText } from '@/components/ui/aia-text';
 
@@ -34,6 +35,8 @@ import { getApiErrorMessage } from "@/api/axiosInstance";
 import { dbService } from "@/services/dbService";
 import { appendPreviewClauses, type PreviewClauses } from "./query-preview-clauses";
 import { readablePreviewSql } from "@/features/sttm/mapping/relation-alias";
+import { useAppSelector } from "@/store/hooks";
+import { selectionValidationSignature } from "../shared/validation-context";
 import { useSttmBuilderContext } from "@/features/sttm/context/sttm-builder-context";
 import { SelectTablesDataPreview } from "./select-tables-data-preview";
 
@@ -212,8 +215,10 @@ export function FilterConditions({
   const showBuilderSection = visibleSection === "all" || visibleSection === "builder";
   const showQuerySection = visibleSection === "all" || visibleSection === "query";
   const { setSourcePreviewGate, sourceValidationSignature, sourceValidation, activeProjectId } = useSttmBuilderContext();
-  const {isLoadingProjectAttributes, projectAttributesError} = useProjectAttributes(activeProjectId);
+  const {projectAttributes, isLoadingProjectAttributes, projectAttributesError, reloadProjectAttributes} = useProjectAttributes(activeProjectId);
+  const sourceStructureSignature = useAppSelector(state => selectionValidationSignature(state.sttmBuilder, false));
   const latestValidationRevision = useRef('');
+  const latestReceipt = useRef({contextSignature: '', previewKey: ''});
   const validationSequence = useRef(0);
   useEffect(() => () => { validationSequence.current += 1; }, []);
   const cw = { ...DEFAULT_CONTROL_SIZES, ...controlSizes };
@@ -314,7 +319,7 @@ export function FilterConditions({
 
   const [rootGroups, _setRootGroups] = useState<RuleGroup[]>(cloneRuleGroups(initialGroups));
   const [previewMode, setPreviewMode] = useState<"runtime" | "expanded">("runtime");  const [previewHeightDelta, setPreviewHeightDelta] = useState(0);
-  const [previewOverrides, setPreviewOverrides] = useState<Partial<Record<"runtime" | "expanded", string>>>({});
+  const [previewOverrides, setPreviewOverrides] = useState<Partial<Record<"runtime" | "expanded", { sql: string; revision: string }>>>({});
   const [isValidatingPreview, setIsValidatingPreview] = useState(false);
   const [isSyncingPreview, setIsSyncingPreview] = useState(false);
   const [syncApplied, setSyncApplied] = useState<string | false>(false);
@@ -1074,12 +1079,19 @@ export function FilterConditions({
     resolvedPreviewSql = resolvedPreviewSql.split(reference).join(alias);
   }
   resolvedPreviewSql = readablePreviewSql(resolvedPreviewSql, previewRelations ?? []);
-  const editablePreviewSql = previewOverrides[previewMode] ?? resolvedPreviewSql;
-  const hasPreviewOverride = previewOverrides[previewMode] !== undefined;
+  const previewOverride = previewOverrides[previewMode];
+  const overrideRevision = JSON.stringify([previewRevision, sourceStructureSignature]);
+  const hasPreviewOverride = previewOverride?.revision === overrideRevision;
+  const editablePreviewSql = hasPreviewOverride ? previewOverride.sql : resolvedPreviewSql;
   const hasPreviewChanges = hasPreviewOverride && editablePreviewSql !== resolvedPreviewSql;
+  const requiresProjectValues = useMemo(() => referencedSqlProjectValues(editablePreviewSql).length > 0, [editablePreviewSql]);
   const previewGateKey = JSON.stringify([editablePreviewSql, previewRevision, sourceValidationSignature]);
-  const validationRevision = JSON.stringify([sourceValidationSignature, previewGateKey]);
-  useLayoutEffect(() => {latestValidationRevision.current = validationRevision;}, [validationRevision]);
+  const validationRevision = JSON.stringify([editablePreviewSql, overrideRevision,
+    requiresProjectValues ? sourceValidationSignature : null]);
+  useLayoutEffect(() => {
+    latestValidationRevision.current = validationRevision;
+    latestReceipt.current = {contextSignature: sourceValidationSignature, previewKey: previewGateKey};
+  }, [validationRevision, sourceValidationSignature, previewGateKey]);
   useEffect(() => {
     if (!requireSyncForNext) return;
     if (syncApplied && syncApplied === sourceValidationSignature) {
@@ -1088,15 +1100,15 @@ export function FilterConditions({
       setSyncApplied(false);
       return;
     }
-    if (isSyncingPreview || isLoadingProjectAttributes) return;
-    const restored = !isLoadingProjectAttributes && !projectAttributesError && !hasPreviewChanges && sourceValidation?.contextSignature === sourceValidationSignature && sourceValidation.valid && sourceValidation.synced;
+    if (isSyncingPreview || (requiresProjectValues && isLoadingProjectAttributes)) return;
+    const restored = (!requiresProjectValues || !projectAttributesError) && !hasPreviewChanges && sourceValidation?.contextSignature === sourceValidationSignature && sourceValidation.valid && sourceValidation.synced;
     if (restored) {
       setValidatedGateKey(previewGateKey);
       setSourcePreviewGate({validated:true,synced:true,contextSignature:sourceValidationSignature});
     } else if (validatedGateKey !== previewGateKey || !hasPreviewChanges) {
       setSourcePreviewGate({validated:false,synced:false,contextSignature:sourceValidationSignature});
     }
-  }, [previewGateKey, requireSyncForNext, setSourcePreviewGate, validatedGateKey, isSyncingPreview, syncApplied, sourceValidationSignature, sourceValidation, hasPreviewChanges, isLoadingProjectAttributes, projectAttributesError]);
+  }, [previewGateKey, requireSyncForNext, setSourcePreviewGate, validatedGateKey, isSyncingPreview, syncApplied, sourceValidationSignature, sourceValidation, hasPreviewChanges, requiresProjectValues, isLoadingProjectAttributes, projectAttributesError]);
 
   const autoPreviewHeight = useMemo(() => {
     const lineCount = editablePreviewSql ? editablePreviewSql.split("\n").length : 1;
@@ -1173,7 +1185,7 @@ export function FilterConditions({
   const handlePreviewSqlChange = (nextSql: string) => {
     previewEditRevision.current += 1;
     if (requireSyncForNext) setSourcePreviewGate({validated:false,synced:false});
-    setPreviewOverrides((current) => ({ ...current, [previewMode]: nextSql }));
+    setPreviewOverrides((current) => ({ ...current, [previewMode]: { sql: nextSql, revision: overrideRevision } }));
     setSyncApplied(false);
     setValidatedGateKey(null);
     setPreviewValidation(null);
@@ -1198,12 +1210,23 @@ export function FilterConditions({
     const revision = validationRevision;
     const sequence = ++validationSequence.current;
     const current = () => sequence === validationSequence.current && latestValidationRevision.current === revision;
-    setValidatedGateKey(null);
-    if (requireSyncForNext) setSourcePreviewGate({ validated: false, synced: false });
-    if (isLoadingProjectAttributes || projectAttributesError) {
-      setPreviewValidation({type:'error',message:'Wait for the current project Values to load before validating.'});
+    if (requiresProjectValues) {
+      if (isLoadingProjectAttributes) return false;
+      if (projectAttributesError) {
+        setPreviewValidation({type: "error", message: "Could not load project Values. Reload Values to validate this query."});
+        return false;
+      }
+    }
+    const validationSql = requiresProjectValues
+      ? resolveProjectValuePlaceholders(editablePreviewSql, projectAttributes)
+      : editablePreviewSql;
+    const unresolvedValues = requiresProjectValues ? referencedSqlProjectValues(validationSql) : [];
+    if (unresolvedValues.length) {
+      setPreviewValidation({type: "error", message: `Add or correct these project Values before validating: ${unresolvedValues.join(", ")}.`});
       return false;
     }
+    setValidatedGateKey(null);
+    if (requireSyncForNext) setSourcePreviewGate({ validated: false, synced: false });
     if (!editablePreviewSql.trim()) {
       setPreviewValidation({ type: "error", message: "Enter SQL before validating the query." });
       return false;
@@ -1242,7 +1265,7 @@ export function FilterConditions({
       setValidatedPreview(null);
       const result = await dbService.validateDerivedSource({
         derived_source_name: "__selection_query_validation__",
-        sql_text: editablePreviewSql,
+        sql_text: validationSql,
         source_tables: sourceTables,
         driving_table: drivingTable.database && drivingTable.schema && drivingTable.table
           ? drivingTable
@@ -1280,7 +1303,7 @@ export function FilterConditions({
       });
       if (!current()) return false;
       if (!result.valid) {
-        if (requireSyncForNext) setSourcePreviewGate({validated:false,synced:false,contextSignature:sourceValidationSignature,previewKey:previewGateKey,persist:true});
+        if (requireSyncForNext) setSourcePreviewGate({validated:false,synced:false,...latestReceipt.current,persist:true});
         setPreviewValidation({
           type: "error",
           message: result.message || "Snowflake did not accept the query.",
@@ -1299,14 +1322,14 @@ export function FilterConditions({
         type: "success",
         message: result.message || `SQL is valid. The preview query returned ${rowCount} sample row${rowCount === 1 ? "" : "s"}.`,
       });
-      setValidatedGateKey(previewGateKey);
+      setValidatedGateKey(latestReceipt.current.previewKey);
       // Generated and imported SQL already represent the visual workspace.
       // Only a distinct SQL-editor override needs an explicit Sync Up.
-      if (requireSyncForNext) setSourcePreviewGate({ validated: true, synced: !hasPreviewChanges, contextSignature:sourceValidationSignature,previewKey:previewGateKey,persist:true });
+      if (requireSyncForNext) setSourcePreviewGate({ validated: true, synced: !hasPreviewChanges, ...latestReceipt.current,persist:true });
       return true;
     } catch (error) {
       if (!current()) return false;
-      if (requireSyncForNext) setSourcePreviewGate({validated:false,synced:false,contextSignature:sourceValidationSignature,previewKey:previewGateKey,persist:true});
+      if (requireSyncForNext) setSourcePreviewGate({validated:false,synced:false,...latestReceipt.current,persist:true});
       setPreviewValidation({
         type: "error",
         message: getApiErrorMessage(error, "Unable to validate the query in Snowflake."),
@@ -1736,15 +1759,21 @@ export function FilterConditions({
                 <AiaButton
                   size="small"
                   variant="outlined"
-                  disabled={isValidatingPreview || isSyncingPreview}
+                  disabled={isValidatingPreview || isSyncingPreview || (requiresProjectValues && isLoadingProjectAttributes)}
                   onClick={() => {
+                    if (requiresProjectValues && projectAttributesError) {
+                      setPreviewValidation(null);
+                      void reloadProjectAttributes();
+                      return;
+                    }
                     void handleValidatePreviewSql().then((valid) => {
                       if (valid) onPreviewRun?.();
                     });
                   }}
                   sx={{ minHeight: 28, py: 0.25, whiteSpace: "nowrap" }}
                 >
-                  {isValidatingPreview ? "Validating…" : "Validate & Run"}
+                  {isValidatingPreview ? "Validating…" : requiresProjectValues && isLoadingProjectAttributes ? "Loading Values…"
+                    : requiresProjectValues && projectAttributesError ? "Reload Values" : "Validate & Run"}
                 </AiaButton>
                 {onApplySql ? <AiaButton size="small" variant="outlined"
                   disabled={isValidatingPreview || isSyncingPreview || validatedGateKey !== previewGateKey || !hasPreviewChanges}

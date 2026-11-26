@@ -149,7 +149,6 @@ def test_upload_response_preserves_ctes_without_waiting_for_fir_or_model(monkeyp
         return await upload.upload_sql(
         background_tasks=tasks, client=SimpleNamespace(session=session),
         settings=SimpleNamespace(fir_document_lineage_v3=False, fir_target_mapping_patterns_v2=durable),
-        semantic_service=Mock(), project_service=Mock(),
         file=UploadFile(filename="mapping.sql", file=BytesIO(
             b"WITH base AS (SELECT ID FROM DB.S.A), final AS (SELECT ID FROM base) SELECT ID FROM final"
         )), project_id="test", mode="auto_populate", source_table_hints="",
@@ -323,7 +322,6 @@ def test_real_sql_upload_preserves_preview_and_does_not_block_event_loop(monkeyp
     persisted = []
     background = BackgroundTasks()
     lease = Mock(side_effect=AssertionError("Background must not run before response"))
-    shared_project = Mock()
     exclusive_project = Mock()
     exclusive_project.get_sttm_record.return_value = SimpleNamespace(
         project_id="p1", target_table="DB.S.TARGET_TABLE", metadata={},
@@ -384,7 +382,6 @@ def test_real_sql_upload_preserves_preview_and_does_not_block_event_loop(monkeyp
         beat = asyncio.create_task(heartbeat())
         result = await upload.upload_sql(
             background_tasks=background, client=SimpleNamespace(session=session), settings=settings,
-            semantic_service=model, project_service=shared_project,
             file=UploadFile(filename="mapping.sql", file=BytesIO(content)), project_id="p1",
             mode="auto_populate", source_table_hints="", target_table_hint="", workspace_context="",
             import_behavior="preview", sttm_id="existing", expected_target_table="DB.S.TARGET_TABLE",
@@ -411,7 +408,6 @@ def test_real_sql_upload_preserves_preview_and_does_not_block_event_loop(monkeyp
     assert background.tasks[0].kwargs["session_lease"] is lease
     lease.assert_not_called()
     model.assert_not_called()
-    shared_project.get_sttm_record.assert_not_called()
     assert project_factory.call_args.kwargs["session"] is session
     assert len(set(thread_ids)) == 1
     assert [query for query, _ in calls if query in {"BEGIN TRANSACTION", "COMMIT", "ROLLBACK"}] == ["BEGIN TRANSACTION", "COMMIT"]
@@ -441,7 +437,6 @@ def test_worker_rolls_back_on_its_own_thread_before_propagating_persistence_erro
         asyncio.run(upload.upload_sql(
             background_tasks=tasks, client=SimpleNamespace(session=Session()),
             settings=SimpleNamespace(fir_document_lineage_v3=False, fir_target_mapping_patterns_v2=False),
-            semantic_service=Mock(), project_service=Mock(),
             file=UploadFile(filename="mapping.sql", file=BytesIO(b"SELECT ID FROM DB.S.T")),
             project_id="p1", mode="auto_populate", source_table_hints="", target_table_hint="",
             workspace_context="", import_behavior="preview", sttm_id="", expected_target_table="",

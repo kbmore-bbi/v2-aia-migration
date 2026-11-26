@@ -1,6 +1,7 @@
 """Durable acceptance, caller isolation and stale-generation publication."""
 import copy
 import json
+from pathlib import Path
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
@@ -149,7 +150,7 @@ def test_durable_route_accepts_before_parse_learning_or_metadata_work(monkeypatc
     monkeypatch.setattr(upload,'_prepare_sql_upload',forbidden)
     tasks=BackgroundTasks()
     response=asyncio.run(upload.upload_sql(background_tasks=tasks,
-        client=SimpleNamespace(session=session), settings=Settings(), semantic_service=Mock(),project_service=Mock(),
+        client=SimpleNamespace(session=session), settings=Settings(),
         file=UploadFile(filename='test.sql',file=BytesIO(b'SELECT 1')),project_id='501',upload_request_id='request-route12345',
         mode='auto_populate',source_table_hints='',target_table_hint='',workspace_context='',import_behavior='preview',
         sttm_id='',expected_target_table='',logical_target_key='',source_system_key='',known_tables='',session_lease=Mock()))
@@ -335,34 +336,79 @@ def test_stale_optional_publication_is_rejected_before_callback():
     assert jobs.session.statements[-1]=='COMMIT'
 
 
-def test_recovered_receipt_hydrates_current_verified_references(monkeypatch):
+def test_ready_preview_does_not_wait_for_reference_lookup_or_active_worker(monkeypatch):
     from app.routers import upload
     from fastapi import BackgroundTasks
-    jobs=service(); row=accept(jobs); claimed=jobs.claim(row['REQUEST_ID'],'501')
-    old=[{'raw_identifier':'D.S.T','catalog_status':'unknown'}]
-    jobs.save(claimed,status='completed',result={'asset_id':'asset','import_preview':{'table_references':old}})
-    current=[{'raw_identifier':'D.S.T','catalog_status':'available'}]
-    monkeypatch.setattr(upload,'get_sql_upload_references',lambda *args:{'status':'ready','table_references':current})
-    receipt=upload.get_sql_upload_request(row['REQUEST_ID'],BackgroundTasks(),SimpleNamespace(session=jobs.session),Settings(),'501',None)
-    assert receipt['result']['import_preview']['table_references']==current
-    assert jobs.get(row['REQUEST_ID'],'501')['RESULT_PAYLOAD']['import_preview']['table_references']==old
+
+    jobs = service()
+    row = accept(jobs)
+    claimed = jobs.claim(row['REQUEST_ID'], '501')
+    initial = [{'raw_identifier': 'D.S.T', 'catalog_status': 'unknown'}]
+    jobs.save(claimed, status='preview_ready', result={
+        'asset_id': 'asset', 'import_preview': {'table_references': initial},
+    })
+
+    def blocked_lookup(*args):
+        pytest.fail('Preview receipt attempted a separate reference query')
+
+    monkeypatch.setattr(upload, 'get_sql_upload_references', blocked_lookup)
+    tasks = BackgroundTasks()
+    receipt = upload.get_sql_upload_request(
+        row['REQUEST_ID'], tasks, SimpleNamespace(session=jobs.session), Settings(), '501', None,
+    )
+    assert receipt['result']['import_preview']['table_references'] == initial
+    assert not tasks.tasks
 
 
 def test_admission_configuration_failure_is_confirmed_rejection(monkeypatch):
     import asyncio
     from io import BytesIO
     from unittest.mock import Mock
-    from fastapi import BackgroundTasks,UploadFile,HTTPException
+    from fastapi import BackgroundTasks,UploadFile
     from app.routers import upload
-    from app.core.sql_upload_jobs import UploadConfigurationError
-    job=Mock();job.accept.side_effect=UploadConfigurationError('missing dependency')
+    from snowflake.snowpark.exceptions import SnowparkSQLException
+    job=Mock();job.accept.side_effect=SnowparkSQLException('missing dependency', sql_error_code=2003)
     monkeypatch.setattr(upload,'SqlUploadJobs',Mock(return_value=job))
     tasks=BackgroundTasks()
-    with pytest.raises(HTTPException) as error:
-        asyncio.run(upload.upload_sql(background_tasks=tasks,client=Mock(),settings=Settings(),semantic_service=Mock(),project_service=Mock(),
+    response = asyncio.run(upload.upload_sql(background_tasks=tasks,client=Mock(),settings=Settings(),
             file=UploadFile(filename='simple.sql',file=BytesIO(b'SELECT 1')),project_id='501',upload_request_id='request-rejected12',
             mode='auto_populate',source_table_hints='',target_table_hint='',workspace_context='',import_behavior='preview',
             sttm_id='',expected_target_table='',logical_target_key='',source_system_key='',known_tables='',session_lease=Mock()))
-    assert error.value.status_code==503 and error.value.detail['accepted'] is False
-    assert error.value.detail['code']=='sql_upload_dependency_unavailable'
+    import json
+    detail = json.loads(response.body)['detail']
+    assert response.status_code == 503 and detail['accepted'] is False
+    assert detail['code'] == 'sql_upload_dependency_unavailable'
     assert not tasks.tasks
+
+
+def test_saved_upload_picker_returns_metadata_in_the_callers_project_and_mapping():
+    from unittest.mock import Mock
+    from app.routers import upload
+
+    session = Mock()
+    session.sql.return_value.collect.return_value = [{
+        "REQUEST_ID": "saved-request", "FILENAME": "mapping.sql", "CREATED_AT": None, "COPY_NUMBER": 2,
+    }]
+    result = upload.list_saved_sql_uploads(SimpleNamespace(session=session), Settings(), "501", "mapping-1")
+    query, binds = session.sql.call_args.args
+    assert binds[0] == "501" and binds[-1] == "mapping-1"
+    assert "REQUESTED_BY=CURRENT_USER()" in query
+    assert "REQUESTED_ROLE=CURRENT_ROLE()" in query
+    assert "RESULT_PAYLOAD:asset_id" in query
+    assert "reuse_request_id" in query and "COPY_NUMBER" in query
+    assert result == {"uploads": [{"request_id": "saved-request", "filename": "mapping (1).sql", "created_at": None}]}
+
+
+
+def test_bootstrap_upgrades_existing_upload_table_before_seeding_admission():
+    from scripts.bootstrap_sttm_metadata_infra import BASE_SQL_FILES
+
+    snowflake = Path(__file__).resolve().parents[5] / "infra" / "snowflake"
+    for name in ("create-table-ddl.sql", "sql_upload_recovery_v1.sql"):
+        script = snowflake / name
+        assert script in BASE_SQL_FILES
+        sql = script.read_text()
+        table = "__STTM_METADATA_NAMESPACE__.TBL_SQL_UPLOAD_REQUESTS"
+        upgrade = sql.index(f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS PROCESSING_ID")
+        seed = sql.index(f"MERGE INTO {table}")
+        assert upgrade < seed

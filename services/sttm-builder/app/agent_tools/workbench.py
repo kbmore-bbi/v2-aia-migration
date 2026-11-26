@@ -21,6 +21,7 @@ class DraftAutosaveReviewError(RuntimeError):
         self.partial_result = partial_result
         super().__init__(message)
 
+from app.agent_runs.prior_evidence import summarize_related_plans
 from app.agent_runs.models import EFFORT_POLICIES, AgentActor, AgentCommand, EffortLevel, ToolResult
 from app.agent_runs.value_bindings import prompt_project_value, valid_typed_project_value
 from app.agent_runs.attachment_retrieval import load_scoped_attachments, retrieve_attachment_evidence
@@ -32,7 +33,9 @@ from app.agent_runs.contracts import (
     WorkbenchAgentResultV1,
     WorkbenchMutationReceipt,
 )
-from app.agent_runtime.execution import BudgetExceededError, ExecutionBudget, TraceEmitter, null_trace
+from app.agent_runtime.execution import (
+    BudgetExceededError, ExecutionBudget, ExecutionCancelledError, ExecutionLeaseLostError, TraceEmitter, null_trace,
+)
 from app.agent_tools.column_confidence import candidate_confidence
 from app.agent_tools.commands import AgentCommandExecutor
 from app.agent_tools.sql_isolation import compile_error_summary, isolate as isolate_failing_columns
@@ -98,7 +101,7 @@ from app.core.learning_retrieval import LearningRetrievalService
 from app.core.learning_subjects import target_column_subject
 from app.core.derived_source import DerivedSourceService
 from app.core.dbt_conversion import DbtConversionService
-from app.core.exceptions import SemanticAssetNotFoundError
+from app.core.exceptions import DelegatedCredentialsRotated, DelegatedSessionRequired, SemanticAssetNotFoundError
 from app.core.mapping_sql import MappingSqlService
 from app.core.lookup_sql import normalized_lookup_relation
 from app.core.conversation import ConversationService
@@ -267,6 +270,7 @@ class WorkbenchWorkflowHandlers:
         sql_timeout_seconds: int = 120,
         sql_result_max_bytes: int = 1_000_000,
         knowledge: Any | None = None,
+        plan_history_repository: Any | None = None,
     ) -> None:
         self.partition_factory = None
         # Set by the runtime for the length of one run; posts chat milestones.
@@ -275,6 +279,7 @@ class WorkbenchWorkflowHandlers:
         self._settings = settings
         self._knowledge = knowledge
         self._repository = repository
+        self._plan_history_repository = plan_history_repository
         self._commands = AgentCommandExecutor(repository)
         self._projects = project_service
         self._session = session
@@ -554,6 +559,21 @@ class WorkbenchWorkflowHandlers:
             data = {'project': receipt.result}
         return ToolResult(status='succeeded', summary='Created the requested project. Configured template mappings are target-only shells, not generated source mappings.', data=data)
 
+    def require_draft_project_owner(self, project_id: str, state: dict[str, Any]):
+        """Use the same ownership decision before approval and before the write."""
+        with self._domain_lock:
+            project = self._projects.get_project(project_id, include_counts=False) if isinstance(
+                self._projects, ProjectService
+            ) else self._projects.get_project(project_id)
+        actor = self._actor(state)
+        owner = str(project.created_by or "").strip().casefold() if project else ""
+        caller_ids = {actor.user_id.strip().casefold()}
+        if actor.snowflake_username:
+            caller_ids.add(actor.snowflake_username.strip().casefold())
+        if not owner or owner not in caller_ids:
+            raise PermissionError("Existing project is not owned by the delegated caller")
+        return project
+
     def create_project(self, state: dict[str, Any]) -> dict[str, Any]:
         plan = (
             MigrationPlanArtifactV1.model_validate(state["migration_plan"])
@@ -564,17 +584,7 @@ class WorkbenchWorkflowHandlers:
         # happened to be open in the browser.
         create_requested = bool(project_decision.get("force_new"))
         if state.get("project_id") and not create_requested:
-            with self._domain_lock:
-                project = self._projects.get_project(str(state["project_id"]))
-            actor = self._actor(state)
-            # Older Workbench projects store the authenticated Snowflake username,
-            # while newer records store the stable application user id.
-            owner = str(project.created_by or "").strip().casefold() if project else ""
-            caller_ids = {actor.user_id.strip().casefold()}
-            if actor.snowflake_username:
-                caller_ids.add(actor.snowflake_username.strip().casefold())
-            if not owner or owner not in caller_ids:
-                raise PermissionError("Existing project is not owned by the delegated caller")
+            project = self.require_draft_project_owner(str(state["project_id"]), state)
             name = getattr(project, "project_name", None)
             return {"project_id": state["project_id"], **({"project_name": name} if name else {})}
         payload = {
@@ -2857,6 +2867,35 @@ class WorkbenchWorkflowHandlers:
             ],
         )
 
+    def _related_saved_plans(self, state: dict[str, Any], target: str) -> list[dict[str, Any]]:
+        from app.agent_tools.source_orientation import internal_tables
+
+        lookup = getattr(getattr(self, "_plan_history_repository", None), "find_related_plan_artifacts", None)
+        actor = self._actor(state)
+        run_id = state.get("run_id")
+        project_id = state.get("project_id")
+        if not callable(lookup) or not run_id or not actor.user_id or not actor.effective_role:
+            return []
+        key = (run_id, actor.user_id, actor.tenant_id, actor.effective_role, project_id, target)
+        with self._domain_lock:
+            cache = self.__dict__.setdefault("_saved_plan_history", {})
+            if key not in cache:
+                try:
+                    self._tool("agent.find_related_saved_plans")
+                    cache[key] = lookup(actor, target, run_id=run_id, project_id=project_id)
+                except BudgetExceededError:
+                    # Optional history must not prevent normal evidence preparation.
+                    return []
+                except (ExecutionCancelledError, ExecutionLeaseLostError,
+                        DelegatedCredentialsRotated, DelegatedSessionRequired):
+                    raise
+                except Exception:
+                    logger.warning("Could not read optional Deep Agent plan history", exc_info=True)
+                    cache[key] = []
+            return summarize_related_plans(
+                cache[key], target, state, internal_tables=internal_tables(self._settings),
+            )
+
     def prepare_migration_evidence(
         self,
         state: dict[str, Any],
@@ -2866,8 +2905,15 @@ class WorkbenchWorkflowHandlers:
         precedent_project_ids: list[str] | None = None,
     ) -> ToolResult:
         """Build one compact, read-only evidence package after catalog discovery."""
+        # Catalog tools return quoted SQL identifiers. Normalize the exact
+        # identity before metadata/history matching; string stripping/uppercase
+        # is not a resolver and can hide existing target precedents.
+        target_table = normalize_fqn(target_table)
+        source_tables = list(dict.fromkeys(normalize_fqn(v) for v in source_tables))
+        from app.agent_tools.source_orientation import saved_definition_sql
         self._describe_tables([target_table, *source_tables])
         target_contract = self._describe_table(target_table)
+        related_saved_plans = self._related_saved_plans(state, target_table)
         target_columns = list(target_contract["columns"])
         target_types = {
             str(item.get("name") or "").upper(): str(item.get("type") or "")
@@ -2884,7 +2930,13 @@ class WorkbenchWorkflowHandlers:
         )
         self._tool("project.find_target_precedents")
         with self._domain_lock:
-            discovered_projects = self._projects.find_target_precedent_projects(target_table, limit=precedent_limit)
+            finder = self._projects.find_target_precedent_projects
+            # The normal Deep Workbench path also considers working copies
+            # as design leads. Other consumers keep their accepted-only lookup.
+            if isinstance(self._projects, ProjectService):
+                discovered_projects = finder(target_table, limit=precedent_limit, include_working_copies=True)
+            else:
+                discovered_projects = finder(target_table, limit=precedent_limit)
         # Targets are a shared schema while each client's sources differ, so
         # earlier projects over the same kind of source system are precedents
         # even when they mapped different targets. This never depends on the
@@ -2902,7 +2954,11 @@ class WorkbenchWorkflowHandlers:
                     ]
             except Exception:
                 logger.warning("Structural precedent search failed; using exact-target precedents only", exc_info=True)
-        candidate_projects = list(dict.fromkeys([*(precedent_project_ids or []), *discovered_projects]))
+        linked_projects = []
+        current_project = str(state.get("project_id") or "")
+        if current_project and isinstance(self._projects, ProjectService):
+            linked_projects = [link.precedent_project_id for link in self._projects.list_project_links(current_project)]
+        candidate_projects = list(dict.fromkeys([*(precedent_project_ids or []), *linked_projects, *discovered_projects]))
         for project_id in candidate_projects[:precedent_limit]:
             project = self._precedent_project_context(state, project_id)
             precedents.append({
@@ -2915,10 +2971,7 @@ class WorkbenchWorkflowHandlers:
             if project.status != "succeeded":
                 continue
             for mapping in project.data.get("mappings") or []:
-                from app.agent_tools.source_orientation import unpublished_agent_draft
-                if unpublished_agent_draft(mapping):
-                    continue
-                if str(mapping.get("target_table") or "").strip().upper() != target_table.strip().upper():
+                if normalize_fqn(mapping.get("target_table")) != target_table:
                     continue
                 exact_precedents.append({
                     "project_id": project_id,
@@ -2948,7 +3001,9 @@ class WorkbenchWorkflowHandlers:
             if detail is None:
                 continue
             snapshot = dict(detail.latest_snapshot or {})
+            from app.agent_tools.source_orientation import unpublished_agent_draft
             precedent_details.append({
+                "working_copy": unpublished_agent_draft(detail.sttm),
                 "project_id": candidate["project_id"],
                 "project_name": candidate["project"].get("project_name"),
                 "sttm_id": sttm_id,
@@ -2963,7 +3018,8 @@ class WorkbenchWorkflowHandlers:
                 "derived_sources": snapshot.get("derived_sources") or [],
                 "filters": snapshot.get("filters") or {},
                 "selected_columns_by_table": snapshot.get("selected_columns_by_table") or {},
-                "mapping_sql": snapshot.get("mapping_sql") or snapshot.get("raw_mapping_sql"),
+                "mapping_sql": saved_definition_sql(snapshot)[0],
+                "sql_source": saved_definition_sql(snapshot)[1],
                 "mapping_rows": [
                     {
                         key: row.get(key)
@@ -4220,6 +4276,32 @@ class WorkbenchWorkflowHandlers:
                 if isinstance(hit, dict)
             ]
         }
+        def precedent_source_design(value: dict) -> dict:
+            from app.agent_tools.catalog_discovery import identifier_parts
+
+            saved = list(dict.fromkeys(normalize_fqn(table_fqn(item)) for item in value.get("source_tables") or []))
+            saved = [table for table in saved if len(identifier_parts(table)) == 3]
+            sql = str(value.get("mapping_sql") or "")
+            if not sql:
+                return {"source_tables": saved, "driver": table_fqn(value.get("driving_table"))}
+            parsed = parse_sql_document(sql)
+            refs, _ = _active_sql_lineage(sql, parsed)
+            resolved = []
+            for ref in refs:
+                parts = identifier_parts(ref)
+                matches = [item for item in saved if parts and identifier_parts(item)[-len(parts):] == parts]
+                if len(parts) == 3:
+                    resolved.append(normalize_fqn(ref))
+                elif len(matches) == 1:
+                    resolved.append(matches[0])
+                else:
+                    # An unresolved active SQL relation is not a complete
+                    # current design, even if the saved picker names a driver.
+                    return {"source_tables": saved, "driver": "", "unresolved_sql_binding": True}
+            sources = list(dict.fromkeys(resolved or saved))
+            return {"source_tables": sources,
+                    "driver": _historical_sql_driving_source(sql, sources) or table_fqn(value.get("driving_table"))}
+
         compact_precedents = [
             {
                 "project_id": value.get("project_id"),
@@ -4228,7 +4310,9 @@ class WorkbenchWorkflowHandlers:
                 "sttm_name": value.get("sttm_name"),
                 "target_table": value.get("target_table"),
                 "coverage_percent": value.get("coverage_percent"),
-                "source_tables": [table_fqn(item) for item in value.get("source_tables") or []],
+                **precedent_source_design(value),
+                "linked_project": value.get("project_id") in linked_projects,
+                "working_copy": value.get("working_copy", False),
                 "relationship_count": len(value.get("relationships") or []),
                 "derived_source_count": len(value.get("derived_sources") or []),
                 "mapping_row_count": len(value.get("mapping_rows") or []),
@@ -4239,7 +4323,7 @@ class WorkbenchWorkflowHandlers:
                 # each target column; it never needs rules or SQL text.
                 "column_lineage": {
                     str(row.get("target_column") or "").upper(): [
-                        str(column).upper() for column in (row.get("source_columns") or [])[:6]
+                        str(column) for column in (row.get("source_columns") or [])[:6]
                     ]
                     for row in (value.get("mapping_rows") or [])[:300]
                     if row.get("target_column") and row.get("source_columns")
@@ -4280,6 +4364,12 @@ class WorkbenchWorkflowHandlers:
                     "target_column_count": len(target_columns),
                     "current_source_count": len(verified_sources),
                     "historical_candidates_are_unapproved": True,
+                    "related_saved_plans": related_saved_plans,
+                    "saved_plan_reuse_guidance": (
+                        "Saved plans are historical design leads. Compare their drivers, joins and CTEs "
+                        "with current catalog contracts and requested project evidence; never inherit "
+                        "approval, Firm Values or executable SQL from a prior plan."
+                    ) if related_saved_plans else None,
                     "semantic_bridge_candidates": list(current_relationships.data.get("expansion_candidates") or []),
                     "published_join_count": len(published_relationships),
                     "structural_precedent_projects": [
@@ -4575,6 +4665,7 @@ class WorkbenchWorkflowHandlers:
         target_table: str,
         target_columns: list[str],
     ) -> ToolResult:
+        target_table = normalize_fqn(target_table)
         from app.agent_runs.policy import policy_from_state
         policy = policy_from_state(state)
         cards, retrieved = self._learning_cards(
@@ -4785,11 +4876,12 @@ class WorkbenchWorkflowHandlers:
         with self._domain_lock:
             snapshot = dict(self._projects._latest_snapshot(sttm_id, snapshot_id=record.last_snapshot_id) or {})
         detail = SimpleNamespace(sttm=record)
-        sql = str(snapshot.get('mapping_sql') or snapshot.get('raw_mapping_sql') or '')
+        from app.agent_tools.source_orientation import saved_definition_sql
+        sql, sql_source = saved_definition_sql(snapshot)
         fits = len(sql) <= 48000 and len(sql.encode('utf-8')) <= 48000
         return ToolResult(status='succeeded', summary='Read the saved mapping definition; no migration preparation or SQL execution occurred.',
             data={'project_id':project_id,'sttm_id':sttm_id,'status':detail.sttm.status,
-                  'target_table':detail.sttm.target_table,'mapping_sql':sql if fits else None,
+                  'target_table':detail.sttm.target_table,'mapping_sql':sql if fits else None,'sql_source':sql_source,
                   'sql_deferred':not fits,'coverage':'Saved definition; not proof of current execution validity.',
                   'next_action':'Use target-specific evidence retrieval for oversized SQL.' if not fits else None},
             evidence_refs=[f'saved_mapping:{sttm_id}'])
@@ -4852,7 +4944,8 @@ class WorkbenchWorkflowHandlers:
                 logger.warning("Output-equivalent precedent %s could not be read", sttm_id, exc_info=True)
                 continue
             snapshot = dict(getattr(detail, "latest_snapshot", None) or {}) if detail else {}
-            sql = str(snapshot.get("mapping_sql") or snapshot.get("raw_mapping_sql") or "").strip()
+            from app.agent_tools.source_orientation import saved_definition_sql
+            sql = saved_definition_sql(snapshot)[0].strip()
             parsed = parse_sql_document(sql) if sql else None
             status = str(getattr(getattr(detail, "sttm", None), "status", "") or precedent.get("status") or "").upper()
             for mapping in (parsed.column_mappings if parsed else []):
@@ -4959,11 +5052,12 @@ class WorkbenchWorkflowHandlers:
         """
         detail = self._precedent_detail(sttm_id, "project.inspect_precedent_mapping")
         if detail is None or (not output_equivalent
-                              and str(detail.sttm.target_table or "").upper() != expected_target.upper()):
+                              and normalize_fqn(detail.sttm.target_table) != normalize_fqn(expected_target)):
             return ToolResult(status="failed", summary="The precedent does not match the verified target.",
                               error_code="precedent_target_mismatch")
         snapshot = dict(detail.latest_snapshot or {})
-        sql = str(snapshot.get("mapping_sql") or snapshot.get("raw_mapping_sql") or "").strip()
+        from app.agent_tools.source_orientation import saved_definition_sql
+        sql = saved_definition_sql(snapshot)[0].strip()
 
         def fqn(value: Any) -> str:
             if isinstance(value, dict):
