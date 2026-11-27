@@ -643,6 +643,11 @@ export interface MappingState {
   constantValue?: string | null;
   attributeName?: string | null;
   expression: string | null;
+  /**
+   * Firm value names the user checked in pre-processing.
+   * Absent means an older rule that only stored the value.
+   */
+  selectedFirmValueNames?: string[] | null;
   rule: MappingRuleType;
   status: MappingStatus;
   nlRule?: string | null;

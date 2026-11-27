@@ -639,7 +639,14 @@ class MappingSqlService:
 
             if mapping.mapping_mode in {"constant", "attribute"}:
                 placeholder = str(mapping.constant_value or "").strip()
-                expression = self._compile_constant(mapping.constant_value, mapping.target_type)
+                attribute_name = str(mapping.attribute_name or "").strip().lstrip("$")
+                named_placeholder = f"${attribute_name}" if attribute_name else ""
+                if mapping.mapping_mode == "attribute" and self._is_placeholder(placeholder):
+                    expression = placeholder
+                elif mapping.mapping_mode == "attribute" and named_placeholder.upper() in resolved_placeholders:
+                    expression = named_placeholder
+                else:
+                    expression = self._compile_constant(mapping.constant_value, mapping.target_type)
                 if self._is_placeholder(placeholder) and placeholder.upper() not in resolved_placeholders:
                     unresolved_placeholders.add(placeholder)
             else:
@@ -1234,6 +1241,18 @@ class MappingSqlService:
             if isinstance(node, exp.Identifier) and node.args.get("quoted") and re.fullmatch(r"[A-Z_][A-Z0-9_$]*", node.name):
                 node.set("quoted", False)
         return tree
+
+    @staticmethod
+    def _attribute_preview_binding_agrees(item: MappingSqlMappingItem) -> bool:
+        name = str(item.attribute_name or "").strip().lstrip("$")
+        if not name:
+            return False
+        constant = str(item.constant_value or "").strip()
+        if not constant:
+            return False
+        if constant.upper() == f"${name}".upper():
+            return True
+        return not constant.startswith("$")
 
     @classmethod
     def _firm_value_script(
@@ -2775,9 +2794,7 @@ class MappingSqlService:
             for item in body.mappings:
                 if item.mapping_mode == "constant" and item.constant_value is None:
                     raise ValueError("Preview contains a missing constant value.")
-                if item.mapping_mode == "attribute" and (
-                    not item.attribute_name or str(item.constant_value or "").upper() != f"${item.attribute_name.lstrip('$')}".upper()
-                ):
+                if item.mapping_mode == "attribute" and not self._attribute_preview_binding_agrees(item):
                     raise ValueError("Preview Project Value name and placeholder disagree.")
             checked = self.compile(MappingSqlCompileRequest(
                 relation_graph=body.relation_graph,

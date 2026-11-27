@@ -275,6 +275,9 @@ export function semanticWorkspaceFingerprint(liveState: SttmBuilderState): strin
       constantValue: persisted.constantValue ?? null,
       attributeName: persisted.attributeName ?? null,
       expression: persisted.expression,
+      ...(persisted.selectedFirmValueNames
+        ? { selectedFirmValueNames: persisted.selectedFirmValueNames }
+        : {}),
       rule: persisted.rule,
       status: rowMappingStatus(persisted),
       nlRule: persisted.nlRule ?? null,
@@ -1326,9 +1329,24 @@ export function SttmBuilderProvider({
       "sttm:run-validation",
       "sttm:before-publish",
     ];
+    const flushForRequestedSave = (event: Event) => {
+      const detail = (event as CustomEvent<{ acknowledged?: boolean; done?: () => void }>).detail;
+      if (detail) {
+        detail.acknowledged = true;
+      }
+      void flushWorkspace()
+        .catch((error) => {
+          console.warn("Unable to flush the draft workspace.", error);
+        })
+        .finally(() => {
+          detail?.done?.();
+        });
+    };
     events.forEach((event) => window.addEventListener(event, flushForExplicitAction));
+    window.addEventListener("sttm:flush-workspace", flushForRequestedSave);
     return () => {
       events.forEach((event) => window.removeEventListener(event, flushForExplicitAction));
+      window.removeEventListener("sttm:flush-workspace", flushForRequestedSave);
     };
   }, [flushWorkspace, isInSttmBuilder, sessionHydrated]);
 

@@ -743,7 +743,9 @@ export async function deleteProjectAttribute(
   projectId: string,
   attributeId: string,
 ): Promise<void> {
-  await deleteApiData(API_ROUTES.projects.attribute(projectId, attributeId));
+  await deleteApiData(API_ROUTES.projects.attribute(projectId, attributeId), {
+    skipGlobalError: true,
+  });
   invalidateProjectAttributeRequests();
 }
 

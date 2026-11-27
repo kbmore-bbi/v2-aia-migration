@@ -2,19 +2,25 @@
 
 import { AiaBox, AiaButton, AiaStack } from "@/components/ui";
 import { AiaText } from "@/components/ui/aia-text";
-import { AddRoundedIcon, FileUploadOutlinedIcon } from "@/utils/icons";
+import { AddRoundedIcon, DeleteOutlinedIcon, FileUploadOutlinedIcon } from "@/utils/icons";
 import { SECTION_TITLE_SX, SECONDARY_TEXT_SX } from "@/config/typography-tokens";
 
 type AttributesHeaderProps = {
   projectName: string;
+  selectedCount?: number;
+  canEdit?: boolean;
   onImportAttributes: () => void;
   onCreateAttribute: () => void;
+  onDeleteSelected?: () => void;
 };
 
 export default function AttributesHeader({
   projectName,
+  selectedCount = 0,
+  canEdit = true,
   onImportAttributes,
   onCreateAttribute,
+  onDeleteSelected,
 }: AttributesHeaderProps) {
   return (
     <AiaBox
@@ -35,7 +41,19 @@ export default function AttributesHeader({
         </AiaText>
       </AiaBox>
 
+      {canEdit ? (
       <AiaStack direction="row" spacing={1.25} sx={{ flexShrink: 0, flexWrap: "wrap" }}>
+        {selectedCount > 0 ? (
+          <AiaButton
+            variant="outlined"
+            color="error"
+            size="medium"
+            startIcon={<DeleteOutlinedIcon sx={{ fontSize: 18 }} />}
+            onClick={onDeleteSelected}
+          >
+            {`Delete selected (${selectedCount})`}
+          </AiaButton>
+        ) : null}
         <AiaButton
           variant="outlined"
           color="primary"
@@ -64,6 +82,7 @@ export default function AttributesHeader({
           Create Attribute
         </AiaButton>
       </AiaStack>
+      ) : null}
     </AiaBox>
   );
 }

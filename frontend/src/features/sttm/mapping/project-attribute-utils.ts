@@ -8,6 +8,10 @@ export type FirmValueEditNote = {
   projectId: string;
   previousName: string;
   nextName: string;
+  previousValue?: string;
+  nextValue?: string;
+  previousType?: string | null;
+  nextType?: string | null;
 };
 
 export function notifyProjectAttributesChanged(projectId: string) {
@@ -30,12 +34,24 @@ export function rememberFirmValueEdit(note: FirmValueEditNote) {
   if (!previousName || !nextName) {
     return;
   }
+  const valueChanged = (note.previousValue ?? '') !== (note.nextValue ?? '');
+  if (previousName.toUpperCase() === nextName.toUpperCase() && !valueChanged) {
+    return;
+  }
   const notes = readFirmValueEdits().filter(
     (item) =>
       item.projectId !== note.projectId
       || item.previousName.trim().toUpperCase() !== previousName.toUpperCase(),
   );
-  notes.push({ projectId: note.projectId, previousName, nextName });
+  notes.push({
+    projectId: note.projectId,
+    previousName,
+    nextName,
+    previousValue: note.previousValue,
+    nextValue: note.nextValue,
+    previousType: note.previousType,
+    nextType: note.nextType,
+  });
   window.sessionStorage.setItem(
     FIRM_VALUE_EDIT_STORAGE_KEY,
     JSON.stringify(notes.slice(-50)),
@@ -66,6 +82,35 @@ export function readFirmValueEdits(projectId?: string): FirmValueEditNote[] {
   } catch {
     return [];
   }
+}
+
+/** Rewrite `$ABC` only for a real rename/value edit that still exists in the library. */
+function shouldFollowFirmValueEdit(
+  note: FirmValueEditNote,
+  attributes: Array<{ attribute_name: string }>,
+) {
+  const previousName = note.previousName.trim().toUpperCase();
+  const nextName = note.nextName.trim().toUpperCase();
+  if (!previousName || !nextName) {
+    return false;
+  }
+  const live = new Set(
+    attributes.map((item) => item.attribute_name.trim().toUpperCase()).filter(Boolean),
+  );
+  if (previousName === nextName) {
+    return live.has(previousName);
+  }
+  if (live.has(previousName)) {
+    return false;
+  }
+  return live.has(nextName);
+}
+
+export function liveFirmValueEditNotes(
+  notes: FirmValueEditNote[],
+  attributes: Array<{ attribute_name: string }>,
+) {
+  return notes.filter((note) => shouldFollowFirmValueEdit(note, attributes));
 }
 
 export function resolveMappedFirmValue(

@@ -47,6 +47,7 @@ import {
   buildMappingSelectSql,
   buildCteDraft,
   canonicalizeMappingBindings,
+  mappingSqlConstantValue,
   buildSourceQueryPreviewSql,
   generateMappingDescription,
   parseSourceColumns,
@@ -74,6 +75,7 @@ import { buildSqlUploadWorkspace } from '@/features/sttm/mapping/sql-upload-work
 import { workspaceDerivedSources } from '@/features/sttm/shared/derived-source-closure';
 import {
   buildMappingCompilerContextHash,
+  mappingSqlTabText,
   selectMappingSqlArtifact,
 } from '@/features/sttm/mapping/mapping-sql-artifact';
 
@@ -852,7 +854,7 @@ function MappingPageContent() {
           source_column: mapping.sourceColumn,
           source_columns: mapping.sourceColumns ?? parseSourceColumns(mapping.sourceColumn),
           mapping_mode: mapping.mappingMode ?? 'source',
-          constant_value: mapping.constantValue ?? null,
+          constant_value: mappingSqlConstantValue(mapping),
           attribute_name: mapping.attributeName ?? null,
           expression: mapping.expression,
           rule: mapping.rule,
@@ -1112,7 +1114,7 @@ function MappingPageContent() {
               ? mapping.sourceColumns
               : parseSourceColumns(mapping.sourceColumn),
           mapping_mode: mapping.mappingMode ?? "source",
-          constant_value: mapping.constantValue ?? null,
+          constant_value: mappingSqlConstantValue(mapping),
           attribute_name: mapping.attributeName ?? null,
           expression: mapping.expression,
           rule: mapping.rule,
@@ -1535,7 +1537,7 @@ function MappingPageContent() {
         source_column: mapping.sourceColumn,
         source_columns: mapping.sourceColumns ?? parseSourceColumns(mapping.sourceColumn),
         mapping_mode: mapping.mappingMode ?? 'source',
-        constant_value: mapping.constantValue ?? null,
+        constant_value: mappingSqlConstantValue(mapping),
         attribute_name: mapping.attributeName ?? null,
         expression: mapping.expression,
         rule: mapping.rule,
@@ -2046,7 +2048,9 @@ function MappingPageContent() {
               filterCount={filterCount}
               joinCount={relationships.length}
               generatedSql={
-                currentSqlArtifact.source === 'generated' ? retainedCompiledSql || provisionalSql : currentSqlArtifact.scriptSql
+                currentSqlArtifact.source === 'generated'
+                  ? retainedCompiledSql || provisionalSql
+                  : mappingSqlTabText(currentSqlArtifact.scriptSql, currentSqlArtifact.previewSql)
               }
               suggestions={sqlCompletionCandidates}
               onCompile={() => {

@@ -7273,6 +7273,13 @@ export const sttmBuilderSlice = createSlice({
               String(row.expression ?? row.TRANSFORMATION_EXPR ?? row.TRANSFORMATION_LOGIC ?? ''),
               legacyAliasRewrites,
             ) || null,
+            ...(Array.isArray(row.selected_firm_value_names ?? row.SELECTED_FIRM_VALUE_NAMES)
+              ? {
+                  selectedFirmValueNames: (
+                    (row.selected_firm_value_names ?? row.SELECTED_FIRM_VALUE_NAMES) as unknown[]
+                  ).map((name) => String(name).trim()).filter(Boolean),
+                }
+              : {}),
             rule: ruleRaw as MappingRuleType,
             status: (wasMapped ? 'MAPPED' : statusRaw === 'VALIDATION_FAILED' ? 'VALIDATION_FAILED' : statusRaw === 'NEEDS_VALIDATION' ? 'NEEDS_VALIDATION' : 'UNMAPPED') as MappingStatus,
             nlRule: (row.natural_language_rule ?? row.NATURAL_LANGUAGE_RULE ?? null) as string | null,

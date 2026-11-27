@@ -899,6 +899,15 @@ export function buildSourceQueryPreviewSql(params: {
   return lines.join('\n');
 }
 
+/** Attribute rows compile/preview as `$ABC`; the library still stores the actual value. */
+export function mappingSqlConstantValue(mapping: Pick<MappingState, 'mappingMode' | 'attributeName' | 'constantValue'>) {
+  const name = mapping.attributeName?.trim();
+  if (mapping.mappingMode === 'attribute' && name) {
+    return `$${name.replace(/^\$/, '')}`;
+  }
+  return mapping.constantValue ?? null;
+}
+
 export function buildMappingExpression(mapping: MappingState) {
   return buildResolvedMappingExpression(mapping, { sourceTables: [], derivedSources: [] });
 }
@@ -1094,7 +1103,11 @@ export function buildCteDraft(params: CteDraftParams): CteDraftResult | null {
   const selections: string[] = [];
   for (const mapping of mappings.filter(hasMappingDefinition)) {
     let expression: string | null = null;
-    if (mapping.mappingMode === 'constant' || mapping.mappingMode === 'attribute') {
+    if (mapping.mappingMode === 'attribute') {
+      expression = mapping.attributeName?.trim()
+        ? `$${mapping.attributeName.replace(/^\$/, '')}`
+        : null;
+    } else if (mapping.mappingMode === 'constant') {
       expression = mapping.constantValue == null ? null : buildSnowflakeConstantExpression(mapping.constantValue, mapping.targetType);
     } else {
       const sources = mapping.sourceColumns?.length ? mapping.sourceColumns : parseSourceColumns(mapping.sourceColumn);
