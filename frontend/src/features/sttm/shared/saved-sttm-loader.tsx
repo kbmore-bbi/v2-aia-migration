@@ -44,7 +44,7 @@ export function SavedSttmLoader({ children }: { children: React.ReactNode }) {
     );
   }
   if (!sttmId || status === "loading" || activeSttmId !== sttmId) {
-    return <div className="flex h-full items-center justify-center text-sm text-slate-500">Loading saved mapping…</div>;
+    return <div className="flex h-full w-full flex-1 items-center justify-center text-sm text-slate-500">Loading saved mapping…</div>;
   }
   return <>{children}</>;
 }

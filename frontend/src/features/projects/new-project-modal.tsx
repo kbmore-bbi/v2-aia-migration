@@ -1,5 +1,6 @@
 "use client";
 import {scopedStorageKey} from '@/services/session-cache-scope';
+import ProjectDescription from "./project-description";
 import { AiaBox, AiaButton, AiaIconButton, AiaSelect, AiaStack, AiaInput } from '@/components/ui';
 import { AiaText } from '@/components/ui/aia-text';
 
@@ -141,7 +142,7 @@ export default function NewProjectModal({ open, onClose, onCreate, availableProj
     && (bootstrapMode === "EMPTY" || Boolean(selectedTemplate?.available_targets.length && selectedTargetTables.length))
   );
   const previewName = projectName.trim() || "Project Name";
-  const previewDescription = description.trim() || "No description yet";
+  const previewDescription = description.trim();
 
   const handleClose = () => {
     onClose();
@@ -542,9 +543,10 @@ export default function NewProjectModal({ open, onClose, onCreate, availableProj
                 >
                   {previewName}
                 </AiaText>
-                <AiaText sx={{ mt: 0.35, fontSize: 12, color: "#94A3B8", lineHeight: 1.4 }}>
-                  {previewDescription}
-                </AiaText>
+                <ProjectDescription
+                  text={previewDescription}
+                  sx={{ mt: 0.35, fontSize: 12, color: "#94A3B8", lineHeight: 1.4 }}
+                />
               </AiaBox>
             </AiaBox>
           </AiaBox>

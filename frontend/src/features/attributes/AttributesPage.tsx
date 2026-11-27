@@ -38,11 +38,18 @@ function toHardcodedAttribute(record: ProjectAttributeRecord): HardcodedAttribut
   };
 }
 
-function AttributesPageContent() {
+type FirmValuesPanelProps = {
+  projectId: string;
+  projectName: string;
+  /** Shown inside the project screen's Firm Values tab instead of as its own page. */
+  embedded?: boolean;
+  /** Called with the number of firm values once they have loaded, and after each change. */
+  onCountChange?: (count: number) => void;
+};
+
+/** Firm values of one project; used by the /attributes page and the project screen's tab. */
+export function FirmValuesPanel({ projectId, projectName, embedded = false, onCountChange }: FirmValuesPanelProps) {
   const router = useRouter();
-  const searchParams = useSearchParams();
-  const projectId = searchParams.get("project_id")?.trim() || "";
-  const projectName = searchParams.get("project_name")?.trim() || "";
 
   const [attributes, setAttributes] = useState<HardcodedAttribute[]>([]);
   const [modalMode, setModalMode] = useState<"create" | "edit">("create");
@@ -52,6 +59,7 @@ function AttributesPageContent() {
   const [deletingAttribute, setDeletingAttribute] = useState<HardcodedAttribute | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [reloadToken, setReloadToken] = useState(0);
+  const [hasLoaded, setHasLoaded] = useState(false);
   // Labels of firm value requests still running; while any remain, the whole
   // app is blocked so the user cannot leave or change data mid-request.
   const [pendingRequests, setPendingRequests] = useState<string[]>([]);
@@ -78,6 +86,7 @@ function AttributesPageContent() {
         listProjectAttributes(projectId, undefined, { bypassCache: true }),
       );
       setAttributes(records.map(toHardcodedAttribute));
+      setHasLoaded(true);
     } catch (error) {
       setAttributes([]);
       setLoadError(
@@ -124,6 +133,10 @@ function AttributesPageContent() {
         : attributes,
     [attributes, projectId],
   );
+
+  useEffect(() => {
+    if (hasLoaded) onCountChange?.(filteredAttributes.length);
+  }, [filteredAttributes.length, hasLoaded, onCountChange]);
 
   const handleOpenCreate = () => {
     setModalMode("create");
@@ -287,14 +300,15 @@ function AttributesPageContent() {
             flex: 1,
             minHeight: 0,
             overflowY: "auto",
-            px: { xs: 2.5, md: 3.5 },
-            py: 2.5,
+            px: embedded ? 0 : { xs: 2.5, md: 3.5 },
+            py: embedded ? 2 : 2.5,
           }}
         >
           <AttributesHeader
             projectName={projectName}
             onImportAttributes={() => setIsImportModalOpen(true)}
             onCreateAttribute={handleOpenCreate}
+            hideTitle={embedded}
           />
           {loadError ? (
             <AiaBox sx={{ mt: 1.5, display: "flex", alignItems: "center", gap: 1.5, color: "#DC2626", fontSize: 12 }}>
@@ -353,6 +367,16 @@ function AttributesPageContent() {
         zIndex={MODAL_ABOVE_AI_CHAT_Z_INDEX}
       />
     </>
+  );
+}
+
+function AttributesPageContent() {
+  const searchParams = useSearchParams();
+  return (
+    <FirmValuesPanel
+      projectId={searchParams.get("project_id")?.trim() || ""}
+      projectName={searchParams.get("project_name")?.trim() || ""}
+    />
   );
 }
 

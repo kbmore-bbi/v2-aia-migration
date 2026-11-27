@@ -19,6 +19,8 @@ from app.core.project_service import ProjectService
 from app.core.read_cache import invalidate_read_cache, read_through
 from app.schema.contracts import ApiActor, ApiRequestEnvelope, ApiResponseEnvelope, build_response_envelope
 from app.schema.project import (
+    STTMPageResponse,
+    ProjectsSummaryTotals,
     MappingPrecedentLinkRecord,
     MappingPrecedentLinksUpdate,
     ProjectAttributeBatchUpsertRequest,
@@ -134,9 +136,29 @@ def get_projects_summary(
     request: Request,
     service: Annotated[ProjectService, Depends(get_project_service)],
     settings: Annotated[Settings, Depends(get_settings)],
+    q: str = Query("", max_length=200, description="Keep projects whose name or description contains this text."),
+    offset: int = Query(0, ge=0, description="Number of matching projects to skip."),
+    limit: int | None = Query(None, ge=1, le=200, description="Page size; omit for all matching projects."),
 ) -> ApiResponseEnvelope[ProjectsSummaryResponse]:
-    """Return all projects and all STTMs in a single response — avoids N+1 per-project fetches."""
+    """Return all projects and all STTMs in a single response — avoids N+1 per-project fetches.
+
+    With ``q``, ``offset`` or ``limit`` the server filters and pages the projects instead,
+    returning the page with ``total``/``totals`` for all matches (no STTMs, not cached).
+    """
     principal = get_current_principal(request)
+    if q.strip() or offset or limit is not None:
+        page, total, totals = service.page_projects(query=q, offset=offset, limit=limit)
+        return build_response_envelope(
+            operation="projects.summary",
+            request=request,
+            actor=_actor_from_request(request),
+            data=ProjectsSummaryResponse(
+                projects=page,
+                sttms=[],
+                total=total,
+                totals=ProjectsSummaryTotals(**totals),
+            ),
+        )
     cache_key = (
         "projects:summary:"
         f"{principal.snowflake_user or principal.user_id}:"
@@ -451,19 +473,41 @@ def import_project_attributes(
     )
 
 
-@router.get("/projects/{project_id}/sttms", response_model=ApiResponseEnvelope[list[STTMRecord]])
+@router.get(
+    "/projects/{project_id}/sttms",
+    response_model=ApiResponseEnvelope[list[STTMRecord] | STTMPageResponse],
+)
 def list_project_sttms(
     request: Request,
     project_id: str,
     service: Annotated[ProjectService, Depends(get_project_service)],
-) -> ApiResponseEnvelope[list[STTMRecord]]:
+    q: str = Query("", max_length=200, description="Keep mappings whose number, name, target, project, summary, creator or date shows this text."),
+    status: str = Query("all", pattern="^(all|complete|in-progress|partial|draft)$"),
+    sort: str = Query("latest-first", pattern="^(latest-first|name-asc|mapping-no)$"),
+    offset: int = Query(0, ge=0),
+    limit: int | None = Query(None, ge=1, le=200),
+    project: str = Query("", max_length=200, description="With project_id 'all': keep this project's mappings only."),
+) -> ApiResponseEnvelope[list[STTMRecord] | STTMPageResponse]:
+    """The project's mappings. Use ``all`` as the project id for every project.
+
+    With ``limit`` (or any search/filter), returns one page with ``total``, status
+    ``totals`` and, for ``all``, the project choices. Without, the plain list as before.
+    """
     get_current_principal(request)
+    paged = project_id == "all" or limit is not None or offset or q.strip() or status != "all" or sort != "latest-first" or project
+    data = (
+        service.page_sttms(
+            project_id, query=q, status=status, sort=sort, offset=offset, limit=limit, project_filter=project,
+        )
+        if paged
+        else service.list_sttms(project_id)
+    )
     return build_response_envelope(
         operation="projects.sttms.list",
         request=request,
         actor=_actor_from_request(request),
         context={"project_id": project_id},
-        data=service.list_sttms(project_id),
+        data=data,
     )
 
 

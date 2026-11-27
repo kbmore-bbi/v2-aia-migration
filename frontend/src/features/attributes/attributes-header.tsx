@@ -9,12 +9,15 @@ type AttributesHeaderProps = {
   projectName: string;
   onImportAttributes: () => void;
   onCreateAttribute: () => void;
+  /** Inside the project screen the page already names the project, so only the actions show. */
+  hideTitle?: boolean;
 };
 
 export default function AttributesHeader({
   projectName,
   onImportAttributes,
   onCreateAttribute,
+  hideTitle = false,
 }: AttributesHeaderProps) {
   return (
     <AiaBox
@@ -22,18 +25,18 @@ export default function AttributesHeader({
         display: "flex",
         flexDirection: { xs: "column", sm: "row" },
         alignItems: { xs: "flex-start", sm: "flex-start" },
-        justifyContent: "space-between",
+        justifyContent: hideTitle ? "flex-end" : "space-between",
         gap: 2,
       }}
     >
-      <AiaBox>
+      {hideTitle ? null : <AiaBox>
         <AiaText sx={{ ...SECTION_TITLE_SX, letterSpacing: "-0.02em" }}>
           Firm Value
         </AiaText>
         <AiaText sx={{ ...SECONDARY_TEXT_SX, mt: 0.75 }}>
           {projectName || "Unknown project"}
         </AiaText>
-      </AiaBox>
+      </AiaBox>}
 
       <AiaStack direction="row" spacing={1.25} sx={{ flexShrink: 0, flexWrap: "wrap" }}>
         <AiaButton

@@ -30,6 +30,8 @@ export type ProjectRecord = {
   total_mappings: number;
   mapped_count: number;
   coverage_percent: number;
+  firm_value_count?: number;
+  sql_upload_count?: number;
   metadata?: JsonRecord | null;
   linked_project_ids?: string[];
 };
@@ -389,6 +391,12 @@ function colorForRecord(record: ProjectRecord) {
   return PROJECT_COLOR_OPTIONS[index];
 }
 
+/** The description, or "" when there is none (older projects saved a placeholder sentence). */
+export function projectDescriptionText(value?: string | null) {
+  const text = (value ?? "").trim();
+  return text && !/^No description yet\.?$/i.test(text) ? text : "";
+}
+
 export function projectRecordToItem(record: ProjectRecord): ProjectItem {
   const color = colorForRecord(record);
   const createdBy = personFor(record.created_by, record.created_at);
@@ -397,7 +405,7 @@ export function projectRecordToItem(record: ProjectRecord): ProjectItem {
   return {
     id: record.project_id,
     name: record.project_name,
-    description: record.description || "No description yet.",
+    description: projectDescriptionText(record.description),
     themeColor: color.color,
     themeBg: color.bg,
     themeBorder: color.color,
@@ -407,6 +415,8 @@ export function projectRecordToItem(record: ProjectRecord): ProjectItem {
     completeCount: record.complete_count || 0,
     partialCount: record.partial_count || 0,
     draftCount: record.draft_count || 0,
+    firmValueCount: record.firm_value_count || 0,
+    sqlUploadCount: record.sql_upload_count || 0,
     createdBy,
     lastModifiedBy: modifiedBy,
     domain: typeof record.metadata?.domain === "string" ? record.metadata.domain : undefined,
@@ -552,11 +562,98 @@ export async function createProjectFromTemplate(params: {
   return result;
 }
 
-export async function listProjectSttms(projectId: string): Promise<STTMRecord[]> {
+/** One project's mappings (STTMs) with their row counts — the per-project mappings API. */
+export type MappingStatusTotals = { total: number; complete: number; partial: number; draft: number };
+export type STTMListItem = STTMRecord & { serial: number; project_name?: string | null };
+export type MappingsPage = {
+  items: STTMListItem[];
+  total: number;
+  totals: MappingStatusTotals;
+  projects: { project_id: string; project_name: string }[];
+};
+export type MappingsPageParams = {
+  q?: string;
+  status?: string;
+  sort?: string;
+  offset?: number;
+  limit?: number;
+  /** With projectId "all": only this project's mappings. */
+  project?: string;
+};
+
+/**
+ * One page of mappings, searched, filtered and sorted by the server.
+ * Use projectId "all" for every project (the Mappings screen).
+ */
+export async function getMappingsPage(
+  projectId: string,
+  params: MappingsPageParams,
+  signal?: AbortSignal,
+): Promise<MappingsPage> {
+  const query: Record<string, string | number> = { limit: params.limit ?? 10 };
+  if (params.q) query.q = params.q;
+  if (params.status && params.status !== "all") query.status = params.status;
+  if (params.sort && params.sort !== "latest-first") query.sort = params.sort;
+  if (params.offset) query.offset = params.offset;
+  if (params.project && params.project !== "all") query.project = params.project;
+  const result = await getApiData<Partial<MappingsPage>>(API_ROUTES.projects.sttms(projectId), {
+    params: query,
+    signal,
+    skipGlobalError: true,
+    timeout: 45000,
+    headers: { "Cache-Control": "no-cache" },
+  });
+  const items = result.items ?? [];
+  return {
+    items,
+    total: result.total ?? items.length,
+    totals: result.totals ?? { total: items.length, complete: 0, partial: 0, draft: 0 },
+    projects: result.projects ?? [],
+  };
+}
+
+export async function listProjectSttms(projectId: string, signal?: AbortSignal): Promise<STTMRecord[]> {
   return getApiData<STTMRecord[]>(API_ROUTES.projects.sttms(projectId), {
     skipGlobalError: true,
-    timeout: 15000,
+    timeout: 45000,
+    signal,
+    headers: { "Cache-Control": "no-cache" },
   });
+}
+
+// Projects seen on the Projects screen, so the project screen can show its header
+// (name, description, counts) without another request.
+const OPENED_PROJECT_STORAGE_PREFIX = "aia-opened-project:";
+const knownProjectRecords = new Map<string, ProjectRecord>();
+
+export function rememberProjectRecords(records: ProjectRecord[]) {
+  for (const record of records) knownProjectRecords.set(String(record.project_id), record);
+}
+
+/** Called when a project is opened; kept for this browser tab so a reload still has the header. */
+export function rememberOpenedProject(projectId: string) {
+  const record = knownProjectRecords.get(String(projectId));
+  if (!record || typeof window === "undefined") return;
+  try {
+    window.sessionStorage.setItem(scopedStorageKey(OPENED_PROJECT_STORAGE_PREFIX + projectId), JSON.stringify(record));
+  } catch {
+    // The in-memory copy is still used.
+  }
+}
+
+/** The project's details from the Projects screen, if it has been seen in this tab. */
+export function getRememberedProject(projectId: string): ProjectRecord | null {
+  const known = knownProjectRecords.get(String(projectId));
+  if (known) return known;
+  if (typeof window !== "undefined") {
+    try {
+      const raw = window.sessionStorage.getItem(scopedStorageKey(OPENED_PROJECT_STORAGE_PREFIX + projectId));
+      if (raw) return JSON.parse(raw) as ProjectRecord;
+    } catch {
+      // Fall through to the cached summary.
+    }
+  }
+  return getCachedProjectsSummary()?.projects.find((item) => String(item.project_id) === String(projectId)) ?? null;
 }
 
 const projectAttributeRequests = new Map<string, Promise<ProjectAttributeRecord[]>>();
@@ -770,6 +867,54 @@ export async function importProjectAttributes(
  * Avoids the N+1 pattern of listing projects then fetching per-project STTMs.
  * The caller groups STTMs by project_id client-side.
  */
+export type ProjectsSummaryTotals = {
+  project_count: number;
+  total_mappings: number;
+  complete: number;
+  in_progress: number;
+};
+
+export type ProjectsPage = {
+  projects: ProjectRecord[];
+  /** Number of projects matching the search, across all pages. */
+  total: number;
+  /** Footer totals across all matching projects. */
+  totals: ProjectsSummaryTotals;
+};
+
+/**
+ * One page of projects from the projects summary API, searched and paged by the server
+ * (``q`` matches name or description). Each project carries its firm value and SQL upload
+ * counts. Not cached, so other screens keep the full projects summary.
+ */
+export async function getProjectsPage(
+  params: { q?: string; offset?: number; limit?: number },
+  signal?: AbortSignal,
+): Promise<ProjectsPage> {
+  const query: Record<string, string | number> = {};
+  if (params.q) query.q = params.q;
+  if (params.offset) query.offset = params.offset;
+  if (params.limit) query.limit = params.limit;
+  const result = await getApiData<{
+    projects?: ProjectRecord[];
+    total?: number | null;
+    totals?: ProjectsSummaryTotals | null;
+  }>(API_ROUTES.projects.summary, {
+    params: query,
+    signal,
+    skipGlobalError: true,
+    timeout: 30000,
+    headers: { "Cache-Control": "no-cache" },
+  });
+  const projects = result.projects ?? [];
+  rememberProjectRecords(projects);
+  return {
+    projects,
+    total: result.total ?? projects.length,
+    totals: result.totals ?? { project_count: projects.length, total_mappings: 0, complete: 0, in_progress: 0 },
+  };
+}
+
 export async function getAllProjectsSummary(refresh = false): Promise<ProjectsSummary> {
   const cachedSummary = getCachedProjectsSummary();
   if (!refresh && cachedSummary) {
@@ -809,6 +954,7 @@ export async function getAllProjectsSummary(refresh = false): Promise<ProjectsSu
       };
       writeSessionCache(PROJECT_SUMMARY_SESSION_CACHE_KEY, summaryCache);
       writeSessionCache(PROJECTS_SESSION_CACHE_KEY, projectsCache);
+      rememberProjectRecords(summary.projects);
       notifyProjectMetadata();
       return summary;
     })
@@ -836,10 +982,23 @@ export async function getSttm(
   sttmId: string,
   options?: { includeHistory?: boolean; forceRefresh?: boolean },
 ): Promise<STTMDetail> {
-  if (options?.includeHistory) {
-    return getApiData<STTMDetail>(`${API_ROUTES.sttms.get(sttmId)}?include_history=true`);
-  }
-  return readSttmDetail(sttmId, Boolean(options?.forceRefresh), true);
+  const detail = options?.includeHistory
+    ? await getApiData<STTMDetail>(`${API_ROUTES.sttms.get(sttmId)}?include_history=true`)
+    : await readSttmDetail(sttmId, Boolean(options?.forceRefresh), true);
+  rememberMappingProject(detail.project);
+  return detail;
+}
+
+/**
+ * The mapping's project, so Back from the mapping can show the project screen header at once.
+ * A record from the Projects screen is kept when there is one: it also has the firm value
+ * and SQL upload counts.
+ */
+function rememberMappingProject(project?: ProjectRecord | null) {
+  if (!project?.project_id) return;
+  const id = String(project.project_id);
+  if (!knownProjectRecords.has(id)) rememberProjectRecords([project]);
+  rememberOpenedProject(id);
 }
 
 async function readSttmDetail(sttmId: string, forceRefresh: boolean, retrySuperseded: boolean): Promise<STTMDetail> {

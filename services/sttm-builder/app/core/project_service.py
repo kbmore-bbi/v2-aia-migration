@@ -28,6 +28,10 @@ from app.core.target_mapping_patterns import TargetMappingPatternService
 from app.core.mapping_contracts import column_identity, optional_identifier, semantic_column_profiles, published_expression
 from app.schema.common import TableRef
 from app.schema.project import (
+    ProjectOption,
+    STTMListItem,
+    STTMPageResponse,
+    STTMPageTotals,
     MappingPrecedentLinkInput,
     MappingPrecedentLinkRecord,
     MappingPrecedentLinksUpdate,
@@ -1353,23 +1357,99 @@ class ProjectService:
             unavailable_target_tables=[item.table_name for item in template.missing_targets],
         )
 
-    def list_projects(self) -> list[ProjectRecord]:
+    def list_projects(self, query: str = "") -> list[ProjectRecord]:
+        """Active projects with counts; ``query`` keeps those whose name or description contains it."""
         self.ensure_storage_exists()
         order_by = self._order_by_expr(
             self._projects_table,
             ["LAST_MODIFIED_DATETIME", "CREATED_DATETIME", "PROJECT_ID"],
             "PROJECT_ID",
         )
-        projects = [
-            row.as_dict()
-            for row in self._session.sql(
-                f"SELECT * FROM {self._projects_table} "
-                "WHERE COALESCE(STATUS, 'ACTIVE') NOT IN ('ARCHIVED', 'DELETED') "
-                f"ORDER BY {order_by} DESC"
-            ).collect()
-        ]
+        query = (query or "").strip()
+        search_sql = ""
+        params: list[str] | None = None
+        if query:
+            searchable = ["PROJECT_NAME"]
+            columns = self._table_columns(self._projects_table)
+            if not columns or "DESCRIPTION" in columns:
+                searchable.append("DESCRIPTION")
+            search_sql = "AND (" + " OR ".join(
+                f"POSITION(LOWER(?) IN LOWER(COALESCE(TO_VARCHAR({column}), ''))) > 0" for column in searchable
+            ) + ") "
+            params = [query] * len(searchable)
+        sql = (
+            f"SELECT * FROM {self._projects_table} "
+            "WHERE COALESCE(STATUS, 'ACTIVE') NOT IN ('ARCHIVED', 'DELETED') "
+            f"{search_sql}"
+            f"ORDER BY {order_by} DESC"
+        )
+        result = self._session.sql(sql, params=params) if params else self._session.sql(sql)
+        projects = [row.as_dict() for row in result.collect()]
+        if query and not projects:
+            return []
         counts = self._project_counts()
-        return [self._project_from_row(row, counts=counts.get(str(row.get("PROJECT_ID")), {})) for row in projects]
+        extra = self._project_list_counts()
+        return [
+            self._project_from_row(
+                row,
+                counts={
+                    **counts.get(str(row.get("PROJECT_ID")), {}),
+                    **extra.get(str(row.get("PROJECT_ID")), {}),
+                },
+            )
+            for row in projects
+        ]
+
+    def page_projects(
+        self, query: str = "", offset: int = 0, limit: int | None = None
+    ) -> tuple[list[ProjectRecord], int, dict[str, int]]:
+        """One page of the projects matching ``query``, the match count, and totals over all matches.
+
+        Every project carries its mapping, firm value and SQL upload counts.
+        """
+        query = (query or "").strip()
+        # Counts are worked out per project, so matching runs on the finished records.
+        matches = [p for p in self.list_projects() if not query or _project_matches(p, query)]
+        totals = {
+            "project_count": len(matches),
+            "total_mappings": sum(p.total_mappings or p.sttm_count for p in matches),
+            "complete": sum(p.complete_count for p in matches),
+            "in_progress": sum(p.partial_count + p.draft_count for p in matches),
+        }
+        start = max(0, offset)
+        page = matches[start:] if limit is None else matches[start:start + limit]
+        return page, len(matches), totals
+
+    def _project_list_counts(self) -> dict[str, dict[str, Any]]:
+        """Firm value and SQL upload counts per project for the projects list.
+
+        Each count is read on its own; if one is unavailable the list still
+        loads and that count shows as zero.
+        """
+        result: dict[str, dict[str, Any]] = {}
+        queries = {
+            "FIRM_VALUE_COUNT": f"""
+                SELECT TO_VARCHAR(PROJECT_ID) AS PROJECT_ID, COUNT(*) AS N
+                FROM {self._project_attributes_table}
+                WHERE COALESCE(STATUS, 'ACTIVE') = 'ACTIVE'
+                GROUP BY 1
+            """,
+            "SQL_UPLOAD_COUNT": f"""
+                SELECT TO_VARCHAR(PROJECT_ID) AS PROJECT_ID,
+                       COUNT(DISTINCT RESULT_PAYLOAD:asset_id::STRING) AS N
+                FROM {self._settings.qualify_metadata_object_name('TBL_SQL_UPLOAD_REQUESTS')}
+                WHERE RESULT_PAYLOAD:asset_id::STRING IS NOT NULL
+                GROUP BY 1
+            """,
+        }
+        for key, sql in queries.items():
+            try:
+                for row in self._session.sql(sql).collect():
+                    data = row.as_dict()
+                    result.setdefault(str(data.get("PROJECT_ID")), {})[key] = int(data.get("N") or 0)
+            except Exception as exc:
+                logger.warning("Project %s unavailable; showing zero: %s", key.lower(), exc)
+        return result
 
     def find_projects(self, query: str = '', limit: int = 25, offset: int = 0) -> list[ProjectRecord]:
         """Bounded project-identity lookup without account-wide mapping counts."""
@@ -2301,6 +2381,94 @@ class ProjectService:
             for row in rows
         ]
         return projects, self._with_template_creator_names(sttms)
+
+    def page_sttms(
+        self,
+        project_id: str,
+        *,
+        query: str = "",
+        status: str = "all",
+        sort: str = "latest-first",
+        offset: int = 0,
+        limit: int | None = None,
+        project_filter: str = "",
+    ) -> STTMPageResponse:
+        """One page of mappings for a project (or ``all`` projects), searched, filtered and sorted.
+
+        Mapping numbers follow creation order across the listed set, so they stay
+        the same on every page and while searching.
+        """
+        self.ensure_storage_exists()
+        options: list[ProjectOption] = []
+        if project_id == "all":
+            project_rows = self._session.sql(
+                f"SELECT PROJECT_ID, PROJECT_NAME FROM {self._projects_table} "
+                "WHERE COALESCE(STATUS, 'ACTIVE') NOT IN ('ARCHIVED', 'DELETED') "
+                "ORDER BY PROJECT_NAME"
+            ).collect()
+            names: dict[str, str] = {}
+            for row in project_rows:
+                data = row.as_dict()
+                names[str(data.get("PROJECT_ID"))] = str(data.get("PROJECT_NAME") or "")
+            options = [ProjectOption(project_id=pid, project_name=name) for pid, name in names.items()]
+            records = [r for r in self._all_active_sttms() if str(r.project_id) in names]
+        else:
+            project = self.get_project(project_id, include_counts=False)
+            names = {str(project_id): project.project_name if project else ""}
+            records = self.list_sttms(project_id)
+
+        serials = _serials_by_creation(records)
+        items = [
+            STTMListItem(**r.model_dump(), serial=serials.get(r.sttm_id, 0), project_name=names.get(str(r.project_id), ""))
+            for r in records
+        ]
+        if project_filter and project_filter != "all":
+            items = [i for i in items if str(i.project_id) == project_filter]
+        if status and status != "all":
+            if status == "in-progress":
+                items = [i for i in items if _mapping_status(i) != "Complete"]
+            else:
+                items = [i for i in items if _mapping_status(i).lower() == status]
+        query = (query or "").strip().lower()
+        if query:
+            items = [i for i in items if _mapping_matches(i, query)]
+        items = _sort_mappings(items, sort)
+        totals = STTMPageTotals(
+            total=len(items),
+            complete=sum(1 for i in items if _mapping_status(i) == "Complete"),
+            partial=sum(1 for i in items if _mapping_status(i) == "Partial"),
+            draft=sum(1 for i in items if _mapping_status(i) == "Draft"),
+        )
+        start = max(0, offset)
+        page = items[start:] if limit is None else items[start:start + limit]
+        return STTMPageResponse(items=page, total=len(items), totals=totals, projects=options)
+
+    def _all_active_sttms(self) -> list[STTMRecord]:
+        """Every active mapping in an active project (the same set the projects summary lists)."""
+        order_by = self._order_by_expr(
+            self._sttm_table,
+            ["LAST_MODIFIED_DATETIME", "CREATED_DATETIME", "STTM_ID"],
+            "STTM_ID",
+        )
+        rows = self._session.sql(
+            f"""
+            SELECT *
+            FROM {self._sttm_table}
+            WHERE COALESCE(STATUS, 'DRAFT') NOT IN ('SUPERSEDED', 'IMPORTING', 'IMPORT_FAILED', 'ARCHIVED', 'DELETED')
+              AND TO_VARCHAR(PROJECT_ID) IN (
+                  SELECT TO_VARCHAR(PROJECT_ID)
+                  FROM {self._projects_table}
+                  WHERE COALESCE(STATUS, 'ACTIVE') NOT IN ('ARCHIVED', 'DELETED')
+              )
+            ORDER BY {order_by} DESC
+            """
+        ).collect()
+        counts = self._mapping_counts_by_sttm()
+        sttms = [
+            self._sttm_from_row(row.as_dict(), mapping_counts=counts.get(str(row.as_dict().get("STTM_ID")), {}))
+            for row in rows
+        ]
+        return self._with_template_creator_names(sttms)
 
     def get_sttm_record(self, sttm_id: str, *, include_counts: bool = True) -> STTMRecord | None:
         self.ensure_storage_exists()
@@ -3500,6 +3668,8 @@ class ProjectService:
             total_mappings=total,
             mapped_count=mapped,
             coverage_percent=round((mapped / total) * 100, 2) if total else 0,
+            firm_value_count=int(counts.get("FIRM_VALUE_COUNT") or 0),
+            sql_upload_count=int(counts.get("SQL_UPLOAD_COUNT") or 0),
             metadata=metadata,
         )
 
@@ -5055,3 +5225,124 @@ class ProjectService:
             ).collect()
             values = [row.as_dict() if hasattr(row, "as_dict") else dict(row) for row in attributes]
         return {"usages": usage_rows, "values": values}
+
+
+# ---- List search helpers. These mirror what the Projects and Mappings screens display.
+
+def _timestamp(value: Any) -> float:
+    if isinstance(value, datetime):
+        return (value if value.tzinfo else value.replace(tzinfo=timezone.utc)).timestamp()
+    return 0.0
+
+
+def _display_date(value: Any) -> str:
+    """The date as the screens show it, e.g. "24 Nov 2026" (UTC)."""
+    if not isinstance(value, datetime):
+        return ""
+    return value.strftime("%d %b %Y")
+
+
+def _project_matches(project: ProjectRecord, query: str) -> bool:
+    """True when any column of the projects table shows the query.
+
+    Text columns (name, description, created by, last modified by and their dates)
+    match on contained text. Number columns (mappings, firm values, SQL uploads,
+    coverage) match when the query is that number: "33", or "50%" for coverage only.
+    """
+    q = query.strip().lower()
+    description = (project.description or "").strip()
+    if re.fullmatch(r"no description yet\.?", description, flags=re.IGNORECASE):
+        description = ""
+    person = project.created_by or "AI Workbench"
+    text = " ".join([
+        project.project_name or "",
+        description,
+        person,
+        _display_date(project.created_at),
+        _display_date(project.updated_at or project.created_at),
+    ]).lower()
+    if q in text:
+        return True
+    number = re.fullmatch(r"(\d+)\s*(%?)", q)
+    if not number:
+        return False
+    value = int(number.group(1))
+    coverage = round(project.coverage_percent or 0)
+    if number.group(2):
+        return coverage == value
+    return value in {
+        project.total_mappings or project.sttm_count or 0,
+        project.firm_value_count or 0,
+        project.sql_upload_count or 0,
+        coverage,
+    }
+
+
+def _serials_by_creation(records: list[STTMRecord]) -> dict[str, int]:
+    ordered = sorted(records, key=lambda r: (_timestamp(r.created_at), r.sttm_id))
+    return {r.sttm_id: position + 1 for position, r in enumerate(ordered)}
+
+
+def _mapping_status(record: STTMRecord) -> str:
+    normalized = (record.status or "").upper()
+    if normalized in {"COMPLETE", "COMPLETED", "PUBLISHED"}:
+        return "Complete"
+    if normalized == "DRAFT" and not record.mapped_count:
+        return "Draft"
+    return "Partial"
+
+
+def _mapping_creator(record: STTMRecord) -> str:
+    metadata = record.metadata or {}
+
+    def text(key: str) -> str:
+        value = metadata.get(key)
+        return value.strip() if isinstance(value, str) else ""
+
+    if metadata.get("bootstrap_origin") == "project_template" and text("created_by_name"):
+        return text("created_by_name")
+    return text("actor_user_id") or text("created_by") or "AI Workbench"
+
+
+def _mapping_summary(record: STTMRecord) -> str:
+    metadata = record.metadata or {}
+    source_summary = metadata.get("source_summary")
+    if isinstance(source_summary, str) and source_summary:
+        return source_summary
+    if isinstance(record.description, str) and record.description.strip():
+        return record.description
+    target = record.target_table or "Target not selected"
+    rows = "" if record.mapping_count == 1 else "s"
+    bundle = "is linked" if record.semantic_bundle_id else "has not been linked yet"
+    return (
+        f"STTM draft for {target}. {record.mapped_count or 0}/{record.mapping_count or 0} "
+        f"mapped row{rows}; latest semantic bundle {bundle}."
+    )
+
+
+def _mapping_matches(item: STTMListItem, query: str) -> bool:
+    """Search as the Mappings screen did: "#42" is mapping number 42 only; "42" also searches text."""
+    serial = re.fullmatch(r"#?\s*(\d+)", query)
+    if serial:
+        if item.serial == int(serial.group(1)):
+            return True
+        if query.startswith("#"):
+            return False
+    target = item.target_table or "Target not selected"
+    text = " ".join([
+        item.sttm_name or target,
+        target,
+        item.project_name or "",
+        _mapping_summary(item),
+        _mapping_creator(item),
+        _display_date(item.updated_at or item.created_at),
+    ]).lower()
+    return query in text
+
+
+def _sort_mappings(items: list[STTMListItem], sort: str) -> list[STTMListItem]:
+    if sort == "name-asc":
+        return sorted(items, key=lambda i: (i.sttm_name or i.target_table or "Target not selected").lower())
+    if sort == "mapping-no":
+        return sorted(items, key=lambda i: i.serial)
+    return sorted(items, key=lambda i: (_timestamp(i.updated_at or i.created_at), i.serial), reverse=True)

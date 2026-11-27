@@ -7,8 +7,9 @@ import { useEffect, useMemo, useState } from "react";
 import { useRouter } from "next/navigation";
 import NewProjectModal from "./new-project-modal";
 import ProjectCard from "./project-card";
-import ProjectsHeader from "./ProjectsHeader";
-import ProjectsSummaryFooter from "./projects-summary-footer";
+import ProjectsHeader, { type ProjectsView } from "./ProjectsHeader";
+import ProjectsTable from "./projects-table";
+import ProjectsSummaryFooter, { ProjectsSummaryCounts } from "./projects-summary-footer";
 import { type ProjectItem } from "./projects-data";
 import { buildProjectsSummary } from "./project-utils";
 import { PROJECT_CARD_WIDTH } from "./projects-ui-styles";
@@ -17,22 +18,140 @@ import {
   createProjectFromTemplate,
   invalidateProjectSummaries,
   getAllProjectsSummary,
+  getProjectsPage,
+  rememberOpenedProject,
+  rememberProjectRecords,
+  type ProjectsSummaryTotals,
   subscribeProjectMetadata,
   getCachedProjectsSummary,
   projectRecordToItem,
 } from "@/services/projectService";
 import { TOUR_TARGETS } from "@/features/tour/constants/tour-targets";
 
+const VIEW_STORAGE_KEY = "aia-projects-view";
+
+function readSavedView(): ProjectsView {
+  try {
+    return window.localStorage.getItem(VIEW_STORAGE_KEY) === "grid" ? "grid" : "table";
+  } catch {
+    return "table";
+  }
+}
+
 export default function ProjectsPage() {
   const router = useRouter();
   const [initialSummary] = useState(() => getCachedProjectsSummary());
-  const [projects, setProjects] = useState<ProjectItem[]>(() =>
-    (initialSummary?.projects ?? []).map(projectRecordToItem),
-  );
+  const [projects, setProjects] = useState<ProjectItem[]>(() => {
+    rememberProjectRecords(initialSummary?.projects ?? []);
+    return (initialSummary?.projects ?? []).map(projectRecordToItem);
+  });
   const [isLoadingProjects, setIsLoadingProjects] = useState(!initialSummary);
   const [isNewProjectOpen, setIsNewProjectOpen] = useState(false);
+  const [view, setView] = useState<ProjectsView>("table");
 
-  const summary = useMemo(() => buildProjectsSummary(projects), [projects]);
+  // Read the remembered view after mount so the server and client render the same first frame.
+  useEffect(() => setView(readSavedView()), []);
+
+  const changeView = (next: ProjectsView) => {
+    setView(next);
+    try {
+      window.localStorage.setItem(VIEW_STORAGE_KEY, next);
+    } catch {
+      // The choice just isn't remembered.
+    }
+  };
+
+  const openProject = (project: ProjectItem) => {
+    // The project screen shows this project's header straight away from what this screen loaded.
+    rememberOpenedProject(project.id);
+    router.push(`/projects/${encodeURIComponent(project.id)}`);
+  };
+
+  // Search and the list view's pages come from the server (the projects summary API with query params).
+  const [searchQuery, setSearchQuery] = useState("");
+  const [debouncedQuery, setDebouncedQuery] = useState("");
+  const [page, setPage] = useState(0);
+  const [rowsPerPage, setRowsPerPage] = useState(10);
+  const [serverResult, setServerResult] = useState<{
+    key: string;
+    items: ProjectItem[];
+    total: number;
+    totals: ProjectsSummaryTotals;
+  } | null>(null);
+  const [failedKey, setFailedKey] = useState<string | null>(null);
+  const [refreshToken, setRefreshToken] = useState(0);
+  const trimmedQuery = searchQuery.trim();
+
+  // Wait until typing pauses before asking the server; a new search starts on page 1.
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setDebouncedQuery(trimmedQuery);
+      setPage(0);
+    }, trimmedQuery ? 300 : 0);
+    return () => window.clearTimeout(timer);
+  }, [trimmedQuery]);
+
+  // List view: one page per request. Grid view: every match, or the cached full list when not searching.
+  const serverParams = useMemo(() => {
+    if (view === "table") {
+      return { q: debouncedQuery, offset: page * rowsPerPage, limit: rowsPerPage };
+    }
+    return debouncedQuery ? { q: debouncedQuery } : null;
+  }, [view, debouncedQuery, page, rowsPerPage]);
+
+  // Loading means the rows on screen are not yet the answer for the current search/page.
+  const paramsKey = serverParams ? JSON.stringify(serverParams) : null;
+  const searchFailed = paramsKey !== null && failedKey === paramsKey;
+  const isFetchingPage = paramsKey !== null && serverResult?.key !== paramsKey && !searchFailed;
+
+  useEffect(() => {
+    if (!serverParams || !paramsKey) {
+      setServerResult(null);
+      setFailedKey(null);
+      return;
+    }
+    const controller = new AbortController();
+    getProjectsPage(serverParams, controller.signal)
+      .then((result) => {
+        // Rows removed from the last page: step back to a page that still exists.
+        if (result.projects.length === 0 && result.total > 0 && (serverParams.offset ?? 0) > 0) {
+          setPage(Math.max(0, Math.ceil(result.total / rowsPerPage) - 1));
+          return;
+        }
+        setServerResult({
+          key: paramsKey,
+          items: result.projects.map(projectRecordToItem),
+          total: result.total,
+          totals: result.totals,
+        });
+        setFailedKey(null);
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) setFailedKey(paramsKey);
+      });
+    return () => controller.abort();
+  }, [serverParams, paramsKey, refreshToken, rowsPerPage]);
+
+  const isSearching = Boolean(trimmedQuery) && (trimmedQuery !== debouncedQuery || isFetchingPage);
+  // Until the first server page arrives, show the cached list so the screen is never blank.
+  const useLocal = !serverParams || (!serverResult && !debouncedQuery);
+  const visibleProjects = useMemo(() => {
+    if (searchFailed) return [];
+    if (!useLocal) return serverResult?.items ?? [];
+    return view === "table" ? projects.slice(page * rowsPerPage, (page + 1) * rowsPerPage) : projects;
+  }, [searchFailed, useLocal, serverResult, projects, view, page, rowsPerPage]);
+  const totalCount = searchFailed ? 0 : useLocal ? projects.length : serverResult?.total ?? 0;
+  const summary = useMemo(() => {
+    if (!useLocal && serverResult) {
+      return {
+        projectCount: serverResult.totals.project_count,
+        totalMappings: serverResult.totals.total_mappings,
+        complete: serverResult.totals.complete,
+        inProgress: serverResult.totals.in_progress,
+      };
+    }
+    return buildProjectsSummary(projects);
+  }, [useLocal, serverResult, projects]);
 
   useEffect(() => {
     let cancelled = false;
@@ -41,6 +160,8 @@ export default function ProjectsPage() {
     const unsubscribe = subscribeProjectMetadata(() => {
       const summary = getCachedProjectsSummary();
       if (!cancelled && summary) setProjects(summary.projects.map(projectRecordToItem));
+      // Archive/delete/create: read the current server page again.
+      if (!cancelled) setRefreshToken((value) => value + 1);
     });
     getAllProjectsSummary()
       .then(({ projects: records }) => {
@@ -86,7 +207,7 @@ export default function ProjectsPage() {
         idempotency_key: project.bootstrapIdempotencyKey || `project-${Date.now()}`,
       });
       setProjects((current) => [projectRecordToItem(result.project), ...current]);
-      router.push(`/mappings?project=${encodeURIComponent(result.project.project_id)}`);
+      router.push(`/projects/${encodeURIComponent(result.project.project_id)}`);
     } catch (error) {
       invalidateProjectSummaries();
       void getAllProjectsSummary(true).then(result=>setProjects(result.projects.map(projectRecordToItem))).catch(()=>{});
@@ -114,17 +235,46 @@ export default function ProjectsPage() {
           sx={{
             flex: 1,
             minHeight: 0,
-            overflowY: "auto",
+            // Table view keeps the page still and scrolls inside the table instead.
+            ...(view === "table" && totalCount > 0
+              ? { display: "flex", flexDirection: "column", overflowY: "hidden" }
+              : { overflowY: "auto" }),
             px: { xs: 2.5, md: 3.5 },
             py: 2.5,
           }}
         >
           <ProjectsHeader
-            projectCount={summary.projectCount}
-            totalMappings={summary.totalMappings}
+            view={view}
+            onViewChange={changeView}
             onNewProject={() => setIsNewProjectOpen(true)}
+            searchQuery={searchQuery}
+            onSearchChange={setSearchQuery}
+            isSearching={isSearching}
           />
 
+          {view === "table" && totalCount > 0 ? (
+            <ProjectsTable
+              projects={visibleProjects}
+              total={totalCount}
+              page={page}
+              rowsPerPage={rowsPerPage}
+              onPageChange={setPage}
+              onRowsPerPageChange={(size) => {
+                setRowsPerPage(size);
+                setPage(0);
+              }}
+              isLoading={isFetchingPage}
+              onOpen={openProject}
+              summary={
+                <ProjectsSummaryCounts
+                  projectCount={summary.projectCount}
+                  totalMappings={summary.totalMappings}
+                  complete={summary.complete}
+                  inProgress={summary.inProgress}
+                />
+              }
+            />
+          ) : (
           <AiaBox
             data-tour={TOUR_TARGETS.projectsGrid}
             sx={{
@@ -136,7 +286,7 @@ export default function ProjectsPage() {
               pb: 2,
             }}
           >
-            {projects.length === 0 ? (
+            {visibleProjects.length === 0 ? (
               <AiaBox
                 sx={{
                   width: "100%",
@@ -150,10 +300,16 @@ export default function ProjectsPage() {
                   fontSize: 14,
                 }}
               >
-                No saved projects found. Create a project to start saving STTMs.
+                {searchFailed
+                  ? "Projects could not be searched. Try again."
+                  : trimmedQuery
+                    ? isSearching
+                      ? "Searching projects…"
+                      : `No projects match "${trimmedQuery}".`
+                    : "No saved projects found. Create a project to start saving STTMs."}
               </AiaBox>
             ) : (
-              projects.map((project, index) => (
+              visibleProjects.map((project, index) => (
                 <AiaBox
                   key={project.id}
                   sx={{
@@ -165,25 +321,24 @@ export default function ProjectsPage() {
                   <ProjectCard
                     project={project}
                     isTourAnchor={index === 0}
-                    onClick={() => router.push(`/mappings?project=${encodeURIComponent(project.id)}`)}
-                    onHardcodedValues={() =>
-                      router.push(
-                        `/attributes?project_id=${encodeURIComponent(project.id)}&project_name=${encodeURIComponent(project.name)}`,
-                      )
-                    }
+                    onClick={() => openProject(project)}
                   />
                 </AiaBox>
               ))
             )}
           </AiaBox>
+          )}
         </AiaBox>
 
-        <ProjectsSummaryFooter
-          projectCount={summary.projectCount}
-          totalMappings={summary.totalMappings}
-          complete={summary.complete}
-          inProgress={summary.inProgress}
-        />
+        {/* The table view shows these counts beside its pagination instead. */}
+        {view === "table" && totalCount > 0 ? null : (
+          <ProjectsSummaryFooter
+            projectCount={summary.projectCount}
+            totalMappings={summary.totalMappings}
+            complete={summary.complete}
+            inProgress={summary.inProgress}
+          />
+        )}
         <AiaLoadingOverlay open={isLoadingProjects} label="Loading projects…" />
       </AiaBox>
 

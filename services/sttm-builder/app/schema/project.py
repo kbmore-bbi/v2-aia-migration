@@ -128,6 +128,8 @@ class ProjectRecord(BaseModel):
     total_mappings: int = 0
     mapped_count: int = 0
     coverage_percent: float = 0
+    firm_value_count: int = 0
+    sql_upload_count: int = 0
     metadata: dict[str, Any] = Field(default_factory=dict)
     linked_project_ids: list[str] = Field(default_factory=list)
 
@@ -263,6 +265,34 @@ class STTMRecord(BaseModel):
     linked_mapping_ids: list[str] = Field(default_factory=list)
 
 
+class STTMListItem(STTMRecord):
+    """A mapping row in a paged list: its fixed mapping number and its project's name."""
+
+    serial: int = 0
+    project_name: str | None = None
+
+
+class STTMPageTotals(BaseModel):
+    total: int = 0
+    complete: int = 0
+    partial: int = 0
+    draft: int = 0
+
+
+class ProjectOption(BaseModel):
+    project_id: str
+    project_name: str
+
+
+class STTMPageResponse(BaseModel):
+    """One page of mappings, the match count, status totals over all matches, and project choices."""
+
+    items: list[STTMListItem] = Field(default_factory=list)
+    total: int = 0
+    totals: STTMPageTotals = Field(default_factory=STTMPageTotals)
+    projects: list[ProjectOption] = Field(default_factory=list)
+
+
 class ProjectBootstrapResponse(BaseModel):
     project: ProjectRecord
     mappings: list[STTMRecord] = Field(default_factory=list)
@@ -357,8 +387,23 @@ class STTMDetailResponse(BaseModel):
     agent_artifacts: list[dict[str, Any]] = Field(default_factory=list)
 
 
+class ProjectsSummaryTotals(BaseModel):
+    """Totals across every project matching the search, not just the returned page."""
+
+    project_count: int = 0
+    total_mappings: int = 0
+    complete: int = 0
+    in_progress: int = 0
+
+
 class ProjectsSummaryResponse(BaseModel):
-    """All projects and all STTMs returned in a single response to avoid N+1 fetching."""
+    """All projects and all STTMs returned in a single response to avoid N+1 fetching.
+
+    With search/pagination query params, ``projects`` holds one page of the matching
+    projects, ``total`` and ``totals`` describe all matches, and ``sttms`` is empty.
+    """
 
     projects: list[ProjectRecord] = Field(default_factory=list)
     sttms: list[STTMRecord] = Field(default_factory=list)
+    total: int | None = None
+    totals: ProjectsSummaryTotals | None = None
