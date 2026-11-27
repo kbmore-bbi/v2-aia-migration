@@ -240,34 +240,20 @@ function AiAgentPageContent() {
     [sidebarCollapsed, sidebarWidth],
   );
 
+  const projectIdentitySetterRef = useRef(setActiveProjectIdentity);
+  projectIdentitySetterRef.current = setActiveProjectIdentity;
   useEffect(() => {
-    priorProjectRef.current = {
-      projectId: activeProjectId,
-      projectName: activeProjectName,
-    };
+    priorProjectRef.current = { projectId: activeProjectId, projectName: activeProjectName };
     setAgentPageProjectId(GENERAL_PROJECT_VALUE);
-    setActiveProjectIdentity({ projectId: null, projectName: null });
+    projectIdentitySetterRef.current({ projectId: null, projectName: null });
     return () => {
       setAgentPageProjectId(null);
       const prior = priorProjectRef.current;
-      setActiveProjectIdentity({
-        projectId: prior?.projectId ?? null,
-        projectName: prior?.projectName ?? null,
-      });
+      projectIdentitySetterRef.current({ projectId: prior?.projectId ?? null, projectName: prior?.projectName ?? null });
     };
-    // Mount/unmount only: capture prior identity once, then clear agent override on leave.
+    // One page visit owns the override. Store updates can replace the setter.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [setAgentPageProjectId, setActiveProjectIdentity]);
-
-  // After switching project for a history click, select the pending session once scope reloads.
-  useEffect(() => {
-    const pending = pendingSessionRef.current;
-    if (!pending) return;
-    const match = sessions.find((item) => item.id === pending.id);
-    if (!match) return;
-    pendingSessionRef.current = null;
-    handleSelectSession(match);
-  }, [sessions, handleSelectSession]);
+  }, [setAgentPageProjectId]);
 
   const projectOptions = useMemo(
     () => [
@@ -281,6 +267,15 @@ function AiAgentPageContent() {
   );
 
   const selectedProjectId = agentPageProjectId ?? GENERAL_PROJECT_VALUE;
+  useEffect(() => {
+    const pending = pendingSessionRef.current;
+    const expected = selectedProjectId === GENERAL_PROJECT_VALUE ? null : selectedProjectId;
+    if (!pending || browsingProjectId || (pending.projectId ?? null) !== expected
+      || !sendApi.assistantMode || (sendApi.scopeProjectId ?? null) !== expected) return;
+    pendingSessionRef.current = null;
+    handleSelectSession(pending);
+  }, [selectedProjectId, browsingProjectId, sendApi.assistantMode, sendApi.scopeProjectId, handleSelectSession]);
+
   const showEmptyState = !browsingProjectId && !hasUserChatMessages(chatMessages) && !hasConversation;
   const browsingProjectLabel =
     projectOptions.find((option) => option.value === browsingProjectId)?.label ?? "Project";
@@ -304,8 +299,10 @@ function AiAgentPageContent() {
     }
   };
 
+  const projectSenderReady = sendApi.assistantMode != null
+    && (sendApi.scopeProjectId ?? null) === (selectedProjectId === GENERAL_PROJECT_VALUE ? null : selectedProjectId);
   const handleSend = (options?: import("./use-ai-agent-send").AiAgentSendOptions) => {
-    if (send(draft, options)) {
+    if (projectSenderReady && send(draft, options)) {
       setBrowsingProjectId(null);
       setDraft("");
     }
@@ -353,24 +350,15 @@ function AiAgentPageContent() {
     setDraft("");
   };
 
-  const [newChatRevision,setNewChatRevision] = useState(0);
-  const [pendingNewChatProject,setPendingNewChatProject] = useState<string|null>(null);
-  useEffect(()=>{
-    if(pendingNewChatProject===null || selectedProjectId!==pendingNewChatProject)return;
-    handleNewChat();
-    setNewChatRevision(value=>value+1);
-    setPendingNewChatProject(null);
-  },[pendingNewChatProject,selectedProjectId,handleNewChat]);
+  const [newChatRevision, setNewChatRevision] = useState(0);
   const handleNewChatUnderProject = (projectId: string) => {
     pendingSessionRef.current = null;
+    pendingSendRef.current = null;
+    // Save the current chat in its own scope before switching projects.
+    handleNewChat();
+    if (projectId !== selectedProjectId) applyProjectSelection(projectId);
+    setNewChatRevision((value) => value + 1);
     setBrowsingProjectId(null);
-    if (projectId !== selectedProjectId) {
-      // Save/clear the old conversation while its original project scope is
-      // still installed. The effect initializes the blank chat after switching.
-      handleNewChat();
-      applyProjectSelection(projectId);
-    }
-    setPendingNewChatProject(projectId);
     setDraft("");
   };
 
@@ -379,7 +367,7 @@ function AiAgentPageContent() {
     chatSession: StoredChatSession,
   ) => {
     setBrowsingProjectId(null);
-    if (projectId === selectedProjectId) {
+    if (projectId === selectedProjectId && !browsingProjectId && projectSenderReady) {
       handleSelectSession(chatSession);
       return;
     }
@@ -725,6 +713,7 @@ function AiAgentPageContent() {
                     options={executionOptions}
                     onOptionsChange={setExecutionOptions}
                     loading={isLoading}
+                    disabled={!projectSenderReady}
                     placement="centered"
                   />
                 </AiAgentEmptyState>
@@ -741,6 +730,7 @@ function AiAgentPageContent() {
             options={executionOptions}
             onOptionsChange={setExecutionOptions}
             loading={isLoading}
+            disabled={!projectSenderReady}
           />
         ) : null}
       </AiaBox>

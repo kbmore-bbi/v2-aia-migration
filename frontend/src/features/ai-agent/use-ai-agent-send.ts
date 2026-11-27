@@ -24,6 +24,12 @@ export type AiAgentSendApi = {
   scopeProjectId?: string | null;
   isRunning?: boolean;
   inputBlocked?: boolean;
+  canQueue?: boolean;
+  waitingForAnswer?: boolean;
+  queueMessage?: (message: string, mode: 'queue' | 'steer', options: AiAgentSendOptions) => Promise<void>;
+  removeQueuedMessage?: (id: string) => Promise<void>;
+  pendingMessages?: import('@/services/migrationAgentService').PendingDeepMessage[];
+  inboxError?: string | null;
   deepAvailable?: boolean;
   assistantMode?: "quick" | "deep";
   onAssistantModeChange?: (mode: "quick" | "deep") => void;

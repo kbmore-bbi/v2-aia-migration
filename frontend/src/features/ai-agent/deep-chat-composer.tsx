@@ -70,6 +70,7 @@ type AiChatComposerProps = {
     running?: boolean;
     cancelling?: boolean;
     onCancel?: () => void;
+    onQueue?: (mode: "queue" | "steer") => Promise<void>;
     disabled?: boolean;
     loading?: boolean;
     // The Deep Agent supervisor's latest context usage, shown as a ring.
@@ -96,6 +97,7 @@ export function AiChatComposer({
     running = false,
     cancelling = false,
     onCancel,
+    onQueue,
     disabled = false,
     loading = false,
     contextUsage = null,
@@ -190,7 +192,14 @@ export function AiChatComposer({
         onChange(nextValue);
     };
 
-    const canSend = !loading && !disabled && !listening && value.trim().length > 0;
+    const [queueBusy, setQueueBusy] = useState(false);
+    const canSend = (!loading || Boolean(onQueue)) && !disabled && !queueBusy && !listening && value.trim().length > 0;
+    const queue = async (mode: 'queue' | 'steer') => {
+        if (!onQueue || !canSend) return;
+        setQueueBusy(true);
+        try { await onQueue(mode); }
+        finally { setQueueBusy(false); }
+    };
     const canAttach = deepAgentAvailable && Boolean(onAttachFile) && !attachmentUploading && !running && !disabled && !loading;
     const selectedEffort = effort === 'auto' ? 'medium' : effort;
     const effortIndex = EFFORT_OPTIONS.findIndex((option) => option.value === selectedEffort);
@@ -218,11 +227,11 @@ export function AiChatComposer({
                     onKeyDown={(event) => {
                         if (event.key === 'Enter' && !event.shiftKey) {
                             event.preventDefault();
-                            if (canSend) onSend();
+                            if (canSend) { if (onQueue) void queue('queue'); else onSend(); }
                         }
                     }}
                     placeholder="Ask a question or describe a migration…"
-                    disabled={disabled || loading}
+                    disabled={disabled || queueBusy || (loading && mode !== "deep")}
                     fullWidth
                     sx={{
                         width: '100%',
@@ -291,6 +300,7 @@ export function AiChatComposer({
                             }}
                         />
 
+                    {mode === 'deep' && contextUsage ? <ContextMeter usage={contextUsage} /> : null}
                         <AiaSelect
                             value={mode ?? 'quick'}
                             options={deepAgentAvailable ? MODE_OPTIONS : QUICK_MODE_OPTION}
@@ -310,7 +320,6 @@ export function AiChatComposer({
                     </AiaStack>
 
                     <AiaStack direction="row" spacing={0.5} sx={{ alignItems: 'center', minWidth: 0, ml: 'auto !important' }}>
-                    {mode === 'deep' && contextUsage ? <ContextMeter usage={contextUsage} /> : null}
                     {mode === 'deep' ? <AiaBox component="button" type="button"
                         aria-label={`Model ${shownModel}, effort ${EFFORT_OPTIONS[effortIndex]?.label ?? 'Medium'}`}
                         aria-haspopup="dialog"
@@ -330,6 +339,10 @@ export function AiChatComposer({
                         sx={{ width: 38, height: 38, color: listening ? '#dc2626' : '#64748b', borderRadius: '50%', '&:hover': { backgroundColor: '#f1f5f9' } }}>
                         {listening ? <StopCircleOutlinedIcon sx={{ fontSize: 22 }} /> : <MicNoneOutlinedIcon sx={{ fontSize: 22 }} />}
                     </AiaIconButton>
+                    {onQueue && running && <AiaButton size="small" onClick={() => void queue('steer')}
+                        disabled={!canSend} sx={{ textTransform: 'none' }}>Steer</AiaButton>}
+                    {onQueue && <AiaButton size="small" variant="outlined" onClick={() => void queue('queue')}
+                        disabled={!canSend} sx={{ textTransform: 'none' }}>Queue message</AiaButton>}
                     {running && onCancel ? (
                         <AiaButton
                             size="small"
@@ -340,7 +353,7 @@ export function AiChatComposer({
                         >
                             {cancelling ? 'Stopping…' : 'Stop'}
                         </AiaButton>
-                    ) : (
+                    ) : !onQueue ? (
                         <AiaIconButton
                             size="small"
                             aria-label="Send message"
@@ -366,7 +379,7 @@ export function AiChatComposer({
                         >
                             <NorthIcon sx={{ fontSize: 22 }} />
                         </AiaIconButton>
-                    )}
+                    ) : null}
                     </AiaStack>
                 </AiaStack>
             </AiaPaper>

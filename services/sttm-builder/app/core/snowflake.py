@@ -750,7 +750,14 @@ class SnowflakeClient:
         return rest_session_context_from_session(self._session)
 
     def close(self) -> None:
-        self._session.close()
+        try:
+            self._session.close()
+        except Exception as error:
+            if getattr(error, "error_code", None) != "1405" or not is_expired_snowflake_session(error):
+                raise
+            # The server has already expired this session. Discarding it must
+            # allow a new caller lease and must not replace an earlier error.
+            logger.info("Discarded an expired Snowflake session during close")
 
 
 def get_local_transaction_pool(settings: Settings, role: str | None,

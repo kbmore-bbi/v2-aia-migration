@@ -265,3 +265,50 @@ def test_exact_contract_batch_does_not_require_redundant_catalog_search():
     assert inspect.call_count==1
     assert tool.invoke({'table_fqns':['OTHER.SC.LOAN']})['error_code']=='unverified_evidence_selection'
     assert inspect.call_count==1
+
+
+def test_schema_only_lookup_resolves_visible_databases_and_keeps_ambiguity():
+    w=workbench()
+    w._session.sql.return_value.collect.side_effect=[
+        [{'database_name':'A','name':'DW_OPS'},{'database_name':'B','name':'DW_OPS'},
+         {'database_name':'A','name':'DW_OPS_OTHER'}],
+        [{'TABLE_CATALOG':'A','TABLE_SCHEMA':'DW_OPS','TABLE_NAME':'LOAN_INCOME'}],
+        [{'TABLE_CATALOG':'B','TABLE_SCHEMA':'DW_OPS','TABLE_NAME':'LOAN_INCOME'}],
+    ]
+    result=discover(w,['loan income'],8,schema='dw_ops')
+    assert result.status=='succeeded'
+    assert len(result.data['candidates'])==2
+    assert w._session.sql.call_args_list[0].args[0]=='SHOW SCHEMAS IN ACCOUNT LIMIT 1000'
+    assert all('TABLES IN ACCOUNT' not in c.args[0] for c in w._session.sql.call_args_list)
+    assert all('DW_OPS_OTHER' not in str(c) for c in w._session.sql.call_args_list[1:])
+
+
+def test_explicit_prompt_schema_repairs_model_database_argument_only_after_catalog_resolution():
+    w=workbench()
+    w._session.sql.return_value.collect.side_effect=[
+        [{'database_name':'BUSINESS_DB','name':'DW_OPS'}],
+        [{'TABLE_CATALOG':'BUSINESS_DB','TABLE_SCHEMA':'DW_OPS','TABLE_NAME':'LOAN_INCOME'}],
+    ]
+    result=discover(w,['loan income'],8,database='dw_ops',context={'prompt':'Use target in dw_ops schema'})
+    assert result.status=='succeeded'
+    assert result.data['candidates']==['"BUSINESS_DB"."DW_OPS"."LOAN_INCOME"']
+    assert '"BUSINESS_DB".INFORMATION_SCHEMA.TABLES' in w._session.sql.call_args.args[0]
+    assert all('"DW_OPS".INFORMATION_SCHEMA' not in c.args[0] for c in w._session.sql.call_args_list)
+
+
+def test_schema_only_lookup_keeps_declared_authorization_and_quoted_case():
+    w=workbench()
+    result=discover(w,['loan'],8,schema='"Mixed.Schema"',context={'authorized_schemas':['"Allowed"."Mixed.Schema"']})
+    assert result.status=='succeeded'
+    assert w._session.sql.call_count==1
+    assert '"Allowed".INFORMATION_SCHEMA' in w._session.sql.call_args.args[0]
+    assert w._session.sql.call_args.kwargs['params'][0]=='Mixed.Schema'
+
+
+def test_schema_inventory_failure_is_not_empty_discovery():
+    error=RuntimeError('secret');error.sql_error_code=630;error.sfqid='scope-timeout'
+    w=workbench(error=error)
+    result=discover(w,['loan'],8,schema='DW_OPS')
+    assert result.status=='failed' and result.error_code=='catalog_scope_discovery_failed'
+    assert result.data['diagnostics']['query_id']=='scope-timeout'
+    assert 'secret' not in str(result)

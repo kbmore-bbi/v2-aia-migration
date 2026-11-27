@@ -162,7 +162,7 @@ function selectedColumns(groups: ColumnGroup[] = []): Record<string, string[]> {
   );
 }
 
-function relationshipItems(relationships: JoinConfig[] = []): RelationshipContextItem[] {
+export function relationshipItems(relationships: JoinConfig[] = []): RelationshipContextItem[] {
   return relationships.flatMap((relationship) => {
     const leftTable = tableRefFromQualifiedName(relationship.leftTableId);
     const rightTable = tableRefFromQualifiedName(relationship.rightTableId);

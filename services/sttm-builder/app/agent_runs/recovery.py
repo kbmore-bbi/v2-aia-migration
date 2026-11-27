@@ -49,5 +49,5 @@ def can_resume(run) -> bool:
     # Legacy Snowpark wrappers recorded 1304 instead of the underlying error.
     if code == '1304' and 'too long' in detail and 'truncated' in detail:
         return False
-    return (run.status is RunStatus.FAILED and run.resume_attempt < getattr(getattr(run, "policy", None), "max_resume_attempts", 1)
+    return (run.status is RunStatus.FAILED and run.resume_attempt < getattr(run,"max_resume_attempts",getattr(getattr(run, "policy", None), "max_resume_attempts", 1))
             and not run.cancel_requested_at and code not in PERMANENT_FAILURES)

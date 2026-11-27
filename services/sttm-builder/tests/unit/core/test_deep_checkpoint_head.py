@@ -129,3 +129,17 @@ def test_latest_plan_restore_is_not_limited_by_activity_page_or_foreign_turn():
     assert repository.latest_event_by_type('run', 'plan.updated', turn_id=None) is None
     assert repository.latest_event_by_type('another-run', 'plan.updated', turn_id='current') is None
     assert old.event_id != current.event_id
+
+
+def test_latest_native_event_uses_turn_identity_from_existing_event_payload():
+    from app.agent_runs.repository import SnowflakeAgentRunRepository
+    calls=[]
+    class Session:
+        def sql(self,query,params):calls.append((query,params));return self
+        def collect(self):return []
+    repository=SnowflakeAgentRunRepository(Session(),database='D',schema='S')
+    assert repository.latest_event_by_type('R','plan.updated',turn_id='T') is None
+    query,params=calls[0]
+    assert 'EVENT_DATA:turn_id' in query
+    assert '(TURN_ID=' not in query
+    assert params==['R','plan.updated','T']

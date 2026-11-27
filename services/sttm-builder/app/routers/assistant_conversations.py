@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import logging
 import json
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 from uuid import uuid4
+
+from pydantic import BaseModel, Field
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 
@@ -23,12 +25,13 @@ from app.agent_runs.models import (
 )
 from app.agent_runs.repository import SnowflakeAgentRunRepository
 from app.agent_runs.service import AgentRunService
-from app.api.deps import get_conversation_service, get_project_service, get_snowflake_client
+from app.api.deps import get_conversation_service, get_project_service, get_snowflake_client, get_upload_snowflake_client
 from app.assistant_conversations import (
     AssistantConversation,
     AssistantTurn,
     ConversationCreateRequest,
     ConversationUpdateRequest,
+    ConversationTitleRequest,
     ConversationDetail,
     ConversationRunSummary,
     ConversationTurnRequest,
@@ -127,7 +130,7 @@ def list_conversations(request: Request,
 
 @router.post("/import", response_model=ApiResponseEnvelope[dict[str, Any]])
 def import_legacy_quick_history(request: Request, body: LegacyConversationImportRequest,
-                                client: Annotated[SnowflakeClient, Depends(get_snowflake_client)],
+                                client: Annotated[SnowflakeClient, Depends(get_upload_snowflake_client)],
                                 settings: Annotated[Settings, Depends(get_settings)]):
     """One-time idempotent browser-history upload; local deletion is never requested."""
     user_id, tenant_id, _ = _identity(request)
@@ -163,6 +166,29 @@ def import_legacy_quick_history(request: Request, body: LegacyConversationImport
     )
 
 
+@router.post("/{conversation_id}/suggest-title", response_model=ApiResponseEnvelope[AssistantConversation])
+def suggest_conversation_title(request: Request, conversation_id: str, body: ConversationTitleRequest,
+                               client: Annotated[SnowflakeClient, Depends(get_upload_snowflake_client)],
+                               settings: Annotated[Settings, Depends(get_settings)]):
+    user_id, tenant_id, _ = _identity(request)
+    conversations, runs = _repositories(client, settings)
+    current = _require_conversation(conversations, conversation_id, user_id, tenant_id)
+    if current.title != body.expected_title or current.status != "ACTIVE":
+        return build_response_envelope(operation="assistant_conversations.title", request=request, data=current)
+    turns = conversations.list_turns(conversation_id, limit=12)
+    if any(turn.metadata.get("chat_title_manual") or turn.metadata.get("chat_title_ai") == current.title for turn in turns):
+        return build_response_envelope(operation="assistant_conversations.title", request=request, data=current)
+    first = next((turn.message for turn in turns if turn.role == "user"), "")
+    if not first:
+        rows = runs.list_conversation_restore_rows(conversation_id, user_id, tenant_id)
+        first = next((row.get("PROMPT") or "" for row in reversed(rows) if row.get("PROMPT")), "")
+    from app.assistant_chat_title import suggest_title, is_automatic_title
+    title = suggest_title(client.session, settings, first) if is_automatic_title(current.title, first) else None
+    updated = conversations.save_suggested_title(conversation_id, title, current.title,
+        user_id=user_id, tenant_id=tenant_id) if title else current
+    return build_response_envelope(operation="assistant_conversations.title", request=request, data=updated or current)
+
+
 @router.get("/{conversation_id}", response_model=ApiResponseEnvelope[ConversationDetail])
 def get_conversation(request: Request, conversation_id: str,
                      client: Annotated[SnowflakeClient, Depends(get_snowflake_client)],
@@ -178,7 +204,9 @@ def get_conversation(request: Request, conversation_id: str,
             resume_attempt=int(row.get("RESUME_ATTEMPT") or 0),
             run_revision=int(row.get("RUN_REVISION") or 0),
             error_code=row.get("ERROR_CODE"), safe_error=row.get("SAFE_ERROR"),
-            prompt=row.get("PROMPT") or "", created_at=row["CREATED_AT"], updated_at=row["UPDATED_AT"],
+            prompt=row.get("PROMPT") or "", cancel_requested_at=row.get("CANCEL_REQUESTED_AT"),
+            max_resume_attempts=int(row.get("MAX_RESUME_ATTEMPTS") or 1),
+            created_at=row["CREATED_AT"], updated_at=row["UPDATED_AT"],
         )
         for row in restore_rows
     ]
@@ -285,11 +313,128 @@ def delete_conversation(request: Request, conversation_id: str,
     )
 
 
+class PendingMessageRequest(BaseModel):
+    run_id: str
+    message_id: str = Field(pattern=r"^[a-zA-Z0-9_-]{1,80}$")
+    mode: Literal["queue", "steer"]
+    turn: ConversationTurnRequest
+
+
+def _inbox_view(rows):
+    return [{"id": row.turn_id, "message": row.message, "run_id": row.run_id,
+             "mode": row.metadata.get("mode"), "status": row.metadata.get("delivery")}
+            for row in rows]
+
+
+@router.get("/{conversation_id}/pending-messages")
+def list_pending_messages(request: Request, conversation_id: str,
+                          client: Annotated[SnowflakeClient, Depends(get_snowflake_client)],
+                          settings: Annotated[Settings, Depends(get_settings)]):
+    user_id, tenant_id, _ = _identity(request)
+    conversations, _ = _repositories(client, settings)
+    _require_conversation(conversations, conversation_id, user_id, tenant_id)
+    return build_response_envelope(operation="assistant_conversations.inbox.list", request=request,
+                                   data=_inbox_view(conversations.pending_messages(conversation_id)))
+
+
+@router.post("/{conversation_id}/pending-messages")
+def queue_pending_message(request: Request, conversation_id: str, body: PendingMessageRequest,
+                          client: Annotated[SnowflakeClient, Depends(get_snowflake_client)],
+                          settings: Annotated[Settings, Depends(get_settings)]):
+    user_id, tenant_id, actor = _identity(request)
+    conversations, runs = _repositories(client, settings)
+    conversation = _require_conversation(conversations, conversation_id, user_id, tenant_id)
+    run = runs.get_run(body.run_id)
+    if (conversation.mode.value != "deep" or not run
+            or run.request.conversation_id != conversation_id
+            or run.actor.user_id != user_id or run.actor.tenant_id != tenant_id
+            or run.actor.effective_role != actor.effective_role):
+        raise HTTPException(status_code=404, detail="Deep run not found in this conversation")
+    pending = conversations.pending_messages(conversation_id)
+    if len(pending) >= 20 and all(item.idempotency_key != body.message_id for item in pending):
+        raise HTTPException(status_code=409, detail="This conversation already has 20 pending messages")
+    # Keep the request payload, but bind project scope to the saved conversation.
+    turn = body.turn.model_copy(update={"project_id": conversation.project_id})
+    conversations.put_pending_message(conversation_id, run.run_id, body.message_id, body.mode, turn,
+                                      effective_role=actor.effective_role)
+    return build_response_envelope(operation="assistant_conversations.inbox.queue", request=request,
+                                   data=_inbox_view(conversations.pending_messages(conversation_id)))
+
+
+@router.delete("/{conversation_id}/pending-messages/{message_id}")
+def remove_pending_message(request: Request, conversation_id: str, message_id: str,
+                           client: Annotated[SnowflakeClient, Depends(get_snowflake_client)],
+                           settings: Annotated[Settings, Depends(get_settings)]):
+    user_id, tenant_id, _ = _identity(request)
+    conversations, _ = _repositories(client, settings)
+    _require_conversation(conversations, conversation_id, user_id, tenant_id)
+    if not conversations.transition_pending_message(conversation_id, message_id, "pending", "removed"):
+        raise HTTPException(status_code=409, detail="The message has already been claimed or removed")
+    return build_response_envelope(operation="assistant_conversations.inbox.remove", request=request,
+                                   data=_inbox_view(conversations.pending_messages(conversation_id)))
+
+
+@router.post("/{conversation_id}/pending-messages/deliver")
+def deliver_pending_message(request: Request, conversation_id: str,
+                            client: Annotated[SnowflakeClient, Depends(get_snowflake_client)],
+                            settings: Annotated[Settings, Depends(get_settings)],
+                            quick_service: Annotated[ConversationService, Depends(get_conversation_service)]):
+    user_id, tenant_id, actor = _identity(request)
+    conversations, runs = _repositories(client, settings)
+    _require_conversation(conversations, conversation_id, user_id, tenant_id)
+    latest = runs.get_latest_run_for_conversation(conversation_id, user_id, tenant_id)
+    rows = conversations.pending_messages(conversation_id)
+    def response(data=None):
+        return build_response_envelope(operation="assistant_conversations.inbox.deliver", request=request, data=data)
+    if not rows or not latest or latest.status not in {RunStatus.COMPLETED, RunStatus.READY_FOR_REVIEW,
+                                                       RunStatus.COMPLETED_WITH_REVIEW_ITEMS}:
+        return response()
+    AgentRunService._assert_owner(latest, actor)
+    if any(item.status.value == "OPEN" and item.interrupt_id and item.blocking
+           for item in runs.list_review_items(latest.run_id)):
+        return response()
+    pending = rows[0]
+    if pending.metadata.get("effective_role", actor.effective_role) != actor.effective_role:
+        raise HTTPException(status_code=409, detail="Return to the original Snowflake role to send this queued message")
+    state = pending.metadata.get("delivery")
+    if state == "steering":
+        # No supervisor will claim this after a successful terminal boundary.
+        if not conversations.transition_pending_message(conversation_id, pending.turn_id, "steering", "pending"):
+            return response()
+        state = "pending"
+    key = f"delivery:{pending.turn_id}"
+    if state == "submitting":
+        saved = conversations.find_turn_by_idempotency(conversation_id, key)
+        if saved and saved.metadata.get("execution_path"):
+            conversations.transition_pending_message(conversation_id, pending.turn_id, "submitting", "submitted")
+        return response()
+    if not conversations.transition_pending_message(conversation_id, pending.turn_id, "pending", "submitting"):
+        return response()
+    body = ConversationTurnRequest.model_validate({**pending.metadata["turn"], "idempotency_key": key})
+    # The same authenticated turn entry point performs intent routing and all
+    # run authorization. A lost acknowledgement is reconciled by durable ID.
+    try:
+        delivered = _submit_turn(request, conversation_id, body, client, settings, quick_service,
+                                 queued_follow_up=True)
+    except Exception:
+        # Only release a claim if there is no evidence that the ordinary
+        # turn accepted it. A partially persisted turn needs reconciliation.
+        if conversations.find_turn_by_idempotency(conversation_id, key) is None:
+            conversations.transition_pending_message(conversation_id, pending.turn_id, "submitting", "pending")
+        raise
+    conversations.transition_pending_message(conversation_id, pending.turn_id, "submitting", "submitted")
+    return response(delivered.data)
+
+
 @router.post("/{conversation_id}/turns", status_code=202, response_model=ApiResponseEnvelope[ConversationTurnResponse])
 def submit_turn(request: Request, conversation_id: str, body: ConversationTurnRequest,
                 client: Annotated[SnowflakeClient, Depends(get_snowflake_client)],
                 settings: Annotated[Settings, Depends(get_settings)],
                 quick_service: Annotated[ConversationService, Depends(get_conversation_service)]):
+    return _submit_turn(request, conversation_id, body, client, settings, quick_service)
+
+
+def _submit_turn(request, conversation_id, body, client, settings, quick_service, *, queued_follow_up=False):
     if not settings.assistant_intent_routing_v1:
         raise HTTPException(status_code=503, detail="Assistant intent routing is not enabled")
     user_id, tenant_id, actor = _identity(request)
@@ -313,6 +458,8 @@ def submit_turn(request: Request, conversation_id: str, body: ConversationTurnRe
         return build_response_envelope(operation="assistant_conversations.turns.create", request=request, data=data)
 
     latest = run_repository.get_latest_run_for_conversation(conversation_id, user_id, tenant_id)
+    if latest and latest.status in {RunStatus.QUEUED, RunStatus.INTAKE, RunStatus.PLANNING, RunStatus.EXECUTING, RunStatus.VALIDATING}:
+        raise HTTPException(status_code=409, detail="Queue this message or steer the active Deep run")
     intent = resolve_assistant_intent(
         body.message, latest_run=latest, mode=conversation.mode
     )
@@ -333,6 +480,8 @@ def submit_turn(request: Request, conversation_id: str, body: ConversationTurnRe
                 classified.label, latest_run=latest, fallback=intent)
             intent_metadata = {"intent_source": "model", "intent_label": classified.label,
                                "intent_confidence": classified.confidence, "intent_latency_ms": classified.latency_ms}
+    if queued_follow_up and intent is AssistantIntent.ANSWER_INTERRUPT:
+        intent = AssistantIntent.NEW_MIGRATION_TASK
     deep_mode = str(getattr(conversation.mode, "value", conversation.mode)) == "deep"
     # Greetings and "what can you do" have a complete local answer; starting a
     # durable supervisor run for them only adds queue, login, and model latency.

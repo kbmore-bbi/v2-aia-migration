@@ -58,6 +58,21 @@ const deferred=()=>{let resolve;const promise=new Promise(r=>resolve=r);return {
  await service.autosaveSttm('m',{workspace_snapshot:{mapping_rows:[{status:'UNMAPPED'}]}});
  otherRead.resolve({sttm:{sttm_id:'concurrent-other',last_snapshot_id:'other'},latest_snapshot:{},sources:[],mapping_rows:[]});
  await unrelated; // An autosave must not invalidate a different mapping's read.
+ const oldDetail=deferred(), newDetail=deferred();
+ getHandler=url=>url.includes('force_refresh')?newDetail.promise:oldDetail.promise;
+ const superseded=service.getSttm('refreshing');
+ const replacement=service.getSttm('refreshing',{forceRefresh:true});
+ const currentDetail={sttm:{sttm_id:'refreshing',last_snapshot_id:'new'},latest_snapshot:{},sources:[],mapping_rows:[]};
+ oldDetail.resolve(detail);
+ newDetail.resolve(currentDetail);
+ assert.deepEqual(await Promise.all([superseded,replacement]),[currentDetail,currentDetail]);
+ const interrupted=deferred(), beforeRetry=calls.length;
+ getHandler=url=>url.includes('force_refresh')?currentDetail:interrupted.promise;
+ const retry=service.getSttm('metadata-reload');
+ service.invalidateProjectMetadataCache();
+ interrupted.resolve(detail);
+ assert.equal(await retry,currentDetail);
+ assert.equal(calls.length,beforeRetry+2,'same-session invalidation triggers one fresh read');
  const late=deferred();getHandler=()=>late.promise;const request=service.getSttm('late');scope.setCacheIdentity('bob:VIEWER');late.resolve(detail);await assert.rejects(request,/Session changed/);assert.equal(service.getCachedProjectsSummary(),null);
  getHandler=()=>({projects:[{project_id:'bob'}],sttms:[]});assert.equal((await service.getAllProjectsSummary()).projects[0].project_id,'bob');
  scope.setCacheIdentity(null);assert.equal(service.getCachedProjectsSummary(),null);assert.equal(values.size,0);

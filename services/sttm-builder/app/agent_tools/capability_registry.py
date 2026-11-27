@@ -440,6 +440,12 @@ class CapabilityRegistry:
                     variants=proposals.setdefault(target,[])
                     if list(sources) not in variants:variants.append(list(sources))
             payload={key:data.get(key) for key in ('project_id','sttm_id','version','section','offset','records','sources','mapping_sql')}
+        elif name in {'list_projects','search_precedents'}:
+            # New relevant project identities are evidence; reordered repeats
+            # or changed narration must not renew the progress allowance.
+            projects = data.get('projects') or []
+            payload = sorted({str(v.get('project_id')) for v in projects
+                              if isinstance(v,dict) and v.get('project_id')}) or None
         elif name=='get_project_context' and data.get('project'):
             payload=data.get('project')
         elif name in {'retrieve_fir_evidence','read_stored_semantic_context','workbench_rag'}:
@@ -461,7 +467,7 @@ class CapabilityRegistry:
         resolution=getattr(self,'_source_resolution',None) or {}
         if resolution.get('resolution') in {'ambiguous','unresolved'}:
             return 'Use the source-estate options already returned. Ask only about the genuine ambiguity; if none were verified, report the missing database/schema. Do not repeat discovery or validate a placeholder plan.'
-        if resolution.get('resolution')=='resolved' and not self._prepared_plan_candidate:
+        if resolution.get('resolution')=='resolved' and not dict(dict(self._prepared_plan_candidate or {}).get('source_preparation') or {}).get('driving_source'):
             return ('Source scope is resolved. Reuse the returned saved graph/SQL, inspect its exact current source and target contracts, '
                     'then call prepare_migration_evidence with those verified sources and target. Submit the resulting complete plan '
                     'through validate_migration_plan. Do not repeat project lookup, scope discovery or SQL section reads already supplied.')
@@ -785,6 +791,103 @@ class CapabilityRegistry:
                         {"trace_id": f"multi-target-joins:{target}", "kind": "decision", "label": "Settle joins per target",
                          "details": {"target": target, **resolution}})
         return {**validation, "join_resolution": resolution}
+
+    def verify_retained_source_designs(self, target: str, review: dict) -> list[dict]:
+        """Check historical candidates using the same scoped contract tool as the agent."""
+        from app.agent_tools.source_orientation import internal_tables
+
+        if self._workbench is None:
+            return []
+        context = self._context_provider()
+        settings = getattr(self._workbench, '_settings', None)
+        internal = internal_tables(settings) if settings else set()
+        target = normalize_fqn(target)
+        eligible = lambda table: (
+            table != target and tuple(identifier_parts(table)) not in internal
+            and self._within_authorized_table_scope(table, context)
+        )
+        designs = []
+        for lead in list(review.get('precedents') or [])[:5]:
+            driver = normalize_fqn(lead.get('driver'))
+            if not eligible(driver) or lead.get('unresolved_sql_binding'):
+                continue
+            dependencies = {}
+            for columns in (lead.get('column_lineage') or {}).values():
+                for column in columns:
+                    parts = identifier_parts(column)
+                    if len(parts) == 4:
+                        from app.agent_tools.catalog_discovery import quote_identifier
+                        table = normalize_fqn('.'.join(map(quote_identifier, parts[:3])))
+                        dependencies.setdefault(table, set()).add(parts[3])
+            tables = list(dict.fromkeys([driver, *[normalize_fqn(t) for t in lead.get('source_tables') or []], *dependencies]))
+            if not all(eligible(table) for table in tables):
+                continue
+            designs.append((lead, tables, dependencies))
+        if not designs:
+            return []
+        limit = int(getattr(settings, 'migration_agent_contract_batch_limit', 8))
+        tables = list(dict.fromkeys(table for _, group, _ in designs for table in group))
+        checks = dict(self._recovery_state.get('source_design_checks', {}))
+        wanted = [table for table in tables if table not in checks][:limit]
+        if wanted:
+            inspect = next(tool for tool in self.tools() if tool.name == 'inspect_table_contracts_batch')
+            result = inspect.invoke({'table_fqns': wanted})
+            contracts = {normalize_fqn(row.get('table')): row for row in (result.get('data') or {}).get('contracts', [])}
+            failures = {normalize_fqn(row.get('table')): row for row in (result.get('data') or {}).get('failures', [])}
+            for table in wanted:
+                contract = contracts.get(table)
+                failure = failures.get(table, {})
+                checks[table] = {
+                    'status': 'verified' if contract else 'inconclusive' if failure.get('category') == 'timeout' else 'unavailable',
+                    'columns': list((contract or {}).get('columns') or []),
+                }
+            self._recovery_state = {**self._recovery_state, 'source_design_checks': checks}
+            self._save_discovery_state()
+        verified = []
+        for lead, group, dependencies in designs:
+            if not all(checks.get(table, {}).get('status') == 'verified'
+                       and dependencies.get(table, set()).issubset(set(checks[table]['columns'])) for table in group):
+                continue
+            verified.append({
+                'sttm_id': str(lead.get('sttm_id') or ''),
+                'project_id': str(lead.get('project_id') or ''),
+                'project_name': lead.get('project_name') or lead.get('sttm_name'),
+                'tables': group,
+                'published': str(lead.get('sttm_status') or '').upper() == 'PUBLISHED',
+                'working_copy': bool(lead.get('working_copy')),
+                'strength': (int(bool(lead.get('has_mapping_sql'))), int(bool(lead.get('linked_project'))),
+                             len(lead.get('column_lineage') or {}), int(lead.get('relationship_count') or 0)),
+            })
+        ordered = sorted(verified, key=lambda item: item['strength'], reverse=True)
+        unique = {}
+        for item in ordered:
+            unique.setdefault((item['tables'][0], tuple(sorted(item['tables'][1:]))), item)
+        return list(unique.values())[:2]
+
+    def prepare_verified_source_design(self, target: str, design: dict) -> dict | None:
+        prepare = getattr(self, '_prepare_evidence', None)
+        if not callable(prepare):
+            return None
+        # On resume, the server's authorized contract receipts are durable
+        # while the catalog picker is rebuilt. Reintroduce only the offered
+        # design's exact verified identities. Preparation checks them again.
+        checks = self._recovery_state.get('source_design_checks', {})
+        context = self._context_provider()
+        tables = design['tables']
+        if any(checks.get(table, {}).get('status') != 'verified'
+               or not self._within_authorized_table_scope(table, context) for table in tables):
+            return None
+        if not self._within_authorized_table_scope(target, context):
+            return None
+        with self._catalog_lock:
+            self._catalog_candidates.update([target, *tables])
+        project_id = design.get('project_id')
+        self._recovery_state = {**self._recovery_state, 'selected_source_design': {
+            'target': target, 'driver': tables[0], 'sources': sorted(tables), 'project_id': project_id,
+        }}
+        self._save_discovery_state()
+        return prepare(source_tables=tables, target_table=target,
+                       precedent_project_ids=[project_id] if project_id else [])
 
     def prepare_evidence_from_precedent_design(self) -> dict[str, Any] | None:
         """Host fallback after a stalled source decision: use the precedent's design on current tables.
@@ -1312,7 +1415,7 @@ class CapabilityRegistry:
             return self._execute('create_project_setup', run, safe_input={'project_name':project_name,'template_id':template_id})
 
         def search_catalog(search_term: str, limit: int = 10, database: str | None = None, schema: str | None = None) -> dict[str, Any]:
-            """Search scoped caller-visible metadata. Supply database/schema or an exact qualified name; no account-wide scan."""
+            """Search scoped caller-visible metadata. Supply the schema argument when only a schema is known; caller-visible databases are resolved. Never put a schema in database. No account-wide table scan."""
             bounded_limit = max(1, min(limit, 25))
             return self._execute(
                 "search_catalog",
@@ -1322,7 +1425,7 @@ class CapabilityRegistry:
             )
 
         def search_catalog_batch(search_terms: list[str], limit_per_term: int = 8, database: str | None = None, schema: str | None = None) -> dict[str, Any]:
-            """Resolve up to eight naming variants using bounded scoped metadata queries; shared queries are cached."""
+            """Resolve up to eight naming variants with bounded scoped metadata. A schema alone is supported; do not pass it as database. Shared queries are cached."""
             terms = list(dict.fromkeys(
                 " ".join(str(term).strip().split())
                 for term in search_terms
@@ -1509,6 +1612,8 @@ class CapabilityRegistry:
 
             candidate = deepcopy(self._prepared_plan_candidate or {})
             source = dict(candidate.get('source_preparation') or {})
+            from app.agent_tools.cte_join_bindings import resolve_passthrough_joins
+            relationships = resolve_passthrough_joins(source, relationships)
             context = self._context_provider()
             selected = {normalize_fqn(value) for value in [source.get('driving_source'),
                         *(source.get('supporting_sources') or [])] if value}
@@ -1538,22 +1643,26 @@ class CapabilityRegistry:
                 if (not tables <= selected or len(conditions) != 1 or join.get('literal_filters')
                         or str(conditions[0].get('operator') or '=') != '='
                         or str(join.get('join_type') or 'LEFT').upper() != 'LEFT'):
-                    return ToolResult(status='needs_input', summary='This verification supports selected-source LEFT equality joins; use a reviewed CTE for other join contracts.',
+                    return ToolResult(status='needs_input', summary='This verifier supports selected physical-source LEFT equality joins. A CTE with filters, aggregation, joins or changed keys must retain the complete derived-source SQL; do not retry the same physical verifier for that output.',
                                       error_code='join_verification_contract_unsupported').model_dump(mode='json')
             result = self._execute('verify_proposed_relationships',
                 lambda: self._workbench.verify_proposed_relationships(sorted(selected), relationships),
                 safe_input={'source_tables': sorted(selected), 'proposed_count': len(relationships)})
             if result.get('status') == 'succeeded':
                 verified = list(dict(result.get('data') or {}).get('relationships') or [])
-                self._verified_proposed_relationships = list({json.dumps(join, sort_keys=True): join for join in
-                    [*self._verified_proposed_relationships, *verified]}.values())
+                proofs = {self._join_identity(v):v.get('cte_passthrough_sources')
+                          for v in relationships if v.get('cte_passthrough_sources')}
+                for relationship in verified:
+                    if proof := proofs.get(self._join_identity(relationship)):
+                        relationship['cte_passthrough_sources'] = proof
+                self._verified_proposed_relationships = self._merge_join_evidence(
+                    self._verified_proposed_relationships, verified)
                 if not candidate:
                     self._persist_plan_state()
                     result['data'] = {**dict(result.get('data') or {}),
                         'next_action': 'prepare_migration_evidence_with_the_chosen_sources'}
                     return result
-                source['relationships'] = list({json.dumps(join, sort_keys=True): join for join in
-                    [*list(source.get('relationships') or []), *verified]}.values())
+                source['relationships'] = self._merge_join_evidence(source.get('relationships') or [], verified)
                 missing = disconnected_plan_sources(source.get('driving_source'),
                     list(source.get('supporting_sources') or []), source['relationships'])
                 if not missing:
@@ -1584,6 +1693,7 @@ class CapabilityRegistry:
             precedent_project_ids: list[str] | None = None,
         ) -> dict[str, Any]:
             """Bundle target contract, stored semantics, FIR, and selected precedents."""
+            target_table = normalize_fqn(target_table)
             context = self._context_provider()
             # Only the first source is meaningful by position (it defines the
             # row grain); a canonical order for the rest lets an identical
@@ -1613,7 +1723,17 @@ class CapabilityRegistry:
                     data={"unknown_tables": unknown},
                     error_code="unverified_evidence_selection",
                 ).model_dump(mode="json")
-            projects = list(dict.fromkeys([*([str(context['project_id'])] if context.get('project_id') else []), *(precedent_project_ids or [])]))[:3]
+            selected_design = self._recovery_state.get('selected_source_design') or {}
+            if (precedent_project_ids is None and source_tables
+                    and selected_design.get('target') == target_table
+                    and selected_design.get('driver') == source_tables[0]
+                    and selected_design.get('sources') == sorted(source_tables)
+                    and selected_design.get('project_id')):
+                # Omitted precedent IDs inherit the exact verified design. The
+                # existing read cache can then reuse the same prepared evidence.
+                precedent_project_ids = [selected_design['project_id']]
+            projects = list(dict.fromkeys([*([str(context['project_id'])] if context.get('project_id') else []),
+                                           *(precedent_project_ids or [])]))[:3]
             result = self._execute(
                 "prepare_migration_evidence",
                 lambda: self._workbench.prepare_migration_evidence(
@@ -1740,11 +1860,23 @@ class CapabilityRegistry:
                         }
                 if isinstance(candidate, dict):
                     self._persist_plan_state()
+                    source_ready = bool(dict(candidate.get('source_preparation') or {}).get('driving_source'))
                     result['data']={
                         'prepared_plan_ref':self._prepared_plan_reference(),
-                        'plan_submission_hint':'Submit plan={prepared_plan_ref: this reference, changes: your chosen changes} to validate_migration_plan. Nested changes may be partial; the materialized full plan still undergoes all checks.',
+                        'plan_submission_hint':(
+                            'Submit plan={prepared_plan_ref: this reference, changes: your chosen changes} to validate_migration_plan. Nested changes may be partial; the materialized full plan still undergoes all checks.'
+                            if source_ready else
+                            'Target and historical evidence are retained, but no driving source is selected. Inspect current source candidates from the retained graph, then prepare evidence with the chosen sources before submitting a plan.'),
                         **{key:value for key,value in data.items() if key not in {'prepared_plan_ref','plan_submission_hint'}},
                     }
+                    if not source_ready:
+                        result['data']['source_preparation_status'] = 'sources_not_selected'
+                        result['data']['next_action'] = 'inspect_current_sources_before_plan_submission'
+                        candidates = list(dict.fromkeys(normalize_fqn(value) for value in data.get('historical_source_candidates') or []
+                            if len(identifier_parts(value)) == 3 and self._within_authorized_table_scope(value,context)))
+                        if candidates:
+                            result['data']['next_tool'] = {'name':'inspect_table_contracts_batch',
+                                'arguments':{'table_fqns':candidates[:8]}}
             return result
 
         def prepare_multi_target_evidence(
@@ -2174,8 +2306,15 @@ class CapabilityRegistry:
         def resolve_source_scope(project_id: str | None = None, hint: str = '', database: str | None = None, schema: str | None = None) -> dict[str, Any]:
             """Resolve actual source database/schema options using project, history and published metadata. Unknown scope never means the Workbench database."""
             from app.agent_tools.source_orientation import resolve
-            return self._execute('resolve_source_scope', lambda: resolve(self._workbench, self._context_provider(), project_id, hint, database, schema),
-                safe_input={'project_id':project_id,'hint':hint,'database':database,'schema':schema}, cache_read=True)
+            context = dict(self._context_provider())
+            verified_targets = self._inspected_contracts & (
+                self._precedent_targets | {normalize_fqn(value) for value in context.get('authorized_target_scope') or []}
+            )
+            if verified_targets:
+                context['orientation_targets'] = sorted(verified_targets)
+            return self._execute('resolve_source_scope', lambda: resolve(self._workbench, context, project_id, hint, database, schema),
+                safe_input={'project_id':project_id,'hint':hint,'database':database,'schema':schema,
+                            'verified_targets': sorted(verified_targets)}, cache_read=True)
 
         def read_mapping_graph(project_id: str, sttm_id: str, section: str = 'summary', offset: int = 0, limit: int = 20) -> dict[str, Any]:
             """Read saved source/target/driver/CTE/join/filter evidence without preparation. Use returned section names for complete bounded pages."""
@@ -2315,6 +2454,9 @@ class CapabilityRegistry:
             normalized_source = _normalize_source_preparation(normalized_source, prompt=str(context.get("prompt") or ""),
                 prepared_driver=dict((self._prepared_plan_candidate or {}).get('source_preparation') or {}).get('driving_source'),
                 prepared_source=dict((self._prepared_plan_candidate or {}).get('source_preparation') or {}))
+            from app.agent_tools.cte_join_bindings import resolve_passthrough_joins
+            normalized_source['relationships'] = self._merge_join_evidence(
+                resolve_passthrough_joins(normalized_source, normalized_source.get('relationships') or []))
             normalized_auto_map = dict(auto_map or {})
             if not raw_specs and (name := str(plan_input.get("mapping_name") or normalized_auto_map.get("mapping_name") or "").strip()):
                 normalized_auto_map["requested_mappings"] = [name]
@@ -3136,6 +3278,36 @@ class CapabilityRegistry:
                          for item in value.get('literal_filters') or [] if isinstance(item, dict))),
             normalize_fqn(value.get('normalized_lookup_alternative') or ''),
         )
+
+    @classmethod
+    def _merge_join_evidence(cls, *groups: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """One exact join contract can have several independent evidence receipts.
+
+        Keep direction, type, composite conditions, filters and normalization in
+        the identity. Provenance alone must not create another executable join.
+        """
+        merged = {}
+        for group in groups:
+            for item in group:
+                if not isinstance(item,dict):
+                    continue
+                key = cls._join_identity(item)
+                previous = merged.get(key)
+                if previous is None:
+                    merged[key] = dict(item)
+                    continue
+                value = {**previous, **item}
+                for field in ('evidence_refs','evidence_ids','evidence_sources'):
+                    entries = []
+                    for raw in (previous.get(field), item.get(field)):
+                        entries.extend([raw] if isinstance(raw,str) else
+                            [v for v in raw if isinstance(v,str)] if isinstance(raw,list) else [])
+                    if field == 'evidence_sources':
+                        entries += [v for v in (previous.get('source'),item.get('source')) if isinstance(v,str) and v]
+                    if entries:
+                        value[field] = list(dict.fromkeys(entries))
+                merged[key] = value
+        return list(merged.values())
 
     def _mapping_spec_issues(
         self, mapping_specs: list[dict[str, Any]], dependencies: list[dict[str, Any]]

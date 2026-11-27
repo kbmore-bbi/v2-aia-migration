@@ -750,7 +750,7 @@ def _normalize_snowflake_scripting(
                 reference_count=reference_count,
                 classification=classification,
                 project_value_candidate=(
-                    value is not None and classification == "mapping_value"
+                    value is not None and classification != "environment_identifier"
                 ),
             )
         )
@@ -1420,8 +1420,9 @@ def _projection_outputs(select: Any, scope=None) -> list[dict[str, Any]]:
         output_name = str(getattr(expression, "alias", "") or "")
         if not output_name and isinstance(inner, exp.Column):
             output_name = str(inner.name or "")
-        if isinstance(inner, exp.Star):
-            star_relation = relations[0] if len(relations) == 1 else ""
+        if isinstance(inner, exp.Star) or (isinstance(inner, exp.Column) and inner.is_star):
+            star_relation = (aliases.get(inner.table.upper(), "") if isinstance(inner, exp.Column)
+                             else relations[0] if len(relations) == 1 else "")
             outputs.append(
                 {
                     "name": "*",
@@ -1581,6 +1582,27 @@ def _enrich_lineage_v3(
             return [], [], [f"cyclic_lineage:{column}"]
         outputs = _projection_outputs(owner.expression, owner)
         matches = [output for output in outputs if output.get('sql_name') and identifier_key(output['sql_name']) == identity[1]]
+        if not matches and isinstance(owner.expression, exp.Select):
+            # A plain star over one source forwards the outer column name.
+            # More than one source, or a star modifier, needs catalog evidence.
+            expressions = owner.expression.expressions
+            sources = owner.selected_sources
+            if len(expressions) == 1 and len(sources) == 1:
+                projection = expressions[0]
+                star = projection.this if isinstance(projection, exp.Column) else projection
+                source_alias, (source_node, _) = next(iter(sources.items()))
+                alias_node = source_node.args.get("alias")
+                source_identifier = alias_node.this if alias_node else source_node.this
+                qualifier = projection.args.get("table") if isinstance(projection, exp.Column) else None
+                qualifier_matches = qualifier is None or (
+                    isinstance(source_identifier, exp.Identifier)
+                    and identifier_key(source_identifier.sql(dialect="snowflake")) == identifier_key(qualifier.sql(dialect="snowflake"))
+                )
+                if isinstance(star, exp.Star) and not any(star.args.values()) and qualifier_matches:
+                    leaves, path, unresolved = resolve_scoped(owner, {
+                        "binding_alias": source_alias, "column_sql": column, "reference": f"{source_alias}.{column}",
+                    }, (*stack, identity))
+                    return leaves, [{"kind": "cte_output", "relation": alias, "column": column}, *path], unresolved
         if len(matches) != 1:
             return [], [], [f"unresolved_cte_output:{alias}.{column}"]
         output = matches[0]

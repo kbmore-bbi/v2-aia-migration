@@ -63,6 +63,10 @@ class ConversationUpdateRequest(BaseModel):
     pinned: bool | None = None
 
 
+class ConversationTitleRequest(BaseModel):
+    expected_title: str = Field(max_length=255)
+
+
 class ConversationTurnRequest(BaseModel):
     message: str = Field(min_length=1, max_length=50_000)
     idempotency_key: str = Field(min_length=1, max_length=255)
@@ -149,6 +153,8 @@ class ConversationRunSummary(BaseModel):
     error_code: str | None = None
     safe_error: str | None = None
     prompt: str = Field(default="", exclude=True)
+    cancel_requested_at: datetime | None = Field(default=None, exclude=True)
+    max_resume_attempts: int = Field(default=1, exclude=True)
     created_at: datetime
     updated_at: datetime
 
@@ -164,6 +170,8 @@ class ConversationRunSummary(BaseModel):
             error_code=run.error_code,
             safe_error=run.safe_error,
             prompt=run.request.prompt,
+            cancel_requested_at=run.cancel_requested_at,
+            max_resume_attempts=run.policy.max_resume_attempts,
             created_at=run.created_at,
             updated_at=run.updated_at,
         )
@@ -525,7 +533,29 @@ class SnowflakeAssistantConversationRepository:
             "WHERE CONVERSATION_ID=? AND ACTOR_USER_ID=? AND TENANT_ID=? AND STATUS='ACTIVE'",
             [*params, conversation_id, user_id, tenant_id],
         ).collect()
+        if "title" in fields:
+            self._session.sql(
+                f"UPDATE {self._table('TBL_WORKBENCH_CONVERSATION_TURNS')} "
+                "SET TURN_META=OBJECT_INSERT(COALESCE(TURN_META,OBJECT_CONSTRUCT()),'chat_title_manual',TRUE,TRUE) "
+                "WHERE CONVERSATION_ID=? AND ROLE='user'", [conversation_id],
+            ).collect()
         return self.get(conversation_id, user_id=user_id, tenant_id=tenant_id)
+
+    def save_suggested_title(self, conversation_id: str, title: str, expected: str, *, user_id: str, tenant_id: str):
+        # Do not reorder recent chats or overwrite a concurrent manual rename.
+        self._session.sql(
+            f"UPDATE {self._table('TBL_ASSISTANT_CONVERSATIONS')} SET TITLE=? "
+            "WHERE CONVERSATION_ID=? AND ACTOR_USER_ID=? AND TENANT_ID=? AND STATUS='ACTIVE' AND TITLE=?",
+            [title, conversation_id, user_id, tenant_id, expected],
+        ).collect()
+        updated = self.get(conversation_id, user_id=user_id, tenant_id=tenant_id)
+        if updated and updated.title == title:
+            self._session.sql(
+                f"UPDATE {self._table('TBL_WORKBENCH_CONVERSATION_TURNS')} "
+                "SET TURN_META=OBJECT_INSERT(COALESCE(TURN_META,OBJECT_CONSTRUCT()),'chat_title_ai',?,TRUE) "
+                "WHERE CONVERSATION_ID=? AND ROLE='user'", [title, conversation_id],
+            ).collect()
+        return updated
 
     def append_turn(self, turn: AssistantTurn) -> AssistantTurn:
         self._session.sql(
@@ -552,6 +582,52 @@ class SnowflakeAssistantConversationRepository:
             [turn.turn_id, turn.run_id or "", turn.role, concise_chat_title(turn.message), turn.conversation_id],
         ).collect()
         return turn
+
+    def put_pending_message(self, conversation_id: str, run_id: str, message_id: str,
+                            mode: str, body: ConversationTurnRequest, *, effective_role: str) -> None:
+        # A pending message is an inbox record in the turn table. A null
+        # sequence keeps it out of the model's ordinary conversation history.
+        key = sha256(f"{conversation_id}:{message_id}".encode()).hexdigest()[:32]
+        self._session.sql(
+            f"""MERGE INTO {self._table('TBL_WORKBENCH_CONVERSATION_TURNS')} target
+            USING (SELECT ? TURN_ID) source ON target.TURN_ID=source.TURN_ID
+            WHEN NOT MATCHED THEN INSERT
+              (TURN_ID, CONVERSATION_ID, ROLE, ROUTE, INTENT_CLASS, MESSAGE,
+               MODE, MESSAGE_KIND, RUN_ID, IDEMPOTENCY_KEY, TURN_META)
+            VALUES (source.TURN_ID, ?, 'user', 'assistant', ?, ?, 'deep',
+                    'pending_message', ?, ?, PARSE_JSON(?))""",
+            [f"inbox_{key}", conversation_id, AssistantIntent.NEW_MIGRATION_TASK.value,
+             body.message, run_id, message_id,
+             json.dumps({'delivery': 'pending', 'mode': mode, 'effective_role': effective_role,
+                         'turn': body.model_dump(mode='json')})],
+        ).collect()
+
+    def pending_messages(self, conversation_id: str, *, run_id: str | None = None) -> list[AssistantTurn]:
+        params = [conversation_id]
+        run_filter = ""
+        if run_id:
+            params.append(run_id)
+            run_filter = " AND RUN_ID=?"
+        rows = self._session.sql(
+            f"""SELECT * FROM {self._table('TBL_WORKBENCH_CONVERSATION_TURNS')}
+            WHERE CONVERSATION_ID=? AND MESSAGE_KIND='pending_message'{run_filter}
+              AND TURN_META:delivery::STRING IN ('pending', 'steering', 'submitting')
+            ORDER BY CREATED_AT, TURN_ID LIMIT 50""", params,
+        ).collect()
+        return [self._turn(self._row(row)) for row in rows]
+
+    def transition_pending_message(self, conversation_id: str, turn_id: str,
+                                   expected: str, status: str) -> bool:
+        sequence = self.next_sequence(conversation_id) if status == "applied" else None
+        rows = self._session.sql(
+            f"""UPDATE {self._table('TBL_WORKBENCH_CONVERSATION_TURNS')}
+            SET TURN_META=OBJECT_INSERT(TURN_META, 'delivery', TO_VARIANT(?), TRUE),
+                TURN_SEQUENCE=COALESCE(?, TURN_SEQUENCE)
+            WHERE CONVERSATION_ID=? AND TURN_ID=? AND MESSAGE_KIND='pending_message'
+              AND TURN_META:delivery::STRING=?""",
+            [status, sequence, conversation_id, turn_id, expected],
+        ).collect()
+        return bool(rows and int(next(iter(self._row(rows[0]).values()), 0)) == 1)
 
     def next_sequence(self, conversation_id: str) -> int:
         rows = self._session.sql(

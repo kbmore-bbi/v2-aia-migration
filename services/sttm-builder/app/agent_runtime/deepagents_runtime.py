@@ -14,7 +14,7 @@ from deepagents import CompiledSubAgent, create_deep_agent
 from deepagents.backends import StateBackend
 from deepagents.middleware import FilesystemMiddleware
 from langchain.agents.middleware import ModelRetryMiddleware, TodoListMiddleware, ToolRetryMiddleware
-from langchain_core.messages import AIMessage, AIMessageChunk
+from langchain_core.messages import AIMessage, AIMessageChunk, HumanMessage, ToolMessage
 from langchain.agents.middleware.model_retry import default_retry_on
 from langchain_core.runnables import RunnableLambda
 from langgraph.types import Command
@@ -76,7 +76,13 @@ Operating policy:
   no plan, no progress preamble. Use tools only when the answer depends on this account's data.
 - Metadata discovery may use caller-visible objects. Row profiling is allowed only in schemas listed
   in authorized_schemas. Never broaden that scope yourself.
-- Resolve a named project with filtered list_projects; resolve the business estate with resolve_source_scope before table search. read_mapping_graph exposes historical structure without preparation. Never infer sources from a target or from metadata objects.
+- Resolve a named project with filtered list_projects. Resolve business sources separately with resolve_source_scope.
+  A target-only request is valid: first locate its named target using search_catalog_batch with the supplied schema
+  argument (not the database argument). Schema-only lookup resolves caller-visible databases. Use a few business-name
+  variants for typos, inspect the exact returned target, then retrieve relevant saved graphs/FIR to propose sources.
+  read_mapping_graph exposes historical structure without preparation. Never infer selected sources from a target
+  or from metadata objects. If no source estate can be verified, summarize the research and ask one focused question;
+  unresolved business scope is a resumable conversation, not an execution failure.
 - `search_catalog` and `search_catalog_batch` are the table-discovery paths. Virtual filesystem `glob`, `ls`, and
   `grep` operate only on scratch notes and must never be used to discover Snowflake tables.
 - When no source or target is selected, call `search_catalog_batch` once with the bounded business-name
@@ -395,6 +401,7 @@ def _requires_approval_before_draft(prompt: str) -> bool:
     normalized = " ".join(str(prompt or "").lower().split())
     return bool(
         re.search(r"\bafter (?:my |user )?approval\b", normalized)
+        or re.search(r"\b(?:show|present|give)\s+(?:me\s+)?(?:a|the)\s+plan\b", normalized)
         or re.search(r"\b(?:show|present|give)\b.{0,80}\bplan\b.{0,40}\bfirst\b", normalized)
         or re.search(r"\bbefore (?:creating|create|executing|execute|saving|save)\b.{0,40}\b(?:draft|sttm|mapping)\b", normalized)
     )
@@ -534,6 +541,8 @@ class DeepAgentsRuntime(AgentRuntime):
         tool_governance: bool = True,
         knowledge: Any | None = None,
         tool_profile: str = "full",
+        read_steering: Any = None,
+        acknowledge_steering: Any = None,
     ) -> None:
         self._cancelled: set[str] = set()
         self._lock = threading.RLock()
@@ -553,6 +562,8 @@ class DeepAgentsRuntime(AgentRuntime):
         self._completed_tool_actions = 0
         self._verified_tool_outcomes = []
         self._host_terminalization = host_terminalization
+        self._read_steering = read_steering
+        self._acknowledge_steering = acknowledge_steering
 
         def registry_trace(
             event_type: str,
@@ -954,6 +965,32 @@ class DeepAgentsRuntime(AgentRuntime):
         if not supervisor_plan and self._registry.validated_supervisor_plan:
             supervisor_plan = self._registry.validated_supervisor_plan
             planned_sources = dict(supervisor_plan.get("source_preparation") or {})
+        project_id = workflow_input.get("project_id")
+        destination = dict((supervisor_plan or {}).get("project_decision") or {})
+        check_owner = getattr(self._workbench, 'require_draft_project_owner', None)
+        if ((supervisor_plan or {}).get('_deep_supervisor_validated') and project_id
+                and not destination.get('force_new') and callable(check_owner)):
+            try:
+                check_owner(str(project_id), workflow_input)
+            except PermissionError:
+                self._workflow_result = {
+                    'status': 'AWAITING_INPUT',
+                    'assistant_message': 'The source design is ready. The selected project is readable, but its ownership policy prevents creating a draft there.',
+                    '__interrupt__': [{
+                        'category': 'destination_project',
+                        'subject_keys': ['destination_project'],
+                        'question': 'Create a new project for this mapping draft?',
+                        'safe_summary': 'The current caller can plan from the selected project but cannot create drafts in it.',
+                        'allow_free_text': False,
+                        'choices': [{
+                            'choice_id': 'create_project',
+                            'label': 'Use a new project',
+                            'description': 'Keep the verified source design and review the updated destination before implementation.',
+                            'selection_payload': {'destination_project': 'create'},
+                        }],
+                    }],
+                }
+                return self._workflow_result
         # The validated plan is the canonical hand-off contract. Requiring the
         # model to repeat its selected target in a second optional tool
         # argument allowed the compiled workflow to forget a target that had
@@ -1388,6 +1425,180 @@ class DeepAgentsRuntime(AgentRuntime):
         self._registry._save_discovery_state()
         return stalls>=2
 
+    @staticmethod
+    def _steering_boundary(messages: list) -> bool:
+        """Do not split a tool-call group or leave dangling provider tool calls."""
+        returned = set()
+        for message in reversed(messages):
+            if isinstance(message, ToolMessage):
+                returned.add(message.tool_call_id)
+            elif isinstance(message, AIMessage):
+                return all(call.get('id') in returned for call in message.tool_calls)
+            else:
+                break
+        return True
+
+    def _checkpoint_steer(self, config: dict, pending) -> list:
+        messages = self._agent.get_state(config).values.get('messages') or []
+        message = HumanMessage(
+            id=pending.turn_id,
+            content=f"Update the current request at this safe boundary. Reuse applicable evidence and revise affected decisions. User guidance:\n{pending.message}",
+        )
+        self._registry._validated_supervisor_plan = None
+        self._registry._pending_supervisor_plan = None
+        self._registry._persist_plan_state()
+        if not any(item.id == message.id for item in messages):
+            self._agent.update_state(config, {'messages': [message]})
+        # The input and stable ID now live together in the supervisor's
+        # fenced checkpoint. A restart reconciles the same ID after a lost ack.
+        self._acknowledge_steering(pending)
+        self._trace('supervisor.steered', 'succeeded', 'Applied a message to the current run.',
+                    {'message_id': pending.turn_id, 'message': pending.message, 'label': 'User guidance'})
+        return [message]
+
+    def _begin_source_history_recovery(self) -> str | None:
+        """One prerequisite-specific target/history recovery, with durable bounds."""
+        state = dict(self._registry._recovery_state)
+        verified = sorted(getattr(self._registry, '_inspected_contracts', set()))
+        if state.get('source_history_attempted'):
+            return None
+        state['source_history_attempted'] = True
+        self._registry._recovery_state = state
+        self._registry._source_resolution = {**(self._registry._source_resolution or {}),
+            'resolution':'researching_history'}
+        self._registry._save_discovery_state()
+        return ('Source scope is unresolved. Do not stop before using the target/project clues already supplied. '
+                'First inspect an exact relevant returned catalog candidate if the target is not verified. '
+                'For a typo, use a few business-name tokens within its named schema, reusing the cached schema inventory. '
+                'Then perform one focused search_precedents using the exact verified relevant target in target_tables '
+                '(source_tables=[]), or a filtered list_projects using its business topic. Reuse prior receipts. '
+                'Read the strongest relevant saved mapping graph, then resolve_source_scope with its project_id. '
+                'Use prepare_migration_evidence for the verified target to retrieve earlier plans even if no mapping was saved. '
+                'Historical tables are proposals only: verify current contracts before selecting them. '
+                'Do not repeat schema inventories or broaden catalog scans. If history adds no viable source '
+                'estate, summarize what is verified and ask the precise missing scope question. '
+                'Verified current contracts: ' + json.dumps(verified) +
+                '; discovered candidates (not selected/verified contracts): ' +
+                json.dumps(sorted(getattr(self._registry, '_catalog_candidates', set()))[:8]))
+
+    def _begin_resolved_scope_preparation(self) -> str | None:
+        """Discovery recovery cannot consume the evidence-preparation attempt.
+
+        Each changed binding prerequisite gets one focused continuation, with a
+        cumulative ceiling of three across resumes. Narration/cache hits never
+        change the prerequisite identity.
+        """
+        registry = self._registry
+        resolution = registry._source_resolution or {}
+        if resolution.get('resolution') != 'resolved' or dict(dict(registry.prepared_plan_candidate or {}).get('source_preparation') or {}).get('driving_source'):
+            return None
+        state = dict(registry._recovery_state)
+        scopes = resolution.get('recommended_scopes') or [resolution.get('recommended_scope')]
+        proposed = getattr(registry, '_proposed_graphs', {})
+        signature = hashlib.sha256(json.dumps([scopes, proposed,
+            sorted(getattr(registry, '_inspected_contracts', set()))],sort_keys=True,default=str).encode()).hexdigest()
+        seen = list(state.get('source_preparation_prerequisites') or [])
+        if signature in seen or len(seen) >= 3:
+            return None
+        state['source_preparation_prerequisites'] = [*seen, signature]
+        registry._recovery_state = state
+        registry._save_discovery_state()
+        return ('Source estate is now resolved. Continue from this newly completed prerequisite; prior source-discovery '
+                'repair does not mean evidence preparation was attempted. Do not read another saved SQL merely because '
+                'one field was empty: read_mapping_graph exposes sources, driver, CTEs and rows independently. '
+                'Reuse the relevant retained graph, inspect its exact current source contracts in one batch, and call '
+                'prepare_migration_evidence for the verified target and chosen sources. Then validate and submit the plan. '
+                'Never claim implementation or an absent table without tool evidence. Resolved scopes: '+json.dumps(scopes)+
+                '; retained graph proposals: '+json.dumps(proposed))
+
+    def _verified_target_without_source_evidence(self) -> str | None:
+        registry = self._registry
+        context = self._trusted_context()
+        if (len(context.get('requested_mappings') or []) > 1
+                or len(context.get('prompt_named_targets') or []) > 1
+                or registry._multi_target_active or registry.prepared_plan_candidate
+                or registry._recovery_state.get('target_only_evidence_attempted')):
+            return None
+        from app.agent_tools.contract_reader import normalize_fqn
+        candidates = set(registry._precedent_targets) | {
+            normalize_fqn(value) for value in context.get('authorized_target_scope') or []
+        }
+        targets = registry._inspected_contracts & candidates
+        return next(iter(targets)) if len(targets) == 1 else None
+
+    def _check_retained_source_design(self, result: dict) -> tuple[dict | None, bool]:
+        registry = self._registry
+        if target := self._verified_target_without_source_evidence():
+            # A precedent search may be the last completed tool before scope
+            # ambiguity. Load its exact saved definitions before treating that
+            # ambiguity as a user decision.
+            registry._recovery_state = {**registry._recovery_state, 'target_only_evidence_attempted': target}
+            registry._save_discovery_state()
+            prepare = getattr(registry, '_prepare_evidence', None)
+            if callable(prepare):
+                prepare(source_tables=[], target_table=target)
+        review = registry.prepared_plan_review or {}
+        target = str(review.get('target_table') or '')
+        prepared = (registry.prepared_plan_candidate or {}).get('source_preparation') or {}
+        if not target or prepared.get('driving_source') or not review.get('precedents'):
+            return None, False
+        # One pass per target and evidence set. A resume carries the checked
+        # contracts forward instead of repeating failed metadata requests.
+        state = registry._recovery_state
+        key = hashlib.sha256(json.dumps([target, review['precedents']], sort_keys=True, default=str).encode()).hexdigest()
+        attempted = list(state.get('source_design_passes') or [])
+        if key in attempted or len(attempted) >= 3:
+            return None, False
+        designs = registry.verify_retained_source_designs(target, review)
+        registry._recovery_state = {**registry._recovery_state, 'source_design_passes': [*attempted, key]}
+        registry._save_discovery_state()
+        if not designs:
+            return None, False
+        if len(designs) == 1 or designs[0]['strength'] > designs[1]['strength']:
+            prepared_result = registry.prepare_verified_source_design(target, designs[0])
+            return None, bool(prepared_result and prepared_result.get('status') == 'succeeded')
+        choices = [{
+            'choice_id': f"design:{item['sttm_id']}",
+            'label': f"{item['project_name'] or item['sttm_id']} · {item['tables'][0]}",
+            'description': 'Verified current tables: ' + ', '.join(item['tables']),
+            'selection_payload': {'source_design_id': item['sttm_id']},
+        } for item in designs]
+        registry._recovery_state = {**registry._recovery_state, 'offered_source_designs': designs,
+                                    'offered_source_target': target}
+        registry._save_discovery_state()
+        return {**result, 'status': 'AWAITING_INPUT', 'review_items': [],
+                'assistant_message': 'Two saved source designs fit the current catalog. Choose the one that should define the mapping.',
+                '__interrupt__': [{'category': 'confidence_gate', 'subject_keys': ['source_estate'],
+                    'question': 'Which verified source design should this mapping use?',
+                    'safe_summary': 'Both designs have caller-visible current source contracts.',
+                    'choices': choices, 'allow_free_text': True}]}, False
+
+    def _source_scope_question(self, result: dict, resolution: dict) -> dict:
+        """Missing business scope is an input boundary, not a technical failure.
+
+        Keep exact discovery coverage in the saved state. Do not turn unchecked
+        schemas into absence claims or fabricate selectable source estates.
+        """
+        checked = list(resolution.get('checked_scopes') or [])
+        gaps = list(resolution.get('coverage_gaps') or [])
+        verified = sorted(getattr(self._registry, '_inspected_contracts', set()))
+        lines = ['I could not yet verify which business sources should feed this mapping.']
+        if verified:
+            lines.append('**Tables checked:** ' + ', '.join('`'+v+'`' for v in verified))
+        if checked:
+            from app.agent_tools.catalog_discovery import quote_identifier
+            names = ['.'.join(quote_identifier(str(v[k])) for k in ('database','schema'))
+                     for v in checked if isinstance(v,dict) and v.get('database') and v.get('schema')]
+            if names: lines.append('**Checked scopes:** ' + ', '.join('`'+v+'`' for v in names))
+        if gaps:
+            lines.append('Some metadata lookups were incomplete; this does not mean the tables are absent.')
+        message = '\n\n'.join(lines)
+        return {**result, 'status':'AWAITING_INPUT', 'error_code':None, 'review_items':[],
+            'source_resolution':resolution, 'assistant_message':message,
+            '__interrupt__':[{'category':'confidence_gate', 'subject_keys':['source_estate'],
+                'question':'Which project or source database/schema should supply this mapping?',
+                'safe_summary':message, 'choices':[], 'allow_free_text':True}]}
+
     def _resume_source_scope(self, invocation: RuntimeInvocation) -> bool:
         from app.agent_runs.models import ToolResult
         resolution=getattr(self._registry, '_source_resolution', None) or {}
@@ -1395,13 +1606,24 @@ class DeepAgentsRuntime(AgentRuntime):
         if not resolution and 'source_estate' in question.get('subject_keys',[]) and question.get('category')=='confidence_gate':
             candidates=[dict(choice.get('selection_payload') or {}).get('source_scope')
                         for choice in question.get('choices',[])]
-            resolution={'resolution':'ambiguous','candidates':[item for item in candidates if isinstance(item,dict)]}
-        if invocation.resume_value is None or resolution.get('resolution')!='ambiguous':
+            resolution={'resolution':'ambiguous' if any(isinstance(item,dict) for item in candidates) else 'unresolved','candidates':[item for item in candidates if isinstance(item,dict)]}
+        design_answer = isinstance(invocation.resume_value, dict) and invocation.resume_value.get('source_design_id')
+        is_source_question = 'source_estate' in question.get('subject_keys', [])
+        if invocation.resume_value is None or (not design_answer and not is_source_question
+                and resolution.get('resolution') not in {'ambiguous', 'unresolved'}):
             return False
         if self._workflow_checkpoint_started(invocation):return False
         answer=invocation.resume_value if isinstance(invocation.resume_value,dict) else {}
         selected=answer.get('source_scope')
-        if selected:
+        if design_answer:
+            from app.agent_tools.catalog_discovery import authorized_scope
+            state = self._registry._recovery_state
+            matches = [design for design in state.get('offered_source_designs', [])
+                       if design['sttm_id'] == design_answer]
+            if len(matches) != 1 or not all(authorized_scope(table, self._trusted_context()) for table in matches[0]['tables']):
+                raise ValueError('The selected source design no longer matches current authorization.')
+            self._registry.prepare_verified_source_design(state['offered_source_target'], matches[0])
+        elif selected:
             from app.agent_tools.catalog_discovery import authorized_scope, quote_identifier
             options=[value for value in resolution.get('candidates',[]) if
                      all(value.get(key)==selected.get(key) for key in ('database','schema'))]
@@ -1453,6 +1675,8 @@ class DeepAgentsRuntime(AgentRuntime):
                     "historical_source_candidates": list(review.get("historical_source_candidates") or [])[:20],
                     "source_candidate_evidence": list(review.get("source_candidate_evidence") or [])[:12],
                     "strongest_precedent_graph": dict(review.get("research_summary") or {}).get("strongest_precedent_graph"),
+                    "related_saved_plans": dict(review.get("research_summary") or {}).get("related_saved_plans"),
+                    "saved_plan_reuse_guidance": dict(review.get("research_summary") or {}).get("saved_plan_reuse_guidance"),
                     "semantic_bridge_candidates": list(dict(review.get("current_relationships") or {}).get("expansion_candidates") or [])[:12],
                     "semantic_status": dict(review.get("semantic_context") or {}).get("status"),
                     "fir_card_count": len(review.get("fir_cards") or []),
@@ -1938,6 +2162,8 @@ class DeepAgentsRuntime(AgentRuntime):
             return False
         messages = list(dict(getattr(snapshot, "values", {}) or {}).get("messages") or [])
         for message in reversed(messages):
+            if isinstance(message, HumanMessage) and str(message.id or '').startswith('inbox_'):
+                break
             calls = message.get("tool_calls", []) if isinstance(message, dict) else getattr(message, "tool_calls", [])
             for call in reversed(calls):
                 if call.get("name") != "validate_migration_plan" or not isinstance(call.get("args", {}).get("plan"), dict):
@@ -1959,7 +2185,15 @@ class DeepAgentsRuntime(AgentRuntime):
             self._workflow_result = None
             self._registry.begin_run(self._trusted_context())
             config = {"configurable": {"thread_id": f"{invocation.thread_id}:supervisor"}}
-            if invocation.is_resume and invocation.resume_value is None:
+            resumed_steering = None
+            if (invocation.is_resume and invocation.resume_value is None and self._read_steering
+                    and not self._workflow_checkpoint_started(invocation)):
+                snapshot = self._agent.get_state(config)
+                if self._steering_boundary(snapshot.values.get('messages') or []):
+                    pending = self._read_steering()
+                    if pending is not None:
+                        resumed_steering = self._checkpoint_steer(config, pending)
+            if invocation.is_resume and invocation.resume_value is None and resumed_steering is None:
                 retried = self._retry_approved_source_preparation(invocation)
                 if retried is not None:
                     return self._to_result(retried)
@@ -1979,6 +2213,23 @@ class DeepAgentsRuntime(AgentRuntime):
                     resumed = self._invoke_compiled_workflow({})
                     if self._workflow_result is not None:
                         return self._to_result(resumed)
+            destination_question = dict(invocation.workflow_input.get('answered_question') or {})
+            if ('destination_project' in destination_question.get('subject_keys', [])
+                    and isinstance(invocation.resume_value, dict)
+                    and invocation.resume_value.get('destination_project') == 'create'
+                    and self._registry.validated_supervisor_plan
+                    and not self._workflow_checkpoint_started(invocation)):
+                plan = deepcopy(self._registry.validated_supervisor_plan)
+                plan['project_decision'] = {
+                    'force_new': True,
+                    'project_name': 'Deep Agent draft',
+                    'description': 'Run-owned draft using the verified migration plan.',
+                }
+                self._registry._validated_supervisor_plan = plan
+                self._registry._persist_plan_state()
+                invocation.resume_value = None
+                invocation.workflow_input['run_mode'] = 'plan'
+                return self._to_result(self._invoke_compiled_workflow({}))
             source_scope_answer = self._resume_source_scope(invocation)
             if invocation.resume_value is not None and not source_scope_answer:
                 # A stored review answer belongs to the compiled workflow
@@ -2023,7 +2274,9 @@ class DeepAgentsRuntime(AgentRuntime):
             # A resume must not replay another generic preamble. Its first
             # visible update requires completed evidence like every milestone.
             initial_update_emitted = invocation.is_resume
-            agent_input = self._agent_input(invocation)
+            agent_input = {'messages': resumed_steering} if resumed_steering else self._agent_input(invocation)
+            if source_scope_answer:
+                invocation.resume_value = None
             finalization_requested = False
             plan_checkpoint_nudges = 0
             source_research_nudges = 0
@@ -2170,6 +2423,7 @@ class DeepAgentsRuntime(AgentRuntime):
             evidence_boundary_ready = False
             plan_validation_boundary_ready = False
             join_checkpoint_offered = False
+            last_steer_check = 0.0
             while True:
                 continuation += 1
                 actions_before_turn = self._completed_tool_actions
@@ -2226,6 +2480,7 @@ class DeepAgentsRuntime(AgentRuntime):
                 source_research_nudge_ready = False
                 join_checkpoint_ready = False
                 plan_submission_ready = False
+                pending_steer = None
                 self._trace(
                     "supervisor.turn.started",
                     "running",
@@ -2274,9 +2529,26 @@ class DeepAgentsRuntime(AgentRuntime):
                             result = payload
                             todos = payload.get("todos")
                             messages_at_boundary = list(payload.get("messages") or [])
-                            resolution=getattr(self._registry,'_source_resolution',None) or {}
-                            if (resolution.get('resolution') in {'ambiguous','unresolved'} and self._workflow_result is None
-                                    and (_effective_run_mode(invocation)=='plan' or _migration_workflow_required(invocation,self._registry))):
+                            if (self._read_steering and self._workflow_result is None
+                                    and invocation.resume_value is None
+                                    and time.monotonic() - last_steer_check >= 5
+                                    and self._steering_boundary(messages_at_boundary)):
+                                last_steer_check = time.monotonic()
+                                pending_steer = self._read_steering()
+                                if pending_steer is not None:
+                                    break
+                            if (self._workflow_result is None
+                                    and (_effective_run_mode(invocation) == 'plan'
+                                         or _migration_workflow_required(invocation, self._registry))
+                                    and self._steering_boundary(messages_at_boundary)
+                                    and self._verified_target_without_source_evidence()):
+                                break
+                            resolution = self._registry._source_resolution or {}
+                            current_source = (self._registry.prepared_plan_candidate or {}).get('source_preparation') or {}
+                            if (resolution.get('resolution') in {'ambiguous', 'unresolved'}
+                                    and not current_source.get('driving_source') and self._workflow_result is None
+                                    and (_effective_run_mode(invocation) == 'plan'
+                                         or _migration_workflow_required(invocation, self._registry))):
                                 # Tool evidence already establishes the missing prerequisite.
                                 # Do not spend extra model turns rephrasing the same searches.
                                 break
@@ -2481,6 +2753,33 @@ class DeepAgentsRuntime(AgentRuntime):
                     raise
                 flush_assistant_update()
 
+                if pending_steer is not None:
+                    agent_input = {'messages': self._checkpoint_steer(config, pending_steer)}
+                    prepared_handoff_ready = False
+                    evidence_boundary_ready = False
+                    plan_validation_boundary_ready = False
+                    continue
+
+                if (not working_budget_exhausted and self._workflow_result is None
+                        and (_effective_run_mode(invocation) == 'plan'
+                             or _migration_workflow_required(invocation, self._registry))):
+                    try:
+                        source_question, source_prepared = self._check_retained_source_design(result)
+                    except BudgetExceededError:
+                        source_question, source_prepared = None, False
+                    if source_question:
+                        result = source_question
+                        break
+                    if source_prepared:
+                        agent_input = {'messages': [{'role': 'user', 'content': (
+                            'The host verified the strongest saved source design and prepared current evidence. '
+                            'Use the retained prepared plan, including its joins, CTEs, and mapping rules. '
+                            'Address specific remaining binding gaps, then validate and submit the plan.'
+                        )}]}
+                        if self._registry.validated_supervisor_plan and execute_prepared_plan():
+                            break
+                        continue
+
                 if prepared_handoff_ready and execute_prepared_plan():
                     break
                 if join_checkpoint_ready:
@@ -2554,6 +2853,7 @@ class DeepAgentsRuntime(AgentRuntime):
                                 # This optional research read cannot consume the
                                 # reserved capacity needed to close the run.
                                 precedent_research = {"status": "skipped", "reason": "working_budget_exhausted"}
+                    saved_plans = dict(dict(review or {}).get("research_summary") or {}).get("related_saved_plans") or []
                     candidates = list(dict(review or {}).get("source_candidate_evidence") or [])[:10]
                     bridges = list(dict(dict(review or {}).get("current_relationships") or {}).get("expansion_candidates") or [])[:10]
                     agent_input = {"messages": [{"role": "user", "content": (
@@ -2567,6 +2867,8 @@ class DeepAgentsRuntime(AgentRuntime):
                         "state the strongest alternatives and the exact business decision needed. Do not spend "
                         "another turn rereading the same evidence file or revising todos without a domain action.\n"
                         f"Candidates: {json.dumps(candidates, default=str)}\n"
+                        f"Earlier plan designs for comparison (verify bindings in the current catalog): "
+                        f"{json.dumps(saved_plans, default=str)}\n"
                         f"Precedent inspection: {json.dumps(precedent_research, default=str)}\n"
                         f"Workbench semantic bridge candidates: {json.dumps(bridges, default=str)}"
                     )}]}
@@ -2628,7 +2930,12 @@ class DeepAgentsRuntime(AgentRuntime):
                 missing_plan_checkpoint = effective_plan_mode and self._workflow_result is None
                 missing_migration_result = migration_workflow_required and self._workflow_result is None
                 resolution=getattr(self._registry,'_source_resolution',None) or {}
-                if (effective_plan_mode or migration_workflow_required) and self._workflow_result is None and not self._registry.prepared_plan_candidate:
+                prepared_source = dict(dict(self._registry.prepared_plan_candidate or {}).get('source_preparation') or {})
+                if (effective_plan_mode or migration_workflow_required) and self._workflow_result is None and not prepared_source.get('driving_source'):
+                    # A target-only/zero-source evidence object is retained
+                    # research, not a completed preparation prerequisite.
+                    if not resolution.get('resolution') and prepared_source.get('target_table'):
+                        resolution = {'resolution':'unresolved','candidates':[]}
                     if resolution.get('resolution')=='ambiguous':
                         from app.agent_tools.catalog_discovery import quote_identifier
                         choices=[{'choice_id':'scope:'+'.'.join(quote_identifier(v[key]) for key in ('database','schema')),
@@ -2642,10 +2949,26 @@ class DeepAgentsRuntime(AgentRuntime):
                             'assistant_message':'I found multiple possible source estates. Choose the intended one to continue with the saved research.'}
                         break
                     if resolution.get('resolution')=='unresolved':
-                        result={**result,'status':'FAILED','error_code':'DEEP_SOURCE_SCOPE_UNRESOLVED',
-                            'assistant_message':'The project/target research is retained, but no source database/schema could be verified for this request. Provide the source estate to continue; unchecked schemas are not evidence that tables are absent.',
-                            'review_items':[],'source_resolution':resolution}
+                        recovery = None if working_budget_exhausted else self._begin_source_history_recovery()
+                        if recovery:
+                            agent_input = {'messages':[{'role':'user','content':recovery}]}
+                            self._trace('plan.source_history_recovery','running',
+                                'Using the supplied target/project clues to inspect relevant saved source designs before asking for scope.',
+                                {'kind':'control','label':'Find relevant source history'})
+                            continue
+                        result = self._source_scope_question(result, resolution)
                         break
+                    if resolution.get('resolution')=='researching_history':
+                        result = self._source_scope_question(result, {**resolution,'resolution':'unresolved'})
+                        break
+                    if resolution.get('resolution')=='resolved' and not working_budget_exhausted:
+                        preparation = self._begin_resolved_scope_preparation()
+                        if preparation:
+                            agent_input = {'messages':[{'role':'user','content':preparation}]}
+                            self._trace('plan.source_preparation_recovery','running',
+                                'Source scope is resolved; preparing current evidence from the retained design.',
+                                {'kind':'control','label':'Prepare resolved sources'})
+                            continue
                 if (unfinished or missing_plan_checkpoint or missing_migration_result) and self._completed_tool_actions == actions_before_turn:
                     stalled_turns += 1
                 else:

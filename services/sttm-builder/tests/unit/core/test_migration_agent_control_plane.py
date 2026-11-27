@@ -1135,3 +1135,30 @@ def test_completed_answer_is_durable_before_outbox_projection_and_survives_its_f
     assert worker.run_once()
     assert seen==['outbox']
     assert repository.get_run(run.run_id).status is RunStatus.COMPLETED
+
+
+def test_source_scope_pause_persists_chat_summary_without_failing_or_claiming_completion():
+    from app.agent_runtime.interface import RuntimeResult
+    repository=InMemoryAgentRunRepository()
+    service=AgentRunService(repository)
+    run=service.create_run(RunCreateRequest(prompt='Plan a mapping',run_mode='plan'),_user())
+    message='I verified the target contract. Which source project should I use?'
+    class Runtime:
+        def invoke(self,invocation):
+            return RuntimeResult(status='AWAITING_INPUT',safe_summary=message,assistant_message=message,
+                workflow_state={'status':'AWAITING_INPUT','assistant_message':message,'__interrupt__':[{
+                    'category':'confidence_gate','subject_keys':['source_estate'],
+                    'question':'Which source project should I use?','safe_summary':message,
+                    'choices':[],'allow_free_text':True}]})
+        def set_cancellation_check(self,check):pass
+        def flush_traces(self):pass
+    worker=AgentWorker(repository,None,worker_id='worker',runtime_factory=lambda current:(Runtime(),lambda:None))
+    assert worker.run_once()
+    saved=repository.get_run(run.run_id)
+    assert saved.status is RunStatus.AWAITING_INPUT and saved.error_code is None
+    events=repository.list_events(run.run_id)
+    summaries=[e for e in events if e.event_type=='assistant.final']
+    assert len(summaries)==1 and summaries[0].data['text']==message
+    assert summaries[0].status=='awaiting_input'
+    assert not any(e.event_type=='run.failed' for e in events)
+    assert repository.list_review_items(run.run_id)[0].allow_free_text

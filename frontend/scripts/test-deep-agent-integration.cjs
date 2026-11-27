@@ -82,6 +82,38 @@ function text(value) {
   assert.equal(sent.length, 1); assert.equal(cleared, 1); assert.equal(sent[0][1], options);
 
   const panel = tree('deep-agent-panel.tsx');
+  const snapshotBuilder = find(panel, node => ts.isVariableDeclaration(node)
+    && node.name.getText(panel) === 'buildWorkspaceSnapshot');
+  const [, snapshotDependencies] = snapshotBuilder.initializer.arguments;
+  const workspace = Object.fromEntries(snapshotDependencies.elements.map(node => [node.getText(panel), null]));
+  Object.assign(workspace, {
+    projectChat: true, chatProjectId: 'project-b',
+    activeProjectId: 'project-a', activeProjectName: 'Previous project',
+    activeSttmId: 'mapping-from-project-a', activeSttmName: 'Previous mapping',
+    pathname: '/ai-agent', getSttmBuilderAssistantPage: () => 'selection',
+    buildWorkbenchContextSnapshot: input => ({
+      project_id: input.projectId, project_name: input.projectName, sttm_id: input.sttmId,
+    }),
+  });
+  const snapshot = evaluate(snapshotBuilder.initializer.arguments[0].getText(panel), workspace)();
+  assert.equal(snapshot.project_id, 'project-b');
+  assert.equal(snapshot.project_name, null);
+  assert.equal(snapshot.sttm_id, null);
+
+  const serviceFile = path.resolve(root, '../../services/migrationAgentService.ts');
+  const service = ts.createSourceFile(serviceFile, fs.readFileSync(serviceFile, 'utf8'), ts.ScriptTarget.Latest, true);
+  const ensure = find(service, node => ts.isMethodDeclaration(node) && node.name.getText(service) === 'ensureConversation');
+  let createBody;
+  const ConversationClient = evaluate(`class { ${ensure.getText(service)} }`, {
+    api: async (_url, options) => {
+      createBody = JSON.parse(options.body);
+      return { conversation_id: 'saved-in-project-b' };
+    },
+  });
+  assert.equal(await new ConversationClient().ensureConversation(snapshot), 'saved-in-project-b');
+  assert.equal(createBody.project_id, 'project-b');
+  assert.equal(createBody.sttm_id, null);
+
   const connect = find(panel, node => ts.isVariableDeclaration(node) && node.name.getText(panel) === 'connectAndSendMigrationAgentMessage');
   let backendOptions, backendMessage;
   const client = { isConnected:true, setOptions: value => { backendOptions = value; }, sendMessage: message => { backendMessage = message; } };

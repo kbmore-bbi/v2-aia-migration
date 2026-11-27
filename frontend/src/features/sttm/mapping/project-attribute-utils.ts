@@ -250,10 +250,16 @@ const PLACEHOLDER_PATTERN = /^\$[A-Za-z_][A-Za-z0-9_]*$/;
 // String literals and quoted identifiers match first, so placeholders are only
 // replaced in SQL code. Mirrors MappingSqlService._SQL_PLACEHOLDER_SCAN.
 const SQL_PLACEHOLDER_SCAN =
-  /('(?:[^']|'')*')|("(?:[^"]|"")*")|(?<![A-Za-z0-9_$])(\$[A-Za-z_][A-Za-z0-9_]*)(?![A-Za-z0-9_$])/g;
+  /--[^\r\n]*|\/\*[\s\S]*?\*\/|\$\$[\s\S]*?\$\$|('(?:[^']|'')*')|("(?:[^"]|"")*")|(?<![A-Za-z0-9_$])(\$[A-Za-z_][A-Za-z0-9_]*)(?![A-Za-z0-9_$])/g;
 
 export function isValuePlaceholder(value: string | null | undefined): boolean {
   return PLACEHOLDER_PATTERN.test(String(value ?? '').trim());
+}
+
+/** Named variables in executable SQL. Ignore comments and quoted text. */
+export function referencedSqlProjectValues(sql: string): string[] {
+  const references = Array.from(sql.matchAll(SQL_PLACEHOLDER_SCAN), match => match[3]?.toUpperCase());
+  return [...new Set(references.filter((reference): reference is string => Boolean(reference)))];
 }
 
 /** Firm value as a SQL literal, typed by its project attribute type. */

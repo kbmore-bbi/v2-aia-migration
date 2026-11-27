@@ -168,7 +168,8 @@ def test_prepared_submission_projects_provider_schema_without_changing_execution
     assert plan['properties']['changes']['properties']['source_preparation']['properties']['value_bindings']
     assert 'execution_steps' in plan['properties']['changes']['properties']
     assert selected.messages[0] == request.messages[0]
-    assert 'array replaces that whole array' in selected.messages[-1].content
+    assert 'Mapping-evidence changes merge by exact current target identity' in selected.messages[-1].content
+    assert 'Other supplied arrays replace the whole array' in selected.messages[-1].content
     assert convert_to_openai_tool(tool) == before
     assert request.tools == [tool]
     assert budget.take_required_tool() is None

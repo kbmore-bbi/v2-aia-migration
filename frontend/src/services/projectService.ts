@@ -699,19 +699,21 @@ export async function upsertProjectAttributes(
     attribute_value: string;
   }>,
   signal?: AbortSignal,
+  onConflict?: "review" | "keep" | "replace",
 ): Promise<{
   attributes: ProjectAttributeRecord[];
   created_count: number;
   unchanged_count: number;
+  conflicting_names?: string[];
 }> {
-  const result = await postEnvelopeData<{ attributes: ProjectAttributeRecord[]; created_count: number; unchanged_count: number }>(
+  const result = await postEnvelopeData<{ attributes: ProjectAttributeRecord[]; created_count: number; unchanged_count: number; conflicting_names?: string[] }>(
     API_ROUTES.projects.batchUpsertAttributes(projectId),
     buildApiEnvelope(
       "projects.attributes.batch_upsert",
-      { attributes },
+      { attributes, on_conflict: onConflict },
       { project_id: projectId },
     ),
-    { signal },
+    { signal, skipGlobalError: true },
   );
   invalidateProjectAttributeRequests();
   return result;
@@ -839,7 +841,11 @@ export async function getSttm(
   if (options?.includeHistory) {
     return getApiData<STTMDetail>(`${API_ROUTES.sttms.get(sttmId)}?include_history=true`);
   }
-  if (options?.forceRefresh) {
+  return readSttmDetail(sttmId, Boolean(options?.forceRefresh), true);
+}
+
+async function readSttmDetail(sttmId: string, forceRefresh: boolean, retrySuperseded: boolean): Promise<STTMDetail> {
+  if (forceRefresh) {
     sttmDetailRevisions.set(sttmId,(sttmDetailRevisions.get(sttmId) ?? 0)+1);
     sttmLatestPointers.delete(sttmId);
     sttmDetailRequests.delete(sttmId);
@@ -848,11 +854,11 @@ export async function getSttm(
     }
   }
   const pointer = sttmLatestPointers.get(sttmId);
-  if (!options?.forceRefresh && pointer && cacheScope()) {
+  if (!forceRefresh && pointer && cacheScope()) {
     const immutableSnapshot = sttmDetailBySnapshotId.get(pointer.snapshotId);
     if (immutableSnapshot) return immutableSnapshot;
   }
-  const sessionDetail = options?.forceRefresh
+  const sessionDetail = forceRefresh
     ? null
     : readSessionCache<STTMDetail>(`${STTM_DETAIL_SESSION_PREFIX}${sttmId}`);
   if (hasSessionEntry(sessionDetail)) {
@@ -869,9 +875,15 @@ export async function getSttm(
   const revision = cacheRevision();
   const metadataRevision = projectMetadataRevision;
   const detailRevision = sttmDetailRevisions.get(sttmId) ?? 0;
-  const request = getApiData<STTMDetail>(`${API_ROUTES.sttms.get(sttmId)}${options?.forceRefresh ? '?force_refresh=true' : ''}`)
-    .then((detail) => {
-      if (revision !== cacheRevision() || metadataRevision !== projectMetadataRevision || detailRevision !== (sttmDetailRevisions.get(sttmId) ?? 0)) throw new Error("Session changed during mapping retrieval.");
+  const request = getApiData<STTMDetail>(`${API_ROUTES.sttms.get(sttmId)}${forceRefresh ? '?force_refresh=true' : ''}`)
+    .then((detail): STTMDetail | Promise<STTMDetail> => {
+      if (revision !== cacheRevision()) throw new Error("Session changed during mapping retrieval.");
+      if (metadataRevision !== projectMetadataRevision || detailRevision !== (sttmDetailRevisions.get(sttmId) ?? 0)) {
+        const replacement = sttmDetailRequests.get(sttmId);
+        if (replacement && replacement !== request) return replacement;
+        if (!retrySuperseded) throw new Error("The mapping was refreshed while it was loading. Please retry.");
+        return readSttmDetail(sttmId, true, false);
+      }
       const snapshot = detail.latest_snapshot ?? {};
       const snapshotId = String(
         detail.sttm.last_snapshot_id ?? snapshot.snapshot_id ?? `draft:${sttmId}`,

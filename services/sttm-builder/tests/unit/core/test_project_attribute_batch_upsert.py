@@ -318,3 +318,44 @@ def test_delete_project_attribute_allows_when_row_was_remapped_off_the_firm_valu
     service.delete_project_attribute("project-1", "attribute-1", user_id="USER")
 
     assert any("STATUS = 'INACTIVE'" in query for query, _params in service._session.calls)
+
+
+@pytest.mark.parametrize("policy", ["review", "keep", "replace"])
+def test_import_handles_all_project_value_conflicts_in_one_batch(policy):
+    original = {"FirmId": "999", "RecordType": "old"}
+    uploaded = {"FirmId": "001", "RecordType": "new", "UnusedPrefix": "P_"}
+    rows = [{"ATTRIBUTE_NAME": name, "ATTRIBUTE_TYPE": "VARCHAR", "ATTRIBUTE_VALUE": value}
+            for name, value in original.items()]
+    service = _service(rows)
+    final = {**uploaded, **original} if policy == "keep" else uploaded
+    service.list_project_attributes = lambda project_id: [
+        ProjectAttributeRecord(
+            attribute_id=name, project_id=project_id, attribute_name=name,
+            attribute_type="VARCHAR", attribute_value=value,
+        )
+        for name, value in final.items()
+    ]
+    result = service.upsert_project_attributes(
+        "project-1", ProjectAttributeBatchUpsertRequest(
+            on_conflict=policy,
+            attributes=[
+                ProjectAttributeCreateRequest(attribute_name=name, attribute_type="VARCHAR", attribute_value=value)
+                for name, value in uploaded.items()
+            ],
+        ), user_id="USER",
+    )
+
+    merges = [(query, params) for query, params in service._session.calls if "MERGE INTO" in query]
+    if policy == "review":
+        assert result.conflicting_names == ["FirmId", "RecordType"]
+        assert merges == []
+        assert service._session.calls[-1][0] == "ROLLBACK"
+    else:
+        assert len(merges) == 1
+        assert result.created_count == 1
+        assert result.updated_count == (2 if policy == "replace" else 0)
+        assert {row.attribute_name: row.attribute_value for row in result.attributes} == final
+        if policy == "replace":
+            query, params = merges[0]
+            assert "THEN UPDATE" in query
+            assert {row["previous_value"] for row in json.loads(params[0]) if "previous_value" in row} == {"999", "old"}

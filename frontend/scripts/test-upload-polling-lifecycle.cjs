@@ -25,7 +25,7 @@ async function probe(mode){
   const [key,timer]=[...timers].sort((a,b)=>a[1].time-b[1].time)[0];timers.delete(key);now=timer.time;timer.fn();await settle();
   if(now>=60000)break;
  }
- if(['references-hang','server'].includes(mode))assert.ok(warnings.some(x=>x&&/timed out|not completed/.test(x)),mode);
+ if(['references-hang','server'].includes(mode))assert.ok(!warnings.some(Boolean),'Optional polling failures must stay out of the upload preview');
  if(mode==='status-hang')assert.ok(refs>0,'A stalled status call cannot suppress exact reference reads');
  if(mode==='auth')assert.equal(refs,0);
  if(mode==='receipt-completes'){assert.equal(refs,1);assert.equal(receipts.at(-1).extracted_pattern_count,49);assert.equal(status,3);}

@@ -36,7 +36,7 @@ import {
 import { authService } from '@/services/authService';
 import { cacheRevision } from '@/services/session-cache-scope';
 import { useSttmBuilderContext } from '@/features/sttm/context/sttm-builder-context';
-import { deleteAssistantConversation, fetchAssistantConversation, fetchAssistantConversationHistory, importLegacyQuickHistory, updateAssistantConversation } from '@/services/migrationAgentService';
+import { suggestAssistantConversationTitle, deleteAssistantConversation, fetchAssistantConversation, fetchAssistantConversationHistory, importLegacyQuickHistory, updateAssistantConversation } from '@/services/migrationAgentService';
 
 type PanelView = 'chat' | 'history' | 'notifications';
 
@@ -294,6 +294,40 @@ export function AiChatLayoutProvider({ children }: { children: ReactNode }) {
             // Ignore storage errors.
         }
     }, [sidebarWidth, hydrated, isMobile, isTablet]);
+
+    // Optional naming stays off the chat/run path. One request at a time;
+    // ownership and concurrent manual renames are checked again by the API.
+    const titleAttempts = useRef(new Set<string>());
+    const titleQueueBusy = useRef(false);
+    const [titleQueueRevision, setTitleQueueRevision] = useState(0);
+    useEffect(() => {
+        if (!authenticatedUserId || !hydrated || titleQueueBusy.current) return;
+        const revision = cacheRevision();
+        const candidates = sessions.filter(item => item.backendConversationId
+            && !titleAttempts.current.has(`${revision}:${item.backendConversationId}:${item.title}`));
+        if (!candidates.length) return;
+        titleQueueBusy.current = true;
+        void (async () => {
+            try {
+                for (const item of candidates.sort((a, b) => b.updatedAt - a.updatedAt).slice(0, 1)) {
+                    if (cacheRevision() !== revision) break;
+                    titleAttempts.current.add(`${revision}:${item.backendConversationId}:${item.title}`);
+                    try {
+                        const updated = await suggestAssistantConversationTitle(item.backendConversationId!, item.title);
+                        titleAttempts.current.add(`${revision}:${item.backendConversationId}:${updated.title}`);
+                        if (cacheRevision() !== revision || updated.title === item.title) continue;
+                        setSessions(current => current.map(chat => chat.backendConversationId === updated.conversation_id
+                            && chat.title === item.title ? {...chat, title: updated.title} : chat));
+                    } catch { /* Keep the existing title; naming cannot interrupt a chat. */ }
+                }
+            } finally {
+                titleQueueBusy.current = false;
+                // Re-evaluate newest chats after each request so a new chat
+                // never waits behind the complete legacy-title backlog.
+                setTitleQueueRevision(value => value + 1);
+            }
+        })();
+    }, [sessions, authenticatedUserId, hydrated, titleQueueRevision]);
 
     const upsertCurrentSession = useCallback(() => {
         if (!hasUserMessages(chatMessages)) return;

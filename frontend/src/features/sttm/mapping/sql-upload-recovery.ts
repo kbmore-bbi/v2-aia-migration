@@ -52,7 +52,7 @@ export async function sqlUploadFingerprint(file: Blob, options: Array<[string,st
   const hash = async (bytes: ArrayBuffer) => Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',bytes)))
     .map(value => value.toString(16).padStart(2,'0')).join('');
   const content = await hash(await file.arrayBuffer());
-  const canonical = JSON.stringify(['sql-upload-5-scoped-lineage',content,[...options].sort(([a],[b])=>a.localeCompare(b))]);
+  const canonical = JSON.stringify(['sql-upload-6-preview',content,[...options].sort(([a],[b])=>a.localeCompare(b))]);
   return hash(new TextEncoder().encode(canonical).buffer);
 }
 

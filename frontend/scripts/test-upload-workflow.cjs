@@ -261,7 +261,7 @@ assert.match(readable,/SELECT contacts.ID/);
 assert.match(readable,/FROM D.S.CONTACTS AS contacts WHERE contacts.ID/);
 assert.ok(readable.includes(`'${alias}.ID'`));
 assert.ok(readable.endsWith(`-- ${alias}`));
-assert.equal(readablePreviewSql(`WITH contacts AS (SELECT 1) ${sql}`,nodes),`WITH contacts AS (SELECT 1) ${sql}`);
+assert.match(readablePreviewSql(`WITH contacts AS (SELECT 1) ${sql}`,nodes), /contacts_1/);
 assert.equal(readablePreviewSql(`SELECT "${alias}".ID FROM D.S.CONTACTS ${alias}`,nodes),`SELECT "${alias}".ID FROM D.S.CONTACTS ${alias}`);
 const collisionNodes = [...nodes,{identity:'D.OTHER.CONTACTS',alias:relationAliasFor('D.OTHER.CONTACTS')}];
 const collisionReadable = readablePreviewSql(sql,collisionNodes);

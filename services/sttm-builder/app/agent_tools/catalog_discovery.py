@@ -127,16 +127,40 @@ def discover(workbench, terms, limit, *, database=None, schema=None, context=Non
             if isinstance(value, dict) and value.get('database') and value.get('schema'):
                 add({'database':value['database'], 'schema':value['schema'], 'table':'_scope'})
             else: add(value)
+    # A schema explicitly named by the user must not become a database just
+    # because a model filled the wrong argument. Verify it against the caller's
+    # inventory below; this is never permission to infer business sources.
+    prompt = str(context.get('prompt') or context.get('user_request') or '')
+    if database and not schema:
+        supplied = identifier_parts(database)
+        if len(supplied) == 1:
+            name = re.escape(supplied[0])
+            schema_hint = re.search(r'(?:\bschema\s+[\"`]?'+name+r'\b|\b'+name+r'[\"`]?\s+schema\b)', prompt, re.I)
+            database_hint = re.search(r'\bdatabase\s+[\"`]?'+name+r'\b', prompt, re.I)
+            if schema_hint and not database_hint:
+                schema, database = database, None
+    schema_only = bool(schema and not database)
     dbparts = identifier_parts(database) if database else []
     scparts = identifier_parts(schema) if schema else []
     if (database and len(dbparts) != 1) or (schema and len(scparts) != 1):
         return ToolResult(status='failed', summary='Provide exact database/schema identifiers.', error_code='catalog_scope_required')
     if schema and not database:
         matches = [scope for scope in scopes if scope[1] == scparts[0]]
-        if len(matches) != 1:
-            return ToolResult(status='failed', summary='Resolve the database for this schema first.', error_code='catalog_scope_required')
-        dbparts = [matches[0][0]]
-    if dbparts and scparts: scopes = {(dbparts[0], scparts[0])}
+        if not matches:
+            try:
+                inventory, _ = _caller_schema_scopes(workbench, context, {scparts[0]})
+                matches = [scope for scope in inventory if scope[1] == scparts[0]]
+            except (BudgetExceededError, ExecutionCancelledError, ExecutionLeaseLostError, DelegatedSessionRequired, DelegatedCredentialsRotated): raise
+            except Exception as error:
+                return ToolResult(status='failed', summary='Schema discovery is incomplete; its database is not yet verified.',
+                    error_code='catalog_scope_discovery_failed', data={'coverage':'incomplete','diagnostics':sql_diagnostics(error)})
+        if not matches:
+            return ToolResult(status='failed', summary='No caller-visible database was verified for this schema; unchecked scopes remain unknown.',
+                error_code='catalog_scope_required', data={'coverage':'incomplete','schema':scparts[0]})
+        # Multiple databases are searched within the existing scope/query bounds.
+        # Return exact qualified candidates; do not silently select one database.
+        scopes = set(matches)
+    if dbparts and scparts and not schema_only: scopes = {(dbparts[0], scparts[0])}
     if not scopes and not database and not schema:
         prompt=str(context.get('prompt') or context.get('user_request') or '')
         hints=set(re.findall(r'\b([A-Za-z][A-Za-z0-9_]*)\s*\.',prompt))

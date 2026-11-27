@@ -537,6 +537,12 @@ def main() -> None:
             review_confidence=settings.migration_agent_column_review_confidence,
             source_mapping_agent=settings.migration_agent_source_mapping_agent or settings.resolved_source_mapping_agent,
             transformation_rule_agent=settings.migration_agent_transformation_rule_agent or settings.resolved_transformation_rule_agent)
+        plan_history_repository = SnowflakeAgentRunRepository(
+            BudgetedSession(client.session, budget),
+            database=settings.snowflake_database,
+            schema=settings.snowflake_schema,
+        )
+
         def build_handlers(scoped_client):
             domain_session = BudgetedSession(scoped_client.session, budget)
             derived_source_service = DerivedSourceService(domain_session, settings)
@@ -545,6 +551,7 @@ def main() -> None:
                                 if settings.fir_learning_context_enabled else None)
             return WorkbenchWorkflowHandlers(
                 settings=settings,
+                plan_history_repository=plan_history_repository,
                 # Command receipts share the delegated user's Snowflake transaction
                 # with domain mutations; the worker lease remains service-owned.
                 repository=SnowflakeAgentRunRepository(
@@ -645,6 +652,37 @@ def main() -> None:
             # model boundary for many minutes.
             max_retries=0,
         )
+        def steering_repository():
+            from app.assistant_conversations import SnowflakeAssistantConversationRepository
+            # The control session is separate from model/tool SQL and is used
+            # here only at a completed supervisor boundary.
+            return SnowflakeAssistantConversationRepository(
+                checkpoint_client.session, database=settings.snowflake_database,
+                schema=settings.snowflake_schema,
+            )
+
+        def read_steering():
+            conversation_id = run.request.conversation_id
+            if not conversation_id or read_only_qa:
+                return None
+            inbox = steering_repository()
+            for item in inbox.pending_messages(conversation_id, run_id=run.run_id):
+                if item.metadata.get("mode") != "steer":
+                    continue
+                validate_service_lease(run)
+                status = item.metadata.get("delivery")
+                if status == "steering" or (status == "pending" and inbox.transition_pending_message(
+                    conversation_id, item.turn_id, "pending", "steering",
+                )):
+                    return item
+            return None
+
+        def acknowledge_steering(item):
+            validate_service_lease(run)
+            steering_repository().transition_pending_message(
+                item.conversation_id, item.turn_id, "steering", "applied",
+            )
+
         runtime = DeepAgentsRuntime(
             model=model,
             migration_graph=graph,
@@ -656,6 +694,8 @@ def main() -> None:
             tool_governance=settings.migration_agent_tool_governance_v1,
             knowledge=knowledge,
             tool_profile="read_only_qa" if read_only_qa else "full",
+            read_steering=read_steering if run.request.conversation_id and not read_only_qa else None,
+            acknowledge_steering=acknowledge_steering,
         )
 
         def cleanup_runtime() -> None:
