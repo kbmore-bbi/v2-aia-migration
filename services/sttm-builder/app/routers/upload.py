@@ -10,6 +10,7 @@ import sys
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from typing import Annotated
+from uuid import uuid4
 
 import anyio
 from fastapi.responses import JSONResponse
@@ -334,7 +335,7 @@ def _drain_fir_learning_job(
     settings: Settings,
 ) -> None:
     """Drain bounded durable batches without depending on a scheduled task."""
-    prior_progress = -1.0
+    prior_progress: tuple[float, int] | None = None
     for _ in range(12):
         job = pattern_service.process_learning_job(
             learning_job_id,
@@ -343,9 +344,12 @@ def _drain_fir_learning_job(
         )
         if job.status in {"completed", "failed", "paused"}:
             break
-        if job.progress <= prior_progress:
+        # Pattern progress reaches 100% before downstream FIR work starts.
+        finished = job.work_items_by_status
+        progress = (job.progress, finished.get("completed", 0) + finished.get("dead_letter", 0))
+        if prior_progress is not None and progress <= prior_progress:
             break
-        prior_progress = job.progress
+        prior_progress = progress
 
 
 def _drain_fir_learning_on_lease(*, session_lease, learning_job_id: str, worker_id: str, settings: Settings) -> None:
@@ -992,7 +996,8 @@ def _resume_sql_upload_job(*, session_lease, settings, request_id, project_id):
 
 
 @router.get('/sql/recovery-identity')
-def sql_upload_recovery_identity(client: Annotated[SnowflakeClient, Depends(get_snowflake_client)]):
+def sql_upload_recovery_identity(client: Annotated[SnowflakeClient, Depends(get_upload_snowflake_client, scope="function")]):
+    # Keep recovery reads off the shared metadata session used by chat history.
     row = client.session.sql('SELECT CURRENT_ACCOUNT() ACCOUNT_ID,CURRENT_USER() USER_ID,CURRENT_ROLE() ROLE_ID').collect()[0]
     data = row.as_dict() if hasattr(row,'as_dict') else dict(row)
     return {'scope': hashlib.sha256(json.dumps([data['ACCOUNT_ID'],data['USER_ID'],data['ROLE_ID']]).encode()).hexdigest()}
@@ -1000,7 +1005,7 @@ def sql_upload_recovery_identity(client: Annotated[SnowflakeClient, Depends(get_
 
 @router.get("/sql/saved")
 def list_saved_sql_uploads(
-    client: Annotated[SnowflakeClient, Depends(get_snowflake_client, scope="function")],
+    client: Annotated[SnowflakeClient, Depends(get_upload_snowflake_client, scope="function")],
     settings: Annotated[Settings, Depends(get_settings)],
     project_id: str = Query(...),
     sttm_id: str = Query(""),
@@ -1010,7 +1015,7 @@ def list_saved_sql_uploads(
 
 @router.get('/sql/requests/{request_id}')
 def get_sql_upload_request(request_id: str, background_tasks: BackgroundTasks,
-    client: Annotated[SnowflakeClient, Depends(get_snowflake_client, scope="function")],
+    client: Annotated[SnowflakeClient, Depends(get_upload_snowflake_client, scope="function")],
     settings: Annotated[Settings, Depends(get_settings)],
     project_id: str = Query(...), session_lease=Depends(get_background_session_lease)):
     jobs = SqlUploadJobs(client.session, settings)
@@ -1726,8 +1731,8 @@ async def upload_excel(
 @router.post("/trigger-learning")
 async def trigger_learning(
     background_tasks: BackgroundTasks,
-    client: Annotated[SnowflakeClient, Depends(get_snowflake_client)],
-    agent_client: Annotated[SnowflakeClient, Depends(get_agent_snowflake_client)],
+    client: Annotated[SnowflakeClient, Depends(_sql_upload_client_guard, scope="function")],
+    agent_client: Annotated[SnowflakeClient, Depends(get_agent_snowflake_client, scope="function")],
     settings: Annotated[Settings, Depends(get_settings)],
     asset_id: str = Form(...),
     project_id: str = Form(...),
@@ -1738,6 +1743,8 @@ async def trigger_learning(
     """Prioritize a previously uploaded document for an offline FIR cycle."""
     session = client.session
     request_job_id = None
+    receipt = None
+    preview = {}
     if isinstance(upload_request_id, str) and upload_request_id:
         receipt = SqlUploadJobs(session, settings).get(upload_request_id, project_id)
         preview = (receipt or {}).get('RESULT_PAYLOAD') or {}
@@ -1746,6 +1753,13 @@ async def trigger_learning(
         request_job_id = preview.get('learning_job_id')
         if not request_job_id:
             raise HTTPException(409, 'The preview is saved; learning preparation is still pending. Check the upload status before trying again.')
+
+    learning_job = None
+    if settings.fir_durable_jobs_v2:
+        pattern_service = TargetMappingPatternService(agent_client.session, settings)
+        learning_job = pattern_service.get_job(request_job_id) if request_job_id else pattern_service.get_latest_job_for_asset(asset_id)
+        if request_job_id and (not learning_job or learning_job.asset_id != asset_id or str(learning_job.project_id) != str(project_id)):
+            raise HTTPException(409, 'Learning job does not match this upload/project')
 
     rows = session.sql(
         "SELECT SQL_ASSET_ID, ATTRIBUTES FROM TBL_WORKBENCH_CLIENT_SQL_ASSETS WHERE SQL_ASSET_ID = ?",
@@ -1783,22 +1797,20 @@ async def trigger_learning(
             [json.dumps(variable_approval), asset_id],
         ).collect()
 
-    enqueue_fir_document_event(session, asset_id, project_id, [], priority=True)
-
-    learning_job = None
-    if settings.fir_durable_jobs_v2:
-        pattern_service = TargetMappingPatternService(agent_client.session, settings)
-        learning_job = pattern_service.get_job(request_job_id) if request_job_id else pattern_service.get_latest_job_for_asset(asset_id)
-        if request_job_id and (not learning_job or learning_job.asset_id != asset_id or str(learning_job.project_id) != str(project_id)):
-            raise HTTPException(409, 'Learning job does not match this upload/project')
-        if learning_job and learning_job.status not in {"completed", "failed"}:
-            background_tasks.add_task(
-                _drain_fir_learning_on_lease,
-                session_lease=session_lease,
-                learning_job_id=learning_job.learning_job_id,
-                worker_id="upload-priority",
-                settings=settings,
-            )
+    import_preview = preview.get("import_preview") or {}
+    enqueue_fir_document_event(
+        session, asset_id, project_id, import_preview.get("table_references") or [],
+        priority=True, settings=settings,
+        processing_generation=receipt.get("PROCESSING_ID") if receipt else None,
+    )
+    if learning_job and learning_job.status not in {"completed", "failed", "paused"}:
+        background_tasks.add_task(
+            _drain_fir_learning_on_lease,
+            session_lease=session_lease,
+            learning_job_id=learning_job.learning_job_id,
+            worker_id=f"upload-priority:{uuid4().hex}",
+            settings=settings,
+        )
 
     return {
         "status": "queued",

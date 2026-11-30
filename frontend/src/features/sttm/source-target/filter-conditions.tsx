@@ -36,7 +36,7 @@ import { dbService } from "@/services/dbService";
 import { appendPreviewClauses, type PreviewClauses } from "./query-preview-clauses";
 import { readablePreviewSql } from "@/features/sttm/mapping/relation-alias";
 import { useAppSelector } from "@/store/hooks";
-import { selectionValidationSignature } from "../shared/validation-context";
+import { sourcePreparationSignature } from "../shared/validation-context";
 import { useSttmBuilderContext } from "@/features/sttm/context/sttm-builder-context";
 import { SelectTablesDataPreview } from "./select-tables-data-preview";
 
@@ -214,9 +214,9 @@ export function FilterConditions({
 }: FilterConditionsProps) {
   const showBuilderSection = visibleSection === "all" || visibleSection === "builder";
   const showQuerySection = visibleSection === "all" || visibleSection === "query";
-  const { setSourcePreviewGate, sourceValidationSignature, sourceValidation, activeProjectId } = useSttmBuilderContext();
+  const { setSourcePreviewGate, sourceValidationSignature, sourceValidation, activeProjectId, activeSttmId } = useSttmBuilderContext();
   const {projectAttributes, isLoadingProjectAttributes, projectAttributesError, reloadProjectAttributes} = useProjectAttributes(activeProjectId);
-  const sourceStructureSignature = useAppSelector(state => selectionValidationSignature(state.sttmBuilder, false));
+  const sourceStructureSignature = useAppSelector(state => sourcePreparationSignature(state.sttmBuilder, false));
   const latestValidationRevision = useRef('');
   const latestReceipt = useRef({contextSignature: '', previewKey: ''});
   const validationSequence = useRef(0);
@@ -1086,8 +1086,8 @@ export function FilterConditions({
   const hasPreviewChanges = hasPreviewOverride && editablePreviewSql !== resolvedPreviewSql;
   const requiresProjectValues = useMemo(() => referencedSqlProjectValues(editablePreviewSql).length > 0, [editablePreviewSql]);
   const previewGateKey = JSON.stringify([editablePreviewSql, previewRevision, sourceValidationSignature]);
-  const validationRevision = JSON.stringify([editablePreviewSql, overrideRevision,
-    requiresProjectValues ? sourceValidationSignature : null]);
+  const validationRevision = JSON.stringify([activeSttmId, editablePreviewSql, overrideRevision,
+    requiresProjectValues ? resolveProjectValuePlaceholders(editablePreviewSql, projectAttributes) : null]);
   useLayoutEffect(() => {
     latestValidationRevision.current = validationRevision;
     latestReceipt.current = {contextSignature: sourceValidationSignature, previewKey: previewGateKey};

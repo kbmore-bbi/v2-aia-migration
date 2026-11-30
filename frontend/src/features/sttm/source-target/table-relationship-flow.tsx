@@ -1,7 +1,7 @@
 "use client";
 import { useStore } from "react-redux";
 import type { RootState } from "@/store/store";
-import { selectionValidationSignature } from "../shared/validation-context";
+import { sourcePreparationSignature, sourcePreparationJoinPlan } from "../shared/validation-context";
 import { sttmSelectTablesTitleSx } from '@/features/sttm/layout/sttm-sidebar-text-styles';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { JOIN_REVIEW_KEY, joinReviewDraft, readJoinReview, rowReviewUrl, type JoinReviewIntent } from '../mapping/review-navigation';
@@ -85,10 +85,8 @@ function buildRelationshipQuery(
 ) {
   if (!tables.length) return "";
   const tableById = new Map(tables.map((table) => [table.id as string, table]));
-  const seedTable =
-    (drivingTableId ? tableById.get(drivingTableId) : undefined) ??
-    (joins[0]?.leftTableId ? tableById.get(joins[0].leftTableId) : undefined) ??
-    tables[0];
+  const plan = sourcePreparationJoinPlan([...tableById.keys()], joins, drivingTableId);
+  const seedTable = plan.seed ? tableById.get(plan.seed) : undefined;
   if (!seedTable) return "";
   const renderFrom = (table: TableMeta) => {
     const { source, alias } = relationReference(table);
@@ -97,20 +95,10 @@ function buildRelationshipQuery(
   const columnReference = (table: TableMeta, column: string) =>
     `${relationReference(table).alias}.${column}`;
   const lines = [distinct ? "SELECT DISTINCT" : "SELECT", "  *", `FROM ${renderFrom(seedTable)}`];
-  const visited = new Set<string>([seedTable.id as string]);
-  const remaining = [...joins];
-  while (remaining.length > 0) {
-    const nextIndex = remaining.findIndex((join) => {
-      const leftVisited = !!join.leftTableId && visited.has(join.leftTableId);
-      const rightVisited = !!join.rightTableId && visited.has(join.rightTableId);
-      return leftVisited !== rightVisited;
-    });
-    if (nextIndex === -1) break;
-    const [join] = remaining.splice(nextIndex, 1);
+  for (const {join, attachRight} of plan.attached) {
     const leftTable = join.leftTableId ? tableById.get(join.leftTableId) : undefined;
     const rightTable = join.rightTableId ? tableById.get(join.rightTableId) : undefined;
     if (!leftTable || !rightTable) continue;
-    const attachRight = visited.has(join.leftTableId as string) && !visited.has(join.rightTableId as string);
     const attachingTable = attachRight ? rightTable : leftTable;
     const validConditions = (join.conditions ?? []).filter(
       (condition) => condition.leftColumn && condition.rightColumn,
@@ -125,7 +113,6 @@ function buildRelationshipQuery(
         connector: condition.connector,
       })), "\n  ")}`,
     );
-    visited.add(attachingTable.id as string);
   }
   return lines.join("\n");
 }
@@ -511,7 +498,7 @@ export default function SttmTableRelationshipFlow({
 
   const sourceStore = useStore<RootState>();
   const handleApplyPreviewSql = useCallback(async (sqlText: string) => {
-    const inputSignature = selectionValidationSignature(sourceStore.getState().sttmBuilder);
+    const inputSignature = sourcePreparationSignature(sourceStore.getState().sttmBuilder);
     if (tables || onJoinsChange) {
       throw new Error("SQL-to-UI sync is only available in the main source-selection workspace.");
     }
@@ -521,7 +508,7 @@ export default function SttmTableRelationshipFlow({
         relation_id: source.id, alias: relationAliasFor(source.id, source.sourceName), sql_text: source.sqlText,
       })),
     });
-    if (sequence !== sourceApplySequence.current || activeSttmId !== sourceApplyMapping.current || selectionValidationSignature(sourceStore.getState().sttmBuilder) !== inputSignature) {
+    if (sequence !== sourceApplySequence.current || activeSttmId !== sourceApplyMapping.current || sourcePreparationSignature(sourceStore.getState().sttmBuilder) !== inputSignature) {
       throw new Error("The workspace changed while SQL was being parsed. No changes were applied.");
     }
     const parsed = response.data;
@@ -538,7 +525,7 @@ export default function SttmTableRelationshipFlow({
       import_preview: {sql: sqlText, table_references: references}}, {existingDerivedSources: derivedSources});
     applyParsedSqlWorkspace({...workspace, preserveMappingRows: true, sourceQuerySql: sqlText});
     return {
-      validationContext: selectionValidationSignature(sourceStore.getState().sttmBuilder),
+      validationContext: sourcePreparationSignature(sourceStore.getState().sttmBuilder),
       message: `Applied ${workspace.sourceTableFqns.length} sources, ${workspace.derivedSources.length} CTEs and ${workspace.relationships.length} outer joins. CTE-internal predicates remain in their own scopes.`,
     };
   }, [
@@ -983,7 +970,11 @@ export default function SttmTableRelationshipFlow({
   const unresolvedDerived = [...selectedDerivedById.values()].find(
     (source) => !source.sqlText?.trim() && !source.physicalViewName?.trim(),
   );
-  const previewRelations = activeTables.map((table) => {
+  const usedPreviewRelations = sourcePreparationJoinPlan(activeTables.map(table => String(table.id)),
+    currentJoins, effectiveDrivingTableId).connected;
+  const previewRelations = activeTables.filter(table =>
+    usedPreviewRelations.has(String(table.id)) || selectedDerivedById.has(String(table.id)),
+  ).map((table) => {
     const derived = selectedDerivedById.get(table.id as string);
     const identity = derived?.id ?? (String(table.id).startsWith('sql-instance:') ? String(table.id) : renderSqlTableReference(table));
     return { identity, alias: relationAliasFor(identity, derived?.sourceName), displaySeed: derived?.sourceName };
@@ -1037,8 +1028,7 @@ export default function SttmTableRelationshipFlow({
     ? `-- Derived source ${unresolvedDerived.sourceName} needs SQL or a physical view before validation.`
     : expandedPreview?.sql ?? relationshipQueryPreviewSql;
 
-  const projectionRevision = JSON.stringify([activeTables.map(table=>table.id), currentJoins.map(join=>({left:join.leftTableId,right:join.rightTableId,type:join.joinType,conditions:join.conditions,predicate:join.sqlPredicate})), effectiveDrivingTableId,
-    derivedSources.filter(source=>source.isSelected).map(source=>({id:source.id,sql:source.sqlText,view:source.physicalViewName})),sourceQueryModifiers]);
+  const projectionRevision = queryPreviewSql;
   const lastProjectionRevision = useRef(projectionRevision);
   useLayoutEffect(() => {
     const changed = lastProjectionRevision.current !== projectionRevision;
@@ -1094,13 +1084,11 @@ export default function SttmTableRelationshipFlow({
     setSourceFilterConditions({
       sql: sourceFilterSql,
       groups: hydrated.filterGroups,
-      baseSql: sourceQuerySql || queryPreviewSql,
       groupBySql: sourceGroupBySql,
       orderBySql: sourceOrderBySql,
     });
   }, [
     isRowJoinReview,
-    sourceQuerySql,
     allPhysicalTables,
     queryPreviewSql,
     setSourceFilterConditions,
@@ -1375,7 +1363,7 @@ export default function SttmTableRelationshipFlow({
           visibleSection={section}
           onPreviewRun={onPreviewRun}
           onOpenQueryPreview={onOpenQueryPreview}
-          previewRevision={JSON.stringify([activeSttmId, projectionRevision, queryPreviewSql])}
+          previewRevision={JSON.stringify([activeSttmId, queryPreviewSql])}
           onChange={(groups, sql) =>
             setSourceFilterConditions({
               groups,

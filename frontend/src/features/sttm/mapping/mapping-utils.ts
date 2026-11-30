@@ -1005,6 +1005,7 @@ function buildSnowflakeConstantExpression(
 
 export type CteDraftResult = {
   sql: string;
+  sourceSql?: string;
   status: 'complete' | 'partial' | 'blocked';
   shownCount: number;
   mappedCount: number;
@@ -1105,9 +1106,8 @@ export function buildCteDraft(params: CteDraftParams): CteDraftResult | null {
   for (const mapping of mappings.filter(hasMappingDefinition)) {
     let expression: string | null = null;
     if (mapping.mappingMode === 'attribute') {
-      expression = mapping.attributeName?.trim()
-        ? `$${mapping.attributeName.replace(/^\$/, '')}`
-        : null;
+      const name = mapping.attributeName?.trim().replace(/^\$/, '');
+      expression = name && /^[A-Za-z_][A-Za-z0-9_]*$/.test(name) ? `$${name}` : null;
     } else if (mapping.mappingMode === 'constant') {
       expression = mapping.constantValue == null ? null : buildSnowflakeConstantExpression(mapping.constantValue, mapping.targetType);
     } else {
@@ -1127,7 +1127,8 @@ export function buildCteDraft(params: CteDraftParams): CteDraftResult | null {
   if (!selections.length) return blocked([mappedCount ? 'No mapped projections can be shown safely.' : 'Map a target column to see SQL here.']);
   const definitions = graph.nodes.filter(node => connected.has(node.relation_id) && node.sql_text?.trim())
     .map(node => `${node.alias} AS (\n${node.sql_text!.trim().replace(/;\s*$/, '')}\n)`);
-  if (graph.nodes.some(node => connected.has(node.relation_id) && (node.parent_relation_ids ?? []).length)) {
+  if (graph.nodes.some(node => connected.has(node.relation_id) && (node.parent_relation_ids ?? []).length
+    && !(node.relation_id.startsWith('sql-cte:') && /^WITH\b/i.test(node.sql_text?.trim() ?? '')))) {
     return blocked(['This CTE has external derived dependencies. Compile to resolve their scoped definitions.']);
   }
   if (!definitions.length || !render(driver)) return blocked(['The CTE driver needs its SQL definition.']);
@@ -1145,6 +1146,7 @@ export function buildCteDraft(params: CteDraftParams): CteDraftResult | null {
     params.orderBySql ? `ORDER BY ${params.orderBySql}` : '', modifiers.limit ? (/^LIMIT\b/i.test(modifiers.limit) ? modifiers.limit : `LIMIT ${modifiers.limit}`) : '',
     modifiers.offset ? (/^OFFSET\b/i.test(modifiers.offset) ? modifiers.offset : `OFFSET ${modifiers.offset}`) : ''].filter(Boolean).join('\n');
   return {sql, status: diagnostics.length ? 'partial' : 'complete', shownCount: selections.length,
+    sourceSql: [`WITH ${definitions.join(',\n')}`, 'SELECT *', `FROM ${render(driver)}`, ...joins].join('\n'),
     mappedCount, diagnostics, blockers: []};
 }
 

@@ -638,15 +638,20 @@ class MappingSqlService:
                     unresolved_placeholders.add(binding.value)
 
             if mapping.mapping_mode in {"constant", "attribute"}:
-                placeholder = str(mapping.constant_value or "").strip()
-                attribute_name = str(mapping.attribute_name or "").strip().lstrip("$")
-                named_placeholder = f"${attribute_name}" if attribute_name else ""
-                if mapping.mapping_mode == "attribute" and self._is_placeholder(placeholder):
-                    expression = placeholder
-                elif mapping.mapping_mode == "attribute" and named_placeholder.upper() in resolved_placeholders:
-                    expression = named_placeholder
-                else:
-                    expression = self._compile_constant(mapping.constant_value, mapping.target_type)
+                value = mapping.constant_value
+                if mapping.mapping_mode == "attribute" and mapping.attribute_name:
+                    value = "$" + mapping.attribute_name.strip().lstrip("$")
+                    if not self._is_placeholder(value):
+                        raise ValueError(f"Target {mapping.target_column} has an invalid Firm Value name.")
+                    if value.upper() not in resolved_placeholders:
+                        for binding in mapping_bindings:
+                            if (binding.allow_project_specific_value and binding.resolved_value is not None
+                                    and binding.resolution_status.lower() in {"resolved", "project_attribute"}
+                                    and str(binding.attribute_name or "").strip().lstrip("$").upper() == value[1:].upper()):
+                                resolved_placeholders[value.upper()] = self._compile_constant(binding.resolved_value, binding.data_type)
+                                break
+                placeholder = str(value or "").strip()
+                expression = self._compile_constant(value, mapping.target_type)
                 if self._is_placeholder(placeholder) and placeholder.upper() not in resolved_placeholders:
                     unresolved_placeholders.add(placeholder)
             else:
@@ -1452,7 +1457,8 @@ class MappingSqlService:
             return cls._safe_sql_identifier(mapping.target_column,label='target column')
         token = cls._safe_sql_identifier(mapping.target_sql_name,label='target column')
         identifier = parse_one(token,read='snowflake',into=exp.Identifier)
-        if identifier.name != mapping.target_column:
+        identity = identifier.name if identifier.args.get("quoted") else identifier.name.upper()
+        if mapping.target_column not in {identifier.name, identity}:
             raise ValueError('Target SQL identifier does not match target display identity')
         return token
 
@@ -2799,7 +2805,12 @@ class MappingSqlService:
             checked = self.compile(MappingSqlCompileRequest(
                 relation_graph=body.relation_graph,
                 mappings=[item.model_copy(update={"status": "MAPPED"}) for item in body.mappings],
-                target_table=body.target_table, validate_with_explain=True,
+                target_table=body.target_table,
+                driving_relation_id=body.driving_relation_id,
+                where_predicates=body.where_predicates,
+                group_by_expressions=body.group_by_expressions,
+                order_by_expressions=body.order_by_expressions,
+                validate_with_explain=True,
             ))
             if not checked.valid or not checked.ready or checked.unresolved_placeholders:
                 raise ValueError("Preview contains mappings that are not executable.")

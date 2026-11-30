@@ -72,6 +72,7 @@ import type {
 import type { JoinConfig, MappingState } from '@/features/sttm/types/sttm.types';
 import type { SqlUploadResult } from '@/features/sttm/mapping/sql-bundle-review-panel';
 import { buildSqlUploadWorkspace } from '@/features/sttm/mapping/sql-upload-workspace';
+import { withProjectValueDeclarations } from '@/features/sttm/mapping/project-attribute-utils';
 import { workspaceDerivedSources } from '@/features/sttm/shared/derived-source-closure';
 import {
   buildMappingCompilerContextHash,
@@ -302,10 +303,14 @@ function MappingPageContent() {
   } = useMappingValidationStatus();
   // Capture the store revision at request time, never whichever revision renders later.
   const sqlEditRevision = useRef(0);
+  const [previewReceipt, setPreviewReceipt] = useState<{
+    signature: string;
+    review: MappingSqlReviewResponse;
+  } | null>(null);
   const validationRequestSignature = () => {
     const current = store.getState().sttmBuilder;
     return computeMappingValidationSignature({...current, projectId: current.activeProjectId,
-      semanticContext: current.semanticContextItems}) + ':' + sqlEditRevision.current
+      semanticContext: current.semanticContextItems}) + ':' + current.activeSttmId + ':' + sqlEditRevision.current
       + ':' + JSON.stringify(Object.keys(current.pendingManualEditSnapshots));
   };
   const recordCurrentSqlValidation = () => {
@@ -313,6 +318,11 @@ function MappingPageContent() {
     if (Object.keys(current.pendingManualEditSnapshots).length) return;
     dispatch(setSqlValidatedSignature(computeMappingValidationSignature({...current,
       projectId: current.activeProjectId, semanticContext: current.semanticContextItems})));
+  };
+  const recordPreviewReceipt = (review: MappingSqlReviewResponse) => {
+    if (review.syntax_valid && review.execution_ready && !review.validation_error) {
+      setPreviewReceipt({signature: validationRequestSignature(), review});
+    }
   };
   // Latest compile/validation error messages, readable right after an awaited call
   // (the matching state values only update on the next render).
@@ -973,16 +983,21 @@ function MappingPageContent() {
     drivingId: drivingTableId, mappings, filterSql: sourceFilterSql,
     groupBySql: sourceGroupBySql, orderBySql: sourceOrderBySql}),
     [compilerRelationGraph, drivingTableId, mappings, sourceFilterSql, sourceGroupBySql, sourceOrderBySql]);
-  const workingSql = buildWorkingMappingSql({mappings, sourceQuerySql: resolvedSourceQuerySql, sourceQueryModifiers,
+  const workingSql = buildWorkingMappingSql({
+    mappings, sourceQuerySql: (sourceQuerySql?.trim() ? resolvedSourceQuerySql : cteDraft?.sourceSql) || resolvedSourceQuerySql,
+    sourceQueryModifiers,
     sourceFilterSql, sourceGroupBySql, sourceOrderBySql});
   const sqlRelations = compilerRelationGraph.nodes.map(node => ({identity: node.relation_id, alias: node.alias,
     displaySeed: node.table?.table ?? selectedDerivedSourceRecords.find(source => source.id === node.relation_id)?.sourceName}));
   const generatedEditorSql = formatSqlForDisplay(readablePreviewSql(
-    currentSqlArtifact.source !== 'generated' ? currentSqlArtifact.scriptSql
+    currentSqlArtifact.source === 'compiled' ? currentSqlArtifact.scriptSql
+      : currentSqlArtifact.source === 'authored' ? withProjectValueDeclarations(currentSqlArtifact.scriptSql, projectAttributes)
       : savedWorkspaceHydrating && retainedCompiledSql ? retainedCompiledSql
-      : !draftCount ? workingSql
-      : (provisionalSupported ? workingSql : cteDraft?.status !== 'blocked' && cteDraft?.sql ? cteDraft.sql : workingSql)
-        || resolvedSourceQuerySql,
+      : withProjectValueDeclarations(
+          (!draftCount || provisionalSupported || cteDraft?.status !== 'complete' ? workingSql : cteDraft.sql)
+            || resolvedSourceQuerySql,
+          projectAttributes,
+        ),
     sqlRelations,
   ));
   const [sqlEdit, setSqlEdit] = useState<{base: string; text: string} | null>(null);
@@ -1085,6 +1100,7 @@ function MappingPageContent() {
           expression: mapping.expression,
           rule: mapping.rule,
           status: mapping.status,
+          source_dependencies: mapping.sourceDependencies,
           nl_rule: mapping.nlRule,
           description: mapping.description,
         })),
@@ -1096,6 +1112,11 @@ function MappingPageContent() {
       source_tables: selectedSourceTables,
       target_table: selectedTargetTableRef,
       driving_table: drivingTableRef,
+      driving_relation_id: compilerRelationGraph.nodes.some(node => node.relation_id === drivingTableId)
+        ? drivingTableId : null,
+      where_predicates: sourceFilterSql?.trim() ? [sourceFilterSql.trim()] : [],
+      group_by_expressions: sourceGroupBySql?.trim() ? [sourceGroupBySql.trim()] : [],
+      order_by_expressions: sourceOrderBySql?.trim() ? [sourceOrderBySql.trim()] : [],
       selected_derived_sources: derivedSources
         .filter((source) => source.isSelected)
         .map((source) => source.id),
@@ -1116,6 +1137,10 @@ function MappingPageContent() {
       activeProjectId,
       derivedSources,
       drivingTableRef,
+      drivingTableId,
+      sourceFilterSql,
+      sourceGroupBySql,
+      sourceOrderBySql,
       canonicalOrGeneratedExecutionSql,
       canonicalOrGeneratedPreviewSql,
       compilerRelationGraph,
@@ -1157,19 +1182,15 @@ function MappingPageContent() {
       selectedTargetQualifiedName,
     ],
   );
-  const currentSqlHasValidationReceipt = Boolean(
-    reviewResult?.execution_ready
-    && isMappingSqlValidated
-    && [reviewResult.original_preview_sql, reviewResult.optimized_preview_sql]
-      .some((sql) => sql?.trim().replace(/;\s*$/, '')
-        === canonicalOrGeneratedPreviewSql.trim().replace(/;\s*$/, '')),
-  );
+  const currentPreviewReview = !hasSqlEdits && !isLoadingProjectAttributes && !projectAttributesError
+    && previewReceipt?.signature === validationRequestSignature() ? previewReceipt.review : null;
+  const currentSqlHasValidationReceipt = Boolean(currentPreviewReview && isMappingSqlValidated);
 
   useEffect(() => {
     if ((!reviewResult && !validatedPreviewData) || !lastValidatedReviewContextRef.current) {
       return;
     }
-    if (currentSqlHasValidationReceipt) {
+    if (currentPreviewReview) {
       lastValidatedReviewContextRef.current = reviewContextSignature;
       return;
     }
@@ -1190,7 +1211,7 @@ function MappingPageContent() {
     setReviewStage(null);
     setReviewBannerDismissed(false);
   }, [
-    currentSqlHasValidationReceipt,
+    currentPreviewReview,
     previewLoading,
     reviewContextSignature,
     reviewDialogOpen,
@@ -1229,14 +1250,14 @@ function MappingPageContent() {
       const result = await dbService.previewMappingSql({
         ...mappingSqlRequestPayload,
         chosen_variant: variant,
+        preview_sql: approvedPreview,
+        generated_sql: approvedGenerated,
         approved_preview_sql: approvedPreview,
         approved_generated_sql: approvedGenerated,
       });
       if (validationRequestSignature() !== requestSignature || latestCompileContext.current !== requestContext) return;
       setApprovedVariant(variant);
       setApprovedPreviewSql(approvedPreview);
-      setMappingPreviewSql(result.executed_preview_sql || approvedPreview);
-      setMappingSqlVariant(result.variant_used ?? variant);
       setValidatedPreviewData(result);
       setActiveTab('data-preview');
       setReviewStage(
@@ -1256,23 +1277,13 @@ function MappingPageContent() {
   };
 
   const handleRunPreview = async () => {
-    if (currentSqlArtifact.source === 'compiled' && !currentSqlArtifact.ready) {
-      setPreviewError('Resolve the compiler checks before running a preview.');
-      return;
-    }
-    if (!reviewResult || !currentSqlHasValidationReceipt) {
+    if (!currentPreviewReview || isCompilingSql || reviewLoading
+        || previewReceipt?.signature !== validationRequestSignature()) {
       setPreviewError('Validate the current SQL before running a preview.');
       setActiveTab('sql-preview');
       return;
     }
-    const variant = reviewResult.requires_approval
-      ? reviewSelectionVariant
-      : (reviewSelectionVariant ?? 'original');
-    if (!variant) {
-      setReviewDialogOpen(true);
-      return;
-    }
-    await runValidatedPreview(variant, reviewResult);
+    await runValidatedPreview('original', currentPreviewReview);
   };
 
   const handleValidateSql = async (
@@ -1341,13 +1352,6 @@ function MappingPageContent() {
       const defaultPreviewSql =
         result.optimized_preview_sql ?? result.original_preview_sql;
       setApprovedPreviewSql(result.requires_approval ? result.original_preview_sql : defaultPreviewSql);
-      if (result.requires_approval) {
-        setMappingPreviewSql(result.original_preview_sql);
-        setMappingSqlVariant('original');
-      } else {
-        setMappingPreviewSql(defaultPreviewSql);
-        setMappingSqlVariant('original');
-      }
       setActiveTab('sql-preview');
       if (!result.execution_ready) {
         setReviewStage(result.review_summary || 'SQL review found issues that still need attention before preview can run.');
@@ -1399,14 +1403,16 @@ function MappingPageContent() {
       canonical_preview_sql: compiled.canonical_preview_sql,
       generated_sql: compiled.generated_sql,
     });
-    if (review?.execution_ready && !review.validation_error) {
+    if (review?.syntax_valid && review.execution_ready && !review.validation_error) {
       setMappingSql(compiled.generated_sql);
       setMappingPreviewSql(compiled.preview_sql);
+      setMappingSqlVariant('original');
       setCompiledMappingResult({generatedSql: compiled.generated_sql, previewSql: compiled.preview_sql,
         scriptSql: compiled.script_sql, ready: true, contextHash: compilerContextHash, explainValidated: true,
         validationContext: selectionValidationSignature(store.getState().sttmBuilder),
         validatedRows: mappings.filter(hasMappingDefinition).map(row => ({id: row.id, definitionSignature: rowDefinitionSignature(row)}))});
       recordCurrentSqlValidation();
+      recordPreviewReceipt(review);
     } else {
       setSqlFailureNotice({
         title: 'SQL validation failed',
@@ -1477,10 +1483,11 @@ function MappingPageContent() {
         source_tables: parsedSources.length ? parsedSources : mappingSqlRequestPayload.source_tables,
         target_table: parsedTarget ?? mappingSqlRequestPayload.target_table,
         preview_sql: result.preview_sql ?? editableSql,
+        canonical_preview_sql: result.canonical_sql,
         generated_sql: buildEditedInsertSql(result.preview_sql ?? editableSql, parsedTargetName, parsed.parsedMappings),
         mappings: parsedReviewMappings,
       });
-      if (!review?.execution_ready || review.validation_error) {
+      if (!review?.syntax_valid || !review.execution_ready || review.validation_error) {
         setSqlFailureNotice({
           title: 'SQL validation failed',
           message: review
@@ -1494,9 +1501,10 @@ function MappingPageContent() {
       // EXPLAIN of edited SQL is not proof that the synchronized definitions
       // compile to that artifact. The normal compile path certifies those next.
       dispatch(setSqlValidatedSignature(null));
+      recordPreviewReceipt(review);
       setSqlEdit(null);
       setPreviewError(null);
-      setReviewStage('SQL synchronized with the mapping workspace. Validate the synchronized mappings before publishing.');
+      setReviewStage('SQL synchronized. Run the preview, or validate the compiled mappings before publishing.');
       return true;
     } catch (error) {
       setPreviewError(error instanceof Error ? error.message : 'SQL parsing failed.');
@@ -1566,6 +1574,7 @@ function MappingPageContent() {
       setReviewStage('Suggested SQL is ready in the editor. Use Validate SQL to synchronize its mapping definitions, then validate the synchronized mapping before publishing. If Sync cannot represent the suggestion, keep the original SQL or adjust the edit.');
       return;
     }
+    if (!reviewResult.syntax_valid || !reviewResult.execution_ready || reviewResult.validation_error) return;
     setApprovedVariant(variant);
     setReviewSelectionVariant(variant);
     if (variant === 'original') {
@@ -1583,6 +1592,7 @@ function MappingPageContent() {
       setReviewStage('Original SQL selected. Run the preview when you are ready.');
     }
     recordCurrentSqlValidation();
+    recordPreviewReceipt(reviewResult);
   }, [compilerContextHash, reviewResult, isMappingSqlValidated, hasSqlEdits, generatedEditorSql,
     store, dispatch, setCompiledMappingResult, setMappingPreviewSql, setMappingSql, setMappingSqlVariant]);
 
@@ -1980,15 +1990,7 @@ function MappingPageContent() {
               onRunPreview={() => {
                 void handleRunPreview();
               }}
-              runDisabled={
-                hasSqlEdits || previewLoading
-                || currentSqlArtifact.source === 'generated'
-                || (currentSqlArtifact.source === 'compiled' && !currentSqlArtifact.ready)
-                || reviewLoading
-                || Boolean(compilerError)
-                || !currentSqlHasValidationReceipt
-                || (Boolean(reviewResult?.requires_approval) && !reviewSelectionVariant)
-              }
+              runDisabled={!currentPreviewReview || previewLoading || reviewLoading || isCompilingSql || sqlParseLoading}
               runLoading={previewLoading}
               runLabel={previewLoading ? 'Running...' : 'Run Preview'}
               statusPanel={sqlResponseSummary ? sqlReviewStatusPanel : null}

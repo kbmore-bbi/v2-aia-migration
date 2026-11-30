@@ -348,6 +348,7 @@ export default function NewMappingDialog({
   const [learningInProgress, setLearningInProgress] = useState(false);
   const [learningComplete, setLearningComplete] = useState(false);
   const [learningStatus, setLearningStatus] = useState("queued");
+  const [learningNotice, setLearningNotice] = useState("");
   const [selectedProjectValueNames, setSelectedProjectValueNames] = useState<string[]>([]);
   const [valueConflicts, setValueConflicts] = useState<string[]>([]);
   const activeSqlRequest = useRef<string | null>(null);
@@ -542,6 +543,7 @@ export default function NewMappingDialog({
     setFilePickerOpen(false);
     if (type === "sql") {
       activeSqlRequest.current = null;
+      setLearningNotice("");
       setUploadRecoveryPending(false);
       setUploadRecoveryNotice("");
       if (!reparse) {
@@ -729,14 +731,15 @@ export default function NewMappingDialog({
         const valuesByName = new Map(
           upserted.attributes.map((attribute) => [
             attribute.attribute_name.toUpperCase(),
-            attribute.attribute_value,
+            attribute,
           ]),
         );
         for (const mapping of workspace.mappings) {
-          if (mapping.attributeName) {
-            mapping.constantValue = valuesByName.get(mapping.attributeName.toUpperCase())
-              ?? mapping.constantValue;
-          }
+          const attribute = mapping.attributeName && valuesByName.get(mapping.attributeName.toUpperCase());
+          if (!attribute) continue;
+          mapping.attributeName = attribute.attribute_name;
+          mapping.constantValue = attribute.attribute_value ?? '';
+          mapping.sourceType = attribute.attribute_type || null;
         }
       }
       const filename = uploadResult.filename || "SQL mapping";
@@ -784,6 +787,7 @@ export default function NewMappingDialog({
         localStorage.removeItem(key);
       }
       activeSqlRequest.current = null;
+      setLearningNotice("");
       setUploadRecoveryPending(false);
       sessionStorage.removeItem("upload_parsed_data");
       setUploadResult(null);
@@ -812,6 +816,7 @@ export default function NewMappingDialog({
     const controller = new AbortController();
     abortControllerRef.current = controller;
 
+    setLearningNotice("");
     setUploadingOperation("Submitting for offline learning...");
     setLearningInProgress(true);
     setLearningComplete(false);
@@ -830,47 +835,40 @@ export default function NewMappingDialog({
         },
       );
       if (!response.ok) {
-        const err = await response.json().catch(() => ({ detail: "Learning failed" }));
-        alert(err.detail || "Failed to create learnings.");
-        return;
+        const error = await response.json().catch(() => ({}));
+        throw new Error(typeof error.detail === "string" ? error.detail : "The document could not be submitted to FIR.");
       }
-      const queued = await response.json().catch(() => ({}));
-      const jobId = String(
-        queued?.learning_job_id
-        ?? uploadResult.learning_job_id
-        ?? "",
-      );
-      let status = String(queued?.learning_job?.status ?? "queued").toLowerCase();
-      if (jobId) {
-        let attempts = 0;
-        while (!["completed", "failed"].includes(status) && attempts < 20) {
-          if (controller.signal.aborted) return;
-          attempts += 1;
-          const resume = await fetch(
-            `${resolveApiBaseUrl()}${API_ROUTES.workbench.firJobResume(jobId)}`,
-            {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ max_items: 10 }),
-              signal: controller.signal,
-            },
-          );
-          if (!resume.ok) {
-            throw new Error("Document submitted, but its learning status could not be checked. Processing may still be running; check FIR jobs before retrying.");
-          }
-          const envelope = await resume.json().catch(() => ({}));
-          status = String(envelope?.data?.status ?? "running").toLowerCase();
+      const queued = await response.json();
+      const jobId = String(queued.learning_job_id ?? "");
+      let status = String(queued.learning_job?.status ?? queued.status ?? "queued").toLowerCase();
+      let job = queued.learning_job;
+      if (jobId && !["completed", "failed", "paused"].includes(status)) {
+        const receipt = await fetch(`${resolveApiBaseUrl()}${API_ROUTES.workbench.firJob(jobId)}`, {
+          cache: "no-store",
+          signal: AbortSignal.any([controller.signal, AbortSignal.timeout(8000)]),
+        }).catch(error => {
+          if (controller.signal.aborted) throw error;
+          return null;
+        });
+        if (receipt?.ok) {
+          job = (await receipt.json().catch(() => null))?.data ?? job;
+          status = String(job?.status ?? status).toLowerCase();
         }
       }
       if (controller.signal.aborted) return;
       if (status === "failed") {
-        throw new Error("Offline learning failed. Review the FIR job errors; this document is not confirmed as reusable learning.");
+        const failedSteps = Object.entries<Record<string, number>>(job?.work_items_by_type ?? {})
+          .filter(([, outcomes]) => Boolean(outcomes.dead_letter || outcomes.failed))
+          .map(([step]) => step.replaceAll("_", " "));
+        const step = failedSteps.length ? ` Failed steps: ${failedSteps.join(", ")}.` : "";
+        throw new Error(`FIR processing failed for this upload.${step} Job reference: ${jobId || "unavailable"}.`);
       }
+      if (jobId && status !== "completed") setLearningNotice(`FIR job reference: ${jobId}`);
       setLearningStatus(status);
       setLearningComplete(true);
     } catch (error) {
       if (isAbortError(error)) return;
-      alert(error instanceof Error ? error.message : "Unable to confirm offline learning status. Check FIR jobs before retrying.");
+      setLearningNotice(error instanceof Error ? error.message : "Unable to confirm offline learning status.");
     } finally {
       setLearningInProgress(false);
       setUploadingOperation("");
@@ -881,6 +879,7 @@ export default function NewMappingDialog({
     setUploadResult(null);
     setSelectedProjectValueNames([]);
     setLearningComplete(false);
+    setLearningNotice("");
     setSelectedMode(null);
     onClose();
   };
@@ -1214,6 +1213,7 @@ export default function NewMappingDialog({
                       ? "Processing finished. Extracted SQL remains candidate evidence until validated or explicitly accepted; completion does not confirm Search visibility or Auto-map eligibility."
                       : "Offline processing is not yet confirmed complete. Check FIR jobs for progress. Submission does not approve this SQL as a reusable mapping."}
                   </AiaText>
+                  {learningNotice && <AiaText sx={{ fontSize: 13, color: "#64748b" }}>{learningNotice}</AiaText>}
                   <AiaButton variant="contained" color="primary" rounded="lg" size="medium" onClick={handleLearningDone} sx={{ mt: 1, borderRadius: "14px", fontWeight: 700 }}>
                     Done
                   </AiaButton>
@@ -1230,6 +1230,7 @@ export default function NewMappingDialog({
                 </AiaStack>
               ) : (
                 <AiaStack spacing={2.5}>
+                  {learningNotice && <AiaText role="alert" sx={{ fontSize: 13, color: "#b45309" }}>{learningNotice}</AiaText>}
                   <AiaStack direction="row" spacing={1.5} data-tour={TOUR_TARGETS.newMappingUploadSummary}
                     sx={{ p: 2, borderRadius: "12px", bgcolor: "#f8fafc", border: "1px solid #e2e8f0", alignItems: "center" }}>
                     <AiaBox sx={{ flex: 1, minWidth: 0, overflowWrap: "anywhere" }}>

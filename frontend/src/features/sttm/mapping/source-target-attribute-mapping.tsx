@@ -558,7 +558,7 @@ const SourceTargetAttributeMapping = () => {
           }
         }
       }
-      let nextExpression = row.expression;
+      let nextExpression: string | null | undefined = row.expression;
       let nextNlRule = row.nlRule;
       let nextSelected = row.selectedFirmValueNames;
       for (const note of notes) {
@@ -576,7 +576,7 @@ const SourceTargetAttributeMapping = () => {
         updates.selectedFirmValueNames = nextSelected ?? null;
       }
       if (Object.keys(updates).length > 0) {
-        updateMapping(row.id, updates);
+        updateMapping(row.id, updates, { skipDirtyTracking: true });
       }
     }
   }, [

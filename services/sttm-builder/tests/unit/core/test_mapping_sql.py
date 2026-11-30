@@ -2301,7 +2301,11 @@ def test_compile_returns_a_set_script_with_the_projects_firm_value_names() -> No
     service = MappingSqlService(session=_Session(), analyst_client=_Analyst())
     graph = MappingSqlService.with_project_values(_digest_alias_graph(), _firm_values())
 
-    response = service.compile(_digest_alias_request(graph))
+    request = _digest_alias_request(graph)
+    # Uploaded or older snapshots can cache the old literal alongside the name.
+    request.mappings[-1].attribute_name = "TransactionFirmID"
+    request.mappings[-1].constant_value = "stale upload value"
+    response = service.compile(request)
 
     assert response.ready is True
     # Execution form: one statement with the values inlined.

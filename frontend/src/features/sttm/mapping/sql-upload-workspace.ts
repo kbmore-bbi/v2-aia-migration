@@ -70,7 +70,8 @@ export function buildSqlUploadWorkspace(
   const approvedProjectValueKeys = options?.approvedProjectValueNames
     ? new Set(options.approvedProjectValueNames.map((name) => name.toUpperCase()))
     : null;
-  const rows = uploaded.import_preview?.mapping_rows ?? parsed?.column_mappings ?? [];
+  const previewRows = uploaded.import_preview?.mapping_rows;
+  const rows = previewRows?.length ? previewRows : parsed?.column_mappings ?? [];
   const ctes = parsed?.ctes ?? [];
   if (ctes.some((cte) => {
     const contract = cte.scope_contract as Record<string, unknown> | undefined;
@@ -283,7 +284,7 @@ export function buildSqlUploadWorkspace(
   const inlineVariables = (sql: string) => sql.replace(
     /'(?:''|[^'])*'|"(?:""|[^"])*"|--[^\r\n]*|\/\*[\s\S]*?\*\/|\$\$[\s\S]*?\$\$|\$([A-Za-z_][A-Za-z0-9_]*)/g,
     (match, name: string | undefined) => {
-      if (!name) return match;
+      if (!name || approvedProjectValueKeys?.has(name.toUpperCase())) return match;
       const binding = variableBindings.get(name.toUpperCase());
       if (!binding || binding.resolved_value == null) return match;
       const value = String(binding.resolved_value);
@@ -356,6 +357,10 @@ export function buildSqlUploadWorkspace(
     // The server binds actual Column AST nodes within their SQL scope. Do not
     // perform bare-token substitutions: function and nested-scope names differ.
     const workspaceTransformation = transformation ? toWorkspaceSql(transformation) : null;
+    const isLiteral = rawConstantValue.startsWith("'") && decodedConstant !== rawConstantValue
+      || /^(?:NULL|TRUE|FALSE|[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:E[+-]?\d+)?)$/i.test(rawConstantValue);
+    const constantExpression = isConstant && (literalNeedsExpression || (!isLiteral && !variableName));
+    const authoredExpression = constantExpression ? toWorkspaceSql(rawConstantValue) : workspaceTransformation;
 
     const mapping: MappingState = {
       id: `upload:${targetColumn}:${index}`,
@@ -365,21 +370,25 @@ export function buildSqlUploadWorkspace(
       sourceColumn: isConstant ? null : sourceColumns[0] ?? null,
       sourceColumns,
       sourceDependencies: sourceColumns,
-      sourceType: null,
-      mappingMode: literalNeedsExpression ? "source" : isProjectAttribute ? "attribute" : isConstant ? "constant" : "source",
+      sourceType: isProjectAttribute ? variableBindings.get(variableName!.toUpperCase())?.inferred_type ?? null : null,
+      mappingMode: constantExpression ? "source" : isProjectAttribute ? "attribute" : isConstant ? "constant" : "source",
       constantValue:
-        literalNeedsExpression ? null : isProjectAttribute
+        constantExpression ? null : isProjectAttribute
           ? resolvedVariableValue
           : isConstant
             ? resolvedVariableValue ?? uploadedConstantValue(rawConstantValue)
             : null,
       attributeName: isProjectAttribute ? variableName ?? null : null,
-      expression: literalNeedsExpression ? rawConstantValue : isConstant ? null : workspaceTransformation,
-      rule: literalNeedsExpression ? "Custom" : isConstant ? "Value" : transformation ? "Custom" : "Direct",
+      expression: constantExpression || !isConstant ? authoredExpression : null,
+      rule: constantExpression ? "Custom" : isConstant ? "Value" : transformation ? "Custom" : "Direct",
       status: 'UNMAPPED',
-      nlRule: workspaceTransformation,
+      nlRule: authoredExpression,
     };
     mapping.status = rowMappingStatus(mapping);
+    if (mapping.status === 'MAPPED') {
+      mapping.confidenceScore = 1;
+      mapping.confidenceReason = 'Imported from authored SQL.';
+    }
     return mapping;
   });
 
@@ -448,6 +457,8 @@ export function buildSqlUploadWorkspace(
     && Boolean(item.resolved_fqn),
   );
 
+  const declaredTarget = resolvedTarget?.resolved_fqn ?? parsed?.target_table ?? parsed?.target_tables?.[0] ?? null;
+
   return {
     sourceTableFqns,
     sourceInstances: sourceInstances.map(({relationId, qualifiedName, sqlAlias}) => ({relationId, qualifiedName, sqlAlias})),
@@ -455,9 +466,9 @@ export function buildSqlUploadWorkspace(
       .filter(([key, value]) => ['having', 'qualify', 'distinct', 'limit', 'offset'].includes(key) && value)
       .map(([key, value]) => [key, toWorkspaceSql(value)])),
     unresolvedSourceTables,
-    targetTableFqn: resolvedTarget
-      ? String(resolvedTarget.resolved_fqn)
-      : parsed?.target_table ?? parsed?.target_tables?.[0] ?? null,
+    // An unqualified parser hint is not a selected destination. It cannot be
+    // stored as a TableRef, and would make the upload's SQL key stale on reopen.
+    targetTableFqn: sqlIdentifierParts(declaredTarget).length === 3 ? String(declaredTarget) : null,
     drivingTableId,
     relationships,
     mappings,
