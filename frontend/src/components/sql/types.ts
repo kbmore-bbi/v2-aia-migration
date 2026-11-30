@@ -45,6 +45,8 @@ export type SqlEditorProps = {
   emptyText?: string;
 
   showCopy?: boolean;
+  /** `data-tour` value for the Copy SQL button. */
+  copyTourTarget?: string;
   onCopy?: () => void | Promise<void>;
   onCopySuccess?: (message: string) => void;
   onCopyError?: (message: string) => void;

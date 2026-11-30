@@ -12,6 +12,7 @@ import {
   type BuilderWorkspaceTab,
 } from "@/features/sttm/shared/builder-workspace-tab-bar";
 import { TOUR_TARGETS } from "@/features/tour/constants/tour-targets";
+import { useTour } from "@/features/tour/engine/tour-context";
 import {
   AllInclusiveIcon,
   TableChartOutlinedIcon,
@@ -22,12 +23,17 @@ import {
 type SelectTablesTab = "builder" | "query" | "data" | "lineage";
 
 const SELECT_TABLES_TABS: Array<BuilderWorkspaceTab<SelectTablesTab>> = [
-  { key: "builder", label: "Select Tables", icon: <TableChartOutlinedIcon sx={{ fontSize: 17 }} /> },
+  {
+    key: "builder",
+    label: "Select Tables",
+    icon: <TableChartOutlinedIcon sx={{ fontSize: 17 }} />,
+    tourTarget: TOUR_TARGETS.sttmSelectTablesTab,
+  },
   {
     key: "query",
     label: "SQL",
     icon: <TerminalRoundedIcon sx={{ fontSize: 17 }} />,
-    tourTarget: TOUR_TARGETS.sttmQueryPreview,
+    tourTarget: TOUR_TARGETS.sttmSelectTablesSqlTab,
   },
   {
     key: "data",
@@ -52,6 +58,12 @@ export default function SttmBuilderPage() {
   const { setContent, collapsed, setCollapsed, width, setWidth } = useSidebarSlot();
   const [activeTab, setActiveTab] = useState<SelectTablesTab>("builder");
   const resizeStateRef = useRef<{ startX: number; startWidth: number } | null>(null);
+  const { notifyTourContextChanged } = useTour();
+
+  // Each tab has its own tour; let the tour engine re-check when the tab changes.
+  useEffect(() => {
+    notifyTourContextChanged();
+  }, [activeTab, notifyTourContextChanged]);
 
   // Like the Mapping screen, this page draws its own sidebar under the tab bar,
   // so the layout's sidebar slot stays empty.

@@ -1215,6 +1215,7 @@ export default function SttmTableRelationshipFlow({
       <div
         className="canvas-area"
         data-testid="relationship-canvas"
+        data-tour={isLineageTab ? TOUR_TARGETS.sttmTableRelationshipsPanel : undefined}
         style={
           inlineJoinDefinitions
             ? { height: "100%", minHeight: 0, borderRadius: 22, borderColor: "#e2e8f0" }
@@ -1311,7 +1312,11 @@ export default function SttmTableRelationshipFlow({
               />
             )}
 
-            <div ref={legendRef} className="canvas-legend">
+            <div
+              ref={legendRef}
+              className="canvas-legend"
+              data-tour={isLineageTab ? TOUR_TARGETS.sttmRelationshipsLegend : undefined}
+            >
           <div
             className="canvas-legend__row"
             style={inlineJoinDefinitions ? { flexWrap: "wrap", whiteSpace: "normal", rowGap: 8 } : undefined}

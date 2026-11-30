@@ -17,6 +17,7 @@ import {
 import { AiaText } from "@/components/ui/aia-text";
 import { BODY_SX, CARD_TITLE_SX } from "@/config/typography-tokens";
 import { FilterAltOutlinedIcon } from "@/utils/icons";
+import { TOUR_TARGETS } from "@/features/tour/constants/tour-targets";
 
 type SelectTablesDataPreviewProps = {
   hasTables: boolean;
@@ -88,7 +89,10 @@ export function SelectTablesDataPreview({
   };
 
   return (
-    <AiaBox sx={{ flex: 1, width: "100%", minWidth: 0, minHeight: 0, overflow: "auto", p: 2, backgroundColor: "#fff" }}>
+    <AiaBox
+      data-tour={TOUR_TARGETS.sttmSelectTablesDataPreviewPanel}
+      sx={{ flex: 1, width: "100%", minWidth: 0, minHeight: 0, overflow: "auto", p: 2, backgroundColor: "#fff" }}
+    >
       <AiaPaper
         elevation={0}
         sx={{ border: "1px solid #e5e7eb", borderRadius: 3, overflow: "hidden", width: "100%" }}
@@ -107,6 +111,7 @@ export function SelectTablesDataPreview({
           <AiaBox sx={{ display: "flex", alignItems: "center", gap: 1.5 }}>
             {!loading && !error && allColumns.length ? (
               <AiaButton
+                data-tour={TOUR_TARGETS.sttmDataPreviewColumns}
                 variant="outlined"
                 size="small"
                 startIcon={<FilterAltOutlinedIcon sx={{ fontSize: 17 }} />}
@@ -187,6 +192,7 @@ export function SelectTablesDataPreview({
               size="medium"
               customColor="var(--color-primary)"
               customBorderColor="var(--color-primary)"
+              data-tour={TOUR_TARGETS.sttmDataPreviewGoToSql}
               sx={{ mt: 1.5 }}
               onClick={onOpenQueryPreview}
             >
@@ -206,6 +212,7 @@ export function SelectTablesDataPreview({
                 size="medium"
                 customColor="var(--color-primary)"
                 customBorderColor="var(--color-primary)"
+                data-tour={TOUR_TARGETS.sttmDataPreviewGoToSql}
                 sx={{ mt: 1.5 }}
                 onClick={onOpenQueryPreview}
               >

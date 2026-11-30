@@ -1458,7 +1458,7 @@ export function FilterConditions({
                   : sortingBadgeLabel
             }
           />
-          <AiaBox sx={{ display: "flex", alignItems: "center", gap: 1 }}>
+          <AiaBox data-tour={TOUR_TARGETS.sttmFilterTabs} sx={{ display: "flex", alignItems: "center", gap: 1 }}>
         <button
           type="button"
               style={tabButtonSx(activeTab === "filters")}
@@ -1727,7 +1727,7 @@ export function FilterConditions({
             toolbarActions={(
               <>
                 {expandedPreviewSql ? (
-                  <>
+                  <AiaBox data-tour={TOUR_TARGETS.sttmSqlViewToggle} sx={{ display: "inline-flex", alignItems: "center", gap: 1 }}>
                     <AiaButton
                       size="small"
                       variant={previewMode === "runtime" ? "contained" : "outlined"}
@@ -1744,10 +1744,11 @@ export function FilterConditions({
                     >
                       Expanded SQL
                     </AiaButton>
-                  </>
+                  </AiaBox>
                 ) : null}
                 {hasPreviewOverride ? (
                   <AiaButton
+                    data-tour={TOUR_TARGETS.sttmSqlReset}
                     size="small"
                     variant="text"
                     onClick={handleResetPreviewSql}
@@ -1757,6 +1758,7 @@ export function FilterConditions({
                   </AiaButton>
                 ) : null}
                 <AiaButton
+                  data-tour={TOUR_TARGETS.sttmSqlValidateRun}
                   size="small"
                   variant="outlined"
                   disabled={isValidatingPreview || isSyncingPreview || (requiresProjectValues && isLoadingProjectAttributes)}
@@ -1775,7 +1777,7 @@ export function FilterConditions({
                   {isValidatingPreview ? "Validating…" : requiresProjectValues && isLoadingProjectAttributes ? "Loading Values…"
                     : requiresProjectValues && projectAttributesError ? "Reload Values" : "Validate & Run"}
                 </AiaButton>
-                {onApplySql ? <AiaButton size="small" variant="outlined"
+                {onApplySql ? <AiaButton data-tour={TOUR_TARGETS.sttmSqlSyncUp} size="small" variant="outlined"
                   disabled={isValidatingPreview || isSyncingPreview || validatedGateKey !== previewGateKey || !hasPreviewChanges}
                   onClick={() => void handleSyncPreviewSql()}
                   sx={{ minHeight: 28, py: 0.25, whiteSpace: "nowrap" }}>
@@ -1785,6 +1787,7 @@ export function FilterConditions({
             )}
             emptyText="-- No query clauses defined"
             showCopy
+            copyTourTarget={TOUR_TARGETS.sttmSqlCopy}
             fillHeight={fillsTab}
             minHeight={fillsTab ? SOURCE_QUERY_PREVIEW_MIN_HEIGHT : previewHeight}
             maxHeight={fillsTab ? undefined : previewHeight}

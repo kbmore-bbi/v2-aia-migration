@@ -4,7 +4,6 @@
  */
 export const TOUR_TARGETS = {
   // Screen 1 — Landing
-  landingWelcome: "landing-welcome",
   landingGetStarted: "landing-get-started",
   userProfile: "user-profile",
 
@@ -62,6 +61,37 @@ export const TOUR_TARGETS = {
   newMappingExcelUpload: "new-mapping-excel-upload",
   newMappingManual: "new-mapping-manual",
   newMappingCancel: "new-mapping-cancel",
+  newMappingBack: "new-mapping-back",
+  newMappingTableHints: "new-mapping-table-hints",
+  newMappingProject: "new-mapping-project",
+  newMappingManualDetails: "new-mapping-manual-details",
+  newMappingProceed: "new-mapping-proceed",
+
+  // New Mapping — choose a file
+  newMappingExistingFilesTab: "new-mapping-existing-files-tab",
+  newMappingUploadNewFileTab: "new-mapping-upload-new-file-tab",
+  newMappingFilePanel: "new-mapping-file-panel",
+  newMappingBrowseFiles: "new-mapping-browse-files",
+
+  // New Mapping — review the uploaded file
+  newMappingUploadSummary: "new-mapping-upload-summary",
+  newMappingViewSql: "new-mapping-view-sql",
+  newMappingReviewCoverage: "new-mapping-review-coverage",
+  newMappingReviewTables: "new-mapping-review-tables",
+  newMappingReviewColumns: "new-mapping-review-columns",
+  newMappingReviewFirmValues: "new-mapping-review-firm-values",
+  newMappingReviewRelationships: "new-mapping-review-relationships",
+  newMappingReviewDerivedSources: "new-mapping-review-derived-sources",
+  newMappingReviewKnowledgeGraph: "new-mapping-review-knowledge-graph",
+  newMappingReviewBody: "new-mapping-review-body",
+  newMappingContinueEditing: "new-mapping-continue-editing",
+  newMappingSubmitLearning: "new-mapping-submit-learning",
+
+  // New Mapping — edit the uploaded SQL
+  newMappingSqlEditor: "new-mapping-sql-editor",
+  newMappingWrapLines: "new-mapping-wrap-lines",
+  newMappingSqlCopy: "new-mapping-sql-copy",
+  newMappingParseSql: "new-mapping-parse-sql",
 
   // New Project modal
   newProjectDomainSourceCrm: "new-project-domain-source-crm",
@@ -71,7 +101,6 @@ export const TOUR_TARGETS = {
   newProjectBusinessProcess: "new-project-business-process",
 
   // Screen 4–5 — STTM table selection
-  sttmHeader: "sttm-header",
   sttmStepper: "sttm-stepper",
   sttmSourceSelection: "sttm-source-selection",
   sttmTargetSelection: "sttm-target-selection",
@@ -84,6 +113,32 @@ export const TOUR_TARGETS = {
   sttmJoinDefinitions: "sttm-join-definitions-panel",
   sttmSelectTablesDataPreviewTab: "sttm-select-tables-data-preview-tab",
   sttmSelectTablesDataLineageTab: "sttm-select-tables-data-lineage-tab",
+  sttmSelectTablesTab: "sttm-select-tables-tab",
+  sttmSelectTablesSqlTab: "sttm-select-tables-sql-tab",
+
+  // Select Tables tab — workspace panels
+  sttmSourceTablesSearch: "sttm-source-tables-search",
+  sttmDrivingTableLine: "sttm-driving-table-line",
+  sttmCteSourcesPanel: "sttm-cte-sources-panel",
+  sttmTargetTablesPanel: "sttm-target-tables-panel",
+  sttmJoinTypeFilter: "sttm-join-type-filter",
+  sttmFilterTabs: "sttm-filter-tabs",
+
+  // Select Tables — SQL tab
+  sttmSqlViewToggle: "sttm-sql-view-toggle",
+  sttmSqlReset: "sttm-sql-reset",
+  sttmSqlValidateRun: "sttm-sql-validate-run",
+  sttmSqlSyncUp: "sttm-sql-sync-up",
+  sttmSqlCopy: "sttm-sql-copy",
+
+  // Select Tables — Data Preview tab
+  sttmSelectTablesDataPreviewPanel: "sttm-select-tables-data-preview-panel",
+  sttmDataPreviewColumns: "sttm-data-preview-columns",
+  sttmDataPreviewGoToSql: "sttm-data-preview-go-to-sql",
+
+  // Select Tables — Table Relationships tab
+  sttmTableRelationshipsPanel: "sttm-table-relationships-panel",
+  sttmRelationshipsLegend: "sttm-relationships-legend",
 
   // Join Definitions modal
   sttmJoinDrivingTab: "sttm-join-driving-tab",
@@ -131,9 +186,6 @@ export const TOUR_TARGETS = {
   preprocessSourceTables: "preprocess-source-tables",
   preprocessSqlEditor: "preprocess-sql-editor",
   preprocessCustomRuleLibrary: "preprocess-custom-rule-library",
-  preprocessFunctionLibraryRoot: "preprocess-function-library-root",
-  preprocessFunctionLibrary: "preprocess-function-library",
-  preprocessFunctionTabs: "preprocess-function-tabs",
   preprocessApplyRule: "preprocess-apply-rule",
   preprocessCancel: "preprocess-cancel",
 
