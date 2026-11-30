@@ -164,7 +164,10 @@ class AgentWorker:
                 and time.monotonic() - self._last_outbox_recovery >= self.outbox_recovery_interval_seconds):
             self._last_outbox_recovery = time.monotonic()
             self.repository.recover_terminal_command_outboxes(self.outbox_recovery_batch_size)
+        lease_started = time.perf_counter()
         run = self.repository.acquire_lease(self.worker_id, self.lease_seconds)
+        lease_acquired_at = datetime.now(UTC)
+        lease_acquire_ms = round((time.perf_counter() - lease_started) * 1000)
         if run is None:
             return False
         from app.agent_runs.usage import restore_usage
@@ -311,8 +314,10 @@ class AgentWorker:
             # Runtime-backed lifecycle events use the asynchronous ordered
             # trace writer, so model work can begin without waiting on a second
             # five-query event transaction.
+            startup_write_started = time.perf_counter()
             run = self.repository.save_run_owned(run)
             self.repository.save_step(step)
+            startup_write_ms = round((time.perf_counter() - startup_write_started) * 1000)
             if runtime is not None and hasattr(runtime, "emit_event"):
                 runtime.emit_event(
                     "run.started" if is_new_run else "run.resumed.execution",
@@ -326,7 +331,9 @@ class AgentWorker:
                         "resume_attempt": run.resume_attempt,
                         "checkpoint_thread_id": run.checkpoint_thread_id or run.run_id,
                         "metrics": {
-                            "accepted_to_lease_ms": round((datetime.now(UTC) - run.created_at).total_seconds() * 1000),
+                            "accepted_to_lease_ms": max(0, round((lease_acquired_at - run.created_at).total_seconds() * 1000)),
+                            "lease_acquire_ms": lease_acquire_ms,
+                            "startup_write_ms": startup_write_ms,
                             "runtime_initialization_ms": runtime_initialization_ms,
                         }
                     },

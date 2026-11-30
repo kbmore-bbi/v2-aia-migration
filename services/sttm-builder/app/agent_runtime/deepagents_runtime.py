@@ -81,7 +81,12 @@ Operating policy:
   argument (not the database argument). Schema-only lookup resolves caller-visible databases. Use a few business-name
   variants for typos, inspect the exact returned target, then retrieve relevant saved graphs/FIR to propose sources.
   read_mapping_graph exposes historical structure without preparation. Never infer selected sources from a target
-  or from metadata objects. If no source estate can be verified, summarize the research and ask one focused question;
+  or from metadata objects. In Plan mode, inspect the project, saved mappings and SQL, source contracts,
+  and available semantic or FIR evidence before asking. Resolve supported decisions autonomously.
+  Ask a focused structured question only for a material ambiguity, with checked choices and the impact
+  of each. Treat a project-list request or "no specific project" as project discovery, using list_projects
+  without a name filter. State product behavior only when supported by a tool result or the Workbench
+  reference. Explain that draft compilation alone does not establish business join cardinality. If no option is viable, identify the missing input. If no source estate can be verified, summarize the research;
   unresolved business scope is a resumable conversation, not an execution failure.
 - `search_catalog` and `search_catalog_batch` are the table-discovery paths. Virtual filesystem `glob`, `ls`, and
   `grep` operate only on scratch notes and must never be used to discover Snowflake tables.
@@ -1722,6 +1727,32 @@ class DeepAgentsRuntime(AgentRuntime):
         messages.append({"role": "user", "content": content})
         return {"messages": messages}
 
+    def _retain_blocked_plan(self, state: dict[str, Any]) -> dict[str, Any]:
+        invocation = self._active_invocation
+        if (invocation is None or _effective_run_mode(invocation) != "plan" or state.get("migration_plan")
+                or state.get("__interrupt__") or state.get("status") in {"CANCELLED", "EXPIRED", "AWAITING_INPUT",
+                                                                          "AWAITING_CONFIRMATION", "AWAITING_CREDENTIALS"}):
+            return state
+        review = getattr(self._registry, 'prepared_plan_review', None) or {}
+        candidate = getattr(self._registry, 'prepared_plan_candidate', None) or review.get('plan_candidate') or {}
+        recovery = getattr(self._registry, '_recovery_state', {})
+        failure = state.get('error_details') or {}
+        blockers = [recovery.get('join_contract_blocker'), *list(review.get('unresolved') or []),
+                    *[item.get('message') for item in failure.get('validation_errors') or [] if isinstance(item, dict)],
+                    failure.get('summary'),
+                    *[item.get('safe_summary') for item in state.get('review_items') or [] if isinstance(item, dict)]]
+        reasons = list(dict.fromkeys(str(value) for value in blockers if value))
+        if not reasons:
+            reasons = [str(state.get('assistant_message') or 'The run ended before an implementable plan could be validated.')]
+        plan = {"plan_id": f"blocked:{invocation.run_id}", "plan_hash": f"blocked:{invocation.run_id}",
+                "status": "blocked", "source_preparation": candidate.get("source_preparation") or {},
+                "mapping_specs": candidate.get("mapping_specs") or [],
+                "execution_steps": [{"title": reason[:500]} for reason in reasons]}
+        self._trace("plan.updated", "needs_review", "The blocked plan and its remaining steps are saved.",
+                    {"kind": "control", "label": "Blocked plan", "plan": plan})
+        return {**state, "migration_plan": plan,
+                "assistant_message": f"Plan blocked. {reasons[0][:500]} No draft migration was executed."}
+
     def _to_result(self, agent_result: dict[str, Any]) -> RuntimeResult:
         messages = list(agent_result.get("messages") or [])
         assistant_message = _without_final_marker(str(agent_result.get("assistant_message") or "")) or _without_final_marker(
@@ -1764,6 +1795,11 @@ class DeepAgentsRuntime(AgentRuntime):
         if result is None:
             status = str(agent_result.get("status") or "COMPLETED")
             workflow_state = {**agent_result, "status": status, "assistant_message": assistant_message}
+            workflow_state = self._retain_blocked_plan(workflow_state)
+            if workflow_state.get("migration_plan", {}).get("status") == "blocked":
+                status = "NEEDS_REVIEW"
+                workflow_state["status"] = status
+                assistant_message = workflow_state["assistant_message"]
             return RuntimeResult(status=status, safe_summary=assistant_message or "The supervisor completed the requested analysis.", assistant_message=assistant_message, workflow_state=workflow_state, model_calls_used=model_used, tool_calls_used=tool_used, budget_usage=budget_usage)
         interrupts = result.get("__interrupt__")
         if interrupts:
@@ -1775,6 +1811,7 @@ class DeepAgentsRuntime(AgentRuntime):
                 else "AWAITING_INPUT"
             )
             return RuntimeResult(status=waiting_status, safe_summary=assistant_message or str(payload.get("safe_summary") or "The migration requires user input."), assistant_message=assistant_message, interrupt=payload, workflow_state=result, model_calls_used=model_used, tool_calls_used=tool_used, budget_usage=budget_usage)
+        result = self._retain_blocked_plan(result)
         return RuntimeResult(status=str(result.get("status") or "READY_FOR_REVIEW"), safe_summary=assistant_message or str(result.get("safe_summary") or "The draft migration is ready for review."), assistant_message=assistant_message, workflow_state=result, model_calls_used=model_used, tool_calls_used=tool_used, budget_usage=budget_usage)
 
     @staticmethod

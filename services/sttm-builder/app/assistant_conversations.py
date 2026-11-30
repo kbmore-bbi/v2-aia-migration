@@ -80,6 +80,7 @@ class ConversationTurnRequest(BaseModel):
     requested_mappings: list[str] = Field(default_factory=list)
     effort: str = "auto"
     run_mode: RunMode = RunMode.AUTO
+    continue_research_run_id: str | None = Field(default=None, max_length=255)
     plan_offer_decision: Literal["continue_auto"] | None = None
 
 
@@ -626,6 +627,17 @@ class SnowflakeAssistantConversationRepository:
             WHERE CONVERSATION_ID=? AND TURN_ID=? AND MESSAGE_KIND='pending_message'
               AND TURN_META:delivery::STRING=?""",
             [status, sequence, conversation_id, turn_id, expected],
+        ).collect()
+        return bool(rows and int(next(iter(self._row(rows[0]).values()), 0)) == 1)
+
+    def promote_pending_message(self, conversation_id: str, turn_id: str, run_id: str,
+                                effective_role: str) -> bool:
+        rows = self._session.sql(
+            f"""UPDATE {self._table('TBL_WORKBENCH_CONVERSATION_TURNS')}
+            SET TURN_META=OBJECT_INSERT(TURN_META, 'mode', TO_VARIANT('steer'), TRUE)
+            WHERE CONVERSATION_ID=? AND TURN_ID=? AND RUN_ID=? AND MESSAGE_KIND='pending_message'
+              AND TURN_META:delivery::STRING='pending' AND TURN_META:effective_role::STRING=?""",
+            [conversation_id, turn_id, run_id, effective_role],
         ).collect()
         return bool(rows and int(next(iter(self._row(rows[0]).values()), 0)) == 1)
 

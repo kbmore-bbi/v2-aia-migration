@@ -2236,7 +2236,9 @@ def test_plan_mode_cannot_terminalize_with_prose_only_approval_request() -> None
     ))
 
     assert stub.calls == 2
-    assert result.status == "FAILED"
+    assert result.status == "NEEDS_REVIEW"
+    assert result.workflow_state["migration_plan"]["status"] == "blocked"
+    assert "plan.updated" in traces
     assert "No draft migration was executed" in result.assistant_message
     assert traces.count("plan.checkpoint_required") == 1
     assert result.workflow_state["error_code"] == "DEEP_PLAN_STALLED"

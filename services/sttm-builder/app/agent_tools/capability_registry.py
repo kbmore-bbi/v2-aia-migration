@@ -361,6 +361,7 @@ class CapabilityRegistry:
         self._knowledge = knowledge
         self._catalog_lock = threading.RLock()
         self._catalog_searches: dict[str, ToolResult] = {}
+        self._recovery_state: dict[str, Any] = {}
         self._catalog_candidates: _RecordedSet = _RecordedSet(
             self._record_catalog_candidates if knowledge is not None else None
         )
@@ -523,13 +524,14 @@ class CapabilityRegistry:
         if not review:
             return
         source = dict(candidate.get('source_preparation') or {})
-        if disconnected_plan_sources(source.get('driving_source'), list(source.get('supporting_sources') or []),
-                                     list(source.get('relationships') or [])):
-            return
+        missing = disconnected_plan_sources(source.get('driving_source'), list(source.get('supporting_sources') or []),
+                                            list(source.get('relationships') or []), list(source.get('derived_sources') or []))
         updated = deepcopy(review)
         updated['plan_candidate'] = deepcopy(candidate)
         updated['unresolved'] = [item for item in updated.get('unresolved') or []
             if not str(item).startswith('Current relationship evidence has no join path')]
+        if missing:
+            updated['unresolved'].append('Current relationship evidence has no join path for: ' + ', '.join(sorted(missing)))
         self._prepared_plan_review = updated if updated['unresolved'] else None
 
     def _materialize_plan_submission(self, plan: dict[str, Any]) -> dict[str, Any]:
@@ -1623,8 +1625,22 @@ class CapabilityRegistry:
                 # authority to stage a plan or read any other table.
                 selected = {normalize_fqn(join.get(side) or '') for join in relationships
                             for side in ('left_table', 'right_table')}
-                if not selected <= self._inspected_contracts:
-                    return ToolResult(status='needs_input', summary='Inspect the exact table contracts before verifying these joins.',
+                missing_contracts = sorted(selected - self._inspected_contracts)
+                attempted = set(self._recovery_state.get('join_contracts_attempted') or [])
+                pending_contracts = sorted(set(missing_contracts) - attempted)
+                if pending_contracts and relationships and len(relationships) <= 8:
+                    limit = max(1, int(getattr(getattr(self._workbench, "_settings", None),
+                                               "migration_agent_contract_batch_limit", 8)))
+                    for start in range(0, len(pending_contracts), limit):
+                        inspect_table_contracts_batch(pending_contracts[start:start + limit])
+                    self._recovery_state["join_contracts_attempted"] = sorted(attempted | set(pending_contracts))
+                missing_contracts = sorted(selected - self._inspected_contracts)
+                if missing_contracts:
+                    summary = 'Join verification requires current contracts for: ' + ', '.join(missing_contracts)
+                    self._recovery_state = {**self._recovery_state, 'join_contract_blocker': summary}
+                    self._save_discovery_state()
+                    return ToolResult(status='needs_input', summary=summary,
+                                      data={'missing_contracts': missing_contracts},
                                       error_code='join_contract_inspection_required').model_dump(mode='json')
             # Match the existing read-only SQL capability's exact-object scope.
             # Catalog discovery alone cannot broaden a restricted caller scope;
@@ -1648,8 +1664,12 @@ class CapabilityRegistry:
             result = self._execute('verify_proposed_relationships',
                 lambda: self._workbench.verify_proposed_relationships(sorted(selected), relationships),
                 safe_input={'source_tables': sorted(selected), 'proposed_count': len(relationships)})
-            if result.get('status') == 'succeeded':
-                verified = list(dict(result.get('data') or {}).get('relationships') or [])
+            data = dict(result.get('data') or {})
+            verified = list(data.get('verified_relationships') or
+                            (data.get('relationships') if result.get('status') == 'succeeded' else []) or [])
+            if verified:
+                self._recovery_state.pop('join_contract_blocker', None)
+                self._save_discovery_state()
                 proofs = {self._join_identity(v):v.get('cte_passthrough_sources')
                           for v in relationships if v.get('cte_passthrough_sources')}
                 for relationship in verified:
@@ -1664,12 +1684,15 @@ class CapabilityRegistry:
                     return result
                 source['relationships'] = self._merge_join_evidence(source.get('relationships') or [], verified)
                 missing = disconnected_plan_sources(source.get('driving_source'),
-                    list(source.get('supporting_sources') or []), source['relationships'])
+                    list(source.get('supporting_sources') or []), source['relationships'], list(source.get('derived_sources') or []))
                 if not missing:
                     source['unresolved_items'] = [item for item in source.get('unresolved_items') or []
                         if not str(item).startswith('Current relationship evidence has no join path')]
                 candidate['source_preparation'] = source
                 self._prepared_plan_candidate = candidate
+                candidate_key = str(source.get('target_table') or '').strip('"').upper()
+                if candidate_key in self._prepared_plan_candidates:
+                    self._prepared_plan_candidates[candidate_key] = deepcopy(candidate)
                 self._validated_supervisor_plan = None
                 self._refresh_verified_join_review(candidate)
                 self._persist_plan_state()
@@ -1775,7 +1798,7 @@ class CapabilityRegistry:
                         from app.agent_tools.source_readiness import disconnected_plan_sources
                         chosen['relationships'] = list({json.dumps(join, sort_keys=True): join for join in
                             [*list(chosen.get('relationships') or []), *applicable]}.values())
-                        if not disconnected_plan_sources(chosen.get('driving_source'), list(chosen.get('supporting_sources') or []), chosen['relationships']):
+                        if not disconnected_plan_sources(chosen.get('driving_source'), list(chosen.get('supporting_sources') or []), chosen['relationships'], list(chosen.get('derived_sources') or [])):
                             chosen['unresolved_items'] = [item for item in chosen.get('unresolved_items') or []
                                 if not str(item).startswith('Current relationship evidence has no join path')]
                         candidate['source_preparation'] = chosen
@@ -2756,7 +2779,7 @@ class CapabilityRegistry:
                         summary="Completed-precedent reuse must match the exact host-retrieved source plan.",
                         error_code="precedent_plan_changed",
                     ).model_dump(mode="json")
-            if source_spec.supporting_sources and not source_spec.relationships and not verified_precedent:
+            if source_spec.supporting_sources and not source_spec.relationships and not source_spec.derived_sources and not verified_precedent:
                 return ToolResult(
                     status="needs_input",
                     summary="Every multi-source plan must include verified join definitions.",
@@ -2768,6 +2791,7 @@ class CapabilityRegistry:
                     source_spec.driving_source,
                     source_spec.supporting_sources,
                     source_spec.relationships,
+                    source_spec.derived_sources,
                 )
                 if disconnected:
                     return ToolResult(
@@ -3366,11 +3390,11 @@ class CapabilityRegistry:
                 issue(spec, "unverified_plan_relationship",
                       "A join was not verified in this target's evidence package.")
                 continue
-            if supporting and not source.get("relationships") and not source.get("precedent_reference"):
+            if supporting and not source.get("relationships") and not source.get("derived_sources") and not source.get("precedent_reference"):
                 issue(spec, "join_definitions_required", "Every multi-source mapping needs verified joins.")
                 continue
             if supporting and not source.get("precedent_reference"):
-                disconnected = disconnected_plan_sources(driving, supporting, list(source.get("relationships") or []))
+                disconnected = disconnected_plan_sources(driving, supporting, list(source.get("relationships") or []), list(source.get("derived_sources") or []))
                 if disconnected:
                     issue(spec, "join_graph_incomplete", "Some sources have no verified join path.",
                           disconnected_sources=disconnected)
@@ -3543,7 +3567,7 @@ class CapabilityRegistry:
         source["relationships"] = list({json.dumps(item, sort_keys=True): item
                                         for item in [*list(source.get("relationships") or []), *verified]}.values())
         missing = disconnected_plan_sources(source.get("driving_source"),
-                                            list(source.get("supporting_sources") or []), source["relationships"])
+                                            list(source.get("supporting_sources") or []), source["relationships"], list(source.get("derived_sources") or []))
         if missing:
             return ToolResult(status="needs_input", summary="The reviewed joins still leave sources disconnected.",
                               data={"disconnected_sources": missing}, error_code="join_graph_incomplete").model_dump(mode="json")

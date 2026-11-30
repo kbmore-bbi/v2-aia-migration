@@ -352,7 +352,7 @@ export type PendingDeepMessage = {
   message: string;
   run_id: string;
   mode: "queue" | "steer";
-  status: "pending" | "steering" | "submitting";
+  status: "saving" | "pending" | "steering" | "submitting";
 };
 
 type DeepTurnReceipt = {
@@ -427,6 +427,16 @@ export class MigrationAgentSessionClient {
     this.pendingMessageKeys.delete(key);
     if (generation === this.streamGeneration) this.emit("inbox.updated", snapshot.context_hash, { rows });
     if (this.terminalEventReceived) void this.refreshInbox(true);
+  }
+
+  get currentRunId(): string | null {
+    return this.runId;
+  }
+
+  async steerQueuedMessage(id: string): Promise<void> {
+    const generation = this.streamGeneration;
+    const rows = await api<PendingDeepMessage[]>(`${this.inboxPath()}/${encodeURIComponent(id)}/steer`, { method: "POST" });
+    if (generation === this.streamGeneration) this.emit("inbox.updated", this.lastSnapshot?.context_hash ?? "", { rows });
   }
 
   async removeQueuedMessage(id: string): Promise<void> {
@@ -529,8 +539,9 @@ export class MigrationAgentSessionClient {
     message: string,
     snapshot: WorkbenchContextSnapshotV1,
     conversationHistory: MigrationConversationMessage[] = [],
+    continueResearchRunId?: string,
   ): void {
-    void this.startRun(message, snapshot, conversationHistory);
+    void this.startRun(message, snapshot, conversationHistory, undefined, continueResearchRunId);
   }
 
   resumePlanOffer(mode: "plan" | "auto"): void {
@@ -694,6 +705,7 @@ export class MigrationAgentSessionClient {
     snapshot: WorkbenchContextSnapshotV1,
     conversationHistory: MigrationConversationMessage[],
     planOfferDecision?: "continue_auto",
+    continueResearchRunId?: string,
   ): Promise<void> {
     this.lastSnapshot = snapshot;
     const generation = ++this.streamGeneration;
@@ -753,6 +765,7 @@ export class MigrationAgentSessionClient {
           model_name: this.modelName,
           run_mode: this.runMode,
           plan_offer_decision: planOfferDecision,
+          continue_research_run_id: continueResearchRunId,
           project_id: context.project_id ?? null,
           source_scope: sourceScope,
           target_scope: targetScope,

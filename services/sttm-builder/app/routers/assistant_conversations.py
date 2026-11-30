@@ -19,6 +19,7 @@ from app.agent_runs.models import (
     RunAnswerRequest,
     RunCancelRequest,
     RunCreateRequest,
+    RunMode,
     RunResumeRequest,
     RunStatus,
     TERMINAL_RUN_STATUSES,
@@ -361,6 +362,22 @@ def queue_pending_message(request: Request, conversation_id: str, body: PendingM
                                    data=_inbox_view(conversations.pending_messages(conversation_id)))
 
 
+@router.post("/{conversation_id}/pending-messages/{message_id}/steer")
+def steer_pending_message(request: Request, conversation_id: str, message_id: str,
+                          client: Annotated[SnowflakeClient, Depends(get_snowflake_client)],
+                          settings: Annotated[Settings, Depends(get_settings)]):
+    user_id, tenant_id, actor = _identity(request)
+    conversations, runs = _repositories(client, settings)
+    _require_conversation(conversations, conversation_id, user_id, tenant_id)
+    active = runs.get_latest_run_for_conversation(conversation_id, user_id, tenant_id)
+    if active and active.status in {RunStatus.QUEUED, RunStatus.INTAKE, RunStatus.PLANNING,
+                                    RunStatus.EXECUTING, RunStatus.VALIDATING}:
+        AgentRunService._assert_owner(active, actor)
+        conversations.promote_pending_message(conversation_id, message_id, active.run_id, actor.effective_role)
+    return build_response_envelope(operation="assistant_conversations.inbox.steer", request=request,
+                                   data=_inbox_view(conversations.pending_messages(conversation_id)))
+
+
 @router.delete("/{conversation_id}/pending-messages/{message_id}")
 def remove_pending_message(request: Request, conversation_id: str, message_id: str,
                            client: Annotated[SnowflakeClient, Depends(get_snowflake_client)],
@@ -460,15 +477,23 @@ def _submit_turn(request, conversation_id, body, client, settings, quick_service
     latest = run_repository.get_latest_run_for_conversation(conversation_id, user_id, tenant_id)
     if latest and latest.status in {RunStatus.QUEUED, RunStatus.INTAKE, RunStatus.PLANNING, RunStatus.EXECUTING, RunStatus.VALIDATING}:
         raise HTTPException(status_code=409, detail="Queue this message or steer the active Deep run")
-    intent = resolve_assistant_intent(
-        body.message, latest_run=latest, mode=conversation.mode
-    )
+    continuing_research = bool(body.continue_research_run_id)
+    if continuing_research:
+        if (conversation.mode.value != "deep" or not latest or latest.run_id != body.continue_research_run_id
+                or latest.status not in TERMINAL_RUN_STATUSES):
+            raise HTTPException(status_code=409, detail="Source research can continue after the prior run stops. Reopen the latest results.")
+        AgentRunService._assert_owner(latest, actor)
+        from app.agent_runtime.deepagents_runtime import _requires_approval_before_draft
+        mode = RunMode.PLAN if _requires_approval_before_draft(latest.request.prompt) else latest.request.run_mode
+        body = body.model_copy(update={"run_mode": mode})
+    intent = (AssistantIntent.NEW_MIGRATION_TASK if continuing_research else
+              resolve_assistant_intent(body.message, latest_run=latest, mode=conversation.mode))
     capability_question = is_greeting_or_capability_question(body.message)
     explicit_task = is_explicit_migration_request(body.message)
     intent_metadata: dict[str, object] = {"intent_source": "rules"}
     # Free text the deterministic rules cannot place is classified by the
     # light model; any failure or low confidence keeps the rule-based intent.
-    if not body.attachment_ids and not resolves_deterministically(body.message, intent, latest_run=latest):
+    if not continuing_research and not body.attachment_ids and not resolves_deterministically(body.message, intent, latest_run=latest):
         from app.assistant_intent_classifier import classify_message
 
         classified = classify_message(
@@ -487,6 +512,7 @@ def _submit_turn(request, conversation_id, body, client, settings, quick_service
     # durable supervisor run for them only adds queue, login, and model latency.
     deep_capability_answer = (
         deep_mode
+        and body.run_mode.value != "plan"
         and settings.assistant_local_capability_answers
         and not body.attachment_ids
         and intent is AssistantIntent.CONVERSATIONAL_QA
@@ -582,6 +608,7 @@ def _submit_turn(request, conversation_id, body, client, settings, quick_service
         # Newest turns, oldest first; the last one is this user turn.
         recent = conversations.list_recent_turns(conversation_id, limit=30)
         page_context = dict(body.page_context)
+        page_context["continue_source_research"] = continuing_research
         if latest is not None:
             prior_evidence = _prior_run_evidence(
                 run_repository.list_events_by_type(latest.run_id, _PRIOR_EVIDENCE_EVENT_TYPES)
@@ -607,7 +634,7 @@ def _submit_turn(request, conversation_id, body, client, settings, quick_service
         # A message after a finished run is a follow-up: the new run is its
         # child, so it can edit that run's drafts in place instead of
         # rebuilding every target.
-        follow_up_parent = latest if (
+        follow_up_parent = latest if continuing_research else latest if (
             latest is not None and latest.status in TERMINAL_RUN_STATUSES
             and latest.status not in {RunStatus.FAILED, RunStatus.CANCELLED, RunStatus.EXPIRED}
             and latest.mapping_manifest

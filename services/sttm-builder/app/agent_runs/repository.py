@@ -23,6 +23,10 @@ from app.agent_runs.models import (
 )
 
 
+def _utc_timestamp(value: datetime) -> datetime:
+    return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
+
+
 def fenced_write(method):
     @wraps(method)
     def guarded(self, *args, **kwargs):
@@ -720,7 +724,8 @@ class SnowflakeAgentRunRepository(AgentRunRepository):
                 PARENT_RUN_ID = NULLIF(?, ''), RESUME_ATTEMPT = ?, RUN_REVISION = GREATEST(COALESCE(RUN_REVISION,0), ?),
                 CANCEL_REQUESTED_AT = COALESCE(CANCEL_REQUESTED_AT, ?),
                 CANCEL_REASON = COALESCE(CANCEL_REASON, NULLIF(?, '')),
-                COMPLETED_AT = ?, UPDATED_AT = CURRENT_TIMESTAMP()
+                COMPLETED_AT = TO_TIMESTAMP_TZ(?, 'YYYY-MM-DD"T"HH24:MI:SS.FF6TZH:TZM'),
+                UPDATED_AT = CURRENT_TIMESTAMP()
             WHERE RUN_ID = ?{fence}
             """,
             [
@@ -736,7 +741,7 @@ class SnowflakeAgentRunRepository(AgentRunRepository):
                 run.run_revision,
                 run.cancel_requested_at,
                 run.cancel_reason or "",
-                run.completed_at,
+                _utc_timestamp(run.completed_at).isoformat(timespec="microseconds") if run.completed_at else None,
                 run.run_id,
             ] + ([run.lease_owner, run.lease_generation, run.status.value] if owned else []) + expected,
         ).collect()
@@ -958,6 +963,7 @@ class SnowflakeAgentRunRepository(AgentRunRepository):
                   AND r.STATUS IN ('AWAITING_CONFIRMATION','COMPLETED','READY_FOR_REVIEW','COMPLETED_WITH_REVIEW_ITEMS')
                   AND e.EVENT_TYPE = 'plan.updated'
                   AND e.EVENT_DATA:plan:plan_hash::STRING IS NOT NULL
+                  AND COALESCE(e.EVENT_DATA:plan:status::STRING, '') <> 'blocked'
                   AND m.VALUE:target_table::STRING IN (?, ?)
                 QUALIFY ROW_NUMBER() OVER (
                     PARTITION BY r.RUN_ID ORDER BY e.EVENT_SEQ DESC, m.INDEX DESC
@@ -998,7 +1004,7 @@ class SnowflakeAgentRunRepository(AgentRunRepository):
                     subject_keys=list(subject_keys) if isinstance(subject_keys, (list, tuple)) else [],
                     artifact_refs=list(artifact_refs) if isinstance(artifact_refs, (list, tuple)) else [],
                     data=dict(event_data) if isinstance(event_data, Mapping) else {},
-                    created_at=data.get("CREATED_AT") or datetime.now(UTC),
+                    created_at=_utc_timestamp(data.get("CREATED_AT") or datetime.now(UTC)),
                 )
             )
         return events

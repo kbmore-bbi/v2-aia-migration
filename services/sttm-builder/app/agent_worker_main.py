@@ -78,8 +78,10 @@ def _open_run_knowledge(settings, run, trace, session, access_scope: str, *, ena
         except Exception as exc:
             loaded["error"] = exc
 
+    restore_started = time.perf_counter()
     trace.submit(load)
     trace.flush()
+    restore_ms = round((time.perf_counter() - restore_started) * 1000, 2)
     if "error" in loaded:
         logger.warning("Run knowledge could not be restored for %s", run.run_id, exc_info=loaded["error"])
         trace("knowledge.restore_failed", "failed",
@@ -90,7 +92,7 @@ def _open_run_knowledge(settings, run, trace, session, access_scope: str, *, ena
         trace("knowledge.restored", "succeeded",
               f"Restored {restored} previously verified item(s) for this conversation." if restored
               else "No previously verified knowledge exists for this conversation yet.",
-              {"scope": knowledge.scope, "knowledge": knowledge.snapshot()})
+              {"scope": knowledge.scope, "knowledge": knowledge.snapshot(), "duration_ms": restore_ms})
 
     pending = {}
     pending_lock = threading.Lock()
@@ -106,14 +108,17 @@ def _open_run_knowledge(settings, run, trace, session, access_scope: str, *, ena
             with pending_lock:
                 batch=list(pending.values());pending.clear();scheduled=False
             try:
+                started = time.perf_counter()
                 repository.write(knowledge.scope, knowledge.access_scope, run.run_id, batch)
+                logger.info("Deep knowledge persisted run_id=%s records=%d duration_ms=%.2f",
+                            run.run_id, len(batch), (time.perf_counter() - started) * 1000)
             except Exception as exc:
                 logger.warning("Run knowledge could not be saved for %s", run.run_id, exc_info=True)
                 knowledge.set_writer(None)
                 trace("knowledge.persist_failed", "failed",
                       "Verified knowledge could not be saved for later turns; this run continues with it in memory.",
                       {"error": type(exc).__name__, "scope": knowledge.scope})
-        trace.submit(write)
+        trace.submit_optional(write)
 
     knowledge.set_writer(persist)
     return knowledge
@@ -667,7 +672,7 @@ def main() -> None:
                 return None
             inbox = steering_repository()
             for item in inbox.pending_messages(conversation_id, run_id=run.run_id):
-                if item.metadata.get("mode") != "steer":
+                if item.metadata.get("mode") != "steer" or item.metadata.get("effective_role") != run.actor.effective_role:
                     continue
                 validate_service_lease(run)
                 status = item.metadata.get("delivery")

@@ -756,6 +756,7 @@ class WorkbenchWorkflowHandlers:
         source_tables: list[TableRef],
         raw_relationships: list[dict[str, Any]],
         reconcile: bool,
+        internal_cte_inputs: set[str] | None = None,
     ) -> tuple[list[RelationshipContextItem], list[dict[str, Any]], dict[str, Any]]:
         relationships: list[RelationshipContextItem] = []
         findings: list[dict[str, Any]] = []
@@ -1024,7 +1025,9 @@ class WorkbenchWorkflowHandlers:
                     continue
                 visited.add(key)
                 pending.extend(adjacency.get(key) or [])
-            disconnected = sorted(set(selected) - visited)
+            outer_endpoints = {key for key, neighbours in adjacency.items() if neighbours}
+            cte_only = {name.upper() for name in (internal_cte_inputs or ())} - outer_endpoints
+            disconnected = sorted(set(selected) - visited - cte_only)
             if disconnected:
                 findings.append({
                     "category": "relationship_graph",
@@ -1598,11 +1601,14 @@ class WorkbenchWorkflowHandlers:
             workspace.relationships = []
             workspace.derived_sources = []
         else:
+            from app.agent_tools.source_readiness import driving_cte_inputs
+            cte_inputs = driving_cte_inputs(spec.driving_source, spec.supporting_sources, spec.derived_sources)
             relationship_models, relationship_findings, relationship_metrics = (
                 self._validate_source_relationships(
                     state=state,
                     source_tables=workspace.source_tables,
                     raw_relationships=list(workspace.relationships),
+                    **({"internal_cte_inputs": cte_inputs} if cte_inputs else {}),
                     reconcile=(policy.validation_depth == "reconcile"
                                or bool(self._setting("migration_agent_join_cardinality_check", True))
                                or any(
@@ -2011,37 +2017,39 @@ class WorkbenchWorkflowHandlers:
 
         contracts = self._describe_tables(source_tables)
         edges = []
+        issues = []
         for join in relationships:
             left, right = normalize_fqn(join.get('left_table')), normalize_fqn(join.get('right_table'))
             conditions = join.get('conditions') or []
             if left not in contracts or right not in contracts or len(conditions) != 1:
-                return ToolResult(status='needs_input', summary='A proposed join does not resolve uniquely to current columns.',
-                                  error_code='join_column_invalid')
+                issues.append({"left_table": left, "right_table": right, "reason": "Join endpoints are unresolved."})
+                continue
             names = []
             for table, field in ((left, 'left_column'), (right, 'right_column')):
-                raw = str(conditions[0].get(field) or '')
-                parts = identifier_parts(raw)
-                name = parts[0] if len(parts) == 1 else ''
-                if name not in set(contracts[table].get('columns') or []):
-                    return ToolResult(status='needs_input', summary='A proposed join column is absent from the current contract.',
-                                      error_code='join_column_invalid')
-                names.append(name)
-            # Check the proposed RIGHT lookup key, without reorienting a LEFT
-            # join according to primary-key naming heuristics. Reorientation
-            # changes its population and can check the wrong side's fan-out.
+                parts = identifier_parts(str(conditions[0].get(field) or ''))
+                names.append(parts[0] if len(parts) == 1 and parts[0] in contracts[table].get('columns', []) else None)
+            if not all(names):
+                issues.append({"left_table": left, "right_table": right, "reason": "A join column is absent from its current contract."})
+                continue
+            # Check the original RIGHT key to preserve LEFT join population.
             edges.append(graph.RelationshipEdge(left, names[0], right, names[1]))
-        self._tool('snowflake.relationship_verify')
-        with self._domain_lock:
-            queries = graph.verify_edges(self._session.sql, edges,
-                sample_limit=int(self._setting('migration_agent_relationship_sample_values', 5000)),
-                min_child_values=int(self._setting('migration_agent_relationship_min_child_values', 1)),
-                batch_size=int(self._setting('migration_agent_relationship_verify_batch', 25)))
+        queries = 0
+        if edges:
+            self._tool('snowflake.relationship_verify')
+            with self._domain_lock:
+                queries = graph.verify_edges(self._session.sql, edges,
+                    sample_limit=int(self._setting('migration_agent_relationship_sample_values', 5000)),
+                    min_child_values=int(self._setting('migration_agent_relationship_min_child_values', 1)),
+                    batch_size=int(self._setting('migration_agent_relationship_verify_batch', 25)))
         required_coverage = float(self._setting('migration_agent_relationship_min_auto_coverage', 0.9))
-        ready = all(edge.verified and float((edge.verification or {}).get('coverage') or 0) >= required_coverage
-                    and bool((edge.verification or {}).get('parent_key_unique')) for edge in edges)
+        verified = [edge.to_relationship() for edge in edges
+                    if edge.verified and float((edge.verification or {}).get('coverage') or 0) >= required_coverage
+                    and bool((edge.verification or {}).get('parent_key_unique'))]
+        ready = len(verified) == len(relationships)
         return ToolResult(status='succeeded' if ready else 'needs_input',
-            summary='Verified the proposed join contracts.' if ready else 'The proposed joins need cardinality or coverage review.',
-            data={'relationships': [edge.to_relationship() for edge in edges], 'queries': queries},
+            summary='Verified the proposed join contracts.' if ready else 'Some proposed joins need contract, cardinality or coverage review.',
+            data={'relationships': [edge.to_relationship() for edge in edges], 'verified_relationships': verified,
+                  'unresolved_contracts': issues, 'queries': queries},
             error_code=None if ready else 'join_verification_incomplete')
 
     def discover_relationship_graph(
@@ -3804,6 +3812,9 @@ class WorkbenchWorkflowHandlers:
         # precedent may explain its supporting graph, but cannot silently
         # replace that grain with the driver saved in a different project.
         driving_source = verified_sources[0] if verified_sources else None
+        verified_disconnected = disconnected_plan_sources(
+            driving_source, verified_sources[1:], verified_plan_relationships, safe_derived_sources,
+        )
 
         mapping_rows = list(best_precedent.get("mapping_rows") or [])
 

@@ -52,3 +52,35 @@ def test_delivery_waits_for_success_and_claims_the_saved_turn_once(inbox, monkey
     conversations.find_turn_by_idempotency.return_value = SimpleNamespace(metadata={'execution_path': 'new_run'})
     assert router.deliver_pending_message(None, 'conv', None, None, None).data is None
     dispatched.assert_called_once()
+
+
+def test_steer_promotes_existing_message_only_for_active_run(inbox):
+    conversations, runs, pending = inbox
+    pending.message = "Keep the verified joins"
+    pending.run_id = "run"
+    latest = runs.get_latest_run_for_conversation.return_value
+    router.steer_pending_message(None, "conv", pending.turn_id, None, None)
+    conversations.promote_pending_message.assert_not_called()
+    latest.status = RunStatus.PLANNING
+    router.steer_pending_message(None, "conv", pending.turn_id, None, None)
+    conversations.promote_pending_message.assert_called_once_with("conv", pending.turn_id, "run", "R")
+    conversations.put_pending_message.assert_not_called()
+
+
+def test_pre_model_barrier_leaves_optional_knowledge_for_the_next_full_flush():
+    from app.agent_runs.trace_writer import DurableTraceWriter
+
+    order = []
+    service = SimpleNamespace(
+        build_event=lambda _run, event_type, *_args, **_kwargs: event_type,
+        repository=SimpleNamespace(append_events=lambda batch: order.extend(batch)),
+    )
+    writer = DurableTraceWriter(service, SimpleNamespace(run_id="run"), flush_interval_seconds=0.01)
+    try:
+        writer.submit_optional(lambda: order.append("knowledge"))
+        writer("model.started", "running", "Starting model", {})
+        assert order == ["model.started"]
+        writer.flush()
+        assert order == ["model.started", "knowledge"]
+    finally:
+        writer.close()

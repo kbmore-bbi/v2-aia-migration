@@ -1,5 +1,6 @@
 "use client";
 
+import { QueuedDeepMessage } from "./queued-deep-message";
 import { useRef, useState } from "react";
 import { InputBase, ListItemIcon, ListItemText, MenuList } from "@mui/material";
 import {
@@ -146,14 +147,9 @@ export function AiAgentPageComposer({
     >
       <AiaBox sx={{ width: "100%", maxWidth: contentMaxWidth, mx: "auto" }}>
         {deepMode && api.pendingMessages?.map(item => (
-          <AiaStack key={item.id} direction="row" sx={{ alignItems: 'center', gap: 1, px: 1, py: 0.5 }}>
-            <AiaText noWrap sx={{ flex: 1, minWidth: 0, fontSize: 12 }}>
-              {item.status === 'submitting' ? 'Submitting' : item.status === 'steering' ? 'Applying guidance'
-                : item.mode === 'steer' ? 'Waiting for a safe step' : 'Queued'} · {item.message}
-            </AiaText>
-            {item.status === 'pending' && <AiaIconButton title="Remove queued message" aria-label="Remove queued message"
-              onClick={() => void api.removeQueuedMessage?.(item.id)}><CloseRoundedIcon sx={{ fontSize: 16 }} /></AiaIconButton>}
-          </AiaStack>
+          <QueuedDeepMessage key={item.id} item={item}
+            onSteer={api.isRunning && !api.waitingForAnswer ? api.steerQueuedMessage : undefined}
+            onRemove={api.removeQueuedMessage} />
         ))}
         {deepMode && (queueError || api.inboxError) && <AiaText role="alert" sx={{ color: '#b91c1c', fontSize: 12, mb: 0.5 }}>
           {queueError || api.inboxError}
@@ -274,19 +270,12 @@ export function AiAgentPageComposer({
                 <KeyboardArrowDownRoundedIcon sx={{ fontSize: 18, color: "#94A3B8" }} />
               </AiaBox>}
 
-              {queueMode && api.isRunning && !api.waitingForAnswer && (
-                <AiaButton size="small" variant="outlined" disabled={!canSend} onClick={() => void queue('steer')}
-                  sx={{ fontSize: 12, borderRadius: 1, textTransform: "none" }}>Steer current run</AiaButton>
+              {api.isRunning && api.cancel && (
+                <AiaIconButton aria-label="Stop agent" onClick={api.cancel}>
+                  <CloseRoundedIcon sx={{ fontSize: 20 }} />
+                </AiaIconButton>
               )}
-              {queueMode && (
-                <AiaButton size="small" variant="outlined" disabled={!canSend} onClick={submit}
-                  sx={{ fontSize: 12, borderRadius: 1, textTransform: "none" }}>Queue message</AiaButton>
-              )}
-              {(!queueMode || api.isRunning) && (
-              <AiaIconButton
-                aria-label={api.isRunning ? "Stop agent" : "Send message"}
-                onClick={api.isRunning ? api.cancel : submit}
-                disabled={api.isRunning ? !api.cancel : !canSend}
+              <AiaIconButton aria-label="Send message" onClick={submit} disabled={!canSend}
                 sx={{
                   width: 36,
                   height: 36,
@@ -302,9 +291,8 @@ export function AiAgentPageComposer({
                   },
                 }}
               >
-                {api.isRunning ? <CloseRoundedIcon sx={{ fontSize: 20 }} /> : <NorthIcon sx={{ fontSize: 20 }} />}
+                <NorthIcon sx={{ fontSize: 20 }} />
               </AiaIconButton>
-              )}
             </AiaStack>
           </AiaStack>
         </AiaBox>

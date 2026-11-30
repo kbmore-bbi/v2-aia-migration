@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import time
 from dataclasses import dataclass
 from typing import Any
@@ -109,6 +110,8 @@ def requested_project_name(session: Any, settings: Any, message: str) -> str | N
     message names no project, the model is unavailable, or it is not
     confident; the caller then falls back to the supervisor's or host's name.
     """
+    if re.search(r"\b(?:no specific project|project[ -]list(?: tool)?|list (?:all |my |available )?projects)\b", message, re.I):
+        return None
     model = str(getattr(settings, "assistant_intent_model", "") or getattr(settings, "migration_agent_model_light", "") or "")
     if not model or not str(message or "").strip():
         return None

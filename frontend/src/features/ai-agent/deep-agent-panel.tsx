@@ -2,6 +2,7 @@
 
 import { AiaAvatar, AiaBox, AiaButton, AiaCircularProgress, AiaIconButton, AiaInput, AiaPaper, AiaStack, AiaTooltip } from '@/components/ui';
 import { AiaText } from '@/components/ui/aia-text';
+import { QueuedDeepMessage } from "./queued-deep-message";
 import { useRegisterAiAgentSend, type AiAgentSendOptions } from "./use-ai-agent-send";
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { updateAssistantScroll, type AssistantScrollEvent, type AssistantScrollState } from "./assistant-scroll";
@@ -370,6 +371,7 @@ function planTableLabel(value: unknown): string {
 }
 
 function migrationPlanTitle(plan: Record<string, unknown>): string {
+  if (plan.status === "blocked") return "Blocked plan";
   const mappings = planRecords(plan.mapping_specs);
   if (mappings.length > 1) return `Migration plan for ${mappings.length} mappings`;
   const target = planTableLabel(planRecord(plan.source_preparation).target_table);
@@ -1274,6 +1276,7 @@ export default function AIAgentPanel({
   const reviewAnswerInFlight = useRef(false);
   const lastQuestionIdRef = useRef<string | null>(null);
   const [pendingDeepMessages, setPendingDeepMessages] = useState<PendingDeepMessage[]>([]);
+  const [savingQueuedMessage, setSavingQueuedMessage] = useState<PendingDeepMessage | null>(null);
   const [inboxError, setInboxError] = useState<string | null>(null);
   const [reviewDecisionError, setReviewDecisionError] = useState<string | null>(null);
   const [reviewTable, setReviewTable] = useState<ReviewTable | null>(null);
@@ -2467,7 +2470,7 @@ export default function AIAgentPanel({
         runMode: options?.runMode ?? migrationRunMode,
         attachmentIds: migrationAttachments.map((attachment) => attachment.id),
       });
-      migrationAgentClientRef.current.sendMessage(message, snapshot, conversationHistory);
+      migrationAgentClientRef.current.sendMessage(message, snapshot, conversationHistory, options?.continueResearchRunId);
     } catch (err) {
       setMigrationAgentState((prev) => ({
         ...prev,
@@ -2552,8 +2555,26 @@ export default function AIAgentPanel({
     const client = migrationAgentClientRef.current;
     if (!client) throw new Error('Wait for the current request to be saved.');
     setInboxError(null);
-    await client.queueMessage(message, mode, buildWorkspaceSnapshot(), options);
+    const saving: PendingDeepMessage = {
+      id: crypto.randomUUID(), message, run_id: client.currentRunId ?? '', mode, status: 'saving',
+    };
+    setSavingQueuedMessage(saving);
+    try {
+      await client.queueMessage(message, mode, buildWorkspaceSnapshot(), options);
+    } finally {
+      setSavingQueuedMessage(current => current?.id === saving.id ? null : current);
+    }
   }, [buildWorkspaceSnapshot]);
+
+  const steerQueuedMessage = useCallback(async (id: string) => {
+    try {
+      await migrationAgentClientRef.current?.steerQueuedMessage(id);
+      setInboxError(null);
+    } catch (error) {
+      setInboxError(error instanceof Error ? error.message : 'Could not steer the current run.');
+      void migrationAgentClientRef.current?.refreshInbox();
+    }
+  }, []);
 
   const removeQueuedMessage = useCallback(async (id: string) => {
     try {
@@ -2602,7 +2623,8 @@ export default function AIAgentPanel({
     waitingForAnswer: migrationAgentState.isActive && Boolean(migrationAgentState.pendingPermission),
     queueMessage: queueDeepMessage,
     removeQueuedMessage,
-    pendingMessages: pendingDeepMessages,
+    steerQueuedMessage,
+    pendingMessages: savingQueuedMessage ? [...pendingDeepMessages, savingQueuedMessage] : pendingDeepMessages,
     inboxError,
     deepAvailable: migrationAgentAvailable === true,
     modelOptions: migrationModelOptions,
@@ -2614,7 +2636,7 @@ export default function AIAgentPanel({
       setMigrationAgentState(state => ({ ...state, isCancelling: true, statusMessage: 'Stopping…' }));
       migrationAgentClientRef.current?.cancel("");
     },
-  }), [chatLoading, chatMessages, toggleMigrationAgentMode, chatProjectId, migrationAgentMessages, migrationAgentState, migrationAgentAvailable, migrationModelOptions, migrationAttachmentUploading, migrationAttachments, migrationContextUsage, pendingPlanOffer, connectAndSendMigrationAgentMessage, handleMigrationAttachment, queueDeepMessage, removeQueuedMessage, pendingDeepMessages, inboxError]);
+  }), [chatLoading, chatMessages, toggleMigrationAgentMode, chatProjectId, migrationAgentMessages, migrationAgentState, migrationAgentAvailable, migrationModelOptions, migrationAttachmentUploading, migrationAttachments, migrationContextUsage, pendingPlanOffer, connectAndSendMigrationAgentMessage, handleMigrationAttachment, queueDeepMessage, removeQueuedMessage, steerQueuedMessage, pendingDeepMessages, savingQueuedMessage, inboxError]);
   useRegisterAiAgentSend(deepSendApi);
 
   // Cleanup on unmount
@@ -3769,9 +3791,14 @@ export default function AIAgentPanel({
                   <AgentReviewList items={openReviewItems.filter((item) => item.id !== migrationAgentState.pendingPermission?.permission_id && (item.choices.length || item.allowFreeText))}
                     busy={reviewDecisionBusy} error={reviewDecisionError} onAnswer={answerReviewItem} />
                 </AiaBox> : null}
-                  {openReviewItems.some((item) => SOURCE_RESEARCH_REVIEW_CATEGORIES.has(item.category)) ? <AiaButton size="small" variant="outlined" onClick={() => handleSend(
-                    'Continue the source research from the previous run. Use the current verified table contracts and all available migration evidence to propose the supported driving source and join options. Ask me one structured question with the viable choices before drafting the mapping.'
-                  )} sx={{ textTransform: 'none' }}>Continue source research</AiaButton> : null}
+                  {!migrationAgentState.pendingPermission && openReviewItems.some((item) => SOURCE_RESEARCH_REVIEW_CATEGORIES.has(item.category)) ? <AiaButton size="small" variant="outlined" onClick={() => {
+                    const runId = migrationAgentClientRef.current?.currentRunId;
+                    if (!runId) return;
+                    void connectAndSendMigrationAgentMessage(
+                      'Continue source research using the saved findings. Verify current contracts and relationships before preparing the plan.',
+                      { effort: migrationEffort, modelName: migrationModelName, runMode: migrationRunMode, continueResearchRunId: runId },
+                    );
+                  }} sx={{ textTransform: 'none' }}>Continue source research</AiaButton> : null}
               {hasResults && !migrationAgentState.pendingPermission ? (
                 <AiaButton variant="outlined" onClick={() => openReviewArtifact('results')}
                   sx={{ alignSelf: 'flex-start', textTransform: 'none', borderRadius: 2, px: 2 }}>
@@ -3820,7 +3847,7 @@ export default function AIAgentPanel({
                 <AiaStack spacing={1.25} sx={{ minWidth: 0 }}>
                   <AiaBox sx={{ minWidth: 0 }}>
                     <AiaText sx={{ fontSize: 11, fontWeight: 700, color: "#64748b", textTransform: "uppercase", letterSpacing: "0.05em" }}>
-                      Question
+                      Waiting for your answer
                     </AiaText>
                     <AiaText sx={{ mt: 0.5, fontSize: 14, fontWeight: 700, color: "#0f172a", lineHeight: 1.5, overflowWrap: "anywhere" }}>
                       {migrationAgentState.pendingPermission.questions?.[0]?.question || migrationAgentState.pendingPermission.reason}
@@ -3838,12 +3865,11 @@ export default function AIAgentPanel({
                         onClick={() => handlePermissionChoice(String(option.id), option.label)}
                       />
                     ))}
-                    {migrationAgentState.pendingPermission.allow_free_text !== false && (() => {
-                      const count = migrationAgentState.pendingPermission?.questions?.[0]?.options?.length ?? 0;
-                      return <AiaStack spacing={0.75} sx={{ minWidth: 0 }}>
-                        {count > 0 && <QuestionChoiceButton label="Other" disabled={reviewDecisionBusy}
-                          onClick={() => setOtherAnswerOpen(open => !open)} />}
-                        {(count === 0 || otherAnswerOpen) && <>
+                    {migrationAgentState.pendingPermission.allow_free_text !== false && (
+                      <AiaStack spacing={0.75} sx={{ minWidth: 0 }}>
+                        <QuestionChoiceButton label="Other" disabled={reviewDecisionBusy}
+                          onClick={() => setOtherAnswerOpen(open => !open)} />
+                        {otherAnswerOpen && <>
                           <AiaInput value={otherAnswer} onChange={setOtherAnswer} multiline minRows={2}
                             placeholder={migrationAgentState.pendingPermission.answer_hint || 'Answer this question'} />
                           <AiaButton size="small" variant="outlined" disabled={!otherAnswer.trim() || reviewDecisionBusy}
@@ -3852,8 +3878,8 @@ export default function AIAgentPanel({
                             {reviewDecisionBusy ? 'Saving…' : 'Send answer'}
                           </AiaButton>
                         </>}
-                      </AiaStack>;
-                    })()}
+                      </AiaStack>
+                    )}
                     {reviewDecisionError ? <AiaText role="alert" sx={{ color: '#b91c1c', fontSize: 12 }}>{reviewDecisionError}</AiaText> : null}
                     <AiaButton
                       size="small"
@@ -4360,12 +4386,10 @@ export default function AIAgentPanel({
             Attachments: {migrationAttachments.map((attachment) => attachment.name).join(", ")}
           </AiaText>
         )}
-        {!hideComposer && pendingDeepMessages.map(item => (
-          <AiaStack key={item.id} direction="row" sx={{ gap: 1, alignItems: 'center', px: 1 }}>
-            <AiaText noWrap sx={{ flex: 1, fontSize: 12 }}>{item.status === 'pending' ? 'Queued' : 'In progress'} · {item.message}</AiaText>
-            {item.status === 'pending' && <AiaButton size="small" onClick={() => void removeQueuedMessage(item.id)}
-              sx={{ textTransform: 'none' }}>Remove</AiaButton>}
-          </AiaStack>
+        {!hideComposer && deepSendApi.pendingMessages.map(item => (
+          <QueuedDeepMessage key={item.id} item={item}
+            onSteer={migrationAgentState.isRunning && !migrationAgentState.pendingPermission ? steerQueuedMessage : undefined}
+            onRemove={removeQueuedMessage} />
         ))}
         {!hideComposer && inboxError && <AiaText role="alert" sx={{ px: 1, color: '#b91c1c', fontSize: 12 }}>{inboxError}</AiaText>}
         {!hideComposer && <AiChatComposer

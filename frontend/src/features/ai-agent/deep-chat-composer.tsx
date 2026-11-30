@@ -339,10 +339,6 @@ export function AiChatComposer({
                         sx={{ width: 38, height: 38, color: listening ? '#dc2626' : '#64748b', borderRadius: '50%', '&:hover': { backgroundColor: '#f1f5f9' } }}>
                         {listening ? <StopCircleOutlinedIcon sx={{ fontSize: 22 }} /> : <MicNoneOutlinedIcon sx={{ fontSize: 22 }} />}
                     </AiaIconButton>
-                    {onQueue && running && <AiaButton size="small" onClick={() => void queue('steer')}
-                        disabled={!canSend} sx={{ textTransform: 'none' }}>Steer</AiaButton>}
-                    {onQueue && <AiaButton size="small" variant="outlined" onClick={() => void queue('queue')}
-                        disabled={!canSend} sx={{ textTransform: 'none' }}>Queue message</AiaButton>}
                     {running && onCancel ? (
                         <AiaButton
                             size="small"
@@ -353,11 +349,11 @@ export function AiChatComposer({
                         >
                             {cancelling ? 'Stopping…' : 'Stop'}
                         </AiaButton>
-                    ) : !onQueue ? (
+                    ) : null}
                         <AiaIconButton
                             size="small"
                             aria-label="Send message"
-                            onClick={() => onSend()}
+                            onClick={() => onQueue ? void queue("queue") : onSend()}
                             disabled={!canSend}
                             sx={{
                                 width: 38,
@@ -379,7 +375,6 @@ export function AiChatComposer({
                         >
                             <NorthIcon sx={{ fontSize: 22 }} />
                         </AiaIconButton>
-                    ) : null}
                     </AiaStack>
                 </AiaStack>
             </AiaPaper>

@@ -42,6 +42,8 @@ class DurableTraceWriter:
         self._batch_size = max(1, batch_size)
         self._flush_interval_seconds = max(0.01, flush_interval_seconds)
         self._queue: queue.Queue[AgentRunEvent | _ControlWrite | None] = queue.Queue()
+        self._optional_lock = threading.Lock()
+        self._optional_writes: list[Callable[[], None]] = []
         self._failure: BaseException | None = None
         self._closed = False
         self._usage_provider: Callable[[], dict[str, int]] | None = None
@@ -81,7 +83,10 @@ class DurableTraceWriter:
         if event_type == "model.started":
             # Commit the attempt before dispatch so a killed worker cannot
             # restart with an artificially unused model-call allowance.
-            self.flush()
+            started = time.perf_counter()
+            self.flush(include_optional=False)
+            logger.info("Deep pre-model durability run_id=%s flush_ms=%.2f",
+                        self._run.run_id, (time.perf_counter() - started) * 1000)
 
     def submit(self, operation: Callable[[], None]) -> None:
         """Run a control-plane write on this writer's session, FIFO with events.
@@ -93,12 +98,24 @@ class DurableTraceWriter:
             raise RuntimeError("Durable trace writer is closed")
         self._queue.put(_ControlWrite(operation))
 
-    def flush(self, timeout: float = 30.0) -> None:
+    def submit_optional(self, operation: Callable[[], None]) -> None:
+        """Coalesce best-effort writes outside the pre-model barrier."""
+        with self._optional_lock:
+            if self._closed:
+                raise RuntimeError("Durable trace writer is closed")
+            self._optional_writes.append(operation)
+
+    def flush(self, timeout: float = 30.0, *, include_optional: bool = True) -> None:
         """Wait until every queued event and control write is committed.
 
         ``timeout`` bounds the entire barrier, including a progressing backlog.
         A committed final queue item is followed by a final failure check.
         """
+        if include_optional:
+            with self._optional_lock:
+                pending, self._optional_writes = self._optional_writes, []
+                for operation in pending:
+                    self.submit(operation)
         last_remaining = self._queue.unfinished_tasks
         deadline = time.monotonic() + timeout
         while self._queue.unfinished_tasks:

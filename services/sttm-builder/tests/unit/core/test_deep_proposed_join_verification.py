@@ -69,6 +69,33 @@ def test_verified_join_research_can_precede_preparation_without_staging_a_plan()
     assert result['data']['next_action']=='prepare_migration_evidence_with_the_chosen_sources'
 
 
+def test_continuation_inspects_exact_contracts_before_join_verification():
+    from app.agent_runtime.execution import ExecutionBudget
+    from app.agent_tools.capability_registry import CapabilityRegistry
+    from app.agent_runs.models import ToolResult
+
+    calls = []
+    tables = ["DB.S.CHILD", "DB.S.PARENT"]
+    joins = [{"left_table": tables[0], "right_table": tables[1], "join_type": "LEFT",
+              "conditions": [{"left_column": "PARENT_ID", "right_column": "ID"}]}]
+
+    def inspect(table):
+        calls.append(("inspect", table))
+        return ToolResult(status="succeeded", summary="Current contract", data={"table": table, "columns": ["ID", "PARENT_ID"]})
+
+    def verify(selected, relationships):
+        calls.append(("verify", selected))
+        return ToolResult(status="succeeded", summary="Verified", data={"relationships": relationships})
+
+    registry = CapabilityRegistry(context_provider=lambda: {"authorized_schemas": ["DB.S"]}, workflow_executor=lambda *args: {},
+        workbench=SimpleNamespace(inspect_table_contract=inspect, verify_proposed_relationships=verify),
+        budget=ExecutionBudget(model_limit=5, tool_limit=10))
+    registry._catalog_candidates.update(tables)
+    tool = next(t for t in registry.tools() if t.name == "verify_proposed_relationships")
+    assert tool.invoke({"relationships": joins})["status"] == "succeeded"
+    assert calls == [("inspect", tables[0]), ("inspect", tables[1]), ("verify", tables)]
+
+
 def test_table_ref_normalization_preserves_literal_case_and_component_boundaries():
     from app.agent_tools.contract_reader import normalize_fqn
     assert normalize_fqn({'database':'DB','schema':'S','table':'T'}) == 'DB.S.T'
@@ -139,3 +166,14 @@ def test_plan_proposals_resolve_current_alias_and_citation_without_foreign_rebin
     assert resolve_proposal_reference('src:'+alias+'.ACTIVITY',{table},set())==table+'.ACTIVITY'
     assert resolve_proposal_reference('src:foreign.ACTIVITY',{table},set()) is None
     assert resolve_proposal_reference('NOTE.ID',{'DB.S.NOTE','DB.OTHER.NOTE'},set()) is None
+
+
+def test_driving_cte_inputs_do_not_need_duplicate_outer_joins():
+    from app.agent_tools.source_readiness import disconnected_plan_sources
+
+    selected = ["DB.S.LOOKUP", "DB.S.BRIDGE", "DB.S.UNRELATED"]
+    base = {"name": "BASE", "sql": "SELECT a.ID FROM DB.S.ACCOUNT a JOIN DB.S.LOOKUP l ON a.ID = l.ID"}
+    cte = {"name": "PREPARED", "is_driving_source": True,
+           "sql": "SELECT b.ID FROM BASE b JOIN DB.S.BRIDGE j ON b.ID = j.ID"}
+    assert disconnected_plan_sources("DB.S.ACCOUNT", selected, [], [base, cte]) == ["DB.S.UNRELATED"]
+    assert disconnected_plan_sources("DB.S.ACCOUNT", selected, [], [base, {**cte, "sql": "SELECT * FROM OTHER.S.BRIDGE"}]) == sorted(selected)

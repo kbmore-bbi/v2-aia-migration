@@ -156,7 +156,7 @@ def test_trace_barrier_checks_failure_after_final_queue_drain():
             writer._failure=RuntimeError('failed final commit')
             return 0
     writer._queue=Queue()
-    with pytest.raises(RuntimeError,match='trace writer failed'):writer.flush()
+    with pytest.raises(RuntimeError,match='trace writer failed'):writer.flush(include_optional=False)
 
 
 def test_control_connection_cleanup_is_bounded_and_never_closes_active_io():

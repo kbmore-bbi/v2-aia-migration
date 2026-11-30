@@ -69,7 +69,8 @@ def test_three_rejected_plan_corrections_stop_before_another_model_turn():
         effort=EffortLevel.MEDIUM, workflow_input={"run_mode": "plan", "intent": "NEW_MIGRATION_TASK"},
     ))
     assert repeating.calls == 3
-    assert result.status == "FAILED"
+    assert result.status == "NEEDS_REVIEW"
+    assert result.workflow_state["migration_plan"]["status"] == "blocked"
     assert "plan.validation_stalled" in traces
     assert runtime._workflow_result is None
     assert runtime._registry.validated_supervisor_plan is None

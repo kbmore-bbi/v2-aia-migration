@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import re
 from collections import Counter
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any, Iterable, Mapping
 
 _CONTRACT_READ = re.compile(r"^Reading the contract for\s+(?P<table>[^\s]+?)\.?$", re.I)
@@ -25,15 +25,19 @@ def _field(item: Any, name: str, default: Any = None) -> Any:
 
 
 def _timestamp(value: Any) -> datetime | None:
-    if isinstance(value, datetime):
-        return value
     if not value:
         return None
-    text = str(value).replace("Z", "+00:00")
     try:
-        return datetime.fromisoformat(text)
+        instant = value if isinstance(value, datetime) else datetime.fromisoformat(str(value).replace("Z", "+00:00"))
     except ValueError:
         return None
+    return instant.replace(tzinfo=UTC) if instant.tzinfo is None else instant.astimezone(UTC)
+
+
+def _occurrence(event: Any) -> datetime | None:
+    data = _field(event, "data") or {}
+    occurred_at = data.get("occurred_at") if isinstance(data, Mapping) else None
+    return _timestamp(occurred_at) or _timestamp(_field(event, "created_at"))
 
 
 def _seconds(start: datetime | None, end: datetime | None) -> float:
@@ -105,8 +109,8 @@ def question_wait_intervals(events: Iterable[Any]) -> list[dict[str, Any]]:
             pending.append(event)
         elif event_type == "run.question.answered" and pending:
             asked = pending.pop(0)
-            answered_at = _timestamp(_field(event, "created_at"))
-            asked_at = _timestamp(_field(asked, "created_at"))
+            answered_at = _occurrence(event)
+            asked_at = _occurrence(asked)
             intervals.append({
                 "question": str(_field(asked, "safe_summary") or ""),
                 "asked_sequence": int(_field(asked, "sequence") or 0),
@@ -126,8 +130,8 @@ def question_wait_intervals(events: Iterable[Any]) -> list[dict[str, Any]]:
 def _segment_summary(segment: list[Any]) -> dict[str, Any]:
     counts = Counter(str(_field(event, "event_type") or "") for event in segment)
     contract_tables = [table for event in segment for table in contract_read_tables(event)]
-    first = _timestamp(_field(segment[0], "created_at"))
-    last = _timestamp(_field(segment[-1], "created_at"))
+    first = _occurrence(segment[0])
+    last = _occurrence(segment[-1])
     seconds = _seconds(first, last)
     # A question raised at the end of a segment is answered before the next
     # resume starts; that interval is user time, not agent work.
@@ -158,8 +162,8 @@ def summarize_run(
     ordered = _ordered(events)
     items = list(review_items)
     counts = Counter(str(_field(event, "event_type") or "") for event in ordered)
-    first_at = _timestamp(_field(ordered[0], "created_at")) if ordered else None
-    last_at = _timestamp(_field(ordered[-1], "created_at")) if ordered else None
+    first_at = _occurrence(ordered[0]) if ordered else None
+    last_at = _occurrence(ordered[-1]) if ordered else None
     waits = question_wait_intervals(ordered)
     waiting = sum(item["wait_seconds"] or 0.0 for item in waits)
     wall = _seconds(first_at, last_at)

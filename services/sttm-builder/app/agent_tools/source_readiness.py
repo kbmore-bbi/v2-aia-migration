@@ -104,8 +104,44 @@ def proposal_reference_in_scope(reference: str, tables: set[str], derived_output
     return resolve_proposal_reference(reference,tables,derived_outputs) is not None
 
 
+def driving_cte_inputs(driving_source: Any, supporting_sources: list[str],
+                       derived_sources: list[dict[str, Any]]) -> set[str]:
+    """Return current physical inputs reached through the one driving CTE."""
+    from sqlglot import parse_one
+    from sqlglot.errors import SqlglotError
+    from sqlglot.optimizer.eliminate_ctes import eliminate_ctes
+    from app.agent_tools.catalog_discovery import identifier_parts
+    from app.agent_tools.contract_reader import normalize_fqn
+    from app.core.sql_execution_guard import validate_relations
+
+    drivers = [item for item in derived_sources if item.get("is_driving_source") is True]
+    if len(drivers) != 1:
+        return set()
+    driver_name = normalize_fqn(drivers[0].get("name"))
+    if len(identifier_parts(driver_name)) != 1:
+        return set()
+    definitions = []
+    for item in derived_sources:
+        name = normalize_fqn(item.get("name"))
+        sql = str(item.get("sql") or item.get("sql_outline") or "").strip().rstrip(";")
+        if len(identifier_parts(name)) != 1 or not sql:
+            return set()
+        definitions.append(f"{name} AS ({sql})")
+    driver = normalize_fqn(driving_source)
+    allowed = {driver, *(normalize_fqn(value) for value in supporting_sources)}
+    try:
+        query = "WITH " + ", ".join(definitions) + f" SELECT * FROM {driver_name}"
+        validate_relations(query, allowed)
+        active = eliminate_ctes(parse_one(query, read="snowflake"))
+        tables = set(validate_relations(active.sql(dialect="snowflake"), allowed))
+    except (SqlglotError, PermissionError, ValueError):
+        return set()
+    return tables if driver in tables else set()
+
+
 def disconnected_plan_sources(driving_source: str | None, supporting_sources: list[str],
-                              relationships: list[dict[str, Any]]) -> list[str]:
+                              relationships: list[dict[str, Any]],
+                              derived_sources: list[dict[str, Any]] | None = None) -> list[str]:
     """Find selected physical sources without a verified join path to the driver."""
     def table_name(value: Any) -> str:
         if isinstance(value, dict):
@@ -134,7 +170,11 @@ def disconnected_plan_sources(driving_source: str | None, supporting_sources: li
             if right in connected:
                 connected.add(left)
         changed = len(connected) > before
-    return sorted(selected - connected)
+    internal = driving_cte_inputs(driving_source, supporting_sources, derived_sources or [])
+    # Internal CTE inputs may still be needed as separate outer relations.
+    outer_endpoints = {endpoint for edge in edges for endpoint in edge}
+    cte_only = {table_name(table) for table in internal} - outer_endpoints
+    return sorted(selected - connected - cte_only)
 
 
 def assess_source_readiness(target_columns: list[str], selected_sources: list[str],
