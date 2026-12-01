@@ -72,6 +72,7 @@ type MappingSourceColumnsCellProps = {
   attributeOptions?: Array<{ label: string; value: string; hint?: string }>;
   onAttributeChange?: (value: string) => void;
   onCreateAttribute?: () => void;
+  onEditAttribute?: (attributeName: string) => void;
   onAttributeMenuOpen?: () => void;
   isLoadingAttributeOptions?: boolean;
   onPreProcess?: () => void;
@@ -201,6 +202,7 @@ export const MappingSourceColumnsCell = ({
   attributeOptions = [],
   onAttributeChange,
   onCreateAttribute,
+  onEditAttribute,
   onAttributeMenuOpen,
   isLoadingAttributeOptions = false,
   onPreProcess,
@@ -352,6 +354,7 @@ export const MappingSourceColumnsCell = ({
               isLoadingAttributeOptions ? 'Loading firm values...' : 'No firm values found'
             }
             pinnedOptionValue={onCreateAttribute ? CREATE_FIRM_VALUE_OPTION_VALUE : undefined}
+            onEditOption={onEditAttribute}
             value={attributeName ?? ''}
             options={
               onCreateAttribute

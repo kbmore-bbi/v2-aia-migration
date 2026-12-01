@@ -118,6 +118,10 @@ class MappingSqlReviewRequest(BaseModel):
 
 
 class MappingSqlPreviewRequest(MappingSqlReviewRequest):
+    driving_relation_id: str | None = None
+    where_predicates: list[str] = Field(default_factory=list)
+    group_by_expressions: list[str] = Field(default_factory=list)
+    order_by_expressions: list[str] = Field(default_factory=list)
     chosen_variant: Literal["original", "optimized"] = "original"
     approved_preview_sql: str | None = None
     approved_generated_sql: str | None = None

@@ -139,6 +139,13 @@ export default function SourceTargetPanel({ type }: { type: "source" | "target" 
       : type === "target"
         ? TOUR_TARGETS.sttmClearAllTarget
         : TOUR_TARGETS.sttmClearAllDerived;
+  // Source Tables is covered by its search and driving-table anchors.
+  const panelTourTarget =
+    type === "derived"
+      ? TOUR_TARGETS.sttmCteSourcesPanel
+      : type === "target"
+        ? TOUR_TARGETS.sttmTargetTablesPanel
+        : undefined;
 
   // One Remove button covers both scopes: picked cards when the user has
   // highlighted some, the whole panel when they have not.
@@ -251,6 +258,7 @@ export default function SourceTargetPanel({ type }: { type: "source" | "target" 
 
   return (
     <AiaBox
+      data-tour={panelTourTarget}
       sx={{
         width: "100%",
         maxWidth: "100%",
@@ -365,6 +373,7 @@ export default function SourceTargetPanel({ type }: { type: "source" | "target" 
 
       {/* Target Tables holds a single table, so only Source Tables needs a search. */}
       {type === "source" ? <AiaBox
+        data-tour={TOUR_TARGETS.sttmSourceTablesSearch}
         sx={{
           display: "flex",
           alignItems: "stretch",
@@ -403,7 +412,7 @@ export default function SourceTargetPanel({ type }: { type: "source" | "target" 
             }}
           >
             {drivingTableDetails ? (
-              <AiaBox sx={{ display: "flex", alignItems: "center", gap: 1 }}>
+              <AiaBox data-tour={TOUR_TARGETS.sttmDrivingTableLine} sx={{ display: "flex", alignItems: "center", gap: 1 }}>
                 <AiaText
                   sx={{
                     fontSize: 14,

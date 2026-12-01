@@ -19,6 +19,7 @@ import {
   ViewKanbanRoundedIcon,
 } from "@/utils/icons";
 import { TOUR_TARGETS } from "@/features/tour/constants/tour-targets";
+import type { TourId } from "@/features/tour/types/tour.types";
 import { useTour } from "@/features/tour/engine/tour-context";
 import { API_ROUTES } from "@/api/routes";
 import { useRouter } from "next/navigation";
@@ -190,15 +191,6 @@ export default function NewMappingDialog({
   const [uploadingOperation, setUploadingOperation] = useState<string>("");
 
   useEffect(() => {
-    if (!open) {
-      registerModalTour(null);
-      return;
-    }
-    registerModalTour("new-mapping");
-    return () => registerModalTour(null);
-  }, [open, registerModalTour]);
-
-  useEffect(() => {
     return () => {
       abortControllerRef.current?.abort();
     };
@@ -356,6 +348,7 @@ export default function NewMappingDialog({
   const [learningInProgress, setLearningInProgress] = useState(false);
   const [learningComplete, setLearningComplete] = useState(false);
   const [learningStatus, setLearningStatus] = useState("queued");
+  const [learningNotice, setLearningNotice] = useState("");
   const [selectedProjectValueNames, setSelectedProjectValueNames] = useState<string[]>([]);
   const [valueConflicts, setValueConflicts] = useState<string[]>([]);
   const activeSqlRequest = useRef<string | null>(null);
@@ -378,6 +371,25 @@ export default function NewMappingDialog({
   };
   const [savedSql, setSavedSql] = useState<{request_id: string; filename: string; created_at: string}[]>([]);
   const [savedSqlStatus, setSavedSqlStatus] = useState<"loading" | "ready" | "unavailable">("loading");
+
+  // Each stage of the dialog has its own tour: choose a method, choose a file,
+  // review the upload, or edit the uploaded SQL.
+  const stageTourId: TourId = filePickerOpen
+    ? (isSqlPicker ? "new-mapping-sql-picker" : "new-mapping-excel-picker")
+    : editingUploadedSql
+      ? "new-mapping-sql-edit"
+      : uploadResult && !learningComplete && !learningInProgress
+        ? "new-mapping-upload-review"
+        : "new-mapping";
+
+  useEffect(() => {
+    if (!open) {
+      registerModalTour(null);
+      return;
+    }
+    registerModalTour(stageTourId);
+    return () => registerModalTour(null);
+  }, [open, registerModalTour, stageTourId]);
 
   useEffect(() => {
     if (!open || !filePickerOpen || !isSqlPicker || !selectedProjectId) return;
@@ -531,6 +543,7 @@ export default function NewMappingDialog({
     setFilePickerOpen(false);
     if (type === "sql") {
       activeSqlRequest.current = null;
+      setLearningNotice("");
       setUploadRecoveryPending(false);
       setUploadRecoveryNotice("");
       if (!reparse) {
@@ -718,14 +731,15 @@ export default function NewMappingDialog({
         const valuesByName = new Map(
           upserted.attributes.map((attribute) => [
             attribute.attribute_name.toUpperCase(),
-            attribute.attribute_value,
+            attribute,
           ]),
         );
         for (const mapping of workspace.mappings) {
-          if (mapping.attributeName) {
-            mapping.constantValue = valuesByName.get(mapping.attributeName.toUpperCase())
-              ?? mapping.constantValue;
-          }
+          const attribute = mapping.attributeName && valuesByName.get(mapping.attributeName.toUpperCase());
+          if (!attribute) continue;
+          mapping.attributeName = attribute.attribute_name;
+          mapping.constantValue = attribute.attribute_value ?? '';
+          mapping.sourceType = attribute.attribute_type || null;
         }
       }
       const filename = uploadResult.filename || "SQL mapping";
@@ -773,6 +787,7 @@ export default function NewMappingDialog({
         localStorage.removeItem(key);
       }
       activeSqlRequest.current = null;
+      setLearningNotice("");
       setUploadRecoveryPending(false);
       sessionStorage.removeItem("upload_parsed_data");
       setUploadResult(null);
@@ -801,6 +816,7 @@ export default function NewMappingDialog({
     const controller = new AbortController();
     abortControllerRef.current = controller;
 
+    setLearningNotice("");
     setUploadingOperation("Submitting for offline learning...");
     setLearningInProgress(true);
     setLearningComplete(false);
@@ -819,47 +835,40 @@ export default function NewMappingDialog({
         },
       );
       if (!response.ok) {
-        const err = await response.json().catch(() => ({ detail: "Learning failed" }));
-        alert(err.detail || "Failed to create learnings.");
-        return;
+        const error = await response.json().catch(() => ({}));
+        throw new Error(typeof error.detail === "string" ? error.detail : "The document could not be submitted to FIR.");
       }
-      const queued = await response.json().catch(() => ({}));
-      const jobId = String(
-        queued?.learning_job_id
-        ?? uploadResult.learning_job_id
-        ?? "",
-      );
-      let status = String(queued?.learning_job?.status ?? "queued").toLowerCase();
-      if (jobId) {
-        let attempts = 0;
-        while (!["completed", "failed"].includes(status) && attempts < 20) {
-          if (controller.signal.aborted) return;
-          attempts += 1;
-          const resume = await fetch(
-            `${resolveApiBaseUrl()}${API_ROUTES.workbench.firJobResume(jobId)}`,
-            {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ max_items: 10 }),
-              signal: controller.signal,
-            },
-          );
-          if (!resume.ok) {
-            throw new Error("Document submitted, but its learning status could not be checked. Processing may still be running; check FIR jobs before retrying.");
-          }
-          const envelope = await resume.json().catch(() => ({}));
-          status = String(envelope?.data?.status ?? "running").toLowerCase();
+      const queued = await response.json();
+      const jobId = String(queued.learning_job_id ?? "");
+      let status = String(queued.learning_job?.status ?? queued.status ?? "queued").toLowerCase();
+      let job = queued.learning_job;
+      if (jobId && !["completed", "failed", "paused"].includes(status)) {
+        const receipt = await fetch(`${resolveApiBaseUrl()}${API_ROUTES.workbench.firJob(jobId)}`, {
+          cache: "no-store",
+          signal: AbortSignal.any([controller.signal, AbortSignal.timeout(8000)]),
+        }).catch(error => {
+          if (controller.signal.aborted) throw error;
+          return null;
+        });
+        if (receipt?.ok) {
+          job = (await receipt.json().catch(() => null))?.data ?? job;
+          status = String(job?.status ?? status).toLowerCase();
         }
       }
       if (controller.signal.aborted) return;
       if (status === "failed") {
-        throw new Error("Offline learning failed. Review the FIR job errors; this document is not confirmed as reusable learning.");
+        const failedSteps = Object.entries<Record<string, number>>(job?.work_items_by_type ?? {})
+          .filter(([, outcomes]) => Boolean(outcomes.dead_letter || outcomes.failed))
+          .map(([step]) => step.replaceAll("_", " "));
+        const step = failedSteps.length ? ` Failed steps: ${failedSteps.join(", ")}.` : "";
+        throw new Error(`FIR processing failed for this upload.${step} Job reference: ${jobId || "unavailable"}.`);
       }
+      if (jobId && status !== "completed") setLearningNotice(`FIR job reference: ${jobId}`);
       setLearningStatus(status);
       setLearningComplete(true);
     } catch (error) {
       if (isAbortError(error)) return;
-      alert(error instanceof Error ? error.message : "Unable to confirm offline learning status. Check FIR jobs before retrying.");
+      setLearningNotice(error instanceof Error ? error.message : "Unable to confirm offline learning status.");
     } finally {
       setLearningInProgress(false);
       setUploadingOperation("");
@@ -870,6 +879,7 @@ export default function NewMappingDialog({
     setUploadResult(null);
     setSelectedProjectValueNames([]);
     setLearningComplete(false);
+    setLearningNotice("");
     setSelectedMode(null);
     onClose();
   };
@@ -981,6 +991,7 @@ export default function NewMappingDialog({
             <AiaStack direction="row" spacing={1} sx={{ alignItems: "center", flexShrink: 0 }}>
               {uploadBackLabel && (
                 <AiaIconButton
+                  data-tour={TOUR_TARGETS.newMappingBack}
                   aria-label={uploadBackLabel}
                   title={uploadBackLabel}
                   disabled={uploading}
@@ -1000,7 +1011,7 @@ export default function NewMappingDialog({
               <AiaButton
                 variant="contained"
                 size="small"
-                onClick={() => startTour("new-mapping")}
+                onClick={() => startTour(stageTourId)}
                 aria-label="Start New Mapping tour guide"
                 sx={{
                   textTransform: "none",
@@ -1087,10 +1098,12 @@ export default function NewMappingDialog({
                 sx={{ borderBottom: "1px solid #e2e8f0", minHeight: 42,
                   "& .MuiTab-root": { ...uploadFieldTypography, minHeight: 42, fontWeight: 650, textTransform: "none" } }}
               >
-                <Tab id="sql-picker-saved" aria-controls="sql-picker-panel" value="saved" label="Existing Files" />
-                <Tab id="sql-picker-upload" aria-controls="sql-picker-panel" value="upload" label="Upload New File" />
+                <Tab id="sql-picker-saved" aria-controls="sql-picker-panel" value="saved" label="Existing Files"
+                  data-tour={TOUR_TARGETS.newMappingExistingFilesTab} />
+                <Tab id="sql-picker-upload" aria-controls="sql-picker-panel" value="upload" label="Upload New File"
+                  data-tour={TOUR_TARGETS.newMappingUploadNewFileTab} />
               </Tabs>}
-              <AiaBox id="sql-picker-panel" role={isSqlPicker ? "tabpanel" : undefined}
+              <AiaBox id="sql-picker-panel" data-tour={TOUR_TARGETS.newMappingFilePanel} role={isSqlPicker ? "tabpanel" : undefined}
                 aria-labelledby={isSqlPicker ? `sql-picker-${sqlPickerTab}` : undefined}>
                 {!isSqlPicker || sqlPickerTab === "upload" ? (
                   <AiaStack spacing={1.25}
@@ -1114,7 +1127,8 @@ export default function NewMappingDialog({
                     </AiaBox>
                     <AiaText sx={{ fontSize: 15, fontWeight: 700 }}>Drop your {pickerFormat} file here</AiaText>
                     <AiaText sx={{ fontSize: 12, color: "#64748b" }}>{isSqlPicker ? ".sql files up to 5 MB" : ".xlsx, .xls, and .csv files up to 5 MB"}</AiaText>
-                    <AiaButton variant="contained" rounded="lg" onClick={() => handleUploadSelection(isSqlPicker ? sqlInputRef.current : excelInputRef.current)}
+                    <AiaButton variant="contained" rounded="lg" data-tour={TOUR_TARGETS.newMappingBrowseFiles}
+                      onClick={() => handleUploadSelection(isSqlPicker ? sqlInputRef.current : excelInputRef.current)}
                       sx={{ borderRadius: "14px", textTransform: "none" }}>Browse Files</AiaButton>
                   </AiaStack>
                 ) : savedSql.length ? (
@@ -1150,7 +1164,8 @@ export default function NewMappingDialog({
               </AiaBox>
             </AiaStack>
           ) : sqlEditText !== null && uploadResult ? (
-            <AiaStack spacing={1.5} sx={{ px: { xs: 2, sm: 3 }, py: { xs: 2, sm: 2.5 }, minWidth: 0, minHeight: 280, flex: 1 }}>
+            <AiaStack spacing={1.5} data-tour={TOUR_TARGETS.newMappingSqlEditor}
+              sx={{ px: { xs: 2, sm: 3 }, py: { xs: 2, sm: 2.5 }, minWidth: 0, minHeight: 280, flex: 1 }}>
               <SqlEditor
                 key={uploadResult.upload_request_id ?? uploadResult.asset_id}
                 title={uploadResult.filename ?? "Uploaded SQL"}
@@ -1158,12 +1173,14 @@ export default function NewMappingDialog({
                 onChange={setSqlEditText}
                 readOnly={uploading}
                 showCopy
+                copyTourTarget={TOUR_TARGETS.newMappingSqlCopy}
                 showLineNumbers={!wrapUploadSql}
                 fillHeight
                 minHeight={0}
                 sx={{ height: "auto", flex: "1 1 0" }}
                 toolbarActions={
                   <AiaButton size="small" variant="outlined" aria-pressed={wrapUploadSql}
+                    data-tour={TOUR_TARGETS.newMappingWrapLines}
                     onClick={() => setWrapUploadSql(value => !value)}
                     sx={{ textTransform: "none", color: "#e2e8f0", borderColor: "#64748b" }}>
                     Wrap Lines
@@ -1172,6 +1189,7 @@ export default function NewMappingDialog({
               />
               <AiaStack direction="row" sx={{ justifyContent: "flex-end", flexShrink: 0 }}>
                 <AiaButton variant="contained" sx={{ borderRadius: "14px" }}
+                  data-tour={TOUR_TARGETS.newMappingParseSql}
                   disabled={uploading || uploadRecoveryPending || !sqlEditChanged || !sqlEditText.trim()}
                   onClick={() => void handleFileUpload(null, "sql", new File(
                     [sqlEditText], uploadResult.filename ?? "mapping.sql", { type: "application/sql" },
@@ -1195,6 +1213,7 @@ export default function NewMappingDialog({
                       ? "Processing finished. Extracted SQL remains candidate evidence until validated or explicitly accepted; completion does not confirm Search visibility or Auto-map eligibility."
                       : "Offline processing is not yet confirmed complete. Check FIR jobs for progress. Submission does not approve this SQL as a reusable mapping."}
                   </AiaText>
+                  {learningNotice && <AiaText sx={{ fontSize: 13, color: "#64748b" }}>{learningNotice}</AiaText>}
                   <AiaButton variant="contained" color="primary" rounded="lg" size="medium" onClick={handleLearningDone} sx={{ mt: 1, borderRadius: "14px", fontWeight: 700 }}>
                     Done
                   </AiaButton>
@@ -1211,7 +1230,8 @@ export default function NewMappingDialog({
                 </AiaStack>
               ) : (
                 <AiaStack spacing={2.5}>
-                  <AiaStack direction="row" spacing={1.5}
+                  {learningNotice && <AiaText role="alert" sx={{ fontSize: 13, color: "#b45309" }}>{learningNotice}</AiaText>}
+                  <AiaStack direction="row" spacing={1.5} data-tour={TOUR_TARGETS.newMappingUploadSummary}
                     sx={{ p: 2, borderRadius: "12px", bgcolor: "#f8fafc", border: "1px solid #e2e8f0", alignItems: "center" }}>
                     <AiaBox sx={{ flex: 1, minWidth: 0, overflowWrap: "anywhere" }}>
                     <AiaText sx={{ fontSize: 13, fontWeight: 700, color: "#334155", mb: 0.5 }}>
@@ -1229,6 +1249,7 @@ export default function NewMappingDialog({
                     </AiaBox>
                     {selectedMode === "sql" && uploadedSql != null && (
                       <AiaButton variant="outlined" size="small" sx={{ borderRadius: "14px", flexShrink: 0 }}
+                        data-tour={TOUR_TARGETS.newMappingViewSql}
                         onClick={() => setSqlEditText(uploadedSql)}>View SQL</AiaButton>
                     )}
                   </AiaStack>
@@ -1400,7 +1421,7 @@ export default function NewMappingDialog({
                 );
               })}
               {(selectedMode === "sql" || selectedMode === "excel") && (
-                <AiaBox sx={{ display: "grid", gridTemplateColumns: { xs: "1fr", sm: "1fr 1fr" }, gap: 1.5, pt: 0.5 }}>
+                <AiaBox data-tour={TOUR_TARGETS.newMappingTableHints} sx={{ display: "grid", gridTemplateColumns: { xs: "1fr", sm: "1fr 1fr" }, gap: 1.5, pt: 0.5 }}>
                   <AiaBox>
                     <AiaText sx={{ fontSize: 11, fontWeight: 700, color: "#64748B", mb: 0.75 }}>
                       SOURCE TABLES (optional)
@@ -1449,7 +1470,7 @@ export default function NewMappingDialog({
             </AiaBox>
           )}
           {!filePickerOpen && selectedMode && !uploadResult && (
-            <AiaBox sx={{ px: 4, pb: selectedMode === "manual" ? 0 : 3 }}>
+            <AiaBox data-tour={TOUR_TARGETS.newMappingProject} sx={{ px: 4, pb: selectedMode === "manual" ? 0 : 3 }}>
               <AiaText sx={{ fontSize: 11, fontWeight: 700, color: "#64748B", mb: 0.75 }}>
                 PROJECT NAME
               </AiaText>
@@ -1469,6 +1490,7 @@ export default function NewMappingDialog({
 
           {!filePickerOpen && selectedMode === "manual" && !uploadResult && (
             <AiaBox
+              data-tour={TOUR_TARGETS.newMappingManualDetails}
               sx={{
                 px: 4,
                 pb: 3,
@@ -1542,12 +1564,14 @@ export default function NewMappingDialog({
             <AiaBox sx={{ display: "grid", gridTemplateColumns: "repeat(2, minmax(0, 1fr))", gap: 1.5,
               flexShrink: 0, px: { xs: 2, sm: 4 }, py: 2, borderTop: "1px solid #edf2f7", bgcolor: "#fff" }}>
               <AiaButton variant="contained" disabled={valueConflicts.length > 0 || uploading}
+                data-tour={TOUR_TARGETS.newMappingContinueEditing}
                 onClick={() => void handleContinueEditing()}
                 sx={{ minWidth: 0, minHeight: 44, borderRadius: "14px", textTransform: "none", whiteSpace: "normal" }}>
                 {fixedTargetTable || uploadResult?.parsed_summary?.target_table || uploadResult?.parsed_summary?.target_tables?.[0]
                   ? "Continue Editing" : "Continue to Target Selection"}
               </AiaButton>
               <AiaButton variant="outlined" disabled={uploading} onClick={handleUseAsLearning}
+                data-tour={TOUR_TARGETS.newMappingSubmitLearning}
                 sx={{ minWidth: 0, minHeight: 44, borderRadius: "14px", textTransform: "none", whiteSpace: "normal" }}>
                 Submit for Offline Learning
               </AiaButton>
@@ -1609,6 +1633,7 @@ export default function NewMappingDialog({
                 rounded="lg"
                 size="medium"
                 endIcon={<ArrowForwardRoundedIcon sx={{ fontSize: 16 }} />}
+                data-tour={TOUR_TARGETS.newMappingProceed}
                 disabled={
                   uploading ||
                   !selectedMode ||

@@ -845,6 +845,10 @@ export type MappingSqlPreviewRow = {
 };
 
 export type MappingSqlPreviewRequest = MappingSqlReviewRequest & {
+  driving_relation_id?: string | null;
+  where_predicates?: string[];
+  group_by_expressions?: string[];
+  order_by_expressions?: string[];
   chosen_variant: "original" | "optimized";
   approved_preview_sql?: string | null;
   approved_generated_sql?: string | null;

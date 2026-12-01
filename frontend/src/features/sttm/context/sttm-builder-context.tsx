@@ -1,6 +1,6 @@
 "use client";
 import { rowMappingStatus } from '../shared/row-validation-state';
-import { selectionValidationSignature } from "../shared/validation-context";
+import { sourcePreparationSignature } from "../shared/validation-context";
 import { setSourceValidation } from "../store/sttm-builder-slice";
 import { selectSheetCandidate as selectSheetCandidateThunk, undoSheetSuggestion as undoSheetSuggestionAction, selectJoinReviewSources as selectJoinReviewSourcesAction, saveReviewedJoin as saveReviewedJoinAction } from "@/features/sttm/store/sttm-builder-slice";
 
@@ -274,6 +274,9 @@ export function semanticWorkspaceFingerprint(liveState: SttmBuilderState): strin
       constantValue: persisted.constantValue ?? null,
       attributeName: persisted.attributeName ?? null,
       expression: persisted.expression,
+      ...(persisted.selectedFirmValueNames
+        ? { selectedFirmValueNames: persisted.selectedFirmValueNames }
+        : {}),
       rule: persisted.rule,
       status: rowMappingStatus(persisted),
       nlRule: persisted.nlRule ?? null,
@@ -489,17 +492,18 @@ export function SttmBuilderProvider({
   const lastSemanticRefreshSignatureRef = useRef<string | null>(null);
   const backendHydrationAttemptRef = useRef<string | null>(null);
   const [sessionHydrated, setSessionHydrated] = useState(false);
-  const sourceValidationSignature = useMemo(() => selectionValidationSignature(state), [state]);
-  const [editorGate, setEditorGate] = useState<{contextSignature:string;validated:boolean;synced:boolean}|null>(null);
+  const sourceValidationSignature = useMemo(() => sourcePreparationSignature(state), [state]);
+  const [editorGate, setEditorGate] = useState<{mappingId:string|null;contextSignature:string;validated:boolean;synced:boolean}|null>(null);
   const storedSourceValidation = state.sourceValidation ?? null;
-  const sourcePreviewGate = editorGate?.contextSignature === sourceValidationSignature ? editorGate : {
+  const sourcePreviewGate = editorGate?.mappingId === state.activeSttmId && editorGate.contextSignature === sourceValidationSignature ? editorGate : {
     validated: storedSourceValidation?.contextSignature === sourceValidationSignature && storedSourceValidation.valid,
     synced: storedSourceValidation?.contextSignature === sourceValidationSignature && storedSourceValidation.synced,
   };
   const setSourcePreviewGate = useCallback((gate: {validated:boolean;synced:boolean;contextSignature?:string;previewKey?:string;persist?:boolean}) => {
-    const signature = selectionValidationSignature(store.getState().sttmBuilder);
+    const current = store.getState().sttmBuilder;
+    const signature = sourcePreparationSignature(current);
     if (gate.contextSignature && gate.contextSignature !== signature) return;
-    setEditorGate({contextSignature:signature,validated:gate.validated,synced:gate.synced});
+    setEditorGate({mappingId:current.activeSttmId,contextSignature:signature,validated:gate.validated,synced:gate.synced});
     if (gate.persist) dispatch(setSourceValidation({contextSignature:signature,previewKey:gate.previewKey ?? '',valid:gate.validated,synced:gate.synced}));
   }, [dispatch,store]);
   // Held here rather than in the slice so it is never persisted with the
@@ -1314,9 +1318,24 @@ export function SttmBuilderProvider({
       "sttm:run-validation",
       "sttm:before-publish",
     ];
+    const flushForRequestedSave = (event: Event) => {
+      const detail = (event as CustomEvent<{ acknowledged?: boolean; done?: () => void }>).detail;
+      if (detail) {
+        detail.acknowledged = true;
+      }
+      void flushWorkspace()
+        .catch((error) => {
+          console.warn("Unable to flush the draft workspace.", error);
+        })
+        .finally(() => {
+          detail?.done?.();
+        });
+    };
     events.forEach((event) => window.addEventListener(event, flushForExplicitAction));
+    window.addEventListener("sttm:flush-workspace", flushForRequestedSave);
     return () => {
       events.forEach((event) => window.removeEventListener(event, flushForExplicitAction));
+      window.removeEventListener("sttm:flush-workspace", flushForRequestedSave);
     };
   }, [flushWorkspace, isInSttmBuilder, sessionHydrated]);
 

@@ -7,6 +7,7 @@ import { AiaText } from "@/components/ui/aia-text";
 import { API_ROUTES } from "@/api/routes";
 import { resolveApiBaseUrl } from "@/api/axiosInstance";
 import { formatSqlForDisplay } from "@/components/sql/format-sql";
+import { TOUR_TARGETS } from "@/features/tour/constants/tour-targets";
 
 export type SqlUploadResult = {
   asset_id: string;
@@ -119,6 +120,15 @@ const SECTIONS: ReviewSection[] = [
   "Derived Sources",
   "Knowledge Graph",
 ];
+
+const SECTION_TOUR_TARGETS: Record<ReviewSection, string> = {
+  Tables: TOUR_TARGETS.newMappingReviewTables,
+  Columns: TOUR_TARGETS.newMappingReviewColumns,
+  "Firm Values": TOUR_TARGETS.newMappingReviewFirmValues,
+  Relationships: TOUR_TARGETS.newMappingReviewRelationships,
+  "Derived Sources": TOUR_TARGETS.newMappingReviewDerivedSources,
+  "Knowledge Graph": TOUR_TARGETS.newMappingReviewKnowledgeGraph,
+};
 
 function label(value: unknown): string {
   if (value === null || value === undefined || value === "") return "—";
@@ -426,6 +436,7 @@ export function SqlBundleReviewPanel({
   return (
     <AiaStack spacing={1.5} sx={{ width: "100%", minWidth: 0, maxWidth: "100%" }}>
       <AiaBox
+        data-tour={TOUR_TARGETS.newMappingReviewCoverage}
         sx={{
           display: "grid",
           gridTemplateColumns: { xs: "1fr 1fr", sm: "repeat(4, 1fr)" },
@@ -461,6 +472,7 @@ export function SqlBundleReviewPanel({
         {SECTIONS.map((item) => (
           <AiaButton
             key={item}
+            data-tour={SECTION_TOUR_TARGETS[item]}
             size="small"
             variant={section === item ? "contained" : "outlined"}
             onClick={() => setSection(item)}
@@ -471,7 +483,7 @@ export function SqlBundleReviewPanel({
         ))}
       </AiaBox>
 
-      <AiaBox sx={{ width: "100%", minWidth: 0, maxHeight: "min(360px, 42vh)", overflow: "auto", border: "1px solid #e2e8f0", borderRadius: 2, p: 1.5 }}>
+      <AiaBox data-tour={TOUR_TARGETS.newMappingReviewBody} sx={{ width: "100%", minWidth: 0, maxHeight: "min(360px, 42vh)", overflow: "auto", border: "1px solid #e2e8f0", borderRadius: 2, p: 1.5 }}>
         {section === "Tables" && referenceWarning ? <AiaText role="status" sx={{ color: "#475569", fontSize: 12 }}>{referenceWarning}</AiaText> : null}
         {section === "Tables" &&
           tableReferences.map((item, index) => (

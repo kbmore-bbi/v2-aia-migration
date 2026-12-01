@@ -33,26 +33,43 @@ export type FirmValueIdentity = {
   attributeValue: string;
 };
 
-/** Message when an active firm value in the same project already uses this name or value. */
+function otherFirmValues(
+  existing: FirmValueIdentity[],
+  ignoreId?: string,
+): FirmValueIdentity[] {
+  return existing.filter((item) => item.id !== ignoreId);
+}
+
+/** Blocks save when another active firm value in this project already uses the name. */
 export function firmValueConflictMessage(
   existing: FirmValueIdentity[],
-  candidate: { attributeName: string; attributeValue: string; ignoreId?: string },
+  candidate: { attributeName: string; attributeValue?: string; ignoreId?: string },
 ): string | null {
   const name = candidate.attributeName.trim();
-  const value = candidate.attributeValue.trim();
-  const others = existing.filter((item) => item.id !== candidate.ignoreId);
-  const sameName = others.find(
+  const sameName = otherFirmValues(existing, candidate.ignoreId).find(
     (item) => item.attributeName.trim().toUpperCase() === name.toUpperCase(),
   );
-  if (sameName) {
-    return `Project value ${name} already exists.`;
+  if (!sameName) {
+    return null;
   }
+  return `Project value ${name} already exists.`;
+}
+
+/**
+ * Names that already store this text. The save still goes through.
+ * An empty value is not a match.
+ */
+export function firmValueSharedValueWarning(
+  existing: FirmValueIdentity[],
+  candidate: { attributeName?: string; attributeValue: string; ignoreId?: string },
+): string | null {
+  const value = candidate.attributeValue.trim();
   if (!value) {
     return null;
   }
   const names = Array.from(
     new Set(
-      others
+      otherFirmValues(existing, candidate.ignoreId)
         .filter((item) => item.attributeValue.trim() === value)
         .map((item) => item.attributeName.trim())
         .filter(Boolean),
@@ -62,6 +79,24 @@ export function firmValueConflictMessage(
     return null;
   }
   return `This value is already stored as ${names.join(", ")}.`;
+}
+
+/** One warning line per candidate that shares a stored value. Save still proceeds. */
+export function firmValueSharedValueWarnings(
+  existing: FirmValueIdentity[],
+  candidates: FirmValueIdentity[],
+): string[] {
+  const seen = [...existing];
+  const warnings: string[] = [];
+  for (const candidate of candidates) {
+    const warning = firmValueSharedValueWarning(seen, candidate);
+    if (warning) {
+      const name = candidate.attributeName.trim();
+      warnings.push(name ? `${name}: ${warning}` : warning);
+    }
+    seen.push(candidate);
+  }
+  return warnings;
 }
 
 export const ATTRIBUTE_TYPE_OPTIONS = [

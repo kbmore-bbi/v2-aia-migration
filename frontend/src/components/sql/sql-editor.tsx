@@ -35,6 +35,7 @@ export function SqlEditor({
   placeholder = '-- Write SQL here',
   emptyText = '-- No SQL to display',
   showCopy = false,
+  copyTourTarget,
   onCopy,
   onCopySuccess,
   onCopyError,
@@ -189,6 +190,7 @@ export function SqlEditor({
         value={formatSqlForDisplay(value)}
         readOnly={readOnly}
         showCopy={showCopy}
+        copyTourTarget={copyTourTarget}
         showUpload={showUpload && !readOnly}
         copyFeedback={copyFeedback}
         onCopy={onCopy}

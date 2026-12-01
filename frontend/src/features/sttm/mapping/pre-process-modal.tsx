@@ -23,7 +23,8 @@ import { useProjectAttributes } from './use-project-attributes';
 import { useProjectCustomRules } from './use-project-custom-rules';
 import { parseAppError } from '@/api/errors/app-error';
 import { libraryRuleForSave, matchingLibraryRule, missingLibraryColumns, removeDottedColumnTokens } from './custom-rule-library';
-import { firmValueLiteral, firmValueLiteralPattern } from './firm-value-literal';
+import { followFirmValueInSql, followFirmValueNames, firmValueLiteral, firmValueLiteralPattern, firmValueNamesInExpression, firmValuePlaceholder, firmValuePlaceholderPattern, sqlUsesFirmValuePlaceholder } from './firm-value-literal';
+import { liveFirmValueEditNotes, readFirmValueEdits } from './project-attribute-utils';
 import { authService } from '@/services/authService';
 import {
   deleteProjectCustomRule,
@@ -267,10 +268,7 @@ export default function PreProcessModal() {
     activeProjectName,
     activeSttmId,
   } = useSttmBuilderContext();
-  // Firm values (project attributes) of the mapping's project; loaded only while open.
-  const { projectAttributes: firmValues } = useProjectAttributes(
-    isPreProcessModalOpen ? activeProjectId : null,
-  );
+  const { projectAttributes: firmValues, isLoadingProjectAttributes } = useProjectAttributes(activeProjectId);
   const {
     rules: libraryRules,
     isLoading: libraryRulesLoading,
@@ -290,6 +288,7 @@ export default function PreProcessModal() {
   const [sourceSearch, setSourceSearch] = useState('');
   const [cteSearch, setCteSearch] = useState('');
   const [firmSearch, setFirmSearch] = useState('');
+  const [chosenFirmValueNames, setChosenFirmValueNames] = useState<string[] | null>(null);
   const [ruleSearch, setRuleSearch] = useState('');
   const [saveDialogOpen, setSaveDialogOpen] = useState(false);
   const [selectedLibraryRuleId, setSelectedLibraryRuleId] = useState<string | null>(null);
@@ -413,8 +412,10 @@ export default function PreProcessModal() {
           ? activeMapping.aiSuggestedRule?.trim() ?? ''
           : '';
       setExpression(activeMapping.expression || suggestedExpression || initialColumns.join(', '));
+      setChosenFirmValueNames(activeMapping.selectedFirmValueNames ?? null);
     } else {
       setExpression('');
+      setChosenFirmValueNames(null);
     }
     setLibraryProjectId(activeProjectId ?? '');
     setSourceSearch('');
@@ -435,6 +436,26 @@ export default function PreProcessModal() {
       ),
     );
   }, [isPreProcessModalOpen, sourceAttributeGroups]);
+
+  useEffect(() => {
+    if (!isPreProcessModalOpen || !activeProjectId) return;
+    const notes = liveFirmValueEditNotes(readFirmValueEdits(activeProjectId), firmValues);
+    if (!notes.length) return;
+    setChosenFirmValueNames((prev) => {
+      let names = prev;
+      for (const note of notes) {
+        names = followFirmValueNames(names, note.previousName, note.nextName) ?? names;
+      }
+      return names;
+    });
+    setExpression((prev) => {
+      let next = prev;
+      for (const note of notes) {
+        next = followFirmValueInSql(next, note, chosenFirmValueNames) ?? next;
+      }
+      return next;
+    });
+  }, [activeProjectId, firmValues, isPreProcessModalOpen]);
 
   useEffect(() => {
     if (!isPreProcessModalOpen) {
@@ -550,6 +571,7 @@ export default function PreProcessModal() {
 
   const copyOtherProjectRule = (rule: ProjectCustomRuleRecord) => {
     setSelectedLibraryRuleId(null);
+    setChosenFirmValueNames(null);
     setExpression(rule.expression);
     setSaveStartedFromLibrary(false);
     setSaveName(rule.rule_name);
@@ -585,6 +607,7 @@ export default function PreProcessModal() {
 
     const updates = {
       expression: trimmedExpression || null,
+      selectedFirmValueNames: chosenFirmValueNames,
       // The NL Rule column mirrors the SQL Preview at the time the rule is applied.
       nlRule: trimmedExpression || null,
       sourceColumns: selectedColumns,
@@ -659,20 +682,35 @@ export default function PreProcessModal() {
   const isColumnSelected = (group: PreProcessColumnGroup, columnName: string) =>
     selectedColumns.some((item) => sourceColumnMatches(item, group, columnName));
 
-  // Clicking a firm value inserts its value (as a SQL literal) into the expression; the
-  // checkbox reflects whether that literal is present.
-  const isFirmValueSelected = (literal: string) =>
-    firmValueLiteralPattern(literal).test(expression);
+  const isFirmValueSelected = (attribute: ProjectAttributeRecord) =>
+    sqlUsesFirmValuePlaceholder(expression, attribute.attribute_name);
 
-  const toggleFirmValue = (literal: string, checked?: boolean) => {
-    const shouldSelect = checked !== undefined ? checked : !isFirmValueSelected(literal);
+  const toggleFirmValue = (attribute: ProjectAttributeRecord, checked?: boolean) => {
+    const literal = firmValueLiteral(attribute.attribute_value, attribute.attribute_type);
+    const name = attribute.attribute_name.trim();
+    const placeholder = firmValuePlaceholder(name);
+    const shouldSelect = checked !== undefined ? checked : !isFirmValueSelected(attribute);
+    const base = chosenFirmValueNames ?? firmValueNamesInExpression(expression, firmValues);
+    const next = shouldSelect
+      ? base.some((item) => item.trim().toUpperCase() === name.toUpperCase())
+        ? base
+        : [...base, name]
+      : base.filter((item) => item.trim().toUpperCase() !== name.toUpperCase());
+    setChosenFirmValueNames(next);
     if (shouldSelect) {
-      if (!isFirmValueSelected(literal)) insertText(literal);
+      if (sqlUsesFirmValuePlaceholder(expression, name)) return;
+      if (firmValueLiteralPattern(literal).test(expression)) {
+        setExpression((prev) =>
+          prev.replace(firmValueLiteralPattern(literal, 'g'), `$1${placeholder}`),
+        );
+        return;
+      }
+      insertText(placeholder);
       return;
     }
     setExpression((prev) =>
       prev
-        .replace(firmValueLiteralPattern(literal, 'g'), '$1')
+        .replace(firmValuePlaceholderPattern(name, 'gi'), '$1')
         .replace(/\s{2,}/g, ' ')
         .trim(),
     );
@@ -680,13 +718,21 @@ export default function PreProcessModal() {
 
   const filteredFirmValues = useMemo(() => {
     const query = firmSearch.trim().toLowerCase();
-    if (!query) return firmValues;
-    return firmValues.filter(
-      (attribute) =>
-        attribute.attribute_name.toLowerCase().includes(query)
-        || String(attribute.attribute_value ?? '').toLowerCase().includes(query),
-    );
-  }, [firmSearch, firmValues]);
+    const list = !query
+      ? firmValues
+      : firmValues.filter(
+          (attribute) =>
+            attribute.attribute_name.toLowerCase().includes(query)
+            || String(attribute.attribute_value ?? '').toLowerCase().includes(query),
+        );
+    const selected: typeof list = [];
+    const rest: typeof list = [];
+    for (const attribute of list) {
+      if (sqlUsesFirmValuePlaceholder(expression, attribute.attribute_name)) selected.push(attribute);
+      else rest.push(attribute);
+    }
+    return [...selected, ...rest];
+  }, [expression, firmSearch, firmValues]);
 
   const filteredSourceSchemas = useMemo(
     () => groupBySchema(filterColumnGroups(physicalColumnGroups, sourceSearch)),
@@ -900,19 +946,31 @@ export default function PreProcessModal() {
     );
   };
 
+  const followLibrarySql = (sql: string) => {
+    if (!activeProjectId) return sql;
+    let next = sql;
+    for (const note of liveFirmValueEditNotes(readFirmValueEdits(activeProjectId), firmValues)) {
+      next = followFirmValueInSql(next, note) ?? next;
+    }
+    return next;
+  };
+
   const renderLibraryRule = (rule: (typeof libraryRules)[number], copied = false) => {
     const isLoaded = !copied && (selectedLibraryRuleId ?? loadedLibraryRule?.rule_id) === rule.rule_id;
+    const librarySql = followLibrarySql(rule.expression);
     return (
       <AiaBox
         key={rule.rule_id}
         onClick={() => {
           if (copied) {
             setSelectedLibraryRuleId(null);
-            setExpression(rule.expression);
+            setChosenFirmValueNames(null);
+            setExpression(librarySql);
             return;
           }
           setSelectedLibraryRuleId(rule.rule_id);
-          setExpression(rule.expression);
+          setChosenFirmValueNames(null);
+          setExpression(librarySql);
         }}
         sx={{
           px: 1.25,
@@ -977,8 +1035,8 @@ export default function PreProcessModal() {
             </>
           ) : null}
         </AiaBox>
-        <AiaText title={rule.expression} sx={{ ...sttmSidebarColumnTypeSx, ...singleLineNameSx, display: 'block' }}>
-          {rule.expression}
+        <AiaText title={librarySql} sx={{ ...sttmSidebarColumnTypeSx, ...singleLineNameSx, display: 'block' }}>
+          {librarySql}
         </AiaText>
       </AiaBox>
     );
@@ -987,15 +1045,14 @@ export default function PreProcessModal() {
   const renderFirmValue = (attribute: ProjectAttributeRecord) => {
     const name = attribute.attribute_name;
     const value = String(attribute.attribute_value ?? '');
-    const literal = firmValueLiteral(attribute.attribute_value, attribute.attribute_type);
-    const isSelected = isFirmValueSelected(literal);
+    const isSelected = isFirmValueSelected(attribute);
     return (
       <AiaBox
         key={attribute.attribute_id}
         onMouseDown={(event) => {
           event.preventDefault();
         }}
-        onClick={() => toggleFirmValue(literal)}
+        onClick={() => toggleFirmValue(attribute)}
         sx={{
           px: 1.25,
           py: 0.6,
@@ -1009,7 +1066,7 @@ export default function PreProcessModal() {
       >
         <AiaCheckbox
           checked={isSelected}
-          checkHandler={(checked) => toggleFirmValue(literal, checked)}
+          checkHandler={(checked) => toggleFirmValue(attribute, checked)}
           uncheckedColor="var(--aia-primary-bg-color)"
           checkedColor="var(--aia-primary-bg-color)"
         />
@@ -1284,9 +1341,11 @@ export default function PreProcessModal() {
                               {filteredFirmValues.map((attribute) => renderFirmValue(attribute))}
                               {filteredFirmValues.length === 0
                                 ? renderSectionEmpty(
-                                    firmValues.length === 0
-                                      ? 'No firm values in this project.'
-                                      : 'No firm values match your search.',
+                                    isLoadingProjectAttributes && firmValues.length === 0
+                                      ? 'Loading firm values...'
+                                      : firmValues.length === 0
+                                        ? 'No firm values in this project.'
+                                        : 'No firm values match your search.',
                                   )
                                 : null}
                             </AiaBox>

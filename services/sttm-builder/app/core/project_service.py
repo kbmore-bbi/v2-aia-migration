@@ -1493,98 +1493,6 @@ class ProjectService:
         ).collect()
         return [self._project_attribute_from_row(row.as_dict()) for row in rows]
 
-    @staticmethod
-    def _duplicate_stored_value_message(names: list[str]) -> str:
-        ordered: list[str] = []
-        seen: set[str] = set()
-        for name in sorted(names, key=lambda item: item.upper()):
-            token = name.strip()
-            if not token or token.upper() in seen:
-                continue
-            seen.add(token.upper())
-            ordered.append(token)
-        return f"This value is already stored as {', '.join(ordered)}."
-
-    def _raise_if_value_already_stored(
-        self,
-        project_id: str,
-        attribute_value: str,
-        *,
-        exclude_attribute_id: str | None = None,
-    ) -> None:
-        trimmed = attribute_value.strip()
-        if not trimmed:
-            return
-        exclude_sql = ""
-        if exclude_attribute_id:
-            exclude_sql = f" AND ATTRIBUTE_ID <> {self._quote_literal(exclude_attribute_id)}"
-        rows = self._session.sql(
-            f"""
-            SELECT ATTRIBUTE_NAME
-            FROM {self._project_attributes_table}
-            WHERE TO_VARCHAR(PROJECT_ID) = {self._quote_literal(project_id)}
-              AND TRIM(ATTRIBUTE_VALUE) = {self._quote_literal(trimmed)}
-              AND COALESCE(STATUS, 'ACTIVE') = 'ACTIVE'
-              {exclude_sql}
-            """
-        ).collect()
-        names = [
-            str(row.as_dict().get("ATTRIBUTE_NAME") or "")
-            for row in rows
-        ]
-        if not any(name.strip() for name in names):
-            return
-        message = self._duplicate_stored_value_message(names)
-        raise AppValidationError(
-            message=message,
-            details=[{"field": "attribute_value", "message": message}],
-        )
-
-    def _reject_new_attribute_values(
-        self, project_id: str, pending: list[dict[str, str]], *, replacing: set[str] | None = None,
-    ) -> None:
-        by_value: dict[str, list[str]] = {}
-        for item in pending:
-            trimmed = item["attribute_value"].strip()
-            if not trimmed:
-                continue
-            by_value.setdefault(trimmed, []).append(item["attribute_name"])
-        for names in by_value.values():
-            if len({name.strip().upper() for name in names if name.strip()}) > 1:
-                message = self._duplicate_stored_value_message(names)
-                raise AppValidationError(
-                    message=message,
-                    details=[{"field": "attribute_value", "message": message}],
-                )
-        if not by_value:
-            return
-        rows = self._session.sql(
-            f"""
-            SELECT ATTRIBUTE_NAME, TRIM(ATTRIBUTE_VALUE) AS ATTRIBUTE_VALUE
-            FROM {self._project_attributes_table}
-            WHERE TO_VARCHAR(PROJECT_ID) = {self._quote_literal(project_id)}
-              AND TRIM(ATTRIBUTE_VALUE) IN (
-                  SELECT TRIM(value::STRING)
-                  FROM TABLE(FLATTEN(INPUT => PARSE_JSON(?)))
-              )
-              AND COALESCE(STATUS, 'ACTIVE') = 'ACTIVE'
-            """,
-            [json.dumps(list(by_value))],
-        ).collect()
-        found: dict[str, list[str]] = {}
-        for row in rows:
-            values = row.as_dict()
-            stored = str(values.get("ATTRIBUTE_VALUE") or "").strip()
-            name = str(values.get("ATTRIBUTE_NAME") or "").strip()
-            if stored in by_value and name and name.upper() not in (replacing or ()):
-                found.setdefault(stored, []).append(name)
-        for names in found.values():
-            message = self._duplicate_stored_value_message(names)
-            raise AppValidationError(
-                message=message,
-                details=[{"field": "attribute_value", "message": message}],
-            )
-
     def create_project_attribute(
         self,
         project_id: str,
@@ -1616,7 +1524,6 @@ class ProjectService:
                 message=f"Project value {name} already exists.",
                 details=[{"field": "attribute_name", "message": "Name must be unique within the project."}],
             )
-        self._raise_if_value_already_stored(project_id, payload.attribute_value)
         attribute_id = str(uuid.uuid4())
         self._session.sql(
             f"""
@@ -1771,7 +1678,6 @@ class ProjectService:
             for key, value in normalized.items() if key in replacing
         ]
         if pending or updates:
-            self._reject_new_attribute_values(project_id, [*pending, *updates], replacing=replacing)
             update_sql = f"""
                 WHEN MATCHED AND UPPER(target.ATTRIBUTE_TYPE) = source.PREVIOUS_TYPE
                     AND COALESCE(target.ATTRIBUTE_VALUE, '') = source.PREVIOUS_VALUE
@@ -1892,13 +1798,6 @@ class ProjectService:
                 message=f"Project value {name} already exists.",
                 details=[{"field": "attribute_name", "message": "Name must be unique within the project."}],
             )
-        next_value = current.attribute_value if payload.attribute_value is None else payload.attribute_value
-        if (payload.status or current.status) == "ACTIVE":
-            self._raise_if_value_already_stored(
-                project_id,
-                next_value,
-                exclude_attribute_id=attribute_id,
-            )
         self._session.sql(
             f"""
             UPDATE {self._project_attributes_table}
@@ -1922,8 +1821,99 @@ class ProjectService:
             return current.model_copy(update={"status": payload.status or current.status})
         return updated[0]
 
+    @staticmethod
+    def _firm_value_placeholder_pattern(name: str) -> str:
+        token = re.escape(str(name or "").strip().lstrip("$"))
+        return rf"(^|[^A-Za-z0-9_$])\${token}([^A-Za-z0-9_$]|$)"
+
+    def _firm_value_usage_names(self, project_id: str, attribute_name: str) -> list[str]:
+        """Mappings and custom rules in this project that still use this firm value by name."""
+        name = str(attribute_name or "").strip()
+        if not name:
+            return []
+        found: list[str] = []
+        pattern = self._firm_value_placeholder_pattern(name)
+        mapping_rows = self._session.sql(
+            f"""
+            SELECT COALESCE(s.STTM_NAME, TO_VARCHAR(s.STTM_ID)) AS STTM_NAME,
+                   COALESCE(r.value:mapping_mode::STRING, r.value:mappingMode::STRING) AS MAPPING_MODE,
+                   COALESCE(r.value:attribute_name::STRING, r.value:attributeName::STRING) AS ATTRIBUTE_NAME,
+                   COALESCE(r.value:expression::STRING, r.value:EXPRESSION::STRING) AS EXPRESSION,
+                   COALESCE(
+                       r.value:natural_language_rule::STRING,
+                       r.value:nl_rule::STRING,
+                       r.value:nlRule::STRING
+                   ) AS NL_RULE,
+                   COALESCE(r.value:constant_value::STRING, r.value:constantValue::STRING) AS CONSTANT_VALUE
+            FROM {self._sttm_table} s,
+                 LATERAL FLATTEN(INPUT => COALESCE(s.DRAFT_PAYLOAD:mapping_rows, PARSE_JSON('[]'))) r
+            WHERE TO_VARCHAR(s.PROJECT_ID) = {self._quote_literal(project_id)}
+              AND COALESCE(s.RUNTIME_SUPPRESSED, FALSE) = FALSE
+              AND COALESCE(s.STATUS, 'DRAFT') NOT IN ('SUPERSEDED', 'IMPORTING', 'IMPORT_FAILED', 'ARCHIVED', 'DELETED')
+            """
+        ).collect()
+        for row in mapping_rows:
+            values = row.as_dict() if hasattr(row, "as_dict") else dict(row)
+            sttm_name = str(values.get("STTM_NAME") or "").strip() or "a mapping"
+            mode = str(values.get("MAPPING_MODE") or "").strip().lower()
+            attribute = str(values.get("ATTRIBUTE_NAME") or "").strip()
+            expression = str(values.get("EXPRESSION") or "")
+            nl_rule = str(values.get("NL_RULE") or "")
+            constant_value = str(values.get("CONSTANT_VALUE") or "")
+            uses_attribute = mode == "attribute" and attribute.upper() == name.upper()
+            uses_placeholder = bool(
+                re.search(pattern, expression, flags=re.IGNORECASE)
+                or re.search(pattern, nl_rule, flags=re.IGNORECASE)
+                or re.search(pattern, constant_value, flags=re.IGNORECASE)
+            )
+            if uses_attribute or uses_placeholder:
+                if sttm_name not in found:
+                    found.append(sttm_name)
+            if len(found) >= 5:
+                break
+        try:
+            rules_table = self._qualified_name(self._settings.snowflake_project_custom_rules_table)
+            rule_rows = self._session.sql(
+                f"""
+                SELECT RULE_NAME, EXPRESSION
+                FROM {rules_table}
+                WHERE TO_VARCHAR(PROJECT_ID) = {self._quote_literal(project_id)}
+                  AND COALESCE(STATUS, 'ACTIVE') = 'ACTIVE'
+                  AND COALESCE(IS_LATEST, TRUE)
+                """
+            ).collect()
+            for row in rule_rows:
+                values = row.as_dict() if hasattr(row, "as_dict") else dict(row)
+                expression = str(values.get("EXPRESSION") or "")
+                if re.search(pattern, expression, flags=re.IGNORECASE):
+                    rule_name = str(values.get("RULE_NAME") or "").strip() or "a custom rule"
+                    label = f"custom rule {rule_name}"
+                    if label not in found:
+                        found.append(label)
+                if len(found) >= 5:
+                    break
+        except Exception:
+            pass
+        return found
+
     def delete_project_attribute(self, project_id: str, attribute_id: str, *, user_id: str | None) -> None:
         self.ensure_storage_exists()
+        current = next(
+            (item for item in self.list_project_attributes(project_id) if item.attribute_id == attribute_id),
+            None,
+        )
+        if current is not None:
+            used_in = self._firm_value_usage_names(project_id, current.attribute_name)
+            if used_in:
+                listed = ", ".join(used_in)
+                message = (
+                    f"{current.attribute_name} is used in {listed}. "
+                    "Remove it from those mappings or custom rules before deleting it."
+                )
+                raise AppValidationError(
+                    message=message,
+                    details=[{"field": "attribute_id", "message": message}],
+                )
         self._session.sql(
             f"""
             UPDATE {self._project_attributes_table}

@@ -72,32 +72,41 @@ export function reconcileUploadedTargets(
   const uploaded = rows.filter(row => row.id.startsWith("upload:"));
   if (!uploaded.length || !targets.length) return rows;
   const catalog = new Map(targets.map(target => [target.targetColumn, target]));
-  const candidates = new Map<string, { exact: MappingState[]; prefixed: MappingState[] }>();
+  const candidates = new Map<string, { exact: MappingState[]; folded: MappingState[]; prefixed: MappingState[] }>();
+  const uniqueFoldedTarget = (alias: string) => {
+    const matches = targets.filter(target => target.targetColumn.toUpperCase() === alias.toUpperCase());
+    return matches.length === 1 ? matches[0].targetColumn : null;
+  };
   for (const row of uploaded) {
     const identity = sqlIdentifierParts(row.targetSqlName || row.targetColumn);
     const exactName = identity.length === 1 && catalog.has(identity[0]) ? identity[0]
       : !row.targetSqlName && catalog.has(row.targetColumn) ? row.targetColumn : null;
+    const unquoted = !(row.targetSqlName ?? '').trim().startsWith('"');
+    const foldedName = !exactName && identity.length === 1 && unquoted
+      ? uniqueFoldedTarget(identity[0]) : null;
     const alias = /^xxx(.+)$/i.exec(row.targetColumn)?.[1];
-    const matches = !exactName && alias ? targets.filter(target => target.targetColumn.toUpperCase() === alias.toUpperCase()) : [];
-    const name = exactName ?? (matches.length === 1 ? matches[0].targetColumn : null);
+    const name = exactName ?? foldedName ?? (alias ? uniqueFoldedTarget(alias) : null);
     if (!name) continue;
-    const group = candidates.get(name) ?? { exact: [], prefixed: [] };
-    group[exactName ? "exact" : "prefixed"].push(row);
+    const group = candidates.get(name) ?? { exact: [], folded: [], prefixed: [] };
+    group[exactName ? "exact" : foldedName ? "folded" : "prefixed"].push(row);
     candidates.set(name, group);
   }
 
   const manual = rows.filter(row => !row.id.startsWith("upload:"));
   const resolved = new Map<MappingState, MappingState>();
   for (const [name, group] of candidates) {
-    const preferred = group.exact.length ? group.exact : group.prefixed;
+    const preferred = group.exact.length ? group.exact : group.folded.length ? group.folded : group.prefixed;
     if (preferred.length !== 1 || manual.some(row =>
       (row.targetColumn === name || sqlIdentifierSuffixMatches(row.targetColumn, name)) && isDefined(row))) continue;
     const row = preferred[0];
-    resolved.set(row, row.targetColumn === name ? row : {
+    const targetType = catalog.get(name)!.targetType;
+    const targetSqlName = group.exact.length && row.targetColumn === name ? row.targetSqlName
+      : /^[A-Z_][A-Z0-9_$]*$/.test(name) ? name : `"${name.replaceAll('"', '""')}"`;
+    resolved.set(row, row.targetColumn === name && row.targetType === targetType && row.targetSqlName === targetSqlName ? row : {
       ...row,
       targetColumn: name,
-      targetType: catalog.get(name)!.targetType,
-      targetSqlName: undefined,
+      targetType,
+      targetSqlName,
     });
   }
   const replacements = Array.from(resolved.values());

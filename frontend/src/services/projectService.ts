@@ -658,10 +658,26 @@ export function getRememberedProject(projectId: string): ProjectRecord | null {
 
 const projectAttributeRequests = new Map<string, Promise<ProjectAttributeRecord[]>>();
 let projectAttributeRevision = 0;
+const projectAttributeCache = new Map<string, {records: ProjectAttributeRecord[]; expiresAt: number}>();
+const PROJECT_ATTRIBUTE_CACHE_MS = 60_000;
+
+export function readCachedProjectAttributes(projectId: string): ProjectAttributeRecord[] | undefined {
+  const scope = getAuthenticatedReadScope();
+  if (typeof window === "undefined" || scope === null) return undefined;
+  const key = JSON.stringify([scope, projectId]);
+  const cached = projectAttributeCache.get(key);
+  if (!cached) return undefined;
+  if (cached.expiresAt <= Date.now()) {
+    projectAttributeCache.delete(key);
+    return undefined;
+  }
+  return cached.records.map(record => ({...record}));
+}
 
 export function invalidateProjectAttributeRequests() {
   projectAttributeRevision += 1;
   projectAttributeRequests.clear();
+  projectAttributeCache.clear();
 }
 
 export async function listProjectCustomRules(projectId: string): Promise<ProjectCustomRuleRecord[]> {
@@ -740,15 +756,18 @@ export async function deleteProjectCustomRule(
 export async function listProjectAttributes(
   projectId: string,
   signal?: AbortSignal,
-  options?: { bypassCache?: boolean },
+  options?: { bypassCache?: boolean; useCached?: boolean },
 ): Promise<ProjectAttributeRecord[]> {
   const scope = getAuthenticatedReadScope();
   const revision = projectAttributeRevision;
   const key = JSON.stringify([scope, projectId]);
   if (signal?.aborted) throw new DOMException('Aborted','AbortError');
-  // Re-read completed requests: Values may change in another tab or session.
-  // Cancelable callers own their request. SSR and unknown identities never share.
+  // Only authenticated workspace consumers may opt into completed reads.
   const share = typeof window !== "undefined" && scope !== null && !signal;
+  if (share && options?.useCached && !options.bypassCache) {
+    const cached = readCachedProjectAttributes(projectId);
+    if (cached) return cached;
+  }
   // A fresh read bypasses completed caches, but identical in-flight reads
   // still share one caller-scoped request (several workspace hooks mount together).
   const existing = share ? projectAttributeRequests.get(key) : undefined;
@@ -759,11 +778,12 @@ export async function listProjectAttributes(
     signal,
     // Local dev can replay an older copy of this GET from disk. This flag
     // tells that copy to step aside and read the rows stored now.
-    params: options?.bypassCache ? { force_refresh: 1 } : undefined,
+    params: options?.bypassCache || options?.useCached ? { force_refresh: 1 } : undefined,
   }).then(payload => {
     if (revision !== projectAttributeRevision) throw new Error("Project values changed during retrieval; reload them.");
     if (share && scope !== getAuthenticatedReadScope()) throw new Error("Authenticated session changed; reload project values.");
     const records = normalizeProjectAttributeRecords(payload, projectId);
+    if (share) projectAttributeCache.set(key, {records, expiresAt: Date.now() + PROJECT_ATTRIBUTE_CACHE_MS});
     return records;
   });
   if (share) projectAttributeRequests.set(key, pending);
@@ -842,7 +862,9 @@ export async function deleteProjectAttribute(
   projectId: string,
   attributeId: string,
 ): Promise<void> {
-  await deleteApiData(API_ROUTES.projects.attribute(projectId, attributeId));
+  await deleteApiData(API_ROUTES.projects.attribute(projectId, attributeId), {
+    skipGlobalError: true,
+  });
   invalidateProjectAttributeRequests();
 }
 

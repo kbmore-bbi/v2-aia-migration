@@ -17,7 +17,7 @@ import type { SxProps, Theme } from '@mui/material/styles';
 import { AiaButton } from './aia-button';
 import { AiaInput } from './aia-input';
 import { AiaTooltip } from './aia-tooltip';
-import { AddRoundedIcon } from '@/utils/icons';
+import { AddRoundedIcon, EditOutlinedIcon } from '@/utils/icons';
 
 export interface AiaSelectOption {
   label: string;
@@ -48,6 +48,8 @@ export interface AiaSelectProps {
   emptyMessage?: string;
   /** Keep this option visible as the primary action, outside the search results. */
   pinnedOptionValue?: string;
+  /** Pencil on each option. The click edits that option and does not select it. */
+  onEditOption?: (value: string) => void;
   /**
    * Keep the open menu the same width as the control. Long labels stay inside
    * that width, and hovering a label shows the full text.
@@ -100,9 +102,11 @@ const AiaSelect = ({
   noResultsMessage = 'No matches found',
   emptyMessage = 'No options found',
   pinnedOptionValue,
+  onEditOption,
   menuMatchAnchor = false,
 }: AiaSelectProps) => {
   const [search, setSearch] = useState('');
+  const [menuOpen, setMenuOpen] = useState(false);
   const [anchorNode, setAnchorNode] = useState<HTMLDivElement | null>(null);
   const [anchorMenuWidth, setAnchorMenuWidth] = useState<number | null>(null);
   const enhanced = searchable || Boolean(pinnedOptionValue);
@@ -208,11 +212,14 @@ const AiaSelect = ({
       value={value}
       label={label || undefined}
       onChange={handleChange}
+      {...(onEditOption ? { open: menuOpen } : {})}
       onOpen={() => {
+        if (onEditOption) setMenuOpen(true);
         if (searchable) setSearch('');
         onOpen?.();
       }}
       onClose={() => {
+        if (onEditOption) setMenuOpen(false);
         if (searchable) setSearch('');
       }}
       disabled={disabled}
@@ -299,8 +306,41 @@ const AiaSelect = ({
                   {opt.label}
                 </span>
               ) : opt.label}
-              sx={menuMatchAnchor ? { minWidth: 0 } : undefined}
+              sx={menuMatchAnchor || onEditOption ? { minWidth: 0 } : undefined}
             />
+            {onEditOption ? (
+              <button
+                type="button"
+                aria-label={`Edit ${opt.label}`}
+                onMouseDown={(event) => {
+                  event.preventDefault();
+                  event.stopPropagation();
+                }}
+                onClick={(event) => {
+                  event.preventDefault();
+                  event.stopPropagation();
+                  setMenuOpen(false);
+                  onEditOption(opt.value);
+                }}
+                style={{
+                  marginLeft: 8,
+                  width: 28,
+                  height: 28,
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  flexShrink: 0,
+                  border: '1px solid #E5E7EB',
+                  borderRadius: 8,
+                  background: '#FFFFFF',
+                  color: '#64748B',
+                  cursor: 'pointer',
+                  padding: 0,
+                }}
+              >
+                <EditOutlinedIcon sx={{ fontSize: 16 }} />
+              </button>
+            ) : null}
           </>
         );
 

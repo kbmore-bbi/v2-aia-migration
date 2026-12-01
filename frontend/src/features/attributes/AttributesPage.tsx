@@ -8,12 +8,13 @@ import { MODAL_ABOVE_AI_CHAT_Z_INDEX } from "@/features/ai-agent/ai-chat-layout-
 
 import AttributesHeader from "./attributes-header";
 import AttributesTable from "./attributes-table";
-import DeleteAttributeModal from "./delete-attribute-modal";
+import DeleteAttributeModal, { type FirmValueDeleteResult } from "./delete-attribute-modal";
 import ImportAttributesModal from "./import-attributes-modal";
 import NewAttributeModal from "./new-attribute-modal";
 import {
   type HardcodedAttribute,
   firmValueConflictMessage,
+  firmValueSharedValueWarnings,
   type NewAttributeFormValues,
 } from "./attributes-data";
 import {
@@ -24,6 +25,8 @@ import {
   updateProjectAttribute,
   type ProjectAttributeRecord,
 } from "@/services/projectService";
+import { parseAppError } from "@/api/errors/app-error";
+import { authService } from "@/services/authService";
 import { belongsToProject, notifyProjectAttributesChanged, rememberFirmValueEdit, STTM_PROJECT_ATTRIBUTES_CHANGED_EVENT } from "@/features/sttm/mapping/project-attribute-utils";
 
 function toHardcodedAttribute(record: ProjectAttributeRecord): HardcodedAttribute {
@@ -56,13 +59,29 @@ export function FirmValuesPanel({ projectId, projectName, embedded = false, onCo
   const [isFormModalOpen, setIsFormModalOpen] = useState(false);
   const [isImportModalOpen, setIsImportModalOpen] = useState(false);
   const [editingAttribute, setEditingAttribute] = useState<HardcodedAttribute | null>(null);
-  const [deletingAttribute, setDeletingAttribute] = useState<HardcodedAttribute | null>(null);
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [deletingAttributes, setDeletingAttributes] = useState<HardcodedAttribute[]>([]);
+  const [deleteResult, setDeleteResult] = useState<FirmValueDeleteResult | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [valueNotice, setValueNotice] = useState<string | null>(null);
   const [reloadToken, setReloadToken] = useState(0);
   const [hasLoaded, setHasLoaded] = useState(false);
   // Labels of firm value requests still running; while any remain, the whole
   // app is blocked so the user cannot leave or change data mid-request.
   const [pendingRequests, setPendingRequests] = useState<string[]>([]);
+  const [canEdit, setCanEdit] = useState(false);
+
+  useEffect(() => {
+    let live = true;
+    void authService.getSession().then((session) => {
+      if (live) setCanEdit(Boolean(session.ui_permissions?.can_edit));
+    }).catch(() => {
+      if (live) setCanEdit(false);
+    });
+    return () => {
+      live = false;
+    };
+  }, []);
 
   const trackRequest = useCallback(<T,>(label: string, request: Promise<T>): Promise<T> => {
     setPendingRequests((current) => [...current, label]);
@@ -138,6 +157,16 @@ export function FirmValuesPanel({ projectId, projectName, embedded = false, onCo
     if (hasLoaded) onCountChange?.(filteredAttributes.length);
   }, [filteredAttributes.length, hasLoaded, onCountChange]);
 
+  const firmValueIdentities = useMemo(
+    () =>
+      filteredAttributes.map((item) => ({
+        id: item.id,
+        attributeName: item.attributeName,
+        attributeValue: item.attributeValue,
+      })),
+    [filteredAttributes],
+  );
+
   const handleOpenCreate = () => {
     setModalMode("create");
     setEditingAttribute(null);
@@ -156,49 +185,90 @@ export function FirmValuesPanel({ projectId, projectName, embedded = false, onCo
     setModalMode("create");
   };
 
-  const handleSubmitAttribute = async (values: NewAttributeFormValues) => {
-    const conflict = firmValueConflictMessage(
-      filteredAttributes.map((item) => ({
-        id: item.id,
-        attributeName: item.attributeName,
-        attributeValue: item.attributeValue,
-      })),
-      {
-        attributeName: values.attributeName,
-        attributeValue: values.attributeValue,
-        ignoreId: modalMode === "edit" ? editingAttribute?.id : undefined,
-      },
-    );
-    if (conflict) {
-      throw new Error(conflict);
-    }
+  const handleSubmitAttribute = async (values: NewAttributeFormValues[]) => {
+    const identities = filteredAttributes.map((item) => ({
+      id: item.id,
+      attributeName: item.attributeName,
+      attributeValue: item.attributeValue,
+    }));
     if (modalMode === "edit" && editingAttribute) {
+      const item = values[0];
+      if (!item) {
+        throw new Error("Enter the firm value to save.");
+      }
+      const conflict = firmValueConflictMessage(identities, {
+        attributeName: item.attributeName,
+        ignoreId: editingAttribute.id,
+      });
+      if (conflict) {
+        throw new Error(conflict);
+      }
       const record = await trackRequest("Saving firm value…", updateProjectAttribute(projectId, editingAttribute.id, {
-        attribute_name: values.attributeName,
-        attribute_type: values.attributeType,
-        attribute_value: values.attributeValue,
+        attribute_name: item.attributeName,
+        attribute_type: item.attributeType,
+        attribute_value: item.attributeValue,
       }));
-      setAttributes((current) => current.map((item) =>
-        item.id === editingAttribute.id ? toHardcodedAttribute(record) : item,
+      setAttributes((current) => current.map((row) =>
+        row.id === editingAttribute.id ? toHardcodedAttribute(record) : row,
       ));
       rememberFirmValueEdit({
         projectId,
         previousName: editingAttribute.attributeName,
         nextName: record.attribute_name,
+        previousValue: editingAttribute.attributeValue,
+        nextValue: record.attribute_value,
+        previousType: editingAttribute.attributeType,
+        nextType: record.attribute_type,
       });
       notifyProjectAttributesChanged(projectId);
       return;
     }
-    const record = await trackRequest("Creating firm value…", createProjectAttribute(projectId, {
-      attribute_name: values.attributeName,
-      attribute_type: values.attributeType,
-      attribute_value: values.attributeValue,
-    }));
-    setAttributes((current) => [toHardcodedAttribute(record), ...current]);
+    const seen = new Set<string>();
+    for (const item of values) {
+      const key = item.attributeName.trim().toUpperCase();
+      if (seen.has(key)) {
+        throw new Error(`Project value ${item.attributeName} already exists.`);
+      }
+      seen.add(key);
+      const conflict = firmValueConflictMessage(identities, {
+        attributeName: item.attributeName,
+        attributeValue: item.attributeValue,
+      });
+      if (conflict) {
+        throw new Error(conflict);
+      }
+    }
+    const label = values.length === 1 ? "Creating firm value…" : "Creating firm values…";
+    const records = await trackRequest(
+      label,
+      (async () => {
+        const created = [];
+        for (const item of values) {
+          created.push(
+            await createProjectAttribute(projectId, {
+              attribute_name: item.attributeName,
+              attribute_type: item.attributeType,
+              attribute_value: item.attributeValue,
+            }),
+          );
+        }
+        return created;
+      })(),
+    );
+    setAttributes((current) => [...records.map(toHardcodedAttribute), ...current]);
     notifyProjectAttributesChanged(projectId);
   };
 
   const handleImportAttributes = (rows: HardcodedAttribute[]) => {
+    const warnings = firmValueSharedValueWarnings(
+      firmValueIdentities,
+      rows.map((row) => ({
+        id: row.id,
+        attributeName: row.attributeName,
+        attributeValue: row.attributeValue,
+      })),
+    );
+    setValueNotice(warnings.length ? warnings.join(" ") : null);
     const byProject = new Map<string, string[]>();
     rows.forEach((row) => {
       byProject.set(row.projectId, [...(byProject.get(row.projectId) ?? []), row.id]);
@@ -223,19 +293,72 @@ export function FirmValuesPanel({ projectId, projectName, embedded = false, onCo
       });
   };
 
+  const handleToggleRow = (row: HardcodedAttribute, checked: boolean) => {
+    setSelectedIds((current) => {
+      if (checked) {
+        return current.includes(row.id) ? current : [...current, row.id];
+      }
+      return current.filter((id) => id !== row.id);
+    });
+  };
+
+  const handleToggleAll = (checked: boolean) => {
+    setSelectedIds(checked ? filteredAttributes.map((row) => row.id) : []);
+  };
+
   const handleConfirmDelete = () => {
-    if (!deletingAttribute) {
+    if (deletingAttributes.length === 0) {
       return;
     }
-    const attributeId = deletingAttribute.id;
-    setDeletingAttribute(null);
-    void trackRequest("Deleting firm value…", deleteProjectAttribute(projectId, attributeId))
-      .then(() => {
-        setAttributes((current) => current.filter((item) => item.id !== attributeId));
-        notifyProjectAttributesChanged(projectId);
-      })
-      .catch((error) => {
-        setLoadError(error instanceof Error ? error.message : "Unable to delete firm value.");
+    const targets = deletingAttributes;
+    const attributeIds = targets.map((item) => item.id);
+    const label = attributeIds.length === 1 ? "Deleting firm value…" : "Deleting firm values…";
+    setDeletingAttributes([]);
+    const waitForDraftFlush = () =>
+      new Promise<void>((resolve) => {
+        const detail = { acknowledged: false, done: resolve };
+        window.dispatchEvent(new CustomEvent("sttm:flush-workspace", { detail }));
+        if (!detail.acknowledged) {
+          resolve();
+        }
+      });
+    void trackRequest(
+      label,
+      waitForDraftFlush().then(async () => {
+        const outcomes = await Promise.all(
+          targets.map(async (item) => {
+            try {
+              await deleteProjectAttribute(projectId, item.id);
+              return { item, ok: true as const };
+            } catch (error) {
+              return {
+                item,
+                ok: false as const,
+                message:
+                  parseAppError(error).payload.message
+                  || `${item.attributeName} could not be deleted.`,
+              };
+            }
+          }),
+        );
+        return outcomes;
+      }),
+    )
+      .then((outcomes) => {
+        const deleted = outcomes.filter((outcome) => outcome.ok).map((outcome) => outcome.item);
+        const blockedMessages = outcomes.flatMap((outcome) =>
+          outcome.ok ? [] : [outcome.message],
+        );
+        const removed = new Set(deleted.map((item) => item.id));
+        if (removed.size) {
+          setAttributes((current) => current.filter((item) => !removed.has(item.id)));
+          setSelectedIds((current) => current.filter((id) => !removed.has(id)));
+          notifyProjectAttributesChanged(projectId);
+        }
+        setDeleteResult({
+          deletedNames: deleted.map((item) => item.attributeName),
+          blockedMessages: blockedMessages.filter(Boolean),
+        });
       });
   };
 
@@ -306,10 +429,19 @@ export function FirmValuesPanel({ projectId, projectName, embedded = false, onCo
         >
           <AttributesHeader
             projectName={projectName}
+            canEdit={canEdit}
+            selectedCount={selectedIds.length}
             onImportAttributes={() => setIsImportModalOpen(true)}
             onCreateAttribute={handleOpenCreate}
             hideTitle={embedded}
+            onDeleteSelected={() => {
+              const selected = new Set(selectedIds);
+              setDeletingAttributes(filteredAttributes.filter((row) => selected.has(row.id)));
+            }}
           />
+          {valueNotice ? (
+            <AiaBox sx={{ mt: 1.5, color: "#B45309", fontSize: 12 }}>{valueNotice}</AiaBox>
+          ) : null}
           {loadError ? (
             <AiaBox sx={{ mt: 1.5, display: "flex", alignItems: "center", gap: 1.5, color: "#DC2626", fontSize: 12 }}>
               <span>{loadError}</span>
@@ -328,9 +460,13 @@ export function FirmValuesPanel({ projectId, projectName, embedded = false, onCo
           <AiaBox sx={{ mt: 2.5 }}>
             <AttributesTable
               variant="landing"
+              selectable={canEdit}
               rows={filteredAttributes}
-              onEdit={handleOpenEdit}
-              onDelete={setDeletingAttribute}
+              selectedIds={selectedIds}
+              onToggleRow={canEdit ? handleToggleRow : undefined}
+              onToggleAll={canEdit ? handleToggleAll : undefined}
+              onEdit={canEdit ? handleOpenEdit : undefined}
+              onDelete={canEdit ? (row) => setDeletingAttributes([row]) : undefined}
             />
           </AiaBox>
         </AiaBox>
@@ -341,6 +477,8 @@ export function FirmValuesPanel({ projectId, projectName, embedded = false, onCo
         projectName={projectName}
         mode={modalMode}
         initialValues={editingAttribute}
+        existingFirmValues={firmValueIdentities}
+        ignoreFirmValueId={modalMode === "edit" ? editingAttribute?.id : undefined}
         onClose={handleCloseFormModal}
         onSubmit={handleSubmitAttribute}
       />
@@ -354,9 +492,13 @@ export function FirmValuesPanel({ projectId, projectName, embedded = false, onCo
       />
 
       <DeleteAttributeModal
-        open={Boolean(deletingAttribute)}
-        attribute={deletingAttribute}
-        onClose={() => setDeletingAttribute(null)}
+        open={deletingAttributes.length > 0 || Boolean(deleteResult)}
+        attributes={deletingAttributes}
+        result={deleteResult}
+        onClose={() => {
+          setDeletingAttributes([]);
+          setDeleteResult(null);
+        }}
         onConfirm={handleConfirmDelete}
       />
 

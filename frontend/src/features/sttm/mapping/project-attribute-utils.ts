@@ -8,6 +8,10 @@ export type FirmValueEditNote = {
   projectId: string;
   previousName: string;
   nextName: string;
+  previousValue?: string;
+  nextValue?: string;
+  previousType?: string | null;
+  nextType?: string | null;
 };
 
 export function notifyProjectAttributesChanged(projectId: string) {
@@ -30,12 +34,24 @@ export function rememberFirmValueEdit(note: FirmValueEditNote) {
   if (!previousName || !nextName) {
     return;
   }
+  const valueChanged = (note.previousValue ?? '') !== (note.nextValue ?? '');
+  if (previousName.toUpperCase() === nextName.toUpperCase() && !valueChanged) {
+    return;
+  }
   const notes = readFirmValueEdits().filter(
     (item) =>
       item.projectId !== note.projectId
       || item.previousName.trim().toUpperCase() !== previousName.toUpperCase(),
   );
-  notes.push({ projectId: note.projectId, previousName, nextName });
+  notes.push({
+    projectId: note.projectId,
+    previousName,
+    nextName,
+    previousValue: note.previousValue,
+    nextValue: note.nextValue,
+    previousType: note.previousType,
+    nextType: note.nextType,
+  });
   window.sessionStorage.setItem(
     FIRM_VALUE_EDIT_STORAGE_KEY,
     JSON.stringify(notes.slice(-50)),
@@ -66,6 +82,35 @@ export function readFirmValueEdits(projectId?: string): FirmValueEditNote[] {
   } catch {
     return [];
   }
+}
+
+/** Rewrite `$ABC` only for a real rename/value edit that still exists in the library. */
+function shouldFollowFirmValueEdit(
+  note: FirmValueEditNote,
+  attributes: Array<{ attribute_name: string }>,
+) {
+  const previousName = note.previousName.trim().toUpperCase();
+  const nextName = note.nextName.trim().toUpperCase();
+  if (!previousName || !nextName) {
+    return false;
+  }
+  const live = new Set(
+    attributes.map((item) => item.attribute_name.trim().toUpperCase()).filter(Boolean),
+  );
+  if (previousName === nextName) {
+    return live.has(previousName);
+  }
+  if (live.has(previousName)) {
+    return false;
+  }
+  return live.has(nextName);
+}
+
+export function liveFirmValueEditNotes(
+  notes: FirmValueEditNote[],
+  attributes: Array<{ attribute_name: string }>,
+) {
+  return notes.filter((note) => shouldFollowFirmValueEdit(note, attributes));
 }
 
 export function resolveMappedFirmValue(
@@ -224,13 +269,29 @@ export function projectValueSqlLiteral(attribute: Pick<ProjectAttributeRecord, '
   if (value.length >= 2 && value.startsWith("'") && value.endsWith("'")) {
     value = value.slice(1, -1).replaceAll("''", "'");
   }
-  if (!value || value.toUpperCase() === 'NULL') return 'NULL';
   const type = String(attribute.attribute_type ?? '').trim().toUpperCase();
+  if (attribute.attribute_value == null || value.toUpperCase() === 'NULL'
+    || (!value && /^(NUMBER|DECIMAL|NUMERIC|INT|INTEGER|BIGINT|FLOAT|DOUBLE|BOOLEAN|BOOL|DATE|TIME)/.test(type))) return 'NULL';
   if (/^(NUMBER|DECIMAL|NUMERIC|INT|INTEGER|BIGINT|FLOAT|DOUBLE)/.test(type) && /^[-+]?(?:\d+\.?\d*|\.\d+)$/.test(value)) {
     return value;
   }
   if (/^(BOOLEAN|BOOL)/.test(type) && /^(TRUE|FALSE)$/i.test(value)) return value.toUpperCase();
-  return `'${value.replaceAll("'", "''")}'`;
+  return `'${value.replaceAll("\\", "\\\\").replaceAll("'", "''")}'`;
+}
+
+/** Make the editor's generated Snowflake query runnable in a new session. */
+export function withProjectValueDeclarations(sql: string, attributes: ProjectAttributeRecord[]): string {
+  const referenced = new Set(referencedSqlProjectValues(sql));
+  for (const declaration of sql.matchAll(/(?:^|[;\r\n])\s*SET\s+([A-Za-z_][A-Za-z0-9_]*)\s*=/gi)) {
+    referenced.delete(`$${declaration[1].toUpperCase()}`);
+  }
+  const statements: string[] = [];
+  for (const attribute of attributes) {
+    const name = attribute.attribute_name.trim();
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name) || !referenced.delete(`$${name.toUpperCase()}`)) continue;
+    statements.push(`SET ${name} = ${projectValueSqlLiteral(attribute)};`);
+  }
+  return statements.length ? `-- Firm values\n${statements.join('\n')}\n\n${sql.trimEnd().replace(/;$/, '')};` : sql;
 }
 
 /**

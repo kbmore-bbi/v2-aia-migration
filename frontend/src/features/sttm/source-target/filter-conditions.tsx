@@ -36,7 +36,7 @@ import { dbService } from "@/services/dbService";
 import { appendPreviewClauses, type PreviewClauses } from "./query-preview-clauses";
 import { readablePreviewSql } from "@/features/sttm/mapping/relation-alias";
 import { useAppSelector } from "@/store/hooks";
-import { selectionValidationSignature } from "../shared/validation-context";
+import { sourcePreparationSignature } from "../shared/validation-context";
 import { useSttmBuilderContext } from "@/features/sttm/context/sttm-builder-context";
 import { SelectTablesDataPreview } from "./select-tables-data-preview";
 
@@ -214,9 +214,9 @@ export function FilterConditions({
 }: FilterConditionsProps) {
   const showBuilderSection = visibleSection === "all" || visibleSection === "builder";
   const showQuerySection = visibleSection === "all" || visibleSection === "query";
-  const { setSourcePreviewGate, sourceValidationSignature, sourceValidation, activeProjectId } = useSttmBuilderContext();
+  const { setSourcePreviewGate, sourceValidationSignature, sourceValidation, activeProjectId, activeSttmId } = useSttmBuilderContext();
   const {projectAttributes, isLoadingProjectAttributes, projectAttributesError, reloadProjectAttributes} = useProjectAttributes(activeProjectId);
-  const sourceStructureSignature = useAppSelector(state => selectionValidationSignature(state.sttmBuilder, false));
+  const sourceStructureSignature = useAppSelector(state => sourcePreparationSignature(state.sttmBuilder, false));
   const latestValidationRevision = useRef('');
   const latestReceipt = useRef({contextSignature: '', previewKey: ''});
   const validationSequence = useRef(0);
@@ -1086,8 +1086,8 @@ export function FilterConditions({
   const hasPreviewChanges = hasPreviewOverride && editablePreviewSql !== resolvedPreviewSql;
   const requiresProjectValues = useMemo(() => referencedSqlProjectValues(editablePreviewSql).length > 0, [editablePreviewSql]);
   const previewGateKey = JSON.stringify([editablePreviewSql, previewRevision, sourceValidationSignature]);
-  const validationRevision = JSON.stringify([editablePreviewSql, overrideRevision,
-    requiresProjectValues ? sourceValidationSignature : null]);
+  const validationRevision = JSON.stringify([activeSttmId, editablePreviewSql, overrideRevision,
+    requiresProjectValues ? resolveProjectValuePlaceholders(editablePreviewSql, projectAttributes) : null]);
   useLayoutEffect(() => {
     latestValidationRevision.current = validationRevision;
     latestReceipt.current = {contextSignature: sourceValidationSignature, previewKey: previewGateKey};
@@ -1458,7 +1458,7 @@ export function FilterConditions({
                   : sortingBadgeLabel
             }
           />
-          <AiaBox sx={{ display: "flex", alignItems: "center", gap: 1 }}>
+          <AiaBox data-tour={TOUR_TARGETS.sttmFilterTabs} sx={{ display: "flex", alignItems: "center", gap: 1 }}>
         <button
           type="button"
               style={tabButtonSx(activeTab === "filters")}
@@ -1727,7 +1727,7 @@ export function FilterConditions({
             toolbarActions={(
               <>
                 {expandedPreviewSql ? (
-                  <>
+                  <AiaBox data-tour={TOUR_TARGETS.sttmSqlViewToggle} sx={{ display: "inline-flex", alignItems: "center", gap: 1 }}>
                     <AiaButton
                       size="small"
                       variant={previewMode === "runtime" ? "contained" : "outlined"}
@@ -1744,10 +1744,11 @@ export function FilterConditions({
                     >
                       Expanded SQL
                     </AiaButton>
-                  </>
+                  </AiaBox>
                 ) : null}
                 {hasPreviewOverride ? (
                   <AiaButton
+                    data-tour={TOUR_TARGETS.sttmSqlReset}
                     size="small"
                     variant="text"
                     onClick={handleResetPreviewSql}
@@ -1757,6 +1758,7 @@ export function FilterConditions({
                   </AiaButton>
                 ) : null}
                 <AiaButton
+                  data-tour={TOUR_TARGETS.sttmSqlValidateRun}
                   size="small"
                   variant="outlined"
                   disabled={isValidatingPreview || isSyncingPreview || (requiresProjectValues && isLoadingProjectAttributes)}
@@ -1775,7 +1777,7 @@ export function FilterConditions({
                   {isValidatingPreview ? "Validating…" : requiresProjectValues && isLoadingProjectAttributes ? "Loading Values…"
                     : requiresProjectValues && projectAttributesError ? "Reload Values" : "Validate & Run"}
                 </AiaButton>
-                {onApplySql ? <AiaButton size="small" variant="outlined"
+                {onApplySql ? <AiaButton data-tour={TOUR_TARGETS.sttmSqlSyncUp} size="small" variant="outlined"
                   disabled={isValidatingPreview || isSyncingPreview || validatedGateKey !== previewGateKey || !hasPreviewChanges}
                   onClick={() => void handleSyncPreviewSql()}
                   sx={{ minHeight: 28, py: 0.25, whiteSpace: "nowrap" }}>
@@ -1785,6 +1787,7 @@ export function FilterConditions({
             )}
             emptyText="-- No query clauses defined"
             showCopy
+            copyTourTarget={TOUR_TARGETS.sttmSqlCopy}
             fillHeight={fillsTab}
             minHeight={fillsTab ? SOURCE_QUERY_PREVIEW_MIN_HEIGHT : previewHeight}
             maxHeight={fillsTab ? undefined : previewHeight}

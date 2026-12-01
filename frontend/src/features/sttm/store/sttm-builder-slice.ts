@@ -1,11 +1,11 @@
-import { selectionValidationSignature, readSourceValidation, firmValuesSignature, type SourceValidation } from "../shared/validation-context";
+import { selectionValidationSignature, sourcePreparationSignature, readSourceValidation, firmValuesSignature, type SourceValidation } from "../shared/validation-context";
 import { rowMappingStatus, rowValidationIsCurrent, validatedRow, completeMappingDefinition, hasMappingDefinition } from "../shared/row-validation-state";
 import { definitionKey, previousMappingCandidate, currentValidationCandidate, reviewCatalog, concreteCandidate } from "@/features/sttm/mapping/mapping-review-model";
 import { mappingReviewSummary } from "@/features/sttm/mapping/mapping-review-summary";
 import { rankedRowCandidates, candidateRowUpdates, candidateConfidence, candidatePolicyCompatible, refreshCandidateValidation, type CandidateValidationFailure, aiUndoSnapshot } from "@/features/sttm/mapping/sheet-candidates";
 import type { AutoMapCandidate, AutoMapSuggestion } from "@/types/api-contract";
 import { sqlTableReference } from '@/features/sttm/shared/sql-identifiers';
-import { sqlIdentifierKey } from '@/features/sttm/shared/sql-identifiers';
+import { sqlIdentifierKey, sqlIdentifierParts, sqlIdentifierSuffixMatches } from '@/features/sttm/shared/sql-identifiers';
 import { sha256 } from "@noble/hashes/sha256";
 import { createSlice, createAsyncThunk, createAction, type PayloadAction } from "@reduxjs/toolkit";
 import { getApiErrorMessage } from "@/api/axiosInstance";
@@ -5025,17 +5025,26 @@ export const sttmBuilderSlice = createSlice({
         ?? state.targetDatabases.flatMap((database) => database.schemas)
           .flatMap((schema) => schema.tables)
           .find((table) => table.tableId === tableId);
-      const previousTargetKey = (
-        previousTarget?.qualifiedName
-        ?? state.targetAttributeGroup?.qualifiedName
-        ?? ''
-      ).toUpperCase();
-      const nextTargetKey = (nextTarget?.qualifiedName ?? tableId).toUpperCase();
-      const targetChanged = Boolean(previousTargetKey && previousTargetKey !== nextTargetKey);
+      const previousTargetName = previousTarget?.qualifiedName ?? state.targetAttributeGroup?.qualifiedName ?? "";
+      const nextTargetName = nextTarget?.qualifiedName ?? tableId;
+      const previousTargetKey = sqlIdentifierKey(previousTargetName);
+      const nextTargetKey = sqlIdentifierKey(nextTargetName);
+      // Selecting a destination is part of importing a SELECT-only upload, or
+      // qualifying the destination named by an upload. Keep its parsed outputs.
+      const bindingUpload = state.mappings.some(row => row.id.startsWith("upload:"))
+        && (!previousTargetName || (sqlIdentifierParts(previousTargetName).length < 3
+          && sqlIdentifierSuffixMatches(nextTargetName, previousTargetName)));
+      const retainUploadSql = bindingUpload && selectAuthoredSqlIsCurrent(state);
+      const targetChanged = Boolean(previousTargetName && previousTargetKey !== nextTargetKey);
       state.targets = state.targets.map((t) => ({
         ...t,
         isSelected: t.tableId === tableId,
       }));
+
+      if (nextTarget && !state.targets.some(table => table.tableId === tableId)) {
+        state.targets.push({ ...nextTarget, isSelected: true });
+      }
+      if (retainUploadSql) state.authoredSqlSemanticKey = authoredSqlKeyFromState(state);
 
       for (const db of state.targetDatabases) {
         for (const sch of db.schemas) {
@@ -5064,12 +5073,16 @@ export const sttmBuilderSlice = createSlice({
         // A mapping row is defined by its target column. Keeping rows from the
         // previous table creates invalid SQL and misleading autosuggestions.
         state.targetAttributeGroup = null;
-        state.mappings = [];
-        state.selectedMappingIds = [];
+        if (!bindingUpload) {
+          state.mappings = [];
+          state.selectedMappingIds = [];
+        }
         state.mappingSuggestions = [];
-        state.mappingSql = "";
-        state.authoredSqlSemanticKey = null;
-        state.mappingPreviewSql = "";
+        if (!retainUploadSql) {
+          state.mappingSql = "";
+          state.authoredSqlSemanticKey = null;
+          state.mappingPreviewSql = "";
+        }
         state.mappingSqlVariant = null;
         state.compiledMappingSql = "";
         state.compiledMappingPreviewSql = "";
@@ -5508,7 +5521,7 @@ export const sttmBuilderSlice = createSlice({
     },
 
     setSourceValidation: (state, action: PayloadAction<SourceValidation>) => {
-      if (action.payload.contextSignature === selectionValidationSignature(state)) state.sourceValidation = action.payload;
+      if (action.payload.contextSignature === sourcePreparationSignature(state)) state.sourceValidation = action.payload;
     },
     setValidationValuesSignature: (state, action: PayloadAction<{projectId:string;signature:string}>) => {
       if (state.activeProjectId === action.payload.projectId) state.validationValuesSignature = action.payload.signature;
@@ -5713,12 +5726,19 @@ export const sttmBuilderSlice = createSlice({
       state.autoMapBlockedByManualEdits = false;
     },
     ensureTargetMappings: (state, action: PayloadAction<MappingState[]>) => {
-      const selectedTarget = state.targetAttributeGroup && state.targets?.find(table => table.isSelected);
+      const selectedTarget = state.targetAttributeGroup && resolveSelectedTargetTable(state);
       if (selectedTarget && state.targetAttributeGroup &&
           sqlIdentifierKey(selectedTarget.qualifiedName) === sqlIdentifierKey(state.targetAttributeGroup.qualifiedName)) {
+        const imported = state.mappings.filter(row => row.id.startsWith('upload:'));
         const reconciled = reconcileUploadedTargets(state.mappings, action.payload, hasMappingDefinition);
         if (reconciled !== state.mappings) {
+          const retainUploadSql = selectAuthoredSqlIsCurrent(state);
           state.mappings = reconciled;
+          if (retainUploadSql) {
+            const sameProjection = imported.every(row => reconciled.some(next => next.id === row.id
+              && sqlIdentifierKey(next.targetSqlName || next.targetColumn) === sqlIdentifierKey(row.targetSqlName || row.targetColumn)));
+            state.authoredSqlSemanticKey = sameProjection ? authoredSqlKeyFromState(state) : null;
+          }
           const retained = new Set(reconciled.map(row => row.id));
           state.selectedMappingIds = state.selectedMappingIds.filter(id => retained.has(id));
         }
@@ -5975,6 +5995,9 @@ export const sttmBuilderSlice = createSlice({
       const sourceFqns = new Set(action.payload.sourceTableFqns.map(sqlIdentifierKey));
       const targetFqn = action.payload.targetTableFqn?.toUpperCase()
         ?? (action.payload.preserveMappingRows ? state.targets.find((table) => table.isSelected)?.qualifiedName.toUpperCase() : null);
+      if (sqlIdentifierKey(state.targetAttributeGroup?.qualifiedName ?? '') !== sqlIdentifierKey(targetFqn ?? '')) {
+        state.targetAttributeGroup = null;
+      }
       const sourcePlaceholders: TableNode[] = action.payload.sourceTableFqns
         .filter(
           (qualifiedName) =>
@@ -7306,10 +7329,12 @@ export const sttmBuilderSlice = createSlice({
               : mappingModeRaw === "attribute"
                 ? "attribute"
                 : "source";
+          const rowId = String(row.id ?? row.mapping_row_id ?? row.MAPPING_ROW_ID ?? row.attribute_id ?? '');
+          const importedSql = wasMapped && rowId.startsWith('upload:');
           const origin = row.learning_origin && typeof row.learning_origin === 'object'
             ? row.learning_origin as Record<string, unknown> : null;
           return {
-            id: String(row.id ?? row.mapping_row_id ?? row.MAPPING_ROW_ID ?? row.attribute_id ?? ''),
+            id: rowId,
             ...savedMappingEvidence(row),
             ...(missingSourceDependencies.length && (row.validation as MappingState['validation'])?.result === 'valid'
               ? {validation: null} : {}),
@@ -7329,6 +7354,13 @@ export const sttmBuilderSlice = createSlice({
               String(row.expression ?? row.TRANSFORMATION_EXPR ?? row.TRANSFORMATION_LOGIC ?? ''),
               legacyAliasRewrites,
             ) || null,
+            ...(Array.isArray(row.selected_firm_value_names ?? row.SELECTED_FIRM_VALUE_NAMES)
+              ? {
+                  selectedFirmValueNames: (
+                    (row.selected_firm_value_names ?? row.SELECTED_FIRM_VALUE_NAMES) as unknown[]
+                  ).map((name) => String(name).trim()).filter(Boolean),
+                }
+              : {}),
             rule: ruleRaw as MappingRuleType,
             status: (wasMapped ? 'MAPPED' : statusRaw === 'VALIDATION_FAILED' ? 'VALIDATION_FAILED' : statusRaw === 'NEEDS_VALIDATION' ? 'NEEDS_VALIDATION' : 'UNMAPPED') as MappingStatus,
             nlRule: (row.natural_language_rule ?? row.NATURAL_LANGUAGE_RULE ?? null) as string | null,
@@ -7338,8 +7370,9 @@ export const sttmBuilderSlice = createSlice({
             targetOrdinal: Number(row.target_ordinal ?? row.TARGET_ORDINAL ?? targetOrdinal),
             confidenceScore: parsedConfidence != null && Number.isFinite(parsedConfidence)
               ? parsedConfidence
-              : null,
-            confidenceReason: (row.confidence_reason ?? row.CONFIDENCE_REASON ?? null) as string | null,
+              : importedSql ? 1 : null,
+            confidenceReason: (row.confidence_reason ?? row.CONFIDENCE_REASON
+              ?? (importedSql ? 'Imported from authored SQL.' : null)) as string | null,
             reconciliationWarnings: missingSourceDependencies.length
               ? [`Needs source reconciliation: ${missingSourceDependencies.join(', ')}`]
               : [],

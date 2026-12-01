@@ -54,8 +54,9 @@ visit(slice);
 assert.ok(recoveryReducer);
 assert.ok(restoreRow);
 assert.ok(libraryRuleNoteSource);
-const ensure = compile(slicePath, `module.exports = (missingTargetMappings, reconcileUploadedTargets, sqlIdentifierKey, hasMappingDefinition) => (${recoveryReducer});`)(
+const ensure = compile(slicePath, `module.exports = (missingTargetMappings, reconcileUploadedTargets, sqlIdentifierKey, hasMappingDefinition, resolveSelectedTargetTable, selectAuthoredSqlIsCurrent) => (${recoveryReducer});`)(
   missingTargetMappings, reconcileUploadedTargets, value => value, row => !!row.sourceColumn,
+  value => value.targets.find(table => table.isSelected), () => false,
 );
 const state = {mappings:existing, selectedMappingIds:['saved'], pendingManualEditSnapshots:{saved:{...saved}}, pendingAiMappingReviews:[{mappingId:'saved'}]};
 ensure(state, {payload:targets});
@@ -146,8 +147,8 @@ const pagePath = path.resolve(__dirname, '../src/app/sttm/builder/new/mapping/pa
 const page = ts.createSourceFile(pagePath, fs.readFileSync(pagePath, 'utf8'), ts.ScriptTarget.Latest, true);
 const pageText = page.getFullText();
 assert.doesNotMatch(pageText, /lastAutomaticCompileHash|setAutoCompile/);
-assert.match(pageText, /buildWorkingMappingSql\(\{mappings, sourceQuerySql: resolvedSourceQuerySql/);
-assert.match(pageText, /generatedSql=\{generatedEditorSql\}/);
+assert.match(pageText, /buildWorkingMappingSql\(\{\s*mappings, sourceQuerySql:.*cteDraft\?\.sourceSql/);
+assert.match(pageText, /generatedSql=\{mappingSqlTabText\(generatedEditorSql\)\}/);
 console.log('Workspace SQL is generated from live inputs without automatic compile.');
 
 const reducers = {};
@@ -226,11 +227,15 @@ const resolve = (rows, columns = catalog) => reconcileUploadedTargets(rows, colu
 const corrected = resolve([fromSql, blank('TargetColumn'), imported('UnknownAlias')]);
 assert.equal(corrected.length, 1);
 assert.equal(corrected[0].targetColumn, 'TargetColumn');
-assert.equal(corrected[0].targetSqlName, undefined);
+assert.equal(corrected[0].targetSqlName, '"TargetColumn"');
+const unquoted = {...imported('targetColumn'), targetSqlName:'targetColumn'};
+assert.equal(resolve([unquoted])[0].targetColumn, 'TargetColumn');
+assert.equal(resolve([unquoted])[0].targetSqlName, '"TargetColumn"');
+assert.deepEqual(resolve([imported('targetColumn')]), []);
 assert.equal(corrected[0].expression, 'UPPER(S.VALUE)');
 assert.equal(corrected[0].targetType, 'VARCHAR');
 const exact = imported('TargetColumn');
-assert.deepEqual(resolve([fromSql, exact]), [exact]);
+assert.deepEqual(resolve([fromSql, exact]), [{...exact, targetType: 'VARCHAR'}]);
 assert.equal(resolve([fromSql], [blank('TARGETCOLUMN')])[0].targetColumn, 'TARGETCOLUMN');
 assert.deepEqual(resolve([fromSql], [...catalog, blank('TARGETCOLUMN')]), []);
 assert.deepEqual(resolve([fromSql, imported('xxxTargetColumn', 1)]), []);

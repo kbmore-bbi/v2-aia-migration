@@ -16,6 +16,7 @@ import { CheckIcon, MoreVertIcon, TableChartOutlinedIcon } from '@/utils/icons';
 
 import { useSttmBuilderContext } from '@/features/sttm/context/sttm-builder-context';
 import { AiaChip } from '@/components/ui/aia-chip';
+import { TOUR_TARGETS } from '@/features/tour/constants/tour-targets';
 import { BODY_SX, SECONDARY_TEXT_SX, TYPOGRAPHY_TOKENS } from '@/config/typography-tokens';
 import type { TableNode } from '@/features/sttm/types/sttm.types';
 import {
@@ -86,6 +87,8 @@ export default function SourceTargetItem({
     <>
       <AiaCard
         variant="outlined"
+        // Every source card carries the anchor; the tour highlights the first one.
+        data-tour={type === 'source' ? TOUR_TARGETS.sttmSelectedSourceTable : undefined}
         onClick={(event) => selectHandler(item.tableId, event)}
         sx={workspaceCardSx(isSelected)}
       >
@@ -112,6 +115,8 @@ export default function SourceTargetItem({
             </AiaText>
 
             {isDrivingTable && (
+              // AiaChip does not forward data-* props, so the tour anchor sits on a wrapper.
+              <AiaBox component="span" data-tour={TOUR_TARGETS.sttmDrivingBadge} sx={{ display: 'inline-flex', flexShrink: 0 }}>
               <AiaChip
                 label="Driving"
                 size="small"
@@ -126,6 +131,7 @@ export default function SourceTargetItem({
                   "& .MuiChip-label": { px: 0.75, py: 0 },
                 }}
               />
+              </AiaBox>
             )}
           </AiaBox>
           <AiaText

@@ -802,6 +802,7 @@ export function JoinDefinitionsModal({
         </AiaBox>
 
         <AiaBox
+          data-tour={inline && isJoinListTab ? TOUR_TARGETS.sttmJoinTypeFilter : undefined}
           sx={{
             px: 3,
             py: 1.5,

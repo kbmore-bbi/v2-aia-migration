@@ -394,6 +394,9 @@ export function buildWorkbenchContextSnapshot(
       attribute_name: mapping.attributeName ?? null,
       rule: mapping.rule,
       expression: mapping.expression,
+      ...(mapping.selectedFirmValueNames
+        ? { selected_firm_value_names: mapping.selectedFirmValueNames }
+        : {}),
       natural_language_rule: mapping.nlRule,
       ...(mapping.libraryRuleId
         ? {

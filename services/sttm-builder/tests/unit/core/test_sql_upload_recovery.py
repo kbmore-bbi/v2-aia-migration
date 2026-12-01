@@ -255,6 +255,22 @@ def test_learning_action_uses_exact_current_job_and_independent_lease(monkeypatc
     assert tasks.tasks[0].kwargs['session_lease'] is lease
 
 
+def test_fir_drain_continues_through_downstream_steps_after_all_patterns_complete():
+    from unittest.mock import Mock
+    from app.routers import upload
+    from app.schema.fir_patterns import FIRLearningJobResponse
+
+    patterns = Mock()
+    patterns.process_learning_job.side_effect = [
+        FIRLearningJobResponse(learning_job_id="job", status=status, progress=1.0,
+                               work_items_by_status={"completed": count})
+        for status, count in [("running", 26), ("running", 27), ("running", 28), ("completed", 29)]
+    ]
+    upload._drain_fir_learning_job(pattern_service=patterns, learning_job_id="job", worker_id="worker",
+                                  settings=SimpleNamespace(fir_agent_max_patterns_per_batch=1))
+    assert patterns.process_learning_job.call_count == 4
+
+
 def test_same_browser_identity_across_callers_has_distinct_server_processing_identity():
     db=Database()
     alice=accept(service(db,'alice'))

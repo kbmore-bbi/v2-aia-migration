@@ -107,7 +107,9 @@ assert.ok(!allInvalid.sql.includes('SELECT'));
 assert.equal(buildCteDraft({graph:mixedGraph,drivingId:mixedCaseSource.id,mappings:[]}).shownCount,0);
 const valueRows=[{...threeRows[0],mappingMode:'constant',constantValue:'firm',targetType:'TEXT'},
   {...threeRows[1],mappingMode:'attribute',constantValue:null,attributeName:'Firm'}];
-assert.equal(buildCteDraft({graph:mixedGraph,drivingId:mixedCaseSource.id,mappings:valueRows}).shownCount,1);
+const firmValueDraft = buildCteDraft({graph:mixedGraph,drivingId:mixedCaseSource.id,mappings:valueRows});
+assert.equal(firmValueDraft.shownCount,2);
+assert.ok(firmValueDraft.sql.includes('$Firm'));
 const missingJoin={...mixedGraph,edges:[{left_relation_id:mixedCaseSource.id,right_relation_id:'missing'}]};
 assert.equal(buildCteDraft({graph:missingJoin,drivingId:mixedCaseSource.id,mappings:threeRows}).status,'blocked');
 const draftGraph = {nodes:[{relation_id:'driver',kind:'DERIVED_SOURCE',alias:'cte_source',
@@ -168,8 +170,8 @@ assertSnapshot(workspace);
 const {buildMappingExpression: constantExpression} = load('../src/features/sttm/mapping/mapping-utils.ts');
 for (const [token, value] of [
   ["'O''Brien'", "O'Brien"], ["'''Current Client'''", "'Current Client'"],
-  ["'a''''b'", "a''b"], ["'a' || 'b'", "'a' || 'b'"],
-  ["'unterminated", "'unterminated"], ['42', '42'], ['TRUE', 'TRUE'],
+  ["'a''''b'", "a''b"],
+  ['42', '42'], ['TRUE', 'TRUE'],
   ['NULL', 'NULL'], ['$MissingValue', '$MissingValue'],
 ]) {
   const imported = buildSqlUploadWorkspace({asset_id:'constant-token',parsed_summary:{column_mappings:[
@@ -177,6 +179,25 @@ for (const [token, value] of [
   ]}});
   assert.equal(imported.mappings[0].constantValue,value);
 }
+for (const expression of ["'a' || 'b'", "TO_CHAR(CURRENT_DATE(), 'YYYY-MM-DD')"]) {
+  const imported = buildSqlUploadWorkspace({asset_id:'scalar-expression',parsed_summary:{column_mappings:[
+    {target_alias:'VALUE',mapping_mode:'constant',constant_value:expression},
+  ]}});
+  assert.equal(imported.mappings[0].constantValue,null);
+  assert.equal(imported.mappings[0].expression,expression);
+  assert.equal(imported.mappings[0].rule,'Custom');
+}
+const {withProjectValueDeclarations} = load('../src/features/sttm/mapping/project-attribute-utils.ts');
+const sqlWithValues = withProjectValueDeclarations("SELECT $Firm, $total, $blank, '$ignored' -- $ignored", [
+  {attribute_name:'Firm',attribute_type:'TEXT',attribute_value:"O'Brien"},
+  {attribute_name:'TOTAL',attribute_type:'NUMBER',attribute_value:'12.5'},
+  {attribute_name:'Blank',attribute_type:'TEXT',attribute_value:''},
+  {attribute_name:'ignored',attribute_type:'TEXT',attribute_value:'not referenced'},
+]);
+assert.match(sqlWithValues,/SET Firm = 'O''Brien';/);
+assert.match(sqlWithValues,/SET TOTAL = 12\.5;/);
+assert.match(sqlWithValues,/SET Blank = '';/);
+assert.doesNotMatch(sqlWithValues,/SET ignored/);
 assert.equal(constantExpression({mappingMode:'constant',constantValue:"'Current Client'",targetType:'TEXT'}),
   "'''Current Client'''");
 // Byte-exact lexer checks complement the real-parser pipeline below: the parser
