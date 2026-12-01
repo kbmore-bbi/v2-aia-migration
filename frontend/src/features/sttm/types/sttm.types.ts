@@ -631,6 +631,7 @@ export interface MappingState {
   aiGeneration?: {generationId: string; supportedProposal: boolean;
     outcome: "applied" | "replaced" | "unchanged" | "held" | "unsupported"} | null;
   targetSqlName?: string;
+  importedProjectionSqlName?: string;
   learningOrigin?: { kind: "assistant_apply"; requestId: string | null; artifactType: string | null } | null;
   id: string;
   targetColumn: string;

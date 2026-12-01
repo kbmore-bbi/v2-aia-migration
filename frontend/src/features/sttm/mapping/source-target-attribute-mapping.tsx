@@ -82,6 +82,7 @@ import { MappingRowCandidates } from "./mapping-row-candidates";
 import { reviewCatalog, mappingDisplayStatus } from './mapping-review-model';
 import { useSearchParams } from 'next/navigation';
 import DirectSourcePickerModal from './direct-source-picker-modal';
+import { SqlImportRecovery, UnassignedSqlExpressions } from './unassigned-sql-expressions';
 
 const MAPPING_ACTION_OUTLINED_BUTTON_SX = {
   color: '#0f172a',
@@ -369,6 +370,7 @@ const SourceTargetAttributeMapping = () => {
     activeProjectId,
     activeProjectName,
     activeSttmId,
+    mappingSql,
     flushWorkspace,
     getWorkspaceSnapshot,
   } = useSttmBuilderContext();
@@ -1138,6 +1140,8 @@ const SourceTargetAttributeMapping = () => {
         overflow: 'hidden',
       }}
     >
+      <UnassignedSqlExpressions />
+      {activeSttmId && mappingSql && <SqlImportRecovery key={activeSttmId} />}
       {recommendationsUnavailable && (
         <AiaBox role="status" sx={{ display: 'flex', alignItems: 'center', gap: 1, px: 1 }}>
           <AiaText>Optional recommendations are unavailable. Mapping and saving remain available.</AiaText>

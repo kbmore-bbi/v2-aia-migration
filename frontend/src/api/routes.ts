@@ -62,6 +62,7 @@ export const API_ROUTES = {
   },
   sttms: {
     get: (sttmId: string) => `/v1/sttms/${encodeURIComponent(sttmId)}`,
+    sqlImportRecovery: (sttmId: string) => `/v1/sttms/${encodeURIComponent(sttmId)}/sql-import-recovery`,
     autosave: (sttmId: string) => `/v1/sttms/${encodeURIComponent(sttmId)}/autosave`,
     postSaveJob: (sttmId: string, jobId: string) =>
       `/v1/sttms/${encodeURIComponent(sttmId)}/post-save-jobs/${encodeURIComponent(jobId)}`,

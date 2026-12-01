@@ -569,3 +569,48 @@ def test_deep_draft_artifacts_enqueue_without_becoming_learning():
     assert ProjectService._run_postsave_projections(service, project_id='9', sttm_id='42', projection_payload=payload) == (1, 0)
     service._record_agent_artifacts.assert_called_once()
     service._record_autosave_fir_events.assert_not_called()
+
+
+def test_sql_import_recovery_only_restores_missing_expressions_after_confirmation():
+    from app.core.exceptions import ConflictError
+    from app.schema.project import SqlImportRecoverySelection
+
+    current = _snapshot(
+        snapshot_id="snap-1",
+        mapping_rows=[{"id": "upload:BILLINGSTREET:0", "target_column": "BILLINGSTREET", "expression": "TRIM(src.STREET)"}],
+    )
+    original = _snapshot(mapping_rows=[
+        {"id": "upload:BILLINGSTREET:0", "target_column": "BillingStreet", "expression": "src.STREET"},
+        {"id": "upload:OwnerId:1", "target_column": "OwnerId", "target_sql_name": '"OwnerId"', "expression": "src.OWNER"},
+        {"id": "upload:Empty:2", "target_column": "Empty"},
+        {"id": "blank", "target_column": "NAME", "expression": "src.NAME"},
+    ])
+    missing = ProjectService._missing_import_expressions(current, original)
+    assert [row["target_column"] for row in missing] == ["OwnerId"]
+    service, calls = _autosave_service(current)
+    service.get_sttm_record = Mock(return_value=SimpleNamespace(
+        project_id="p1", last_snapshot_id="snap-1", metadata={}, has_unpublished_draft=False,
+    ))
+    service._latest_snapshot = Mock(return_value=current)
+    service._sql_import_recovery = Mock(return_value=("snap-import", missing))
+    service._memory.save_workspace_snapshot = Mock(return_value="snap-2")
+    preview = service.preview_sql_import_recovery("42")
+    assert preview.aliases == ['"OwnerId"']
+    assert not service._memory.save_workspace_snapshot.called
+
+    request = STTMAutosaveRequest(
+        workspace_snapshot={},
+        sql_import_recovery=SqlImportRecoverySelection(current_snapshot_id="stale", import_snapshot_id="snap-import"),
+    )
+    with pytest.raises(ConflictError, match="mapping changed"):
+        service.autosave_sttm("42", request, user_id="u1")
+    assert not service._memory.save_workspace_snapshot.called
+
+    request.sql_import_recovery.current_snapshot_id = "snap-1"
+    result = service.autosave_sttm("42", request, user_id="u1")
+    saved = service._memory.save_workspace_snapshot.call_args.kwargs["snapshot_payload"]
+    assert saved["mapping_rows"] == current["mapping_rows"]
+    assert saved["unassigned_sql_expressions"] == missing
+    assert not result.content_changed
+    assert calls["rows"] == []
+    assert ProjectService._missing_import_expressions(saved, original) == []

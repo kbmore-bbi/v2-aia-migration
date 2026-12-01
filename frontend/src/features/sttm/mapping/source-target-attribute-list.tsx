@@ -204,7 +204,7 @@ const SourceTargetAttributeList = ({ embedded = false }: SourceTargetAttributeLi
           {autoMapButton}
           <AiaText sx={{ fontSize: '0.7rem', color: 'text.secondary', mt: .5 }}>
             {checkedRows.length ? `Only ${checkedRows.length} checked target${checkedRows.length === 1 ? "" : "s"}. Supported drafts replace current definitions. Undo restores the previous definition.`
-              : 'All targets reevaluated. Supported drafts replace current definitions. Undo restores the previous definition.'}
+              : `All ${targetAttributeGroup?.columns.length ?? 0} target columns. Supported drafts replace current definitions. Undo restores the previous definition.`}
           </AiaText>
         </AiaBox>
         <AiaSearchbox

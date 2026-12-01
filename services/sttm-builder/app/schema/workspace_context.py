@@ -156,6 +156,8 @@ class WorkspaceMappingRow(BaseModel):
 
     id: str
     target_column: str
+    target_sql_name: str | None = None
+    imported_projection_sql_name: str | None = None
     target_type: str | None = None
     source_columns: list[str] = Field(default_factory=list)
     source_type: str | None = None
@@ -260,6 +262,7 @@ class WorkbenchContextSnapshotV1(BaseModel):
     filters: WorkspaceFilterState = Field(default_factory=WorkspaceFilterState)
     mapping_intent: dict[str, Any] | None = None
     mapping_rows: list[WorkspaceMappingRow] = Field(default_factory=list)
+    unassigned_sql_expressions: list[WorkspaceMappingRow] = Field(default_factory=list)
     checked_mapping_row_ids: list[str] = Field(default_factory=list)
     active_mapping_row_id: str | None = None
     # Authoritative imported/edited SQL and its structured projection are

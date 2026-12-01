@@ -40,6 +40,7 @@ from app.schema.project import (
     ProjectPrecedentLinkRecord,
     ProjectPrecedentLinksUpdate,
     ProjectsSummaryResponse,
+    SqlImportRecoveryPreview,
     STTMAutosaveRequest,
     STTMAutosaveResponse,
     STTMPostSaveJobStatusResponse,
@@ -664,6 +665,25 @@ def get_sttm(
         actor=_actor_from_request(request),
         context={"sttm_id": sttm_id},
         data=detail,
+    )
+
+
+@router.get(
+    "/sttms/{sttm_id}/sql-import-recovery",
+    response_model=ApiResponseEnvelope[SqlImportRecoveryPreview | None],
+)
+def preview_sql_import_recovery(
+    request: Request,
+    sttm_id: str,
+    service: Annotated[ProjectService, Depends(get_project_service)],
+) -> ApiResponseEnvelope[SqlImportRecoveryPreview | None]:
+    _require_edit(request)
+    return build_response_envelope(
+        operation="sttms.sql_import_recovery.preview",
+        request=request,
+        actor=_actor_from_request(request),
+        context={"sttm_id": sttm_id},
+        data=service.preview_sql_import_recovery(sttm_id),
     )
 
 

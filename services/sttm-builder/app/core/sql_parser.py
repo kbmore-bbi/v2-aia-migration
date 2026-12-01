@@ -811,6 +811,119 @@ def _normalize_snowflake_scripting(
     return normalized, warnings, dict(sorted(variables.items())), variable_bindings
 
 
+class AuthoredSqlPreparationError(ValueError):
+    """A safe Auto-map preparation message that contains no uploaded SQL."""
+
+    def __init__(self, code: str, message: str):
+        super().__init__(message)
+        self.code = code
+
+
+def _use_location(stmt, database, schema):
+    location = stmt.this
+    kind_node = stmt.args.get("kind")
+    kind = str(getattr(kind_node, "name", kind_node) or "").strip().upper()
+    if isinstance(location, exp.Table) and kind in {"", "DATABASE", "SCHEMA"}:
+        if kind == "SCHEMA" or (not kind and location.db):
+            return location.args.get("db") or database, location.this
+        return location.this, None
+    return database, schema
+
+
+def _qualify_script_tables(stmt, current_database, current_schema):
+    # Classify CTE references by lexical scope, not an uppercased name set:
+    # quoted aliases retain case and qualified physical names may share it.
+    from sqlglot.optimizer.normalize_identifiers import normalize_identifiers
+    from sqlglot.optimizer.scope import Scope, traverse_scope
+    binding_stmt = stmt.copy()
+    original_by_copy = {id(copy): original for original, copy in zip(stmt.walk(), binding_stmt.walk())}
+    normalize_identifiers(binding_stmt, dialect="snowflake")
+    cte_reference_ids = {
+        id(original_by_copy[id(node)])
+        for scope in traverse_scope(binding_stmt)
+        for node, source in scope.selected_sources.values()
+        if isinstance(node, exp.Table) and isinstance(source, Scope)
+    }
+    for table in stmt.find_all(exp.Table):
+        if id(table) in cte_reference_ids:
+            continue
+        if current_schema is not None and not table.db:
+            table.set("db", current_schema.copy())
+        if current_database is not None and not table.catalog and table.db:
+            table.set("catalog", current_database.copy())
+    return cte_reference_ids
+
+
+def prepare_authored_mapping_sql(
+    sql: str, *, project_value_names: set[str] | None = None,
+) -> tuple[str, list[SqlVariableBinding]]:
+    """Prepare one authored query using the upload parser's SET and USE semantics."""
+    from sqlglot.errors import SqlglotError
+    from sqlglot.tokens import TokenType
+
+    try:
+        tokens = sqlglot.Dialect.get_or_raise("snowflake").tokenize(sql)
+        first_query = next(
+            (token.start for index, token in enumerate(tokens)
+             if (index == 0 or tokens[index - 1].token_type == TokenType.SEMICOLON)
+             and token.text.upper() not in {"SET", "USE"} and token.token_type != TokenType.SEMICOLON),
+            len(sql),
+        )
+        has_preamble = any(
+            token.text.upper() in {"SET", "USE"}
+            for index, token in enumerate(tokens)
+            if index == 0 or tokens[index - 1].token_type == TokenType.SEMICOLON
+        )
+        if not has_preamble:
+            return sql, []
+        spans = _set_assignment_spans(sql)
+        if any(start >= first_query for start, _, _, _ in spans):
+            raise AuthoredSqlPreparationError(
+                "sql_script_set_order",
+                "Move the SET declarations before the final query.",
+            )
+        normalized, warnings, _, bindings = _normalize_snowflake_scripting(sql)
+        for start, end, _, _ in reversed(_set_assignment_spans(normalized)):
+            normalized = normalized[:start] + normalized[end:]
+        statements = [
+            stmt for stmt in sqlglot.parse(normalized, read="snowflake", error_level=sqlglot.ErrorLevel.RAISE)
+            if stmt is not None and not isinstance(stmt, exp.Semicolon)
+        ]
+        if not statements or any(not isinstance(stmt, exp.Use) for stmt in statements[:-1]):
+            raise AuthoredSqlPreparationError(
+                "sql_script_query_count", "Keep the SET and USE declarations before one final SELECT or INSERT SELECT.",
+            )
+        statement = statements[-1]
+        query = statement.expression if isinstance(statement, exp.Insert) else statement
+        if not isinstance(query, (exp.Select, exp.Union)) or any(
+            isinstance(node, (exp.DDL, exp.DML, exp.Command)) for node in query.walk()
+        ):
+            raise AuthoredSqlPreparationError(
+                "sql_script_query_count", "Keep the SET and USE declarations before one final SELECT or INSERT SELECT.",
+            )
+        if warnings:
+            raise AuthoredSqlPreparationError(
+                "sql_script_identifier", "Resolve the script's dynamic table names to fully qualified tables in the workspace.",
+            )
+        database = schema = None
+        for use in statements[:-1]:
+            database, schema = _use_location(use, database, schema)
+        if database is not None or schema is not None:
+            _qualify_script_tables(statement, database, schema)
+        project_value_names = project_value_names or set()
+        final_bindings = {binding.name.upper(): binding for binding in bindings}
+        inline = [binding for name, binding in final_bindings.items() if name not in project_value_names]
+        if any(binding.reference_count and binding.resolved_value is None for binding in inline):
+            raise AuthoredSqlPreparationError(
+                "sql_script_value", "Resolve the SET variables used by the final query or supply their project Values.",
+            )
+        return _inline_declared_variables(_render_sql(statement), inline), list(final_bindings.values())
+    except (SqlglotError, KeyError) as exc:
+        raise AuthoredSqlPreparationError(
+            "sql_script_parse", "Review the uploaded SET declarations and final query, then validate the SQL and retry Auto-map.",
+        ) from exc
+
+
 def _parse_with_sqlglot(sql_text: str) -> ParsedSqlDocument:
     """Full parse using sqlglot AST."""
     result = ParsedSqlDocument()
@@ -825,30 +938,16 @@ def _parse_with_sqlglot(sql_text: str) -> ParsedSqlDocument:
         result.parse_warnings.append(f"sqlglot parse error: {exc}")
         return _parse_with_regex(sql_text)
 
-    current_database: str | None = None
-    current_schema: str | None = None
+    current_database = current_schema = None
     for statement_index, stmt in enumerate(statements):
         if stmt is None:
             continue
         if isinstance(stmt, exp.Use):
-            # USE DATABASE/SCHEMA establishes parser context. It is not a data
-            # source and must never become a selectable workspace table.
-            # Snowflake: USE <name> and USE DATABASE <name> select a database;
-            # USE <db>.<schema> and USE SCHEMA select a schema. USE WAREHOUSE,
-            # ROLE, and SECONDARY ROLES never change name resolution.
-            location = stmt.this
-            kind_node = stmt.args.get("kind")
-            kind = str(getattr(kind_node, "name", kind_node) or "").strip().upper()
-            if isinstance(location, exp.Table) and kind in {"", "DATABASE", "SCHEMA"}:
-                if kind == "SCHEMA" or (not kind and location.db):
-                    current_database = location.db or current_database
-                    current_schema = location.name
-                else:
-                    current_database = location.name
-                    current_schema = None
+            current_database, current_schema = _use_location(stmt, current_database, current_schema)
+            if current_database is not None or current_schema is not None:
                 result.use_context = {
-                    "database": current_database,
-                    "schema": current_schema,
+                    "database": current_database.name if current_database is not None else None,
+                    "schema": current_schema.name if current_schema is not None else None,
                 }
             continue
 
@@ -857,29 +956,7 @@ def _parse_with_sqlglot(sql_text: str) -> ParsedSqlDocument:
             for cte in stmt.find_all(exp.CTE)
             if cte.alias
         }
-        # Classify CTE references by lexical scope, not an uppercased name set:
-        # quoted aliases retain case and qualified physical names may share it.
-        from sqlglot.optimizer.normalize_identifiers import normalize_identifiers
-        from sqlglot.optimizer.scope import Scope, traverse_scope
-        binding_stmt = stmt.copy()
-        original_by_copy = {id(copy): original for original, copy in zip(stmt.walk(), binding_stmt.walk())}
-        normalize_identifiers(binding_stmt, dialect="snowflake")
-        cte_reference_ids = {
-            id(original_by_copy[id(node)])
-            for scope in traverse_scope(binding_stmt)
-            for node, source in scope.selected_sources.values()
-            if isinstance(node, exp.Table) and isinstance(source, Scope)
-        }
-        # Resolve ordinary Snowflake table names against the preceding USE
-        # statements before extracting sources, joins, mappings, and CTE SQL.
-        # CTE names are local query relations and must remain unqualified.
-        for table in stmt.find_all(exp.Table):
-            if id(table) in cte_reference_ids:
-                continue
-            if current_schema and not table.db:
-                table.set("db", exp.to_identifier(current_schema))
-            if current_database and not table.catalog and table.db:
-                table.set("catalog", exp.to_identifier(current_database))
+        cte_reference_ids = _qualify_script_tables(stmt, current_database, current_schema)
         statement_query = None
         if isinstance(stmt, exp.Insert):
             statement_query = stmt.args.get("expression")

@@ -306,6 +306,7 @@ export type WorkbenchContextSnapshotV2 = {
     order_by_sql?: string | null;
     groups?: Array<Record<string, unknown>>;
   };
+  unassigned_sql_expressions?: WorkbenchContextSnapshotV2["mapping_rows"];
   mapping_sql?: string | null;
   authored_sql_semantic_key?: string | null;
   mapping_preview_sql?: string | null;

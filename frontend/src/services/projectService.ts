@@ -67,7 +67,19 @@ export type STTMDetail = {
   agent_artifacts: JsonRecord[];
 };
 
+export type SqlImportRecoverySelection = {
+  current_snapshot_id: string;
+  import_snapshot_id: string;
+};
+
+export type SqlImportRecoveryPreview = SqlImportRecoverySelection & { aliases: string[] };
+
+export function previewSqlImportRecovery(sttmId: string) {
+  return getApiData<SqlImportRecoveryPreview | null>(API_ROUTES.sttms.sqlImportRecovery(sttmId), { skipGlobalError: true });
+}
+
 export type STTMAutosavePayload = {
+  sql_import_recovery?: SqlImportRecoverySelection;
   workspace_snapshot: JsonRecord;
   action?: string;
   session_id?: string | null;
@@ -1100,6 +1112,10 @@ export async function autosaveSttm(
   sttmDetailRevisions.set(sttmId,(sttmDetailRevisions.get(sttmId) ?? 0)+1);
   sttmDetailRequests.delete(sttmId);
   const pointer = sttmLatestPointers.get(sttmId);
+  if (payload.sql_import_recovery) {
+    invalidateMappingDetail(sttmId);
+    return result;
+  }
   const priorDetail = pointer ? sttmDetailBySnapshotId.get(pointer.snapshotId) : null;
   if (priorDetail) {
     const nextDetail: STTMDetail = {

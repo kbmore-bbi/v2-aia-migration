@@ -46,8 +46,8 @@ let recoveryReducer, restoreRow, libraryRuleNoteSource;
 function visit(node) {
   if (ts.isVariableDeclaration(node) && node.name.getText(slice) === 'libraryRuleNote') libraryRuleNoteSource = node.initializer.getText(slice);
   if (ts.isPropertyAssignment(node) && node.name.getText(slice) === 'ensureTargetMappings') recoveryReducer = node.initializer.getText(slice);
-  if (ts.isBinaryExpression(node) && node.left.getText(slice) === 'state.mappings'
-    && ts.isCallExpression(node.right) && node.right.expression.getText(slice) === 'rawMappingRows.map') restoreRow = node.right.arguments[0].getText(slice);
+  if (ts.isVariableDeclaration(node) && node.name.getText(slice) === 'hydratedMappingRows'
+    && ts.isCallExpression(node.initializer)) restoreRow = node.initializer.arguments[0].getText(slice);
   ts.forEachChild(node, visit);
 }
 visit(slice);
@@ -231,11 +231,11 @@ assert.equal(corrected[0].targetSqlName, '"TargetColumn"');
 const unquoted = {...imported('targetColumn'), targetSqlName:'targetColumn'};
 assert.equal(resolve([unquoted])[0].targetColumn, 'TargetColumn');
 assert.equal(resolve([unquoted])[0].targetSqlName, '"TargetColumn"');
-assert.deepEqual(resolve([imported('targetColumn')]), []);
+assert.equal(resolve([imported('targetColumn')])[0].targetColumn, 'TargetColumn');
 assert.equal(corrected[0].expression, 'UPPER(S.VALUE)');
 assert.equal(corrected[0].targetType, 'VARCHAR');
 const exact = imported('TargetColumn');
-assert.deepEqual(resolve([fromSql, exact]), [{...exact, targetType: 'VARCHAR'}]);
+assert.deepEqual(resolve([fromSql, exact]), [{...exact, targetType: 'VARCHAR', importedProjectionSqlName: exact.targetSqlName, targetOrdinal: undefined, validation: null}]);
 assert.equal(resolve([fromSql], [blank('TARGETCOLUMN')])[0].targetColumn, 'TARGETCOLUMN');
 assert.deepEqual(resolve([fromSql], [...catalog, blank('TARGETCOLUMN')]), []);
 assert.deepEqual(resolve([fromSql, imported('xxxTargetColumn', 1)]), []);
@@ -245,8 +245,29 @@ const openedUpload = {
   targets: [{qualifiedName:'D.S.TARGET', isSelected:true}],
   targetAttributeGroup: {qualifiedName:'D.S.TARGET'},
   mappings: [fromSql, imported('UnknownAlias')],
+  unassignedSqlExpressions: [],
   selectedMappingIds: [fromSql.id, 'upload:UnknownAlias:0'],
 };
 ensure(openedUpload, {payload:catalog});
 assert.deepEqual(openedUpload.mappings.map(row => row.targetColumn), ['TargetColumn']);
 assert.deepEqual(openedUpload.selectedMappingIds, [fromSql.id]);
+assert.deepEqual(openedUpload.unassignedSqlExpressions.map(row => row.targetColumn), ['UnknownAlias']);
+ensure(openedUpload, {payload:catalog});
+assert.equal(openedUpload.unassignedSqlExpressions.length, 1);
+
+const mixedNames = ['BillingStreet', 'OwnerId', 'Transaction_Firm__c', ...Array.from({length: 32}, (_, i) => `Column${i}`)];
+const initialSqlRows = [imported('FINSERV__STATUS__C'), {...imported('Name'), targetSqlName:'Name'},
+  ...mixedNames.map(name => imported(name)), ...['ShippingStreet', 'ShippingPostalCode', 'BillingStateCode'].map(name => imported(name))];
+const physicalTargets = ['FINSERV__STATUS__C', 'NAME', ...mixedNames.map(name => name.toUpperCase())].map(name => blank(name));
+const review = [];
+const mapped = reconcileUploadedTargets(initialSqlRows, physicalTargets, row => !!row.expression, review);
+assert.equal(initialSqlRows.length, 40);
+assert.equal(mapped.length, 37);
+assert.equal(review.length, 3);
+assert.equal(mapped.find(row => row.targetColumn === 'BILLINGSTREET').importedProjectionSqlName, '"BillingStreet"');
+assert.ok(mapped.every(row => row.expression === 'UPPER(S.VALUE)'));
+assert.deepEqual(review.map(row => row.targetColumn), ['ShippingStreet', 'ShippingPostalCode', 'BillingStateCode']);
+const collisionReview = [];
+const collision = reconcileUploadedTargets([imported('ownerid'), imported('OwnerId')], [blank('OWNERID')], row => !!row.expression, collisionReview);
+assert.deepEqual(collision, []);
+assert.equal(collisionReview.length, 2);

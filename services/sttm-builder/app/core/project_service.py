@@ -50,6 +50,7 @@ from app.schema.project import (
     ProjectPrecedentLinkRecord,
     ProjectPrecedentLinksUpdate,
     ProjectRecord,
+    SqlImportRecoveryPreview,
     STTMAutosaveRequest,
     STTMAutosaveResponse,
     STTMCreateRequest,
@@ -2515,6 +2516,81 @@ class ProjectService:
             agent_artifacts=self._list_artifacts(sttm_id) if include_history else [],
         )
 
+    @staticmethod
+    def _missing_import_expressions(current: dict, imported: dict) -> list[dict]:
+        known_ids = {
+            row.get("id")
+            for key in ("mapping_rows", "unassigned_sql_expressions")
+            for row in current.get(key) or []
+            if isinstance(row, dict)
+        }
+        known_aliases = {
+            row.get("imported_projection_sql_name")
+            for row in current.get("mapping_rows") or []
+            if isinstance(row, dict) and row.get("imported_projection_sql_name")
+        }
+        missing = []
+        for key in ("mapping_rows", "unassigned_sql_expressions"):
+            for row in imported.get(key) or []:
+                if not isinstance(row, dict):
+                    continue
+                row_id = row.get("id")
+                alias = row.get("imported_projection_sql_name") or row.get("target_sql_name") or row.get("target_column")
+                if (not isinstance(row_id, str) or not row_id.startswith("upload:")
+                        or row_id in known_ids or not alias or alias in known_aliases):
+                    continue
+                if not (
+                    row.get("expression") or row.get("source_columns") or row.get("attribute_name")
+                    or row.get("constant_value") is not None
+                ):
+                    continue
+                missing.append(row)
+                known_ids.add(row_id)
+        return missing
+
+    def _sql_import_recovery(self, sttm: STTMRecord, current: dict) -> tuple[str, list[dict]] | None:
+        raw_sql = current.get("raw_mapping_sql") or current.get("mapping_sql")
+        if not raw_sql or not current.get("snapshot_id") or not self._table_ref_to_fqn(current.get("target_table")):
+            return None
+        rows = self._session.sql(
+            f"""
+            SELECT SNAPSHOT_ID, SNAPSHOT_PAYLOAD
+            FROM {self._snapshots_table}
+            WHERE TO_VARCHAR(STTM_ID) = ? AND TO_VARCHAR(PROJECT_ID) = ?
+              AND COALESCE(RUNTIME_SUPPRESSED, FALSE) = FALSE
+              AND (LOWER(ACTION) = 'import.completed'
+                   OR (LOWER(ACTION) = 'sttm.created' AND LOWER(SNAPSHOT_PAYLOAD:action::STRING) = 'import.completed'))
+              AND SHA2(RAW_MAPPING_SQL, 256) = ?
+            ORDER BY CREATED_AT DESC, SNAPSHOT_ID DESC LIMIT 1
+            """,
+            params=[sttm.sttm_id, sttm.project_id, hashlib.sha256(raw_sql.encode("utf-8")).hexdigest()],
+        ).collect()
+        if not rows:
+            return None
+        candidate = rows[0].as_dict()
+        imported = self._coerce_json(candidate.get("SNAPSHOT_PAYLOAD"), {})
+        # An import before target selection legitimately has no target.
+        previous_target = self._table_ref_to_fqn(imported.get("target_table"))
+        if previous_target and previous_target != self._table_ref_to_fqn(current.get("target_table")):
+            return None
+        missing = self._missing_import_expressions(current, imported)
+        return (str(candidate["SNAPSHOT_ID"]), missing) if missing else None
+
+    def preview_sql_import_recovery(self, sttm_id: str) -> SqlImportRecoveryPreview | None:
+        sttm = self.get_sttm_record(sttm_id, include_counts=False)
+        if not sttm or not sttm.last_snapshot_id:
+            return None
+        current = self._latest_snapshot(sttm_id, snapshot_id=sttm.last_snapshot_id)
+        recovery = self._sql_import_recovery(sttm, current) if current else None
+        if not recovery:
+            return None
+        snapshot_id, missing = recovery
+        return SqlImportRecoveryPreview(
+            current_snapshot_id=sttm.last_snapshot_id, import_snapshot_id=snapshot_id,
+            aliases=[str(row.get("imported_projection_sql_name") or row.get("target_sql_name")
+                         or row["target_column"]) for row in missing],
+        )
+
     @_serialize_autosave
     def autosave_sttm(
         self,
@@ -2567,7 +2643,20 @@ class ProjectService:
         sttm = self.get_sttm_record(sttm_id, include_counts=False)
         if sttm is None:
             raise SnowflakeQueryError(f"STTM {sttm_id} was not found.")
-        snapshot = self._snapshot_to_dict(payload.workspace_snapshot)
+        if payload.sql_import_recovery:
+            selection = payload.sql_import_recovery
+            if sttm.last_snapshot_id != selection.current_snapshot_id:
+                raise ConflictError("The mapping changed after the recovery preview. Review the current mapping and try again.")
+            current = self._latest_snapshot(sttm_id, snapshot_id=selection.current_snapshot_id)
+            recovery = self._sql_import_recovery(sttm, current) if current else None
+            if not recovery or recovery[0] != selection.import_snapshot_id:
+                raise ConflictError("The saved upload is no longer available for this mapping. Refresh the recovery preview.")
+            snapshot = {**current, "unassigned_sql_expressions": [
+                *(current.get("unassigned_sql_expressions") or []), *recovery[1],
+            ]}
+            snapshot.pop("snapshot_id", None)
+        else:
+            snapshot = self._snapshot_to_dict(payload.workspace_snapshot)
         locked_target = str(sttm.metadata.get("physical_target_fqn") or "").strip()
         snapshot_target = self._table_ref_to_fqn(snapshot.get("target_table"))
         if locked_target and snapshot_target and (

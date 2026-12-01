@@ -301,7 +301,17 @@ class ProjectBootstrapResponse(BaseModel):
     unavailable_target_tables: list[str] = Field(default_factory=list)
 
 
+class SqlImportRecoverySelection(BaseModel):
+    current_snapshot_id: str
+    import_snapshot_id: str
+
+
+class SqlImportRecoveryPreview(SqlImportRecoverySelection):
+    aliases: list[str]
+
+
 class STTMAutosaveRequest(BaseModel):
+    sql_import_recovery: SqlImportRecoverySelection | None = None
     workspace_snapshot: WorkbenchContextSnapshotV1 | dict[str, Any]
     action: str = Field(
         default="workspace.autosaved",

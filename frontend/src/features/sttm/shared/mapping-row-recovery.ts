@@ -1,6 +1,6 @@
 import type { AutoMapCandidate, AutoMapSuggestion } from "@/types/api-contract";
 import type { MappingState } from '@/features/sttm/types/sttm.types';
-import { sqlIdentifierParts, sqlIdentifierSuffixMatches } from '@/features/sttm/shared/sql-identifiers';
+import { renderSqlIdentifier, sqlIdentifierParts, sqlIdentifierSuffixMatches } from '@/features/sttm/shared/sql-identifiers';
 
 /** Append target placeholders without replacing saved rows or accepting old AI results. */
 export function missingTargetMappings(existing: MappingState[], targets: MappingState[]): MappingState[] {
@@ -8,8 +8,7 @@ export function missingTargetMappings(existing: MappingState[], targets: Mapping
   const rows = [...existing];
   const missing: MappingState[] = [];
   for (const target of targets) {
-    if (rows.some(row => row.targetColumn === target.targetColumn
-      || sqlIdentifierSuffixMatches(row.targetColumn, target.targetColumn))) continue;
+    if (rows.some(row => rowTargetsColumn(row, target.targetColumn))) continue;
     let id = target.id;
     let suffix = 1;
     while (seenIds.has(id)) id = `${target.id}:missing:${suffix++}`;
@@ -63,11 +62,29 @@ export function savedRunBlockers(rows: MappingState[], outcome: Record<string, u
     return typeof reason === 'string' && reason ? [reason] : [];
   })));
 }
+function rowTargetsColumn(row: MappingState, name: string): boolean {
+  return row.targetColumn === name
+    || sqlIdentifierSuffixMatches(row.targetSqlName || row.targetColumn, renderSqlIdentifier([name]));
+}
+
+export function bindImportedExpression(row: MappingState, target: MappingState): MappingState {
+  return {
+    ...row,
+    importedProjectionSqlName: row.importedProjectionSqlName || row.targetSqlName || row.targetColumn,
+    targetColumn: target.targetColumn,
+    targetType: target.targetType,
+    targetSqlName: renderSqlIdentifier([target.targetColumn]),
+    targetOrdinal: target.targetOrdinal,
+    validation: null,
+  };
+}
+
 /** Resolve SQL output aliases against the physical target contract. */
 export function reconcileUploadedTargets(
   rows: MappingState[],
   targets: MappingState[],
   isDefined: (row: MappingState) => boolean,
+  unassigned: MappingState[] = [],
 ): MappingState[] {
   const uploaded = rows.filter(row => row.id.startsWith("upload:"));
   if (!uploaded.length || !targets.length) return rows;
@@ -81,8 +98,7 @@ export function reconcileUploadedTargets(
     const identity = sqlIdentifierParts(row.targetSqlName || row.targetColumn);
     const exactName = identity.length === 1 && catalog.has(identity[0]) ? identity[0]
       : !row.targetSqlName && catalog.has(row.targetColumn) ? row.targetColumn : null;
-    const unquoted = !(row.targetSqlName ?? '').trim().startsWith('"');
-    const foldedName = !exactName && identity.length === 1 && unquoted
+    const foldedName = !exactName && identity.length === 1
       ? uniqueFoldedTarget(identity[0]) : null;
     const alias = /^xxx(.+)$/i.exec(row.targetColumn)?.[1];
     const name = exactName ?? foldedName ?? (alias ? uniqueFoldedTarget(alias) : null);
@@ -97,24 +113,22 @@ export function reconcileUploadedTargets(
   for (const [name, group] of candidates) {
     const preferred = group.exact.length ? group.exact : group.folded.length ? group.folded : group.prefixed;
     if (preferred.length !== 1 || manual.some(row =>
-      (row.targetColumn === name || sqlIdentifierSuffixMatches(row.targetColumn, name)) && isDefined(row))) continue;
+      rowTargetsColumn(row, name) && isDefined(row))) continue;
     const row = preferred[0];
-    const targetType = catalog.get(name)!.targetType;
-    const targetSqlName = group.exact.length && row.targetColumn === name ? row.targetSqlName
-      : /^[A-Z_][A-Z0-9_$]*$/.test(name) ? name : `"${name.replaceAll('"', '""')}"`;
-    resolved.set(row, row.targetColumn === name && row.targetType === targetType && row.targetSqlName === targetSqlName ? row : {
-      ...row,
-      targetColumn: name,
-      targetType,
-      targetSqlName,
-    });
+    const target = catalog.get(name)!;
+    const bound = bindImportedExpression(row, target);
+    const unchanged = row.targetColumn === bound.targetColumn && row.targetType === bound.targetType
+      && sqlIdentifierParts(row.targetSqlName || row.targetColumn)[0] === name;
+    resolved.set(row, unchanged ? row : bound);
   }
   const replacements = Array.from(resolved.values());
   const result = rows.flatMap(row => {
     const imported = resolved.get(row);
-    if (row.id.startsWith("upload:")) return imported ? [imported] : [];
-    return replacements.some(candidate => candidate.targetColumn === row.targetColumn
-      || sqlIdentifierSuffixMatches(row.targetColumn, candidate.targetColumn)) ? [] : [row];
+    if (row.id.startsWith("upload:")) {
+      if (!imported && isDefined(row)) unassigned.push(row);
+      return imported ? [imported] : [];
+    }
+    return !isDefined(row) && replacements.some(candidate => rowTargetsColumn(row, candidate.targetColumn)) ? [] : [row];
   });
   return result.length === rows.length && result.every((row, index) => row === rows[index]) ? rows : result;
 }

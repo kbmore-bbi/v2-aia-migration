@@ -304,6 +304,11 @@ class _AuthoredQuery:
 
 
 def _authored_query(sql: str, bindings: _Bindings, target_table: str | None, *, definition: bool = False) -> _AuthoredQuery:
+    from app.core.sql_parser import prepare_authored_mapping_sql
+    original_sql = sql
+    value_names = {binding.value[1:].upper() for binding in bindings.graph.value_bindings
+                   if binding.value and binding.value.startswith("$")}
+    sql, _ = prepare_authored_mapping_sql(sql, project_value_names=value_names)
     statement = _one(sql)
     query = statement
     if isinstance(statement, exp.Insert):
@@ -380,7 +385,7 @@ def _authored_query(sql: str, bindings: _Bindings, target_table: str | None, *, 
                             and _key(_identifier(candidate.original_cte_name)) == source_key
                             and candidate.dependency_hash == digest({
                                 "sql": candidate.sql_text, "parents": candidate.parent_relation_ids,
-                                "authored_sql": digest(sql)})]
+                                "authored_sql": digest(original_sql)})]
                     if len(candidates) > 1:
                         candidates = [candidate for candidate in candidates if _key(_identifier(candidate.alias)) == alias_key]
                     if len(candidates) != 1:
@@ -518,6 +523,12 @@ def _row_expression(row: WorkspaceMappingRow) -> str | None:
 
 def _target_projection(query: _AuthoredQuery, attribute: TargetAttributeItem, key: str,
                        row: WorkspaceMappingRow | None) -> tuple[str, exp.Expression]:
+    if row and row.imported_projection_sql_name:
+        alias = _key(_identifier(row.imported_projection_sql_name))
+        if alias in query.projections and (alias == key or key not in query.projections):
+            if _row_expression(row) is None:
+                raise _Unproven("unbound_target", "An imported alias requires an executable row binding.")
+            return query.projections[alias]
     raw = row.target_column if row else None
     # Upload strips identifier quotes in its row label; Auto-map requests the
     # catalog name. Only that existing row's exact display alias can bridge the
@@ -606,7 +617,7 @@ def regeneration_targets(req: STTMBuilderEnvelopeRequest) -> AuthoredTargetsReso
     row_index = {}
     for row in baseline:
         try:
-            row_index.setdefault(_key(_identifier(row.target_column)), []).append(row)
+            row_index.setdefault(_key(_identifier(row.target_sql_name or row.target_column)), []).append(row)
         except _Unproven:
             # Keep every original row in the immutable baseline; malformed old
             # identifiers never become a current selectable binding.

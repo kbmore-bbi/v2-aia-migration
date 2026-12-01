@@ -90,7 +90,7 @@ import {
 } from "@/features/sttm/mapping/authored-sql-key";
 import { normalizeCompilerContextHash, savedCompilerSemanticContext } from "@/features/sttm/mapping/mapping-sql-artifact";
 import { buildCteDraft, buildFallbackSourceQuerySql, buildWorkingMappingSql } from "@/features/sttm/mapping/mapping-utils";
-import { missingTargetMappings, reconcileUploadedTargets, savedMappingEvidence } from "@/features/sttm/shared/mapping-row-recovery";
+import { bindImportedExpression, missingTargetMappings, reconcileUploadedTargets, savedMappingEvidence } from "@/features/sttm/shared/mapping-row-recovery";
 
 export {
   collectSelectedSourceQualifiedNames,
@@ -1885,6 +1885,7 @@ export type SttmBuilderState = {
   sourceOrderBySql: string;
 
   mappings: MappingState[];
+  unassignedSqlExpressions: MappingState[];
   selectedMappingIds: string[];
   /**
    * Snapshots of mapping rows before the user's first edit in the current
@@ -1994,6 +1995,7 @@ export function snapshotFromState(
     sourceFilterGroups: state.sourceFilterGroups,
     sourceQueryModifiers: state.sourceQueryModifiers,
     mappings: state.mappings,
+    unassignedSqlExpressions: state.unassignedSqlExpressions,
     selectedMappingIds: state.selectedMappingIds,
     activeMappingId: state.activeMappingId,
     mappingSql: sql.mappingSql,
@@ -2174,6 +2176,7 @@ export type PersistedSttmBuilderSession = {
   sourceGroupBySql: string;
   sourceOrderBySql: string;
   mappings: MappingState[];
+  unassignedSqlExpressions?: MappingState[];
   sourceQueryModifiers?: Record<string, string>;
   selectedMappingIds: string[];
   mappingSql: string;
@@ -2520,6 +2523,7 @@ const initialState: SttmBuilderState = {
   sourceOrderBySql: "",
 
   mappings: [],
+  unassignedSqlExpressions: [],
   selectedMappingIds: [],
   pendingManualEditSnapshots: {},
   autoMapBlockedByManualEdits: false,
@@ -5075,6 +5079,7 @@ export const sttmBuilderSlice = createSlice({
         state.targetAttributeGroup = null;
         if (!bindingUpload) {
           state.mappings = [];
+          state.unassignedSqlExpressions = [];
           state.selectedMappingIds = [];
         }
         state.mappingSuggestions = [];
@@ -5180,6 +5185,7 @@ export const sttmBuilderSlice = createSlice({
       state.agentParentMessageId = null;
       state.targetAttributeGroup = null;
       state.mappings = [];
+        state.unassignedSqlExpressions = [];
       state.selectedMappingIds = [];
       state.mappingSuggestions = [];
       state.mappingSql = "";
@@ -5441,6 +5447,7 @@ export const sttmBuilderSlice = createSlice({
       state.sourceOrderBySql = action.payload.sourceOrderBySql;
       state.sourceQueryModifiers = action.payload.sourceQueryModifiers ?? {};
       state.mappings = action.payload.mappings;
+      state.unassignedSqlExpressions = action.payload.unassignedSqlExpressions ?? [];
       state.selectedMappingIds = action.payload.selectedMappingIds;
       state.pendingManualEditSnapshots = {};
       state.autoMapBlockedByManualEdits = false;
@@ -5687,6 +5694,7 @@ export const sttmBuilderSlice = createSlice({
       state.sourceAttributeGroups = snapshot.sourceAttributeGroups;
       state.targetAttributeGroup = snapshot.targetAttributeGroup;
       state.mappings = snapshot.mappings;
+      state.unassignedSqlExpressions = [];
       state.relationships = snapshot.relationships ?? [];
       state.drivingTableId =
         snapshot.drivingTableId ??
@@ -5720,6 +5728,7 @@ export const sttmBuilderSlice = createSlice({
     },
     initializeMappings: (state, action: PayloadAction<MappingState[]>) => {
       state.mappings = action.payload;
+      state.unassignedSqlExpressions = [];
       state.selectedMappingIds = [];
       state.pendingAiMappingReviews = [];
       state.pendingManualEditSnapshots = {};
@@ -5730,7 +5739,10 @@ export const sttmBuilderSlice = createSlice({
       if (selectedTarget && state.targetAttributeGroup &&
           sqlIdentifierKey(selectedTarget.qualifiedName) === sqlIdentifierKey(state.targetAttributeGroup.qualifiedName)) {
         const imported = state.mappings.filter(row => row.id.startsWith('upload:'));
-        const reconciled = reconcileUploadedTargets(state.mappings, action.payload, hasMappingDefinition);
+        const unassigned: MappingState[] = [];
+        const reconciled = reconcileUploadedTargets(state.mappings, action.payload, hasMappingDefinition, unassigned);
+        const known = new Set(state.unassignedSqlExpressions?.map(row => row.id));
+        if (unassigned.length) state.unassignedSqlExpressions.push(...unassigned.filter(row => !known.has(row.id)));
         if (reconciled !== state.mappings) {
           const retainUploadSql = selectAuthoredSqlIsCurrent(state);
           state.mappings = reconciled;
@@ -5744,6 +5756,36 @@ export const sttmBuilderSlice = createSlice({
         }
       }
       state.mappings.push(...missingTargetMappings(state.mappings, action.payload));
+    },
+    editUnassignedSqlExpression: (state, action: PayloadAction<{id: string; expression: string}>) => {
+      const row = state.unassignedSqlExpressions.find(item => item.id === action.payload.id);
+      if (!row) return;
+      row.expression = action.payload.expression;
+      row.mappingMode = 'source';
+      row.sourceColumn = null;
+      row.sourceColumns = [];
+      row.sourceDependencies = [];
+      row.nlRule = null;
+      row.selectedFirmValueNames = undefined;
+      row.rule = 'Custom';
+      row.constantValue = null;
+      row.attributeName = null;
+    },
+    omitUnassignedSqlExpression: (state, action: PayloadAction<string>) => {
+      state.unassignedSqlExpressions = state.unassignedSqlExpressions.filter(row => row.id !== action.payload);
+    },
+    assignUnassignedSqlExpression: (state, action: PayloadAction<{id: string; targetId: string}>) => {
+      const source = state.unassignedSqlExpressions.find(row => row.id === action.payload.id);
+      const index = state.mappings.findIndex(row => row.id === action.payload.targetId);
+      const target = state.mappings[index];
+      if (!source || !target || hasMappingDefinition(target) || !hasMappingDefinition(source)) return;
+      const contract = state.targetAttributeGroup;
+      if (!contract || sqlIdentifierKey(contract.qualifiedName) !== sqlIdentifierKey(resolveSelectedTargetTable(state)?.qualifiedName ?? '')
+          || !contract.columns.some(column => column.name === target.targetColumn)) return;
+      state.mappings[index] = {...bindImportedExpression(source, target), id: target.id, status: 'MAPPED'};
+      state.unassignedSqlExpressions = state.unassignedSqlExpressions.filter(row => row.id !== source.id);
+      state.authoredSqlSemanticKey = null;
+      state.sqlValidatedSignature = null;
     },
     updateMapping: (
       state,
@@ -6076,9 +6118,8 @@ export const sttmBuilderSlice = createSlice({
       state.relationships = action.payload.relationships;
       if (!action.payload.preserveMappingRows) {
         state.mappings = action.payload.mappings;
-        state.selectedMappingIds = action.payload.mappings
-          .filter((mapping) => mapping.status === "MAPPED")
-          .map((mapping) => mapping.id);
+        state.unassignedSqlExpressions = [];
+        state.selectedMappingIds = [];
       }
       state.sourceFilterSql = action.payload.filterSql;
       state.sourceQueryModifiers = action.payload.queryModifiers ?? {};
@@ -7029,6 +7070,7 @@ export const sttmBuilderSlice = createSlice({
         state.sourceAttributeGroups = [];
         state.targetAttributeGroup = null;
         state.mappings = [];
+        state.unassignedSqlExpressions = [];
         state.relationships = [];
         state.drivingTableId = null;
         state.sourceFilterSql = "";
@@ -7284,7 +7326,10 @@ export const sttmBuilderSlice = createSlice({
           };
         };
         const downgradedTargetColumns: string[] = [];
-        state.mappings = rawMappingRows.map((row, targetOrdinal) => {
+        const unassignedSqlRows = Array.isArray(snapshot?.unassigned_sql_expressions)
+          ? snapshot.unassigned_sql_expressions as Array<Record<string, unknown>> : [];
+        const savedMappingRows = [...rawMappingRows, ...unassignedSqlRows];
+        const hydratedMappingRows = savedMappingRows.map((row, targetOrdinal) => {
           const rawSourceColumns = row.source_columns ?? row.SOURCE_COLUMNS;
           const sourceColumns = Array.isArray(rawSourceColumns)
             ? rawSourceColumns
@@ -7340,6 +7385,7 @@ export const sttmBuilderSlice = createSlice({
               ? {validation: null} : {}),
             targetColumn: String(row.target_column ?? row.TARGET_COLUMN ?? row.ATTRIBUTE_NAME ?? ''),
             targetSqlName: typeof row.target_sql_name === 'string' ? row.target_sql_name : undefined,
+            importedProjectionSqlName: typeof row.imported_projection_sql_name === 'string' ? row.imported_projection_sql_name : undefined,
             targetType: String(row.target_type ?? row.TARGET_DATA_TYPE ?? row.DATA_TYPE ?? ''),
             sourceColumn: sourceColumns.length ? sourceColumns.join(", ") : null,
             sourceType: (row.source_type ?? null) as string | null,
@@ -7399,6 +7445,8 @@ export const sttmBuilderSlice = createSlice({
               : [],
           } satisfies MappingState;
         });
+        state.mappings = hydratedMappingRows.slice(0, rawMappingRows.length);
+        state.unassignedSqlExpressions = hydratedMappingRows.slice(rawMappingRows.length);
         state.pendingSourceReconciliation = downgradedTargetColumns.filter(Boolean);
 
         // Relationships and driving table from snapshot
@@ -7590,9 +7638,8 @@ export const sttmBuilderSlice = createSlice({
         const checkedIds = Array.isArray(snapshot?.checked_mapping_row_ids)
           ? snapshot.checked_mapping_row_ids.map(String)
           : null;
-        state.selectedMappingIds = checkedIds !== null
-          ? checkedIds
-          : state.mappings.filter((mapping) => mapping.status === "MAPPED").map((mapping) => mapping.id);
+        const activeIds = new Set(state.mappings.map(row => row.id));
+        state.selectedMappingIds = checkedIds?.filter(id => activeIds.has(id)) ?? [];
         state.activeMappingId = String(snapshot?.active_mapping_row_id ?? "") || null;
         state.pendingAiMappingReviews = [];
         state.mappingSuggestions = [];
@@ -7722,6 +7769,9 @@ export const {
   undoSheetSuggestion,
   initializeMappings,
   ensureTargetMappings,
+  editUnassignedSqlExpression,
+  omitUnassignedSqlExpression,
+  assignUnassignedSqlExpression,
   updateMapping,
   cancelPendingManualMappingEdits,
   commitPendingManualMappingEdits,

@@ -522,7 +522,7 @@ visitProjection(snapshot);
 const snapshotFromState = compile(`${functions(slice, ['snapshotFromState'])}; return snapshotFromState;`, {
   resolveSelectedSourceTables: state => state.sources,
   resolveSelectedTargetTable: state => state.targets[0],
-  buildWorkbenchContextSnapshot: input => compile(`return {mapping_rows: ${rowProjection}, checked_mapping_row_ids: ${checkedProjection}};`, {input,...helpers}),
+  buildWorkbenchContextSnapshot: input => compile(`${functions(snapshot, ['serializeWorkspaceMappingRows'])}; return {mapping_rows: ${rowProjection}, checked_mapping_row_ids: ${checkedProjection}};`, {input,...helpers}),
 });
 
 test('durable and compatibility requests carry mode, full inventory and selected workspace rows', async () => {

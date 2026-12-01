@@ -285,8 +285,25 @@ class AutoMappingProxyClient:
         if self._trusted_resolution_plan(req):
             return req
         if req.meta.get("auto_map_resolution_mode") is not None:
+            graph = req.context.relation_graph
+            if graph is not None and project_attributes is not None:
+                from app.core.mapping_sql import MappingSqlService
+                req = req.model_copy(update={"context": req.context.model_copy(update={
+                    "relation_graph": MappingSqlService.with_project_values(graph, project_attributes),
+                })})
             from app.core.automap_fast_context import hydrate_authored_cte_graph
-            req = hydrate_authored_cte_graph(req)
+            from app.core.sql_parser import AuthoredSqlPreparationError
+            from sqlglot.errors import SqlglotError
+            try:
+                req = hydrate_authored_cte_graph(req)
+            except AuthoredSqlPreparationError:
+                raise
+            except (SqlglotError, ValueError, KeyError) as exc:
+                raise AuthoredSqlPreparationError(
+                    "authored_cte_contract",
+                    "Auto-map could not match the saved CTE definitions with the current SQL. "
+                    "Review the CTEs in Select Tables and validate the source SQL before retrying.",
+                ) from exc
         req = self._accept_resolution(req)
         meta = req.meta
         mode = self._resolution_mode(req)
@@ -1126,6 +1143,10 @@ class AutoMappingProxyClient:
                     error = {"code": "AUTO_MAP_AUTHENTICATION_REQUIRED",
                         "message": "Your session expired. Sign in again to recover retained Auto-map results.",
                         "stage": "authentication", "trace_id": str(req.request_id)}
+                from app.core.sql_parser import AuthoredSqlPreparationError
+                if isinstance(exc, AuthoredSqlPreparationError):
+                    error = {"code": "AUTO_MAP_AUTHORED_SQL_INVALID", "message": str(exc),
+                             "stage": "preparation", "invariant": exc.code, "trace_id": str(req.request_id)}
                 from app.core.automap_batch import _FastInvariantError
                 if isinstance(exc, _FastInvariantError):
                     error = {"code": "AUTO_MAP_PREPARATION_INVALID",
@@ -4109,6 +4130,8 @@ class AutoMappingProxyClient:
                 req.request_id,
                 type(exc).__name__,
             )
+            from app.core.sql_parser import AuthoredSqlPreparationError
+            authored_error = isinstance(exc, AuthoredSqlPreparationError)
             yield emit(
                 "error",
                 {
@@ -4119,10 +4142,10 @@ class AutoMappingProxyClient:
                     "warnings": [],
                     "error": {
                         "type": "about:blank",
-                        "title": "Auto-map worker request failed",
-                        "status": 502,
-                        "detail": "The Auto-map worker could not complete the request.",
-                        "code": "AUTO_MAPPING_WORKER_ERROR",
+                        "title": "Auto-map preparation failed" if authored_error else "Auto-map worker request failed",
+                        "status": 422 if authored_error else 502,
+                        "detail": str(exc) if authored_error else "The Auto-map worker could not complete the request.",
+                        "code": "AUTO_MAP_AUTHORED_SQL_INVALID" if authored_error else "AUTO_MAPPING_WORKER_ERROR",
                     },
                     "message": "The Auto-map worker could not complete the request.",
                 },

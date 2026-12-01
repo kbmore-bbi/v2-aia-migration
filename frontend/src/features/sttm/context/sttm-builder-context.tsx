@@ -373,6 +373,7 @@ function criticalWorkspaceFingerprint(liveState: SttmBuilderState): string {
   return JSON.stringify({
     semantics: semanticWorkspaceFingerprint(state),
     outcome: state.autoMapOutcome ?? null,
+    unassignedSqlExpressions: state.unassignedSqlExpressions,
     sourceValidation: state.sourceValidation,
     validationValuesSignature: state.validationValuesSignature,
     rowValidations: state.mappings.map(row=>({id:row.id,validation:row.validation})),
@@ -442,6 +443,7 @@ function persistedWorkspaceSession(state: SttmBuilderState) {
     sourceGroupBySql: state.sourceGroupBySql,
     sourceOrderBySql: state.sourceOrderBySql,
     mappings: state.mappings,
+    unassignedSqlExpressions: state.unassignedSqlExpressions,
     sourceQueryModifiers: state.sourceQueryModifiers,
     selectedMappingIds: state.selectedMappingIds,
     mappingSql: state.mappingSql,
