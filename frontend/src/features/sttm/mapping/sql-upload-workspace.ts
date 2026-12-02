@@ -9,6 +9,7 @@ import type { SqlUploadResult } from "@/features/sttm/mapping/sql-bundle-review-
 import { relationAliasFor } from "@/features/sttm/mapping/relation-alias";
 import { sqlIdentifierKey, sqlIdentifierParts, sqlIdentifierSuffixMatches, renderSqlIdentifier } from "@/features/sttm/shared/sql-identifiers";
 import { scopedJoinEditing, type ScopedJoin } from '@/features/sttm/shared/scoped-join';
+import { projectValuePlaceholder } from '@/features/sttm/mapping/project-attribute-utils';
 
 const normalizeIdentifier = sqlIdentifierKey;
 
@@ -374,7 +375,7 @@ export function buildSqlUploadWorkspace(
       mappingMode: constantExpression ? "source" : isProjectAttribute ? "attribute" : isConstant ? "constant" : "source",
       constantValue:
         constantExpression ? null : isProjectAttribute
-          ? resolvedVariableValue
+          ? projectValuePlaceholder(variableName)
           : isConstant
             ? resolvedVariableValue ?? uploadedConstantValue(rawConstantValue)
             : null,

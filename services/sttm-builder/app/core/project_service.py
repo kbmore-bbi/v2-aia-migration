@@ -400,17 +400,33 @@ class ProjectService:
 
     def _actor_column_values(self, table_name: str, user_id: str | None) -> dict[str, str]:
         """Persist string identities without breaking older numeric metadata schemas."""
-        actor = str(user_id or "")
-        actor_type = self._column_type(table_name, "LAST_MODIFIED_BY")
-        is_numeric_column = actor_type.startswith(("NUMBER", "DECIMAL", "NUMERIC", "INT"))
-        is_numeric_actor = actor.lstrip("+-").isdigit()
         values = {
-            "LAST_MODIFIED_BY": (
-                self._quote_literal(actor) if not is_numeric_column or is_numeric_actor else "NULL"
-            ),
-            "ACTOR_USER_ID": self._quote_literal(actor),
+            "LAST_MODIFIED_BY": self._sql_for_actor_column(table_name, "LAST_MODIFIED_BY", user_id),
+            "ACTOR_USER_ID": self._quote_literal(str(user_id or "")),
         }
         return self._existing_column_exprs(table_name, values)
+
+    def _sql_for_actor_column(
+        self,
+        table_name: str,
+        column: str,
+        user_id: str | None,
+        numeric_user_id: str | None = None,
+    ) -> str:
+        """Write a username into text columns and a user id into numeric columns."""
+        column_type = self._column_type(table_name, column)
+        is_numeric = column_type.startswith(("NUMBER", "DECIMAL", "NUMERIC", "INT"))
+        candidates = (numeric_user_id, user_id) if is_numeric else (user_id, numeric_user_id)
+        for candidate in candidates:
+            actor = str(candidate or "").strip()
+            if not actor:
+                continue
+            if is_numeric:
+                if actor.lstrip("+-").isdigit():
+                    return actor
+                continue
+            return self._quote_text_for_column(table_name, column, actor)
+        return "NULL" if is_numeric else self._quote_literal("")
 
     def _existing_column_exprs(self, table_name: str, values: dict[str, str]) -> dict[str, str]:
         columns = self._table_columns(table_name)
@@ -3178,6 +3194,7 @@ class ProjectService:
         payload: STTMPublishRequest,
         *,
         user_id: str | None,
+        actor_user_id: str | None = None,
         actor_type: str = "user",
     ) -> STTMPublishResponse:
         if actor_type != "user":
@@ -3271,7 +3288,8 @@ class ProjectService:
             if sum(int(value) for value in changed.values() if isinstance(value, (int, float))) != 1:
                 raise ConflictError("The draft or published version changed during publication. Reload before publishing.")
             version_id, learning_job_id, learning_status = self._capture_publication(
-                sttm=sttm, payload=payload, user_id=user_id, snapshot_payload=snapshot_payload,
+                sttm=sttm, payload=payload, user_id=user_id, actor_user_id=actor_user_id,
+                snapshot_payload=snapshot_payload,
                 snapshot_id=snapshot_id, next_version=next_version,
                 semantic_bundle_id=semantic_bundle_id, semantic_bundle_hash=semantic_bundle_hash,
                 artifact_ids_json=artifact_ids_json, version_payload_json=version_payload_json,
@@ -3312,6 +3330,7 @@ class ProjectService:
 
     def _capture_publication(
         self, *, sttm: STTMRecord, payload: STTMPublishRequest, user_id: str | None,
+        actor_user_id: str | None = None,
         snapshot_payload: dict[str, Any], snapshot_id: str, next_version: int,
         semantic_bundle_id: str | None, semantic_bundle_hash: str | None,
         artifact_ids_json: str, version_payload_json: str, parsed_mapping_json: str, raw_mapping_sql: str,
@@ -3324,7 +3343,9 @@ class ProjectService:
                 "STTM_ID": self._quote_literal(sttm_id),
                 "VERSION_NUMBER": str(next_version),
                 "REVISION_NOTE": self._quote_literal(payload.revision_note or ""),
-                "PUBLISHED_BY": self._quote_literal(user_id or ""),
+                "PUBLISHED_BY": self._sql_for_actor_column(
+                    self._versions_table, "PUBLISHED_BY", user_id, actor_user_id,
+                ),
                 "SNAPSHOT_ID": self._quote_literal(snapshot_id or sttm.last_snapshot_id or ""),
                 "VERSION_PAYLOAD": ("PARSE_JSON(?)", [version_payload_json]),
                 "RAW_MAPPING_SQL": ("?", [raw_mapping_sql]),

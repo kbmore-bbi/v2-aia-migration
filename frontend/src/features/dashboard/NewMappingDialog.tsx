@@ -34,6 +34,7 @@ import sttmBuilderReducer, {
 } from "@/features/sttm/store/sttm-builder-slice";
 import { isConfirmedUploadRejection, observeSqlUpload, uploadRecoveryKey, readSqlUploadHandle, sqlUploadFingerprint } from "@/features/sttm/mapping/sql-upload-recovery";
 import { buildSqlUploadWorkspace } from "@/features/sttm/mapping/sql-upload-workspace";
+import { projectValuePlaceholder } from "@/features/sttm/mapping/project-attribute-utils";
 import type { ParsedSqlWorkspaceApplyPayload } from "@/features/sttm/types/sttm.types";
 import {
   SqlBundleReviewPanel,
@@ -706,13 +707,15 @@ export default function NewMappingDialog({
         if (mapping.mappingMode !== "attribute" || !mapping.attributeName) continue;
         const key = mapping.attributeName.toUpperCase();
         if (firmValues.has(key)) continue;
+        const binding = parsedBindings.find((item) => String(item.name || "").toUpperCase() === key);
+        if (binding?.resolved_value === null || binding?.resolved_value === undefined) continue;
         firmValues.set(key, {
           attribute_name: mapping.attributeName,
           attribute_type:
             !mapping.targetType || mapping.targetType.toUpperCase() === "TEXT"
               ? "VARCHAR"
               : mapping.targetType,
-          attribute_value: String(mapping.constantValue ?? ""),
+          attribute_value: String(binding.resolved_value),
         });
       }
       if (firmValues.size) {
@@ -738,7 +741,7 @@ export default function NewMappingDialog({
           const attribute = mapping.attributeName && valuesByName.get(mapping.attributeName.toUpperCase());
           if (!attribute) continue;
           mapping.attributeName = attribute.attribute_name;
-          mapping.constantValue = attribute.attribute_value ?? '';
+          mapping.constantValue = projectValuePlaceholder(attribute.attribute_name);
           mapping.sourceType = attribute.attribute_type || null;
         }
       }

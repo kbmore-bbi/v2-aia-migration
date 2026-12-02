@@ -19,7 +19,7 @@ import {
 import { firmValueConflictMessage, type HardcodedAttribute, type NewAttributeFormValues } from '@/features/attributes/attributes-data';
 import NewAttributeModal from '@/features/attributes/new-attribute-modal';
 import { createProjectAttribute, updateProjectAttribute, type ProjectAttributeRecord } from '@/services/projectService';
-import { toProjectAttributeSelectOptions, belongsToProject, filterAttributesForProject, liveFirmValueEditNotes, notifyProjectAttributesChanged, readFirmValueEdits, rememberFirmValueEdit, resolveMappedFirmValue } from './project-attribute-utils';
+import { toProjectAttributeSelectOptions, belongsToProject, filterAttributesForProject, liveFirmValueEditNotes, notifyProjectAttributesChanged, projectValuePlaceholder, readFirmValueEdits, rememberFirmValueEdit, resolveMappedFirmValue } from './project-attribute-utils';
 import { useProjectAttributes } from './use-project-attributes';
 import { AiaCheckbox } from '@/components/ui/aia-checkbox';
 import { AiaInput } from '@/components/ui/aia-input';
@@ -544,13 +544,13 @@ const SourceTargetAttributeMapping = () => {
           : null;
         if (attribute) {
           const nextName = attribute.attribute_name;
-          const nextValue = attribute.attribute_value ?? '';
+          const nextPlaceholder = projectValuePlaceholder(nextName);
           const nextType = attribute.attribute_type || null;
           if (row.attributeName !== nextName) {
             updates.attributeName = nextName;
           }
-          if ((row.constantValue ?? '') !== nextValue) {
-            updates.constantValue = nextValue;
+          if (nextPlaceholder && (row.constantValue ?? '') !== nextPlaceholder) {
+            updates.constantValue = nextPlaceholder;
           }
           if ((row.sourceType ?? null) !== nextType) {
             updates.sourceType = nextType;
@@ -1052,7 +1052,7 @@ const SourceTargetAttributeMapping = () => {
       withPreservedAutoMapConfidence(row, {
         mappingMode: "attribute",
         attributeName: record.attribute_name,
-        constantValue: record.attribute_value,
+        constantValue: projectValuePlaceholder(record.attribute_name),
         sourceColumn: null,
         sourceColumns: [],
         sourceType: record.attribute_type,
@@ -1671,7 +1671,7 @@ const SourceTargetAttributeMapping = () => {
                           mappingMode: "attribute",
                           attributeName: nextAttributeName || null,
                           selectedFirmValueNames: null,
-                          constantValue: selectedAttribute?.attribute_value ?? null,
+                          constantValue: projectValuePlaceholder(nextAttributeName),
                           sourceColumn: null,
                           sourceColumns: [],
                           sourceType: selectedAttribute?.attribute_type ?? null,

@@ -769,7 +769,13 @@ def publish_sttm(
     _require_publish(request)
     payload = _unwrap(body, STTMPublishRequest)
     try:
-        data = service.publish_sttm(sttm_id, payload, user_id=_user_id(request))
+        principal = get_current_principal(request)
+        data = service.publish_sttm(
+            sttm_id,
+            payload,
+            user_id=principal.snowflake_user or str(principal.user_id),
+            actor_user_id=str(principal.user_id),
+        )
     except SnowflakeQueryError as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
     if data.learning_job_id and data.learning_status in {"queued", "running"}:

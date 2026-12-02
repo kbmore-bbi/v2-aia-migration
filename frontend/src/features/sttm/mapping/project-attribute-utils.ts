@@ -256,6 +256,12 @@ export function isValuePlaceholder(value: string | null | undefined): boolean {
   return PLACEHOLDER_PATTERN.test(String(value ?? '').trim());
 }
 
+/** Placeholder publish expects on a Project Value row. The stored text stays on the firm value. */
+export function projectValuePlaceholder(name: string | null | undefined): string | null {
+  const trimmed = String(name ?? '').trim().replace(/^\$+/, '');
+  return trimmed ? `$${trimmed}` : null;
+}
+
 /** Named variables in executable SQL. Ignore comments and quoted text. */
 export function referencedSqlProjectValues(sql: string): string[] {
   const references = Array.from(sql.matchAll(SQL_PLACEHOLDER_SCAN), match => match[3]?.toUpperCase());
