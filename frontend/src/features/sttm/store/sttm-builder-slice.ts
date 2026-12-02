@@ -1916,6 +1916,7 @@ export type SttmBuilderState = {
   isPreProcessModalOpen: boolean;
   activeMappingId: string | null;
   pendingAiMappingReviews: PendingAiMappingReview[];
+  aiMappingReviewApplying?: "one" | "all" | null;
   autoMapStatusMessage: string | null;
   autoMapProcessingIds: string[];
   // Advisory only: mapped rows whose saved source relations were not resolvable
@@ -2396,6 +2397,7 @@ const initialLoadState: BuilderLoadState = {
   relationships: "idle",
   autoMap: "idle",
   chat: "idle",
+  derivedSources: "idle",
 };
 
 const initialErrorState: BuilderErrorState = {
@@ -2543,6 +2545,7 @@ const initialState: SttmBuilderState = {
   isPreProcessModalOpen: false,
   activeMappingId: null,
   pendingAiMappingReviews: [],
+  aiMappingReviewApplying: null,
   autoMapStatusMessage: null,
   autoMapProcessingIds: [],
   pendingSourceReconciliation: [],
@@ -6244,7 +6247,14 @@ export const sttmBuilderSlice = createSlice({
         state.targetDatabases = [];
       });
 
+    builder.addCase(fetchDerivedSources.pending, (state) => {
+      state.loadState.derivedSources = "loading";
+    });
+    builder.addCase(fetchDerivedSources.rejected, (state, action) => {
+      state.loadState.derivedSources = action.meta.condition ? "success" : "error";
+    });
     builder.addCase(fetchDerivedSources.fulfilled, (state, action) => {
+      state.loadState.derivedSources = "success";
       state.derivedSources = mergeDerivedSourceLists(
         state.derivedSources,
         action.payload.derivedSources.map((source: DerivedSource) => ({
@@ -6622,7 +6632,14 @@ export const sttmBuilderSlice = createSlice({
         state.errorState.autoMap = action.payload.errorMessage;
         state.autoMapStatusMessage = `Some targets could not complete · ${state.autoMapRun?.processedTargetNames?.length??0}/${state.autoMapRun?.targetNames?.length??action.payload.totalCount} targets processed. Completed proposals are retained.`;
       })
+      .addCase(acceptPendingAiMappingReviews.pending, (state, action) => {
+        state.aiMappingReviewApplying = action.meta.arg?.all ? "all" : "one";
+      })
+      .addCase(acceptPendingAiMappingReviews.fulfilled, (state) => {
+        state.aiMappingReviewApplying = null;
+      })
       .addCase(acceptPendingAiMappingReviews.rejected, (state, action) => {
+        state.aiMappingReviewApplying = null;
         state.errorState.autoMap = typeof action.payload === "string" ? action.payload : "Could not verify project Values; proposals were retained.";
       })
       .addCase(runAutoMap.pending, (state, action) => {

@@ -9,6 +9,7 @@ import {
   AiaInput,
   AiaSelect,
   AiaStack,
+  useAiaAssistantDock,
 } from "@/components/ui";
 import { AiaText } from "@/components/ui/aia-text";
 import { AddRoundedIcon, CloseOutlinedIcon, LockOutlinedIcon } from "@/utils/icons";
@@ -369,6 +370,7 @@ export default function NewAttributeModal({
     }
   };
 
+  const { dockWidth: assistantDockWidth } = useAiaAssistantDock();
   if (!open) {
     return null;
   }
@@ -384,6 +386,7 @@ export default function NewAttributeModal({
       sx={{
         position: "fixed",
         inset: 0,
+        right: assistantDockWidth ? `${assistantDockWidth}px` : 0,
         zIndex: 1400,
         display: "flex",
         alignItems: "center",

@@ -33,6 +33,7 @@ import {
     deriveSessionTitle,
     type StoredChatSession,
 } from '@/features/ai-agent/ai-chat-session-utils';
+import { AiaAssistantDockContext, type AiaAssistantDockState } from '@/components/ui/aia-assistant-dock';
 import { authService } from '@/services/authService';
 import { cacheRevision } from '@/services/session-cache-scope';
 import { useSttmBuilderContext } from '@/features/sttm/context/sttm-builder-context';
@@ -48,6 +49,7 @@ type AiChatLayoutContextValue = {
     sessions: StoredChatSession[];
     historyLoading: boolean;
     historyError: string | null;
+    sessionLoading: boolean;
     activeSessionId: string | null;
     selectedRecommendationId: string | null;
     resolvedRecommendationIds: ReadonlySet<string>;
@@ -101,6 +103,8 @@ export function AiChatLayoutProvider({ children }: { children: ReactNode }) {
     const [historyLoading, setHistoryLoading] = useState(true);
     const [historyError, setHistoryError] = useState<string | null>(null);
     const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
+    const [sessionLoading, setSessionLoading] = useState(false);
+    const sessionLoadRequestRef = useRef(0);
     const [selectedRecommendationId, setSelectedRecommendationId] = useState<string | null>(null);
     const [resolvedRecommendationIds, setResolvedRecommendationIds] = useState<Set<string>>(
         () => new Set(),
@@ -403,6 +407,8 @@ export function AiChatLayoutProvider({ children }: { children: ReactNode }) {
     }, []);
 
     const handleNewChat = useCallback(() => {
+        sessionLoadRequestRef.current += 1;
+        setSessionLoading(false);
         upsertCurrentSession();
         setActiveSessionId(null);
         resetChatSession();
@@ -481,6 +487,8 @@ export function AiChatLayoutProvider({ children }: { children: ReactNode }) {
     const handleSelectSession = useCallback(
         (session: StoredChatSession) => {
             setActiveSessionId(session.id);
+            const requestId = ++sessionLoadRequestRef.current;
+            setSessionLoading(false);
             if (session.mode === 'deep' && session.backendConversationId) {
                 setPanelView('chat');
                 window.dispatchEvent(new CustomEvent('aia:restore-assistant-conversation', {
@@ -492,7 +500,9 @@ export function AiChatLayoutProvider({ children }: { children: ReactNode }) {
                 detail: { mode: 'quick' },
             }));
             if (session.mode === 'quick' && session.backendConversationId && session.messages.length === 0) {
+                setSessionLoading(true);
                 void fetchAssistantConversation(session.backendConversationId).then((detail) => {
+                    if (sessionLoadRequestRef.current !== requestId) return;
                     restoreChatSession({
                         messages: detail.turns
                             .filter((turn) => turn.role === 'user' || turn.role === 'assistant')
@@ -503,6 +513,12 @@ export function AiChatLayoutProvider({ children }: { children: ReactNode }) {
                             })),
                         logicalConversationId: session.logicalConversationId ?? session.backendConversationId ?? null,
                     });
+                }).catch((error) => {
+                    if (sessionLoadRequestRef.current !== requestId) return;
+                    console.error('Failed to load assistant conversation', error);
+                    resetChatSession();
+                }).finally(() => {
+                    if (sessionLoadRequestRef.current === requestId) setSessionLoading(false);
                 });
                 setPanelView('chat');
                 return;
@@ -513,7 +529,7 @@ export function AiChatLayoutProvider({ children }: { children: ReactNode }) {
             });
             setPanelView('chat');
         },
-        [restoreChatSession],
+        [resetChatSession, restoreChatSession],
     );
 
     const handleDeleteSession = useCallback(async (session: StoredChatSession) => {
@@ -675,6 +691,7 @@ export function AiChatLayoutProvider({ children }: { children: ReactNode }) {
             sessions,
             historyLoading,
             historyError,
+            sessionLoading,
             activeSessionId,
             selectedRecommendationId,
             resolvedRecommendationIds,
@@ -718,6 +735,7 @@ export function AiChatLayoutProvider({ children }: { children: ReactNode }) {
             sessions,
             historyLoading,
             historyError,
+            sessionLoading,
             activeSessionId,
             selectedRecommendationId,
             resolvedRecommendationIds,
@@ -756,7 +774,16 @@ export function AiChatLayoutProvider({ children }: { children: ReactNode }) {
         ],
     );
 
-    return <AiChatLayoutContext.Provider value={value}>{children}</AiChatLayoutContext.Provider>;
+    const dockValue = useMemo<AiaAssistantDockState>(() => {
+        const docked = isOpen && !isFullscreen;
+        return { open: docked, dockWidth: docked && !isMobile && !isTablet ? effectiveSidebarWidth : 0 };
+    }, [isOpen, isFullscreen, isMobile, isTablet, effectiveSidebarWidth]);
+
+    return (
+        <AiChatLayoutContext.Provider value={value}>
+            <AiaAssistantDockContext.Provider value={dockValue}>{children}</AiaAssistantDockContext.Provider>
+        </AiChatLayoutContext.Provider>
+    );
 }
 
 export function useAiChatLayout() {

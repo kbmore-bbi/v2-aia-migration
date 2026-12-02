@@ -1132,6 +1132,7 @@ export default function AIAgentPanel({
     dismissPendingDerivedSourceDraft,
     applyPendingAiMappingReview,
     skipPendingAiMappingReview,
+    aiMappingReviewApplying,
     mappingCount,
     openPendingDerivedSourceDraft,
     pendingDerivedSourceDraft,
@@ -1190,6 +1191,7 @@ export default function AIAgentPanel({
     agentPageProjectId,
     sessions,
     activeSessionId,
+    sessionLoading,
   } = useAiChatLayout();
   const pathname = usePathname();
   const [draft, setDraft] = useState("");
@@ -1273,6 +1275,8 @@ export default function AIAgentPanel({
   const [publishBusy, setPublishBusy] = useState(false);
   const [publishMessage, setPublishMessage] = useState<{ ok: boolean; text: string } | null>(null);
   const [reviewDecisionBusy, setReviewDecisionBusy] = useState(false);
+  const [restoringConversation, setRestoringConversation] = useState(false);
+  const restoreSequenceRef = useRef(0);
   const reviewAnswerInFlight = useRef(false);
   const lastQuestionIdRef = useRef<string | null>(null);
   const [pendingDeepMessages, setPendingDeepMessages] = useState<PendingDeepMessage[]>([]);
@@ -1871,6 +1875,7 @@ export default function AIAgentPanel({
         break;
 
       case 'session.restored': {
+        setRestoringConversation(false);
         animateMigrationAgentMessagesRef.current = false;
         const restoredPlanEvent = message.data?.current_plan;
         if (restoredPlanEvent && typeof restoredPlanEvent === 'object') {
@@ -2336,6 +2341,8 @@ export default function AIAgentPanel({
   useEffect(() => {
     if (observedNewChatVersionRef.current === newChatVersion) return;
     observedNewChatVersionRef.current = newChatVersion;
+    restoreSequenceRef.current += 1;
+    setRestoringConversation(false);
     if (migrationAgentState.isActive) startNewMigrationAgentChat();
   }, [migrationAgentState.isActive, newChatVersion, startNewMigrationAgentChat]);
 
@@ -2354,6 +2361,8 @@ export default function AIAgentPanel({
       setPlanSidebarOpen(false);
       setSqlArtifact(null);
       setPendingPlanOffer(null);
+      setRestoringConversation(true);
+      const restoreSequence = ++restoreSequenceRef.current;
       setMigrationAgentState((previous) => ({
         ...initialMigrationAgentState,
         isActive: true,
@@ -2371,6 +2380,8 @@ export default function AIAgentPanel({
           isConnecting: false,
           error: error instanceof Error ? error.message : 'Failed to restore conversation',
         }));
+      }).finally(() => {
+        if (restoreSequenceRef.current === restoreSequence) setRestoringConversation(false);
       });
     };
     window.addEventListener('aia:restore-assistant-conversation', restore);
@@ -3535,7 +3546,16 @@ export default function AIAgentPanel({
           </AiaStack>
         ) : null}
         {/* Migration Agent Mode Messages */}
-        {migrationAgentState.isActive ? (
+        {restoringConversation || sessionLoading ? (
+          <AiaStack
+            role="status"
+            spacing={1.25}
+            sx={{ flex: 1, width: "100%", alignItems: "center", justifyContent: "center", py: 6, color: "#64748b" }}
+          >
+            <AiaCircularProgress size={28} sx={{ color: "var(--aia-button-color)" }} />
+            <AiaText sx={{ fontSize: 13 }}>Loading conversation...</AiaText>
+          </AiaStack>
+        ) : migrationAgentState.isActive ? (
           <>
             {!hideComposer && groupedMigrationAgentMessages.length === 0 && !migrationAgentState.isRunning ? (
               <AiaBox
@@ -4265,19 +4285,23 @@ export default function AIAgentPanel({
                 size="small"
                 variant="contained"
                 onClick={applyPendingAiMappingReview}
+                disabled={!!aiMappingReviewApplying}
+                startIcon={aiMappingReviewApplying ? <AiaCircularProgress size={14} color="inherit" /> : undefined}
                 sx={{
                   textTransform: "none",
                   borderRadius: "999px",
                   boxShadow: "none",
                   backgroundColor: "#1d4ed8",
                   "&:hover": { backgroundColor: "#1e40af", boxShadow: "none" },
+                  "&.Mui-disabled": { backgroundColor: "#1d4ed8", color: "#fff", opacity: 0.7 },
                 }}
               >
-                Apply Changes
+                {aiMappingReviewApplying ? "Applying..." : "Apply Changes"}
               </AiaButton>
               <AiaButton
                 size="small"
                 variant="outlined"
+                disabled={!!aiMappingReviewApplying}
                 onClick={() =>
                   setDraft(
                     isTransformationReview
@@ -4296,6 +4320,7 @@ export default function AIAgentPanel({
                 size="small"
                 variant="text"
                 onClick={skipPendingAiMappingReview}
+                disabled={!!aiMappingReviewApplying}
                 sx={{ textTransform: "none", color: "#64748b" }}
               >
                 Dismiss

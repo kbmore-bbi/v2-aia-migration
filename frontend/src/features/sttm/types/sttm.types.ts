@@ -320,6 +320,7 @@ export type BuilderLoadState = {
   relationships: LoadStatus;
   autoMap: LoadStatus;
   chat: LoadStatus;
+  derivedSources?: LoadStatus;
 };
 
 export type BuilderErrorState = {
@@ -541,6 +542,7 @@ export type SttmBuilderContextValue = {
   isPreProcessModalOpen: boolean;
   activeMappingId: string | null;
   pendingAiMappingReviews: PendingAiMappingReview[];
+  aiMappingReviewApplying: "one" | "all" | null;
   pendingSourceReconciliation: string[];
   
   // Mapping actions

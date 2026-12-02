@@ -394,6 +394,7 @@ function BuilderLayoutShell({ children }: { children: ReactNode }) {
       </div>
       <AiaDialog
         open={semanticPrepState.open}
+        disableEnforceFocus={false}
         onClose={() => {
           // While loading, swallow backdrop clicks and Escape so the transition
           // stays blocking until navigation completes.

@@ -2,7 +2,7 @@
 import axios from "axios";
 import { Tab, Tabs } from "@mui/material";
 import { SqlEditor } from "@/components/sql";
-import { AiaBox, AiaButton, AiaIconButton, AiaSelect, AiaStack } from '@/components/ui';
+import { AiaBox, AiaButton, AiaIconButton, AiaSelect, AiaStack, useAiaAssistantDock } from '@/components/ui';
 import { AiaInput } from '@/components/ui/aia-input';
 import { AiaText } from '@/components/ui/aia-text';
 import { useEffect, useMemo, useRef, useState } from "react";
@@ -884,6 +884,7 @@ export default function NewMappingDialog({
     onClose();
   };
 
+  const { dockWidth: assistantDockWidth } = useAiaAssistantDock();
   if (!open) {
     return (
       <>
@@ -921,6 +922,7 @@ export default function NewMappingDialog({
         sx={{
           position: "fixed",
           inset: 0,
+          right: assistantDockWidth ? `${assistantDockWidth}px` : 0,
           zIndex: 1400,
           px: { xs: 1, sm: 2 },
           py: { xs: 1, sm: 2 },

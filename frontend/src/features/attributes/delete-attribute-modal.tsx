@@ -4,6 +4,7 @@ import {
   AiaBox,
   AiaButton,
   AiaIconButton,
+  useAiaAssistantDock,
 } from "@/components/ui";
 import { AiaText } from "@/components/ui/aia-text";
 import { CloseOutlinedIcon } from "@/utils/icons";
@@ -53,6 +54,7 @@ export default function DeleteAttributeModal({
   onConfirm,
 }: DeleteAttributeModalProps) {
   const hasResult = Boolean(result && (result.deletedNames.length || result.blockedMessages.length));
+  const { dockWidth: assistantDockWidth } = useAiaAssistantDock();
   if (!open || (attributes.length === 0 && !hasResult)) {
     return null;
   }
@@ -74,6 +76,7 @@ export default function DeleteAttributeModal({
       sx={{
         position: "fixed",
         inset: 0,
+        right: assistantDockWidth ? `${assistantDockWidth}px` : 0,
         zIndex: 1400,
         display: "flex",
         alignItems: "center",

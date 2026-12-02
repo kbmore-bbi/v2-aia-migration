@@ -853,6 +853,21 @@ export default function DataSelectionPanel() {
             );
           })}
         </>
+      ) : loadState.derivedSources === "loading" || loadState.derivedSources === "idle" ? (
+        <AiaBox sx={{ display: "flex", alignItems: "center", gap: 1, px: 1, py: 0.75 }}>
+          <AiaCircularProgress size={18} />
+          <AiaText sx={sttmSidebarBodyTextMutedSx}>Loading CTEs...</AiaText>
+        </AiaBox>
+      ) : loadState.derivedSources === "error" ? (
+        <AiaText
+          sx={{
+            ...sttmSidebarBodyTextMutedSx,
+            px: 1,
+            py: 0.5,
+          }}
+        >
+          Unable to load CTEs. Please try again.
+        </AiaText>
       ) : (
         <AiaText
           sx={{

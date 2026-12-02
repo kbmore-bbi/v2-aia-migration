@@ -1,7 +1,7 @@
 "use client";
 import {scopedStorageKey} from '@/services/session-cache-scope';
 import ProjectDescription from "./project-description";
-import { AiaBox, AiaButton, AiaIconButton, AiaSelect, AiaStack, AiaInput } from '@/components/ui';
+import { AiaBox, AiaButton, AiaIconButton, AiaSelect, AiaStack, AiaInput, useAiaAssistantDock } from '@/components/ui';
 import { AiaText } from '@/components/ui/aia-text';
 
 import { useEffect, useMemo, useState } from "react";
@@ -186,6 +186,7 @@ export default function NewProjectModal({ open, onClose, onCreate, availableProj
     }
   };
 
+  const { dockWidth: assistantDockWidth } = useAiaAssistantDock();
   if (!open) {
     return null;
   }
@@ -206,6 +207,7 @@ export default function NewProjectModal({ open, onClose, onCreate, availableProj
       sx={{
         position: "fixed",
         inset: 0,
+        right: assistantDockWidth ? `${assistantDockWidth}px` : 0,
         zIndex: 1400,
         px: 2,
         py: 4,

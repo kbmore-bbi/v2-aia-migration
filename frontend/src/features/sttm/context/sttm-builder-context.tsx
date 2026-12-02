@@ -2097,6 +2097,7 @@ export function SttmBuilderProvider({
       isPreProcessModalOpen: state.isPreProcessModalOpen,
       activeMappingId: state.activeMappingId,
       pendingAiMappingReviews: state.pendingAiMappingReviews,
+      aiMappingReviewApplying: state.aiMappingReviewApplying ?? null,
       
       // UI Mapping actions
       applySemanticRefresh: (payload) => dispatch(applySemanticRefreshAction(payload)),
