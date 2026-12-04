@@ -848,6 +848,31 @@ export async function upsertProjectAttributes(
   return result;
 }
 
+export type ProjectAttributeUsages = {
+  attribute_id: string;
+  attribute_name: string;
+  mappings: string[];
+  custom_rules: string[];
+};
+
+/** Mappings and custom rules in the project that use this firm value by name. */
+export async function getProjectAttributeUsages(
+  projectId: string,
+  attributeId: string,
+  signal?: AbortSignal,
+): Promise<ProjectAttributeUsages> {
+  const result = await getApiData<Partial<ProjectAttributeUsages>>(
+    API_ROUTES.projects.attributeUsages(projectId, attributeId),
+    { signal, skipGlobalError: true, timeout: 30000, headers: { "Cache-Control": "no-cache" } },
+  );
+  return {
+    attribute_id: result.attribute_id ?? attributeId,
+    attribute_name: result.attribute_name ?? "",
+    mappings: result.mappings ?? [],
+    custom_rules: result.custom_rules ?? [],
+  };
+}
+
 export async function updateProjectAttribute(
   projectId: string,
   attributeId: string,

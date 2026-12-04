@@ -370,6 +370,7 @@ const SourceTargetAttributeMapping = () => {
     activeProjectId,
     activeProjectName,
     activeSttmId,
+    activeSttmName,
     mappingSql,
     flushWorkspace,
     getWorkspaceSnapshot,
@@ -496,14 +497,23 @@ const SourceTargetAttributeMapping = () => {
     };
   }, []);
   const [createdFirmValues, setCreatedFirmValues] = useState<ProjectAttributeRecord[]>([]);
+  // Firm values saved here, shown until the next reload of the list brings the saved
+  // value back, so the old value never reappears in between.
+  const [savedFirmValues, setSavedFirmValues] = useState<Record<string, ProjectAttributeRecord>>({});
+  const [savedFirmValuesFor, setSavedFirmValuesFor] = useState(projectAttributes);
+  if (savedFirmValuesFor !== projectAttributes) {
+    setSavedFirmValuesFor(projectAttributes);
+    setSavedFirmValues({});
+  }
   const projectAttributesForActiveProject = useMemo(() => {
-    const loaded = filterAttributesForProject(projectAttributes, activeProjectId);
+    const loaded = filterAttributesForProject(projectAttributes, activeProjectId)
+      .map((item) => savedFirmValues[item.attribute_id] ?? item);
     const seen = new Set(loaded.map((item) => item.attribute_name.trim().toUpperCase()));
     const extras = createdFirmValues.filter(
       (item) => belongsToProject(item, activeProjectId) && !seen.has(item.attribute_name.trim().toUpperCase()),
     );
     return [...loaded, ...extras].sort((left, right) => left.attribute_name.localeCompare(right.attribute_name));
-  }, [activeProjectId, createdFirmValues, projectAttributes]);
+  }, [activeProjectId, createdFirmValues, projectAttributes, savedFirmValues]);
   const attributeOptions = useMemo(
     () => toProjectAttributeSelectOptions(projectAttributesForActiveProject),
     [projectAttributesForActiveProject],
@@ -1115,8 +1125,9 @@ const SourceTargetAttributeMapping = () => {
     setCreatedFirmValues((current) =>
       current.map((item) => (item.attribute_id === record.attribute_id ? record : item)),
     );
+    setSavedFirmValues((current) => ({ ...current, [record.attribute_id]: record }));
+    // The popup closes now; the list refreshes in the background.
     notifyProjectAttributesChanged(activeProjectId);
-    await reloadProjectAttributes();
   };
 
   const updateColumnFilter = (key: keyof MappingColumnFilters, value: string) => {
@@ -2169,6 +2180,15 @@ const SourceTargetAttributeMapping = () => {
           attributeValue: item.attribute_value,
         }))}
         ignoreFirmValueId={firmValueEdit?.attribute_id}
+        confirmUsage={
+          firmValueEdit && activeProjectId
+            ? {
+                projectId: activeProjectId,
+                attributeId: firmValueEdit.attribute_id,
+                currentMappingName: activeSttmName?.trim() || undefined,
+              }
+            : null
+        }
         onClose={() => {
           setFirmValueCreateRowId(null);
           setFirmValueEdit(null);

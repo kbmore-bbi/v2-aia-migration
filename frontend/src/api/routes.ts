@@ -56,6 +56,8 @@ export const API_ROUTES = {
       `/v1/projects/${encodeURIComponent(projectId)}/attributes/batch-upsert`,
     attribute: (projectId: string, attributeId: string) =>
       `/v1/projects/${encodeURIComponent(projectId)}/attributes/${encodeURIComponent(attributeId)}`,
+    attributeUsages: (projectId: string, attributeId: string) =>
+      `/v1/projects/${encodeURIComponent(projectId)}/attributes/${encodeURIComponent(attributeId)}/usages`,
     importAttributes: (projectId: string) =>
       `/v1/projects/${encodeURIComponent(projectId)}/attributes/import`,
     precedentLinks: (projectId: string) => `/v1/projects/${encodeURIComponent(projectId)}/precedent-links`,

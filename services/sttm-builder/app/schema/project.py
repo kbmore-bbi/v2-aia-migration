@@ -216,6 +216,15 @@ class ProjectCustomRuleRecord(BaseModel):
     reused: bool = False
 
 
+class ProjectAttributeUsages(BaseModel):
+    """Where a firm value is used in its project, by name."""
+
+    attribute_id: str
+    attribute_name: str
+    mappings: list[str] = Field(default_factory=list)
+    custom_rules: list[str] = Field(default_factory=list)
+
+
 class ProjectAttributeRecord(BaseModel):
     attribute_id: str
     project_id: str

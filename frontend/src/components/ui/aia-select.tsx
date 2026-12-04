@@ -212,14 +212,16 @@ const AiaSelect = ({
       value={value}
       label={label || undefined}
       onChange={handleChange}
-      {...(onEditOption ? { open: menuOpen } : {})}
+      // Always controlled: MUI fixes controlled vs uncontrolled on first render, and the
+      // edit buttons (which must close the list themselves) can arrive after that.
+      open={menuOpen}
       onOpen={() => {
-        if (onEditOption) setMenuOpen(true);
+        setMenuOpen(true);
         if (searchable) setSearch('');
         onOpen?.();
       }}
       onClose={() => {
-        if (onEditOption) setMenuOpen(false);
+        setMenuOpen(false);
         if (searchable) setSearch('');
       }}
       disabled={disabled}
@@ -320,7 +322,10 @@ const AiaSelect = ({
                   event.preventDefault();
                   event.stopPropagation();
                   setMenuOpen(false);
-                  onEditOption(opt.value);
+                  // Open the editor after the list has closed, so the list never
+                  // waits on (or sits over) the edit dialog.
+                  const editedValue = opt.value;
+                  window.setTimeout(() => onEditOption(editedValue), 0);
                 }}
                 style={{
                   marginLeft: 8,

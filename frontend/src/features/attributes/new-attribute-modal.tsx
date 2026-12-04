@@ -1,7 +1,7 @@
 "use client";
 /* eslint-disable react-hooks/set-state-in-effect -- Form state must hydrate when edit-modal inputs change. */
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   AiaBox,
   AiaButton,
@@ -13,6 +13,8 @@ import {
 } from "@/components/ui";
 import { AiaText } from "@/components/ui/aia-text";
 import { AddRoundedIcon, CloseOutlinedIcon, LockOutlinedIcon } from "@/utils/icons";
+import { getProjectAttributeUsages } from "@/services/projectService";
+import FirmValueUsageConfirm, { type FirmValueUsageState } from "./firm-value-usage-confirm";
 
 import {
   ATTRIBUTE_TYPE_OPTIONS,
@@ -44,6 +46,11 @@ type NewAttributeModalProps = {
   existingFirmValues?: FirmValueIdentity[];
   ignoreFirmValueId?: string;
   onClose: () => void;
+  /**
+   * Edit mode: before saving, list where the firm value is used in its project and ask
+   * the user to confirm, since the new value applies everywhere it is used.
+   */
+  confirmUsage?: { projectId: string; attributeId: string; currentMappingName?: string } | null;
   onSubmit: (values: NewAttributeFormValues[]) => void | Promise<void>;
 };
 
@@ -178,6 +185,7 @@ export default function NewAttributeModal({
   ignoreFirmValueId,
   onClose,
   onSubmit,
+  confirmUsage = null,
 }: NewAttributeModalProps) {
   const isEdit = mode === "edit";
   const [attributeName, setAttributeName] = useState("");
@@ -190,11 +198,28 @@ export default function NewAttributeModal({
   const [submitAttempted, setSubmitAttempted] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [usage, setUsage] = useState<FirmValueUsageState | null>(null);
+  // Fill the form once per opening (or when a different firm value is opened). Callers
+  // pass a new initialValues object on every render; refilling then would throw away
+  // what the user has typed.
+  const filledFor = useRef<string | null>(null);
+  // Each usage check gets a number; a check that was cancelled (or replaced) is ignored when it returns.
+  const usageRequest = useRef(0);
+  const fillKey = isEdit && initialValues
+    ? `edit:${initialValues.id ?? initialValues.attributeName}`
+    : "create";
 
   useEffect(() => {
     if (!open) {
+      filledFor.current = null;
+      usageRequest.current += 1;
+      setUsage(null);
       return;
     }
+    if (filledFor.current === fillKey) {
+      return;
+    }
+    filledFor.current = fillKey;
     setSubmitError(null);
     setIsSubmitting(false);
     setSubmitAttempted(false);
@@ -210,7 +235,7 @@ export default function NewAttributeModal({
     setAttributeValue("");
     setAttributeNameTouched(false);
     setRows(Array.from({ length: CREATE_ROW_COUNT }, emptyDraftRow));
-  }, [open, isEdit, initialValues]);
+  }, [open, isEdit, initialValues, fillKey]);
 
   const attributeNameError = useMemo(
     () => (attributeNameTouched ? getAttributeNameValidationError(attributeName) : null),
@@ -310,7 +335,26 @@ export default function NewAttributeModal({
     onClose();
   };
 
-  const handleSubmit = async () => {
+  const closeUsageConfirm = () => {
+    usageRequest.current += 1;
+    setUsage(null);
+  };
+  const askToConfirmUsage = () => {
+    if (!confirmUsage) return;
+    const request = ++usageRequest.current;
+    setUsage({ status: "loading" });
+    getProjectAttributeUsages(confirmUsage.projectId, confirmUsage.attributeId)
+      .then((result) => {
+        if (request === usageRequest.current) {
+          setUsage({ status: "ready", mappings: result.mappings, customRules: result.custom_rules });
+        }
+      })
+      .catch(() => {
+        if (request === usageRequest.current) setUsage({ status: "error" });
+      });
+  };
+
+  const handleSubmit = async (confirmed = false) => {
     if (isSubmitting) {
       return;
     }
@@ -319,6 +363,12 @@ export default function NewAttributeModal({
       if (!editCanSubmit || !attributeType) {
         return;
       }
+      // First Save: show where the value is used; the confirm button saves.
+      if (confirmUsage && !confirmed) {
+        askToConfirmUsage();
+        return;
+      }
+      closeUsageConfirm();
       setSubmitError(null);
       setIsSubmitting(true);
       try {
@@ -394,8 +444,8 @@ export default function NewAttributeModal({
         p: 2,
       }}
     >
+      {/* Backdrop: clicking it does not close the popup, so typed values are not lost. */}
       <AiaBox
-        onClick={handleClose}
         sx={{
           position: "absolute",
           inset: 0,
@@ -703,6 +753,17 @@ export default function NewAttributeModal({
           </AiaButton>
         </AiaBox>
       </AiaBox>
+      <FirmValueUsageConfirm
+        open={Boolean(usage)}
+        attributeName={attributeName.trim()}
+        projectName={projectName}
+        usage={usage ?? { status: "loading" }}
+        currentMappingName={confirmUsage?.currentMappingName}
+        onCancel={closeUsageConfirm}
+        onConfirm={() => {
+          void handleSubmit(true);
+        }}
+      />
     </AiaBox>
   );
 }

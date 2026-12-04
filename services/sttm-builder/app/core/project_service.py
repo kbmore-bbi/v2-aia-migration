@@ -28,6 +28,7 @@ from app.core.target_mapping_patterns import TargetMappingPatternService
 from app.core.mapping_contracts import column_identity, optional_identifier, semantic_column_profiles, published_expression
 from app.schema.common import TableRef
 from app.schema.project import (
+    ProjectAttributeUsages,
     ProjectOption,
     STTMListItem,
     STTMPageResponse,
@@ -1845,10 +1846,35 @@ class ProjectService:
 
     def _firm_value_usage_names(self, project_id: str, attribute_name: str) -> list[str]:
         """Mappings and custom rules in this project that still use this firm value by name."""
+        mappings, rules = self._firm_value_usage_entries(project_id, attribute_name, limit=5)
+        return (mappings + [f"custom rule {rule}" for rule in rules])[:5]
+
+    def project_attribute_usages(self, project_id: str, attribute_id: str) -> ProjectAttributeUsages | None:
+        """Every mapping and custom rule in the project that uses this firm value by name."""
+        self.ensure_storage_exists()
+        current = next(
+            (item for item in self.list_project_attributes(project_id) if item.attribute_id == attribute_id),
+            None,
+        )
+        if current is None:
+            return None
+        mappings, rules = self._firm_value_usage_entries(project_id, current.attribute_name, limit=None)
+        return ProjectAttributeUsages(
+            attribute_id=current.attribute_id,
+            attribute_name=current.attribute_name,
+            mappings=mappings,
+            custom_rules=rules,
+        )
+
+    def _firm_value_usage_entries(
+        self, project_id: str, attribute_name: str, *, limit: int | None
+    ) -> tuple[list[str], list[str]]:
+        """Mapping names and custom rule names that use this firm value, up to ``limit`` in total."""
         name = str(attribute_name or "").strip()
         if not name:
-            return []
+            return [], []
         found: list[str] = []
+        rules_found: list[str] = []
         pattern = self._firm_value_placeholder_pattern(name)
         mapping_rows = self._session.sql(
             f"""
@@ -1886,7 +1912,7 @@ class ProjectService:
             if uses_attribute or uses_placeholder:
                 if sttm_name not in found:
                     found.append(sttm_name)
-            if len(found) >= 5:
+            if limit is not None and len(found) >= limit:
                 break
         try:
             rules_table = self._qualified_name(self._settings.snowflake_project_custom_rules_table)
@@ -1904,14 +1930,13 @@ class ProjectService:
                 expression = str(values.get("EXPRESSION") or "")
                 if re.search(pattern, expression, flags=re.IGNORECASE):
                     rule_name = str(values.get("RULE_NAME") or "").strip() or "a custom rule"
-                    label = f"custom rule {rule_name}"
-                    if label not in found:
-                        found.append(label)
-                if len(found) >= 5:
+                    if rule_name not in rules_found:
+                        rules_found.append(rule_name)
+                if limit is not None and len(found) + len(rules_found) >= limit:
                     break
         except Exception:
             pass
-        return found
+        return found, rules_found
 
     def delete_project_attribute(self, project_id: str, attribute_id: str, *, user_id: str | None) -> None:
         self.ensure_storage_exists()

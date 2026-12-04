@@ -19,6 +19,7 @@ from app.core.project_service import ProjectService
 from app.core.read_cache import invalidate_read_cache, read_through
 from app.schema.contracts import ApiActor, ApiRequestEnvelope, ApiResponseEnvelope, build_response_envelope
 from app.schema.project import (
+    ProjectAttributeUsages,
     STTMPageResponse,
     ProjectsSummaryTotals,
     MappingPrecedentLinkRecord,
@@ -400,6 +401,32 @@ def upsert_project_attributes(
         actor=_actor_from_request(request),
         context={"project_id": project_id},
         data=service.upsert_project_attributes(project_id, payload, user_id=_user_id(request)),
+    )
+
+
+@router.get(
+    "/projects/{project_id}/attributes/{attribute_id}/usages",
+    response_model=ApiResponseEnvelope[ProjectAttributeUsages],
+)
+def list_project_attribute_usages(
+    request: Request,
+    project_id: str,
+    attribute_id: str,
+    response: Response,
+    service: Annotated[ProjectService, Depends(get_project_service)],
+) -> ApiResponseEnvelope[ProjectAttributeUsages]:
+    """Mappings and custom rules in this project that use the firm value, so a change can be confirmed."""
+    get_current_principal(request)
+    response.headers["Cache-Control"] = "no-store"
+    usages = service.project_attribute_usages(project_id, attribute_id)
+    if usages is None:
+        raise HTTPException(status_code=404, detail="Firm value not found in this project.")
+    return build_response_envelope(
+        operation="projects.attributes.usages",
+        request=request,
+        actor=_actor_from_request(request),
+        context={"project_id": project_id, "attribute_id": attribute_id},
+        data=usages,
     )
 
 
