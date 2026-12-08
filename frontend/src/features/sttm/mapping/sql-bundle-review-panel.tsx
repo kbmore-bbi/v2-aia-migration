@@ -456,7 +456,7 @@ export function SqlBundleReviewPanel({
         ))}
       </AiaBox>
 
-      <AiaBox sx={{ p: 1, bgcolor: "#f8fafc", borderRadius: 2 }}>
+      <AiaBox data-tour={TOUR_TARGETS.newMappingReviewExplanation} sx={{ p: 1, bgcolor: "#f8fafc", borderRadius: 2 }}>
         <AiaText sx={{ fontSize: 11.5, color: "#475569", lineHeight: 1.45 }}>
           {explanations?.overview ??
             "Deterministic SQL structure is ready. FIR semantic learning continues separately."}

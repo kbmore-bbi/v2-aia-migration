@@ -75,6 +75,9 @@ export const TOUR_TARGETS = {
 
   // New Mapping — review the uploaded file
   newMappingUploadSummary: "new-mapping-upload-summary",
+  newMappingUploadNotice: "new-mapping-upload-notice",
+  newMappingReviewExplanation: "new-mapping-review-explanation",
+  newMappingValueConflicts: "new-mapping-value-conflicts",
   newMappingViewSql: "new-mapping-view-sql",
   newMappingReviewCoverage: "new-mapping-review-coverage",
   newMappingReviewTables: "new-mapping-review-tables",

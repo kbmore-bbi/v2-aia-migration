@@ -29,8 +29,8 @@ const selectTablesAnchors = {
   'features/dashboard/NewMappingDialog.tsx':['newMappingBack','newMappingTableHints','newMappingProject','newMappingManualDetails',
     'newMappingProceed','newMappingCancel','newMappingExistingFilesTab','newMappingUploadNewFileTab','newMappingFilePanel',
     'newMappingBrowseFiles','newMappingUploadSummary','newMappingViewSql','newMappingContinueEditing','newMappingSubmitLearning',
-    'newMappingSqlEditor','newMappingWrapLines','newMappingSqlCopy','newMappingParseSql'],
-  'features/sttm/mapping/sql-bundle-review-panel.tsx':['newMappingReviewCoverage','newMappingReviewTables','newMappingReviewColumns',
+    'newMappingSqlEditor','newMappingWrapLines','newMappingSqlCopy','newMappingParseSql','newMappingUploadNotice','newMappingValueConflicts'],
+  'features/sttm/mapping/sql-bundle-review-panel.tsx':['newMappingReviewCoverage','newMappingReviewExplanation','newMappingReviewTables','newMappingReviewColumns',
     'newMappingReviewFirmValues','newMappingReviewRelationships','newMappingReviewDerivedSources','newMappingReviewKnowledgeGraph',
     'newMappingReviewBody'],
 };

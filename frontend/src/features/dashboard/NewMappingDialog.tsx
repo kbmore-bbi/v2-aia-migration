@@ -1235,7 +1235,7 @@ export default function NewMappingDialog({
                 </AiaStack>
               ) : (
                 <AiaStack spacing={2.5}>
-                  {learningNotice && <AiaText role="alert" sx={{ fontSize: 13, color: "#b45309" }}>{learningNotice}</AiaText>}
+                  {learningNotice && <AiaText role="alert" data-tour={TOUR_TARGETS.newMappingUploadNotice} sx={{ fontSize: 13, color: "#b45309" }}>{learningNotice}</AiaText>}
                   <AiaStack direction="row" spacing={1.5} data-tour={TOUR_TARGETS.newMappingUploadSummary}
                     sx={{ p: 2, borderRadius: "12px", bgcolor: "#f8fafc", border: "1px solid #e2e8f0", alignItems: "center" }}>
                     <AiaBox sx={{ flex: 1, minWidth: 0, overflowWrap: "anywhere" }}>
@@ -1279,7 +1279,7 @@ export default function NewMappingDialog({
                     />
                   ) : null}
                   {valueConflicts.length > 0 ? (
-                    <AiaBox sx={{ p: 2, border: "1px solid #cbd5e1", borderRadius: 2 }}>
+                    <AiaBox data-tour={TOUR_TARGETS.newMappingValueConflicts} sx={{ p: 2, border: "1px solid #cbd5e1", borderRadius: 2 }}>
                       <AiaText sx={{ fontWeight: 700 }}>Use existing or uploaded Firm Values?</AiaText>
                       <AiaText sx={{ fontSize: 12.5, overflowWrap: "anywhere", mt: 0.5 }}>
                         These selected values differ from the project: {valueConflicts.join(", ")}.
