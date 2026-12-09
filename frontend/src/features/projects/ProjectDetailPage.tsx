@@ -1,6 +1,7 @@
 "use client";
 /* eslint-disable react-hooks/set-state-in-effect -- Navigation and pagination state follow external route/filter state. */
-import { AiaBox, AiaButton, AiaIconButton, AiaMenu, AiaMenuItem, AiaPaper, AiaTooltip } from '@/components/ui';
+import { AiaBox, AiaButton, AiaIconButton, AiaLoadingOverlay, AiaMenu, AiaMenuItem, AiaPaper, AiaTooltip } from '@/components/ui';
+import { MODAL_ABOVE_AI_CHAT_Z_INDEX } from "@/features/ai-agent/ai-chat-layout-constants";
 import { AiaText } from '@/components/ui/aia-text';
 import { useEffect, useState } from "react";
 import CircularProgress from "@mui/material/CircularProgress";
@@ -458,6 +459,8 @@ export default function ProjectDetailPage({ projectId }: ProjectDetailPageProps)
         </AiaBox>
         ) : null}
       </AiaBox>
+
+      <AiaLoadingOverlay blocking zIndex={MODAL_ABOVE_AI_CHAT_Z_INDEX} open={isLoading} label="Loading project…" />
 
       {isOpening && (
         <AiaBox

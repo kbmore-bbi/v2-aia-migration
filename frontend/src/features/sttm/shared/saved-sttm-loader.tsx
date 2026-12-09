@@ -5,6 +5,7 @@ import { useParams } from "next/navigation";
 import { useAppDispatch, useAppSelector } from "@/store/hooks";
 import { openSttmFromBackend } from "@/features/sttm/store/sttm-builder-slice";
 import { AiaCircularProgress } from "@/components/ui";
+import { MODAL_ABOVE_AI_CHAT_Z_INDEX } from "@/features/ai-agent/ai-chat-layout-constants";
 
 export function SavedSttmLoader({ children }: { children: React.ReactNode }) {
   const params = useParams<{ id: string }>();
@@ -45,8 +46,8 @@ export function SavedSttmLoader({ children }: { children: React.ReactNode }) {
     );
   }
   if (!sttmId || status === "loading" || activeSttmId !== sttmId) {
-    // Covers the whole screen (header, sidebar and the AI Assistant button,
-    // which sits at 1350) so nothing can be clicked until the saved mapping has loaded.
+    // Covers the whole screen (header, sidebar and the AI Assistant button)
+    // so nothing can be clicked until the saved mapping has loaded.
     return (
       <div
         role="status"
@@ -54,7 +55,7 @@ export function SavedSttmLoader({ children }: { children: React.ReactNode }) {
         aria-live="polite"
         data-testid="saved-mapping-loader"
         className="fixed inset-0 flex flex-col items-center justify-center gap-3 text-sm text-slate-600"
-        style={{ zIndex: 1360, backgroundColor: "rgba(255, 255, 255, 0.7)", cursor: "wait" }}
+        style={{ zIndex: MODAL_ABOVE_AI_CHAT_Z_INDEX, backgroundColor: "rgba(255, 255, 255, 0.7)", cursor: "wait" }}
       >
         <AiaCircularProgress size={32} />
         Loading saved mapping…

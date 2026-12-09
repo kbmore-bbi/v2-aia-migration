@@ -2,6 +2,7 @@
 import {useEffect,useState} from 'react';
 import {Box,Typography,Paper,Table,TableHead,TableBody,TableRow,TableCell,TextField,Alert,Chip,Tabs,Tab,Button} from '@mui/material';
 import {AiaLoadingOverlay} from '@/components/ui';
+import { MODAL_ABOVE_AI_CHAT_Z_INDEX } from "@/features/ai-agent/ai-chat-layout-constants";
 import {authService} from '@/services/authService';
 import {getApiData,postEnvelopeData,buildApiEnvelope} from '@/api/axiosInstance';
 import {getAllProjectsSummary,invalidateProjectSummaries} from '@/services/projectService';
@@ -37,7 +38,7 @@ export default function ResourcesPage(){
   }catch(cause){setError(cause instanceof Error?cause.message:'Unable to restore this item.');}finally{setRestoring(null);}
  };
  return <Box sx={{p:4,overflow:'auto',width:'100%',position:'relative',bgcolor:'#f7f8fa'}}>
- <AiaLoadingOverlay open={loading} label="Loading projects and mappings…"/>
+ <AiaLoadingOverlay blocking zIndex={MODAL_ABOVE_AI_CHAT_Z_INDEX} open={loading} label="Loading projects and mappings…"/>
  <Typography variant="h5" sx={{fontWeight:700}}>Projects & Mappings</Typography><Typography sx={{mt:1,color:'#64748b'}}>Admin controls for keeping your workspace organized.</Typography>
  {error?<Alert severity="error" sx={{my:2}}>{error}</Alert>:null}
  {admin?<><Tabs value={view} onChange={(_,value)=>setView(value)} sx={{mt:2}}><Tab value="active" label="Active"/><Tab value="archived" label="Archived"/><Tab value="deleted" label="Deleted · 30 days"/></Tabs>

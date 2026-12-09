@@ -1,6 +1,7 @@
 "use client";
 /* eslint-disable react-hooks/set-state-in-effect -- Project loading state follows the remote request lifecycle. */
 import { AiaBox, AiaLoadingOverlay } from '@/components/ui';
+import { MODAL_ABOVE_AI_CHAT_Z_INDEX } from "@/features/ai-agent/ai-chat-layout-constants";
 
 import { useEffect, useMemo, useState } from "react";
 
@@ -339,7 +340,7 @@ export default function ProjectsPage() {
             inProgress={summary.inProgress}
           />
         )}
-        <AiaLoadingOverlay open={isLoadingProjects} label="Loading projects…" />
+        <AiaLoadingOverlay blocking zIndex={MODAL_ABOVE_AI_CHAT_Z_INDEX} open={isLoadingProjects} label="Loading projects…" />
       </AiaBox>
 
       <NewProjectModal
