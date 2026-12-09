@@ -661,16 +661,19 @@ export default function DataSelectionPanel() {
     );
   };
 
-  const visibleDerivedSources = derivedSources.filter((source) => {
-    if (cteProject !== "all" && (source.projectId || "shared") !== cteProject) return false;
-    if (!derivedSearchText.trim()) {
-      return true;
-    }
-    return (
-      matchesSearch(source.sourceName, derivedSearchText) ||
-      matchesSearch(source.purpose ?? "", derivedSearchText)
-    );
-  });
+  // CTEs already in CTE Sources come first; the rest keep their order.
+  const visibleDerivedSources = derivedSources
+    .filter((source) => {
+      if (cteProject !== "all" && (source.projectId || "shared") !== cteProject) return false;
+      if (!derivedSearchText.trim()) {
+        return true;
+      }
+      return (
+        matchesSearch(source.sourceName, derivedSearchText) ||
+        matchesSearch(source.purpose ?? "", derivedSearchText)
+      );
+    })
+    .sort((left, right) => Number(!!right.isSelected) - Number(!!left.isSelected));
 
   const renderDerivedSourcesContent = () => (
     <AiaBox sx={{ py: 0.5, px: 0.5, width: "100%", minWidth: 0, boxSizing: "border-box" }}>
