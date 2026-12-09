@@ -7,6 +7,7 @@ import { textStyleCssVars } from "@/config/typography-tokens";
 import { AppError } from "@/api/errors/app-error";
 import { authService, clearBrowserWorkbenchSession } from "@/services/authService";
 import { onSessionFailure } from "@/services/session-cache-scope";
+import { MODAL_ABOVE_AI_CHAT_Z_INDEX } from "@/features/ai-agent/ai-chat-layout-constants";
 
 type SessionStatus = "checking" | "ready" | "signed-out" | "denied" | "unavailable";
 
@@ -18,8 +19,9 @@ function isNotSignedIn(error: unknown) {
 }
 
 /**
- * Coordinates identity-scoped page reads without blocking the app shell.
- * - Header/navigation render immediately; the page area shows a spinner until the session call settles.
+ * Coordinates identity-scoped page reads.
+ * - Header/navigation render immediately, but a blocking loader covers them (and the
+ *   AI Assistant) until the session call settles, so nothing can be clicked before then.
  * - 401 clears the rejected cookie before returning to the public sign-in page.
  * - Permission denial and temporary failures remain distinct, without redirecting.
  */
@@ -69,6 +71,8 @@ export default function SessionGate({ children }: { children: ReactNode }) {
         sx={{ position: "relative", flex: 1, minHeight: "100%", backgroundColor: "var(--color-app-bg)" }}
       >
         <AiaLoadingOverlay
+          blocking
+          zIndex={MODAL_ABOVE_AI_CHAT_Z_INDEX}
           open
           label={status === "signed-out" ? "Returning to sign in…" : "Loading your session…"}
         />
