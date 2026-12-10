@@ -75,7 +75,7 @@ function projectRecordToPublishOption(project: ProjectRecord): PublishProjectIte
   return {
     id: project.project_id,
     name: project.project_name,
-    mappingCount: project.sttm_count || project.total_mappings || 0,
+    mappingCount: project.sttm_count || 0,
     folderColor,
     folderBg: "rgba(37, 99, 235, 0.12)",
   };

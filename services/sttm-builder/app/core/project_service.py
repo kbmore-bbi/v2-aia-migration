@@ -1430,7 +1430,9 @@ class ProjectService:
         matches = [p for p in self.list_projects() if not query or _project_matches(p, query)]
         totals = {
             "project_count": len(matches),
-            "total_mappings": sum(p.total_mappings or p.sttm_count for p in matches),
+            # Mappings (STTMs), the same unit as ``complete`` and ``in_progress``;
+            # a project's ``total_mappings`` counts target-column rows instead.
+            "total_mappings": sum(p.sttm_count for p in matches),
             "complete": sum(p.complete_count for p in matches),
             "in_progress": sum(p.partial_count + p.draft_count for p in matches),
         }

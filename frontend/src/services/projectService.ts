@@ -423,7 +423,9 @@ export function projectRecordToItem(record: ProjectRecord): ProjectItem {
     themeBorder: color.color,
     coveragePercent: Math.round(record.coverage_percent || 0),
     coverageBarColor: color.color,
-    totalMappings: record.total_mappings || record.sttm_count || 0,
+    // The number of mappings (STTMs), as the dashboard and All Mappings count them.
+    // ``total_mappings`` counts target-column rows and only feeds coverage.
+    totalMappings: record.sttm_count || 0,
     completeCount: record.complete_count || 0,
     partialCount: record.partial_count || 0,
     draftCount: record.draft_count || 0,

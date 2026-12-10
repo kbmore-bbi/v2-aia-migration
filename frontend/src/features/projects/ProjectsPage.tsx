@@ -143,7 +143,9 @@ export default function ProjectsPage() {
   }, [searchFailed, useLocal, serverResult, projects, view, page, rowsPerPage]);
   const totalCount = searchFailed ? 0 : useLocal ? projects.length : serverResult?.total ?? 0;
   const summary = useMemo(() => {
-    if (!useLocal && serverResult) {
+    // Without a search the footer counts every project, as the grid does, so the
+    // page and rows per page never change it. A search shows the totals over all matches.
+    if (!useLocal && serverResult && debouncedQuery) {
       return {
         projectCount: serverResult.totals.project_count,
         totalMappings: serverResult.totals.total_mappings,
@@ -152,7 +154,7 @@ export default function ProjectsPage() {
       };
     }
     return buildProjectsSummary(projects);
-  }, [useLocal, serverResult, projects]);
+  }, [useLocal, serverResult, debouncedQuery, projects]);
 
   useEffect(() => {
     let cancelled = false;
