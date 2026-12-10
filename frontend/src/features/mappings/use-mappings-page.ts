@@ -4,7 +4,7 @@ import { getMappingsPage, type MappingsPage } from "@/services/projectService";
 import { mappingItemFromSttm } from "./mapping-rows";
 import type { AllMappingListItem, MappingSortOption, MappingStatusFilter } from "./all-mappings-data";
 
-export const MAPPINGS_DEFAULT_ROWS_PER_PAGE = 10;
+export const MAPPINGS_DEFAULT_ROWS_PER_PAGE = 50;
 const SEARCH_DELAY_MS = 300;
 const NO_TOTALS = { total: 0, complete: 0, partial: 0, draft: 0 };
 
