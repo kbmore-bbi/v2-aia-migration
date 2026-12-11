@@ -3,11 +3,13 @@
 import { AiaBox, AiaLoadingOverlay } from '@/components/ui';
 import { MODAL_ABOVE_AI_CHAT_Z_INDEX } from "@/features/ai-agent/ai-chat-layout-constants";
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 
 import { useRouter } from "next/navigation";
 import NewProjectModal from "./new-project-modal";
 import ProjectCard from "./project-card";
+import { loadProjectForOpening } from "./project-open-data";
+import { projectsScreenToRestore, rememberProjectsScreen } from "./projects-screen-memory";
 import ProjectsHeader, { type ProjectsView } from "./ProjectsHeader";
 import ProjectsTable from "./projects-table";
 import ProjectsSummaryFooter, { ProjectsSummaryCounts } from "./projects-summary-footer";
@@ -41,14 +43,17 @@ function readSavedView(): ProjectsView {
 
 export default function ProjectsPage() {
   const router = useRouter();
+  // Back from a project's screen: show this screen exactly as it was left, with no request.
+  const [restored] = useState(() => projectsScreenToRestore());
   const [initialSummary] = useState(() => getCachedProjectsSummary());
   const [projects, setProjects] = useState<ProjectItem[]>(() => {
+    if (restored) return restored.projects;
     rememberProjectRecords(initialSummary?.projects ?? []);
     return (initialSummary?.projects ?? []).map(projectRecordToItem);
   });
-  const [isLoadingProjects, setIsLoadingProjects] = useState(!initialSummary);
+  const [isLoadingProjects, setIsLoadingProjects] = useState(!initialSummary && !restored);
   const [isNewProjectOpen, setIsNewProjectOpen] = useState(false);
-  const [view, setView] = useState<ProjectsView>("table");
+  const [view, setView] = useState<ProjectsView>(restored?.view ?? "table");
 
   // Read the remembered view after mount so the server and client render the same first frame.
   useEffect(() => setView(readSavedView()), []);
@@ -62,35 +67,32 @@ export default function ProjectsPage() {
     }
   };
 
-  const openProject = (project: ProjectItem) => {
-    // The project screen shows this project's header straight away from what this screen loaded.
-    rememberOpenedProject(project.id);
-    router.push(`/projects/${encodeURIComponent(project.id)}`);
-  };
-
   // Search and the list view's pages come from the server (the projects summary API with query params).
-  const [searchQuery, setSearchQuery] = useState("");
-  const [debouncedQuery, setDebouncedQuery] = useState("");
-  const [page, setPage] = useState(0);
-  const [rowsPerPage, setRowsPerPage] = useState(50);
+  const [searchQuery, setSearchQuery] = useState(restored?.searchQuery ?? "");
+  const [debouncedQuery, setDebouncedQuery] = useState(restored?.debouncedQuery ?? "");
+  const [page, setPage] = useState(restored?.page ?? 0);
+  const [rowsPerPage, setRowsPerPage] = useState(restored?.rowsPerPage ?? 50);
   const [serverResult, setServerResult] = useState<{
     key: string;
     items: ProjectItem[];
     total: number;
     totals: ProjectsSummaryTotals;
-  } | null>(null);
+  } | null>(restored?.serverResult ?? null);
+  // The restored page is already on screen; it is not asked for again.
+  const restoredPageKey = useRef(restored?.serverResult?.key);
   const [failedKey, setFailedKey] = useState<string | null>(null);
   const [refreshToken, setRefreshToken] = useState(0);
   const trimmedQuery = searchQuery.trim();
 
   // Wait until typing pauses before asking the server; a new search starts on page 1.
   useEffect(() => {
+    if (trimmedQuery === debouncedQuery) return;
     const timer = window.setTimeout(() => {
       setDebouncedQuery(trimmedQuery);
       setPage(0);
     }, trimmedQuery ? 300 : 0);
     return () => window.clearTimeout(timer);
-  }, [trimmedQuery]);
+  }, [trimmedQuery, debouncedQuery]);
 
   // List view: one page per request. Grid view: every match, or the cached full list when not searching.
   const serverParams = useMemo(() => {
@@ -111,6 +113,8 @@ export default function ProjectsPage() {
       setFailedKey(null);
       return;
     }
+    if (paramsKey === restoredPageKey.current && refreshToken === 0) return;
+    restoredPageKey.current = undefined;
     const controller = new AbortController();
     getProjectsPage(serverParams, controller.signal)
       .then((result) => {
@@ -156,9 +160,34 @@ export default function ProjectsPage() {
     return buildProjectsSummary(projects);
   }, [useLocal, serverResult, debouncedQuery, projects]);
 
+  // Opening a project first loads its mappings, firm values and SQL uploads together,
+  // so the project screen and its tabs show them at once, without loading again.
+  const [openingProjectId, setOpeningProjectId] = useState<string | null>(null);
+  const openProject = (project: ProjectItem) => {
+    if (openingProjectId) return;
+    // Remember this screen as it is now, to show it again on the way back.
+    rememberProjectsScreen({
+      view,
+      projects,
+      serverResult,
+      searchQuery,
+      debouncedQuery,
+      page,
+      rowsPerPage,
+      pageScrollTop: document.querySelector("[data-projects-scroll]")?.scrollTop ?? 0,
+      tableScrollTop: document.querySelector('[data-testid="projects-table"] .MuiTableContainer-root')?.scrollTop ?? 0,
+    });
+    setOpeningProjectId(project.id);
+    void loadProjectForOpening(project.id).then(() => {
+      // The project screen shows this project's header straight away from what this screen loaded.
+      rememberOpenedProject(project.id);
+      router.push(`/projects/${encodeURIComponent(project.id)}`);
+    });
+  };
+
   useEffect(() => {
     let cancelled = false;
-    setIsLoadingProjects(!initialSummary);
+    setIsLoadingProjects(!initialSummary && !restored);
 
     const unsubscribe = subscribeProjectMetadata(() => {
       const summary = getCachedProjectsSummary();
@@ -166,6 +195,12 @@ export default function ProjectsPage() {
       // Archive/delete/create: read the current server page again.
       if (!cancelled) setRefreshToken((value) => value + 1);
     });
+    // Coming back from a project: the remembered list is shown and nothing is asked.
+    if (restored) {
+      return () => {
+        cancelled = true; unsubscribe();
+      };
+    }
     getAllProjectsSummary()
       .then(({ projects: records }) => {
         if (cancelled) {
@@ -188,7 +223,19 @@ export default function ProjectsPage() {
     return () => {
       cancelled = true; unsubscribe();
     };
-  }, [initialSummary]);
+  }, [initialSummary, restored]);
+
+  // Back from a project: return to where the list was scrolled.
+  useEffect(() => {
+    if (!restored) return;
+    const frame = window.requestAnimationFrame(() => {
+      const pageScroller = document.querySelector("[data-projects-scroll]");
+      const tableScroller = document.querySelector('[data-testid="projects-table"] .MuiTableContainer-root');
+      if (pageScroller) pageScroller.scrollTop = restored.pageScrollTop;
+      if (tableScroller) tableScroller.scrollTop = restored.tableScrollTop;
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [restored]);
 
   const handleCreateProject = async (project: ProjectItem) => {
     const color = PROJECT_COLOR_OPTIONS.find((option) => option.color === project.themeColor);
@@ -235,6 +282,7 @@ export default function ProjectsPage() {
         }}
       >
         <AiaBox
+          data-projects-scroll
           sx={{
             flex: 1,
             minHeight: 0,
@@ -343,6 +391,7 @@ export default function ProjectsPage() {
           />
         )}
         <AiaLoadingOverlay blocking zIndex={MODAL_ABOVE_AI_CHAT_Z_INDEX} open={isLoadingProjects} label="Loading projects…" />
+        <AiaLoadingOverlay blocking zIndex={MODAL_ABOVE_AI_CHAT_Z_INDEX} open={Boolean(openingProjectId)} label="Opening project…" />
       </AiaBox>
 
       <NewProjectModal

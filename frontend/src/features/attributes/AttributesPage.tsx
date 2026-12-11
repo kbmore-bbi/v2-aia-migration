@@ -1,7 +1,7 @@
 "use client";
 /* eslint-disable react-hooks/set-state-in-effect -- Modal/page state is reset when project context changes. */
 
-import { Suspense, useCallback, useEffect, useMemo, useState } from "react";
+import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import { AiaBox, AiaButton, AiaLoadingOverlay } from "@/components/ui";
 import { MODAL_ABOVE_AI_CHAT_Z_INDEX } from "@/features/ai-agent/ai-chat-layout-constants";
@@ -48,13 +48,30 @@ type FirmValuesPanelProps = {
   embedded?: boolean;
   /** Called with the number of firm values once they have loaded, and after each change. */
   onCountChange?: (count: number) => void;
+  /** Firm values already loaded on this visit; shown without asking the server again. */
+  preloaded?: ProjectAttributeRecord[];
+  /** Called with the firm values each time they load, so they can be kept for this visit. */
+  onLoaded?: (records: ProjectAttributeRecord[]) => void;
 };
 
 /** Firm values of one project; used by the /attributes page and the project screen's tab. */
-export function FirmValuesPanel({ projectId, projectName, embedded = false, onCountChange }: FirmValuesPanelProps) {
+export function FirmValuesPanel({
+  projectId,
+  projectName,
+  embedded = false,
+  onCountChange,
+  preloaded,
+  onLoaded,
+}: FirmValuesPanelProps) {
   const router = useRouter();
 
-  const [attributes, setAttributes] = useState<HardcodedAttribute[]>([]);
+  const [attributes, setAttributes] = useState<HardcodedAttribute[]>(() => (preloaded ?? []).map(toHardcodedAttribute));
+  // Only Retry or a change loads again once the list is here.
+  const [hasPreloaded] = useState(() => Boolean(preloaded));
+  const onLoadedRef = useRef(onLoaded);
+  useEffect(() => {
+    onLoadedRef.current = onLoaded;
+  }, [onLoaded]);
   const [modalMode, setModalMode] = useState<"create" | "edit">("create");
   const [isFormModalOpen, setIsFormModalOpen] = useState(false);
   const [isImportModalOpen, setIsImportModalOpen] = useState(false);
@@ -65,7 +82,7 @@ export function FirmValuesPanel({ projectId, projectName, embedded = false, onCo
   const [loadError, setLoadError] = useState<string | null>(null);
   const [valueNotice, setValueNotice] = useState<string | null>(null);
   const [reloadToken, setReloadToken] = useState(0);
-  const [hasLoaded, setHasLoaded] = useState(false);
+  const [hasLoaded, setHasLoaded] = useState(() => Boolean(preloaded));
   // Labels of firm value requests still running; while any remain, the whole
   // app is blocked so the user cannot leave or change data mid-request.
   const [pendingRequests, setPendingRequests] = useState<string[]>([]);
@@ -106,6 +123,7 @@ export function FirmValuesPanel({ projectId, projectName, embedded = false, onCo
       );
       setAttributes(records.map(toHardcodedAttribute));
       setHasLoaded(true);
+      onLoadedRef.current?.(records);
     } catch (error) {
       setAttributes([]);
       setLoadError(
@@ -121,8 +139,9 @@ export function FirmValuesPanel({ projectId, projectName, embedded = false, onCo
       setAttributes([]);
       return;
     }
+    if (hasPreloaded && reloadToken === 0) return;
     void loadAttributes();
-  }, [loadAttributes, projectName, reloadToken]);
+  }, [hasPreloaded, loadAttributes, projectName, reloadToken]);
 
   useEffect(() => {
     if (!projectId) {

@@ -14,6 +14,7 @@ import { useRouter, useSearchParams } from "next/navigation";
 import { Tab, Tabs } from "@mui/material";
 import { FirmValuesPanel } from "@/features/attributes/AttributesPage";
 import ProjectSqlUploads from "./project-sql-uploads";
+import { beginProjectVisit, endProjectVisit, keepOpenedProject, readOpenedProject } from "./project-open-data";
 import { AiaSearchbox } from "@/components/ui/aia-searchbox";
 import { useAppDispatch, useAppSelector } from "@/store/hooks";
 import {
@@ -97,6 +98,19 @@ export default function ProjectDetailPage({ projectId }: ProjectDetailPageProps)
     dispatch(clearOpenSttmNavigation());
   }, [dispatch]);
 
+  // Tabs reuse what was loaded for this visit: opening the project from the Projects
+  // screen loads all three first, and a tab loaded here is kept, so switching tabs
+  // asks the server nothing. Leaving the screen ends the visit.
+  const [visitedProjectId, setVisitedProjectId] = useState(() => {
+    beginProjectVisit(projectId);
+    return projectId;
+  });
+  if (visitedProjectId !== projectId) {
+    beginProjectVisit(projectId);
+    setVisitedProjectId(projectId);
+  }
+  useEffect(() => () => endProjectVisit(projectId), [projectId]);
+
   // Header fallback: opened by link/bookmark without visiting the Projects screen in this tab.
   useEffect(() => {
     let cancelled = false;
@@ -135,6 +149,7 @@ export default function ProjectDetailPage({ projectId }: ProjectDetailPageProps)
     setPage,
     reloadToken: mappingsReload,
     fallbackProjectName: project?.project_name ?? "",
+    preloaded: readOpenedProject(projectId, "mappings"),
   });
   const mappingsFailed = mappings.failed;
   const filteredSummary = mappings.totals;
@@ -331,10 +346,17 @@ export default function ProjectDetailPage({ projectId }: ProjectDetailPageProps)
               projectId={projectId}
               projectName={project.project_name}
               onCountChange={setLiveFirmValueCount}
+              preloaded={readOpenedProject(projectId, "firmValues")}
+              onLoaded={(records) => keepOpenedProject(projectId, "firmValues", records)}
             />
           ) : null}
           {activeTab === "sql-uploads" && project ? (
-            <ProjectSqlUploads projectId={projectId} projectName={project.project_name} />
+            <ProjectSqlUploads
+              projectId={projectId}
+              projectName={project.project_name}
+              preloaded={readOpenedProject(projectId, "sqlUploads")}
+              onLoaded={(uploads) => keepOpenedProject(projectId, "sqlUploads", uploads)}
+            />
           ) : null}
 
           {/* Filter bar */}
