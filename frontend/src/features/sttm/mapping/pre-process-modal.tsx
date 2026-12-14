@@ -48,7 +48,7 @@ import {
   parseSourceColumns,
 } from './mapping-utils';
 import { sqlIdentifierParts } from '@/features/sttm/shared/sql-identifiers';
-import { relationAliasFor } from './relation-alias';
+import { ctePublicAlias, relationAliasFor } from './relation-alias';
 import {
   sttmSidebarBodyTextSx,
   sttmSidebarColumnTypeSx,
@@ -161,7 +161,9 @@ function buildDerivedColumnGroups(derivedSources: DerivedSource[]): PreProcessCo
     .map((source) => {
       const normalize = (value: string | null | undefined) =>
         String(value ?? '').trim().replace(/\s+/g, '_');
-      const alias = relationAliasFor(source.id, source.sourceName);
+      const alias = source.id.startsWith("sql-cte:")
+        ? relationAliasFor(source.id, source.sourceName)
+        : ctePublicAlias(source.sourceName);
       return {
         table: alias,
         derivedSource: source,

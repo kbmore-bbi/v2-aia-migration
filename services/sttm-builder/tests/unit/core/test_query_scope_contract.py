@@ -1,7 +1,7 @@
 import pytest
 from sqlglot import parse_one
 
-from app.core.query_scope_contract import editable_scope_contract, query_scope_contract, replace_scope_definition
+from app.core.query_scope_contract import editable_scope_contract, query_scope_contract, replace_scope_definition, unwrap_cte_envelope
 from app.core.sql_parser import parse_sql_document
 
 
@@ -296,3 +296,13 @@ def test_mapping_parser_supplies_same_document_as_upload():
     document = response.parsed_workspace["parsed_document"]
     assert document["query_scopes"] == parse_sql_document(sql).to_dict()["query_scopes"]
     assert document["ctes"][0]["definition_sql"] == "SELECT id FROM D.S.A WHERE id > 0"
+
+
+def test_saved_cte_envelope_unwraps_to_the_select():
+    body = "SELECT a.ID AS LEGACY_ID FROM DB.SCH.ACCOUNTS AS a WHERE a.ID IS NOT NULL"
+    wrapped = f"WITH FtPitt_HH_v5 AS (\n{body}\n)"
+    nested = f"WITH ftpitt_hh_v5_1_v4 AS (\n{wrapped}\n)"
+    assert unwrap_cte_envelope(nested) == body
+    assert unwrap_cte_envelope(f"{wrapped}\nSELECT * FROM FtPitt_HH_v5") == body
+    kept = "WITH first AS (SELECT 1 AS id), second AS (SELECT id FROM first) SELECT id FROM second"
+    assert unwrap_cte_envelope(kept) == kept

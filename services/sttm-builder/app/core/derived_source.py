@@ -40,6 +40,22 @@ def derived_family_key(name: str) -> str:
     return re.sub(r"[^A-Z0-9]+", "_", base.upper()).strip("_")
 
 
+def suggested_version_name(name: str, *extra_versions: int) -> str:
+    """Next visible name, such as FtPitt_HH_v6 after FtPitt_HH_v5.
+
+    The stored version counter and the number in the name can disagree. The
+    suggestion uses whichever is higher so an older name is never offered.
+    """
+    current = str(name or "").strip()
+    base = _VERSION_SUFFIX.sub("", current) or current
+    numbers = [int(value) for value in extra_versions if value is not None]
+    match = _VERSION_SUFFIX.search(current)
+    if match:
+        numbers.append(int(match.group(0)[2:]))
+    next_version = (max(numbers) if numbers else 1) + 1
+    return f"{base}_v{next_version}"
+
+
 def derived_sql_hash(sql_text: str) -> str:
     """Whitespace-insensitive SQL identity; matches the SQL expression in _FAMILY_COLUMNS."""
     return hashlib.sha256(re.sub(r"\s+", " ", str(sql_text or "")).strip().encode("utf-8")).hexdigest()
@@ -167,8 +183,9 @@ class DerivedSourceService:
         )
 
     def validate_sql(self, body: DerivedSourceDefinition) -> DerivedSourceValidateResponse:
+        from app.core.query_scope_contract import unwrap_cte_envelope
         normalized_sql = self._qualify_selected_source_tables(
-            body.sql_text.strip().rstrip(";"),
+            unwrap_cte_envelope(body.sql_text.strip().rstrip(";")),
             body.source_tables,
         )
         if not normalized_sql:
@@ -377,8 +394,9 @@ class DerivedSourceService:
         self.ensure_table_exists()
         # The persisted SQL is the qualified form, so compare that form; it is
         # computed without touching the warehouse.
+        from app.core.query_scope_contract import unwrap_cte_envelope
         candidate_sql = self._qualify_selected_source_tables(
-            body.sql_text.strip().rstrip(";"), body.source_tables
+            unwrap_cte_envelope(body.sql_text.strip().rstrip(";")), body.source_tables
         )
         sql_hash = derived_sql_hash(candidate_sql)
         family_key = derived_family_key(body.derived_source_name)
@@ -413,15 +431,13 @@ class DerivedSourceService:
                        or (previous.source_dependency_hash
                            and previous.source_dependency_hash != definition_revision))
             if changed:
-                next_version = max(int(row["V_VERSION"]) for row in family) + 1
-                base_name = _VERSION_SUFFIX.sub("", body.derived_source_name.strip())
                 raise DerivedSourceNameConflictError(
                     "Choose whether to overwrite this CTE or save a new version.",
                     details=[
                         {"field": "existing_derived_source_id", "message": str(editing["DERIVED_SOURCE_ID"])},
                         {"field": "existing_derived_source_name", "message": str(editing["DERIVED_SOURCE_NAME"])},
                         {"field": "existing_version", "message": str(int(editing["V_VERSION"]))},
-                        {"field": "suggested_name", "message": f"{base_name}_v{next_version}"},
+                        {"field": "suggested_name", "message": self._suggested_version_name(body.derived_source_name, family)},
                     ],
                 )
         if editing is None:
@@ -440,11 +456,11 @@ class DerivedSourceService:
                 existing = self._row_to_record(identical)
                 materialization = existing.semantic_projection.get("materialization") or {}
                 if materialize and materialization.get("status") in {"pending", "failed"}:
-                    result = self._materialize_with_status(existing.derived_source_id)
+                    result, materialization_state = self._materialize_saved_source(existing.derived_source_id)
                     from app.core.semantic_context import invalidate_semantic_bundle_cache
                     invalidate_semantic_bundle_cache()
-                    existing = existing.model_copy(update={"physical_view_name": result.get("physical_view_name"),
-                        "semantic_projection": {**existing.semantic_projection, "materialization": {"status": "ready"}}})
+                    existing = existing.model_copy(update={"physical_view_name": result.get("physical_view_name") or existing.physical_view_name,
+                        "semantic_projection": {**existing.semantic_projection, "materialization": materialization_state}})
                 return existing.model_copy(update={"reused": True})
         others = [
             row for row in family
@@ -463,8 +479,9 @@ class DerivedSourceService:
         superseded_ids: list[str] = []
         if others:
             latest = others[0]
-            next_version = max(int(row["V_VERSION"]) for row in [*others, *([editing] if editing else [])]) + 1
-            base_name = _VERSION_SUFFIX.sub("", body.derived_source_name.strip())
+            suggested_name = self._suggested_version_name(
+                body.derived_source_name, [*others, *([editing] if editing else [])]
+            )
             if body.on_conflict == "ask":
                 raise DerivedSourceNameConflictError(
                     f"A derived source named {latest['DERIVED_SOURCE_NAME']} already exists in this project.",
@@ -472,18 +489,34 @@ class DerivedSourceService:
                         {"field": "existing_derived_source_id", "message": str(latest["DERIVED_SOURCE_ID"])},
                         {"field": "existing_derived_source_name", "message": str(latest["DERIVED_SOURCE_NAME"])},
                         {"field": "existing_version", "message": str(int(latest["V_VERSION"]))},
-                        {"field": "suggested_name", "message": f"{base_name}_v{next_version}"},
+                        {"field": "suggested_name", "message": suggested_name},
                     ],
                 )
             if body.on_conflict == "overwrite" and editing is None:
                 body = body.model_copy(update={"derived_source_id": str(latest["DERIVED_SOURCE_ID"])})
                 version = int(latest["V_VERSION"]) + 1
             elif body.on_conflict == "new_version":
-                body = body.model_copy(
-                    update={"derived_source_name": f"{base_name}_v{next_version}"}
-                )
-                version = next_version
-                superseded_ids = [str(row["DERIVED_SOURCE_ID"]) for row in others]
+                requested = str(body.derived_source_name or "").strip()
+                taken = {str(row["DERIVED_SOURCE_NAME"]).strip().lower() for row in others}
+                if editing is not None:
+                    taken.add(str(editing["DERIVED_SOURCE_NAME"]).strip().lower())
+                if requested.lower() in taken:
+                    raise DerivedSourceNameConflictError(
+                        f"A derived source named {requested} already exists in this project.",
+                        details=[
+                            {"field": "existing_derived_source_name", "message": requested},
+                            {"field": "suggested_name", "message": suggested_name},
+                        ],
+                    )
+                chosen = requested or suggested_name
+                suffix = _VERSION_SUFFIX.search(chosen)
+                version = int(suffix.group(0)[2:]) if suffix else version
+                body = body.model_copy(update={"derived_source_name": chosen, "derived_source_id": None})
+                if derived_family_key(chosen) == family_key:
+                    superseded_ids = [str(row["DERIVED_SOURCE_ID"]) for row in others]
+                    if editing is not None:
+                        superseded_ids.append(str(editing["DERIVED_SOURCE_ID"]))
+        family_key = derived_family_key(body.derived_source_name)
         versioning = {
             "project_id": project_id
             or (str(editing["V_PROJECT_ID"]) if editing is not None and editing["V_PROJECT_ID"] else None),
@@ -679,8 +712,11 @@ class DerivedSourceService:
 
         if superseded_ids:
             self._mark_not_latest(superseded_ids)
-        materialization = self._materialize_with_status(source_id) if materialize else {}
-        semantic_projection["materialization"] = {"status": "ready" if materialize else "pending"}
+        if materialize:
+            materialization, materialization_state = self._materialize_saved_source(source_id)
+        else:
+            materialization, materialization_state = {}, {"status": "pending"}
+        semantic_projection["materialization"] = materialization_state
         physical_view_name = materialization.get("physical_view_name")
         try:
             bundle_table = self._settings.qualify_table_name(
@@ -779,6 +815,25 @@ class DerivedSourceService:
             more = f" and {len(names) - 8} more" if len(names) > 8 else ""
             parts.append(f"returning {', '.join(names[:8])}{more}")
         return " ".join(parts) + "."
+
+    @staticmethod
+    def _suggested_version_name(name: str, rows: list[dict[str, Any]]) -> str:
+        numbers: list[int] = []
+        for row in rows:
+            numbers.append(int(row["V_VERSION"]))
+            match = _VERSION_SUFFIX.search(str(row.get("DERIVED_SOURCE_NAME") or "").strip())
+            if match:
+                numbers.append(int(match.group(0)[2:]))
+        return suggested_version_name(name, *numbers)
+
+    def _materialize_saved_source(self, source_id: str) -> tuple[dict[str, Any], dict[str, str]]:
+        """Save stays successful when the secure view cannot be created."""
+        try:
+            result = self._materialize_with_status(source_id)
+        except Exception as exc:
+            logger.warning("Derived source %s was saved but its secure view was not materialized", source_id, exc_info=True)
+            return {}, {"status": "failed", "message": str(exc)}
+        return result, {"status": "ready"}
 
     def _materialize_secure_view(self, source_id: str) -> dict[str, Any]:
         procedure = self._settings.qualify_metadata_object_name(

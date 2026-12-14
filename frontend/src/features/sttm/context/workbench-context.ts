@@ -18,7 +18,7 @@ import type {
   RuleGroup,
   TableNode,
 } from "@/features/sttm/types/sttm.types";
-import { relationAliasFor } from "@/features/sttm/mapping/relation-alias";
+import { ctePublicAlias, relationAliasFor, unwrapCteDefinitionSql } from "@/features/sttm/mapping/relation-alias";
 import { MAPPING_SQL_VALIDATION_KIND } from "@/features/sttm/shared/mapping-validation";
 import { selectedDerivedClosure } from "@/features/sttm/shared/derived-source-closure";
 import { joinConnectorPayload } from "@/features/sttm/source-target/join-predicate";
@@ -216,13 +216,13 @@ function relationGraph(
     ...derivedSources.map((source) => ({
       relation_id: source.id,
       kind: "DERIVED_SOURCE" as const,
-      alias: relationAliasFor(source.id, source.sourceName),
+      alias: source.id.startsWith('sql-cte:') ? relationAliasFor(source.id, source.sourceName) : ctePublicAlias(source.sourceName),
       derived_source_id: source.id,
       physical_view_name: source.physicalViewName ?? null,
-      sql_text: source.sqlText ?? null,
+      sql_text: source.id.startsWith('sql-cte:') ? (source.sqlText ?? null) : unwrapCteDefinitionSql(source.sqlText ?? ''),
       definition_sql: source.definitionSql ?? null,
       query_scope: source.queryScope ?? null,
-      original_cte_name: source.id.startsWith('sql-cte:') ? String(source.queryScope?.name_sql ?? source.queryScope?.name ?? source.sourceName) : null,
+      original_cte_name: String(source.queryScope?.name_sql ?? source.queryScope?.name ?? source.sourceName),
       output_columns: source.outputColumns ?? [],
       column_semantics: source.columnSemantics ?? [],
       grain: source.grain ?? null,

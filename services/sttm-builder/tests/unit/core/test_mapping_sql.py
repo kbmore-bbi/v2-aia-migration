@@ -128,6 +128,29 @@ def test_uploaded_cte_output_preserves_original_name_without_self_wrapper(name):
         node.sql_text = parsed.ctes[0].sql_text
 
 
+def test_saved_cte_name_is_used_once_and_old_digest_is_rewritten():
+    body = "SELECT a.ID AS LEGACY_ID FROM DB.SCH.ACCOUNTS AS a WHERE a.ID IS NOT NULL"
+    node = RelationNode(
+        relation_id="derived:ftpitt",
+        alias="FtPitt_HH_v5",
+        kind=RelationNodeKind.DERIVED_SOURCE,
+        sql_text=f"WITH ftpitt_hh_v5_1_v4 AS (\nWITH FtPitt_HH_v5 AS (\n{body}\n)\n)",
+        original_cte_name="FtPitt_HH_v5",
+        output_columns=[{"name": "LEGACY_ID"}],
+    )
+    response = MappingSqlService(session=None, analyst_client=None).compile(MappingSqlCompileRequest(
+        relation_graph=RelationGraphContext(nodes=[node]),
+        validate_with_explain=False,
+        mappings=[MappingSqlMappingItem(target_column="LEGACY_ID", expression="ftpitt_hh_v5_l3o717.LEGACY_ID")],
+    ))
+    sql = response.preview_sql
+    assert sql.upper().count(" AS (") == 1
+    assert "FtPitt_HH_v5 AS (" in sql
+    assert "ftpitt_hh_v5_l3o717" not in sql
+    assert "LEGACY_ID" in sql
+    assert "ID IS NOT NULL" in sql
+
+
 def test_uploaded_cte_output_keeps_dependency_local_to_definition():
     node = RelationNode(relation_id='sql-cte:upload:scope:final', alias='cte_final', original_cte_name='final',
         kind=RelationNodeKind.CTE, output_columns=[{'name': 'ID'}], sql_text='WITH base AS (SELECT ID FROM DB.SRC.CONTACTS), final AS (SELECT ID FROM base WHERE ID > 0) SELECT * FROM final')

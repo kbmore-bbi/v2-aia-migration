@@ -661,10 +661,16 @@ export default function DataSelectionPanel() {
     );
   };
 
+  const derivedLibraryLoading = loadState.derivedSources === "loading" || loadState.derivedSources === "idle";
+  const projectKey = (value: string | null | undefined) => String(value || "").trim();
   // CTEs already in CTE Sources come first; the rest keep their order.
   const visibleDerivedSources = derivedSources
     .filter((source) => {
-      if (cteProject !== "all" && (source.projectId || "shared") !== cteProject) return false;
+      if (cteProject !== "all") {
+        const owner = source.projectId
+          || (source.isSelected && projectKey(cteProject) === projectKey(activeProjectId) ? activeProjectId : "shared");
+        if (projectKey(owner) !== projectKey(cteProject)) return false;
+      }
       if (!derivedSearchText.trim()) {
         return true;
       }
@@ -717,6 +723,12 @@ export default function DataSelectionPanel() {
             Drag a CTE into CTE Sources to use it.
           </AiaText>
           {visibleDerivedSources.length === 0 ? (
+            derivedLibraryLoading ? (
+              <AiaBox sx={{ display: "flex", alignItems: "center", gap: 1, px: 1, py: 0.75 }}>
+                <AiaCircularProgress size={18} />
+                <AiaText sx={sttmSidebarBodyTextMutedSx}>Loading CTEs...</AiaText>
+              </AiaBox>
+            ) : (
             <AiaText
               sx={{
                 ...sttmSidebarBodyTextMutedSx,
@@ -726,6 +738,7 @@ export default function DataSelectionPanel() {
             >
               No CTEs match this project and search.
             </AiaText>
+            )
           ) : null}
           {visibleDerivedSources.map((source) => {
             const inWorkspace = !!source.isSelected;

@@ -49,6 +49,55 @@ function identityDigest(identity: string): string {
  * physical tables, or the derived-source id for derived sources. Never pass an
  * array index or anything else that varies with unrelated workspace edits.
  */
+/** Saved CTE name used in SQL and on screen. Internal digest aliases stay in relationAliasFor. */
+export function ctePublicAlias(name: string | null | undefined): string {
+  const trimmed = String(name || "").trim();
+  if (/^[A-Za-z_][A-Za-z0-9_$]*$/.test(trimmed)) return trimmed;
+  return aliasStem(trimmed);
+}
+
+/** Drop a single-name WITH envelope so a CTE is not wrapped in another WITH. */
+export function unwrapCteDefinitionSql(sql: string): string {
+  let current = String(sql || "").trim().replace(/;\s*$/, "");
+  for (let pass = 0; pass < 6; pass += 1) {
+    const match = /^WITH\s+(?:\/\*[\s\S]*?\*\/\s*)*(?:[A-Za-z_][A-Za-z0-9_$]*|"(?:[^"]|"")+")\s+AS\s*\(/i.exec(current);
+    if (!match) return current;
+    const open = match[0].length - 1;
+    let depth = 0;
+    let quote = false;
+    let close = -1;
+    for (let index = open; index < current.length; index += 1) {
+      const char = current[index];
+      if (char === "'") {
+        if (quote && current[index + 1] === "'") {
+          index += 1;
+          continue;
+        }
+        quote = !quote;
+        continue;
+      }
+      if (quote) continue;
+      if (char === "(") depth += 1;
+      else if (char === ")") {
+        depth -= 1;
+        if (depth === 0) {
+          close = index;
+          break;
+        }
+      }
+    }
+    if (close < 0) return current;
+    const inner = current.slice(open + 1, close).trim();
+    const rest = current.slice(close + 1).trim();
+    if (!rest || /^SELECT\s+\*\s+FROM\s+/i.test(rest)) {
+      current = inner;
+      continue;
+    }
+    return current;
+  }
+  return current;
+}
+
 export function relationAliasFor(identity: string, displaySeed?: string | null): string {
   const key = String(identity || "").trim();
   if (!key) return "source";
