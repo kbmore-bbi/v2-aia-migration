@@ -34,7 +34,7 @@ import { useAiChatLayout } from '@/features/ai-agent/ai-chat-layout-context';
 import { hasMappingDefinition, rowDefinitionSignature } from '@/features/sttm/shared/row-validation-state';
 import { selectionValidationSignature } from '@/features/sttm/shared/validation-context';
 import { computeMappingValidationSignature } from '@/features/sttm/shared/mapping-validation';
-import { fetchAttributes, setSqlValidatedSignature, recordSqlAssistantSummary, selectRetainedCompiledSql } from '@/features/sttm/store/sttm-builder-slice';
+import { fetchAttributes, setSqlValidatedSignature, recordSqlAssistantSummary, selectRetainedCompiledSql, syncMappingCteReferences } from '@/features/sttm/store/sttm-builder-slice';
 import { OPEN_MAPPING_TAB_STORAGE_KEY } from '@/features/sttm/shared/mapping-validation';
 import { useMappingValidationStatus } from '@/features/sttm/shared/use-mapping-validation-status';
 import { SttmNoticeDialog } from '@/features/sttm/shared/sttm-notice-dialog';
@@ -418,6 +418,14 @@ function MappingPageContent() {
     sessionStorage.removeItem('upload_parsed_data');
     refreshAssistantSignals('sql.upload.applied');
   }, [applyParsedSqlWorkspace, loadState.initial, refreshAssistantSignals]);
+
+  const cteReferenceKey = derivedSources
+    .map((source) => `${source.id}\u0000${source.sourceName}`)
+    .join("\n");
+  useEffect(() => {
+    if (openSttmStatus === "loading") return;
+    dispatch(syncMappingCteReferences());
+  }, [cteReferenceKey, openSttmStatus, dispatch]);
 
   const hasSelectedSources = useMemo(
     () => sources.some((table) => table.isSelected),

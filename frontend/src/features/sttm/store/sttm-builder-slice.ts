@@ -81,9 +81,12 @@ import {
 import {
   buildLegacyAliasRewrites,
   readablePreviewSql,
+  ctePublicAlias,
   relationAliasFor,
+  unwrapCteDefinitionSql,
   rewriteLegacyAliasReference,
 } from "@/features/sttm/mapping/relation-alias";
+import { cteColumnQualifiers, cteColumnRenames, cteOwnQualifiers, pairColumnRenames, priorCteQualifiers, refreshCteReferenceText, rewriteCteColumnReference, rewriteCteNameReferences, textUsesCteColumn, textUsesCteQualifier } from "@/features/sttm/mapping/cte-column-follow";
 import {
   authoredSqlIsCurrent,
   computeAuthoredSqlSemanticKey,
@@ -438,11 +441,11 @@ function buildRelationGraph(
     ...selectedDerived.map((source) => ({
       relation_id: source.id,
       kind: "DERIVED_SOURCE" as const,
-      alias: relationAliasFor(source.id, source.sourceName),
+      alias: source.id.startsWith('sql-cte:') ? relationAliasFor(source.id, source.sourceName) : ctePublicAlias(source.sourceName),
       derived_source_id: source.id,
       physical_view_name: source.physicalViewName ?? null,
-      sql_text: source.sqlText ?? null,
-      original_cte_name: source.id.startsWith('sql-cte:') ? String(source.queryScope?.name_sql ?? source.queryScope?.name ?? source.sourceName) : null,
+      sql_text: source.id.startsWith('sql-cte:') ? (source.sqlText ?? null) : unwrapCteDefinitionSql(source.sqlText ?? ''),
+      original_cte_name: String(source.queryScope?.name_sql ?? source.queryScope?.name ?? source.sourceName),
       output_columns: source.outputColumns ?? source.previewColumns?.map((column) => ({
         name: column.name,
         data_type: column.dataType,
@@ -2254,9 +2257,12 @@ function mergeDerivedSourceLists(
     if (!catalog) return current;
     if (current.isSelected) {
       // A legacy snapshot may lack the derived SQL; only then borrow it.
-      return current.sqlText?.trim() || current.physicalViewName?.trim()
+      // The catalog still owns the project, so a CTE used on this mapping
+      // shows under that project once the library list arrives.
+      const kept = current.sqlText?.trim() || current.physicalViewName?.trim()
         ? current
         : { ...catalog, ...current, sqlText: catalog.sqlText, physicalViewName: current.physicalViewName || catalog.physicalViewName, isSelected: true };
+      return { ...kept, projectId: kept.projectId || catalog.projectId || null };
     }
     return { ...catalog, isSelected: current.isSelected ?? catalog.isSelected ?? false };
   });
@@ -5264,9 +5270,65 @@ export const sttmBuilderSlice = createSlice({
     updateDerivedSource: (state, action: PayloadAction<DerivedSource>) => {
       const idx = state.derivedSources.findIndex((s) => s.id === action.payload.id);
       if (idx !== -1) {
-        const wasSelected = state.derivedSources[idx].isSelected ?? false;
+        const previous = state.derivedSources[idx];
+        const wasSelected = previous.isSelected ?? false;
+        const columnNames = (source: { previewColumns?: Array<{ name?: string | null }>; columns?: Array<{ name?: string | null }> }) =>
+          (source.previewColumns?.length ? source.previewColumns : source.columns ?? []).map((column) => column.name ?? "").filter(Boolean);
+        const sqlRenames = cteColumnRenames(previous.sqlText ?? "", action.payload.sqlText ?? "");
+        const renames = sqlRenames.length ? sqlRenames : pairColumnRenames(columnNames(previous), columnNames(action.payload));
+        const qualifiers = cteColumnQualifiers(previous.id, previous.sourceName, previous.sqlText ?? "");
+        const reservedNames = state.derivedSources
+          .filter((source) => source.id !== previous.id)
+          .flatMap((source) => cteOwnQualifiers(source.id, source.sourceName));
+        const nameQualifiers = priorCteQualifiers(previous.id, previous.sourceName, action.payload.sourceName, true, reservedNames);
+        const followText = (value: string) => {
+          const renamed = renames.reduce(
+            (text, rename) => rewriteCteColumnReference(text, qualifiers, rename),
+            value,
+          );
+          return nameQualifiers.length
+            ? rewriteCteNameReferences(renamed, previous.id, previous.sourceName, action.payload.sourceName, true, reservedNames)
+            : renamed;
+        };
+        const usesChange = (value: string | null | undefined) => Boolean(value) && (
+          renames.some((rename) => textUsesCteColumn(value, qualifiers, rename.from))
+          || (nameQualifiers.length > 0 && textUsesCteQualifier(value, nameQualifiers))
+        );
+        if (renames.length || nameQualifiers.length) {
+          state.mappings = state.mappings.map((row) => {
+            const fields = [row.sourceColumn, ...(row.sourceColumns ?? []), ...(row.sourceDependencies ?? []), row.expression, row.nlRule];
+            if (!fields.some((value) => usesChange(value))) return row;
+            const apply = (value: string | null | undefined) => (value ? followText(value) : value);
+            return {
+              ...row,
+              sourceColumn: apply(row.sourceColumn),
+              sourceColumns: row.sourceColumns?.map((column) => followText(column)),
+              sourceDependencies: row.sourceDependencies?.map((column) => followText(column)),
+              expression: apply(row.expression),
+              nlRule: apply(row.nlRule),
+              description: row.descriptionEdited ? row.description : null,
+            };
+          });
+          const followSql = (value: string) => {
+            const renamed = renames.length
+              ? renames.reduce((text, rename) => rewriteCteColumnReference(text, qualifiers, rename), value)
+              : value;
+            return nameQualifiers.length
+              ? rewriteCteNameReferences(renamed, previous.id, previous.sourceName, action.payload.sourceName, !previous.id.startsWith("sql-cte:"), reservedNames)
+              : renamed;
+          };
+          state.mappingSql = followSql(state.mappingSql);
+          state.mappingPreviewSql = followSql(state.mappingPreviewSql);
+          state.sourceFilterSql = followSql(state.sourceFilterSql);
+          state.sourceGroupBySql = followSql(state.sourceGroupBySql);
+          state.sourceOrderBySql = followSql(state.sourceOrderBySql);
+        }
+        const savedSql = action.payload.sqlText ?? "";
         state.derivedSources[idx] = {
           ...action.payload,
+          sqlText: nameQualifiers.length
+            ? rewriteCteNameReferences(savedSql, previous.id, previous.sourceName, action.payload.sourceName, !previous.id.startsWith("sql-cte:"), reservedNames)
+            : savedSql,
           isSelected: wasSelected,
         };
         if (wasSelected) {
@@ -5297,6 +5359,92 @@ export const sttmBuilderSlice = createSlice({
       }
       state.cacheMetadata.derivedSourcesFetchedAt = null;
       state.pendingAiMappingReviews = [];
+    },
+
+    // Step 2 reads the rules saved on this mapping. Replace leftover CTE aliases
+    // with the name saved in step 1. The project rule library is left as stored.
+    syncMappingCteReferences(state) {
+      const sources = state.derivedSources
+        .filter((source) => source.id && source.sourceName.trim())
+        .map((source) => ({ id: source.id, sourceName: source.sourceName }));
+      if (!sources.length) return;
+      const applyRow = (value: string | null | undefined) => {
+        if (!value) return value;
+        const next = refreshCteReferenceText(value, sources, "row");
+        return next === value ? value : next;
+      };
+      const mapList = (values: string[] | undefined) => {
+        if (!values) return values;
+        let listChanged = false;
+        const next = values.map((value) => {
+          const updated = applyRow(value) ?? value;
+          if (updated !== value) listChanged = true;
+          return updated;
+        });
+        return listChanged ? next : values;
+      };
+      const refreshRow = <T extends {
+        sourceColumn?: string | null;
+        sourceColumns?: string[];
+        sourceDependencies?: string[];
+        expression?: string | null;
+        nlRule?: string | null;
+        aiSuggestedRule?: string | null;
+        description?: string | null;
+        descriptionEdited?: boolean;
+      }>(row: T): T => {
+        const sourceColumn = applyRow(row.sourceColumn);
+        const sourceColumns = mapList(row.sourceColumns);
+        const sourceDependencies = mapList(row.sourceDependencies);
+        const expression = applyRow(row.expression);
+        const nlRule = applyRow(row.nlRule);
+        const aiSuggestedRule = applyRow(row.aiSuggestedRule);
+        if (
+          sourceColumn === row.sourceColumn
+          && sourceColumns === row.sourceColumns
+          && sourceDependencies === row.sourceDependencies
+          && expression === row.expression
+          && nlRule === row.nlRule
+          && aiSuggestedRule === row.aiSuggestedRule
+        ) return row;
+        return {
+          ...row,
+          sourceColumn,
+          sourceColumns,
+          sourceDependencies,
+          expression,
+          nlRule,
+          aiSuggestedRule,
+          description: row.descriptionEdited ? row.description : null,
+        };
+      };
+      const nextMappings = state.mappings.map((row) => refreshRow(row));
+      const nextUnassigned = state.unassignedSqlExpressions.map((row) => refreshRow(row));
+      let changed = nextMappings.some((row, index) => row !== state.mappings[index])
+        || nextUnassigned.some((row, index) => row !== state.unassignedSqlExpressions[index]);
+      if (changed) {
+        state.mappings = nextMappings;
+        state.unassignedSqlExpressions = nextUnassigned;
+      }
+      const applySql = (value: string) => {
+        const next = refreshCteReferenceText(value, sources, "sql");
+        return next === value ? value : next;
+      };
+      const sqlFields = ["mappingSql", "mappingPreviewSql", "sourceFilterSql", "sourceGroupBySql", "sourceOrderBySql"] as const;
+      for (const field of sqlFields) {
+        const next = applySql(state[field] ?? "");
+        if (next !== (state[field] ?? "")) {
+          state[field] = next;
+          changed = true;
+        }
+      }
+      if (changed && state.derivedSources.some((source) => source.isSelected)) {
+        state.compiledMappingSql = "";
+        state.compiledMappingPreviewSql = "";
+        state.compiledMappingContextHash = null;
+        state.compiledMappingScriptSql = "";
+        state.compiledMappingReady = false;
+      }
     },
 
     removeDerivedSource: (state, action: PayloadAction<{ id: string }>) => {
@@ -6148,6 +6296,7 @@ export const sttmBuilderSlice = createSlice({
           if (previous) return { ...previous, isSelected: item.isSelected ?? true };
           return {
           id: item.id ?? `sql-cte:${item.name}`,
+          projectId: (item.isSelected ?? true) ? state.activeProjectId : null,
           sourceName: item.name,
           isSelected: item.isSelected ?? true,
           sqlText: item.sqlText ?? undefined,
@@ -7764,6 +7913,7 @@ export const {
   setSourceFilterConditions,
   addDerivedSource,
   updateDerivedSource,
+  syncMappingCteReferences,
   removeDerivedSource,
   toggleDerivedSource,
   clearDerivedSources,

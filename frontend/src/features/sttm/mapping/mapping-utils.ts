@@ -2,7 +2,7 @@ import { hasMappingDefinition, storedRuleExpression } from '../shared/row-valida
 import type { ColumnGroup, DerivedSource, MappingMode, MappingState } from '@/features/sttm/types/sttm.types';
 import type { RelationGraphContext, RelationshipContextItem, SemanticContextItem, TableRef } from '@/types/api-contract';
 import type { JoinConfig } from '@/features/sttm/types/sttm.types';
-import { relationAliasFor } from '@/features/sttm/mapping/relation-alias';
+import { ctePublicAlias, relationAliasFor, unwrapCteDefinitionSql } from '@/features/sttm/mapping/relation-alias';
 import { appendPreviewClauses } from "@/features/sttm/source-target/query-preview-clauses";
 import { joinConnectorPayload, joinOnPredicate } from '@/features/sttm/source-target/join-predicate';
 import { isValuePlaceholder, resolveProjectValuePlaceholders } from '@/features/sttm/mapping/project-attribute-utils';
@@ -26,7 +26,21 @@ export function derivedOutputSqlName(source: DerivedSource, name: string): strin
 }
 
 export function derivedColumnReference(source: DerivedSource, name: string): string {
-  return `${relationAliasFor(source.id, source.sourceName)}.${derivedOutputSqlName(source, name)}`;
+  const alias = source.id.startsWith("sql-cte:")
+    ? relationAliasFor(source.id, source.sourceName)
+    : ctePublicAlias(source.sourceName);
+  return `${alias}.${derivedOutputSqlName(source, name)}`;
+}
+
+export function derivedSqlAlias(source: Pick<DerivedSource, "id" | "sourceName">): string {
+  return source.id.startsWith("sql-cte:")
+    ? relationAliasFor(source.id, source.sourceName)
+    : ctePublicAlias(source.sourceName);
+}
+
+export function derivedDefinitionSql(source: Pick<DerivedSource, "id" | "sqlText">): string {
+  const sql = source.sqlText ?? "";
+  return source.id.startsWith("sql-cte:") ? sql.trim().replace(/;\s*$/, "") : unwrapCteDefinitionSql(sql);
 }
 
 /** Resolve only a unique owned CTE identity; never modify literals or nested queries. */
@@ -117,10 +131,10 @@ export function buildCompilerRelationGraph(params: {
     ...selectedDerived.map((source) => ({
       relation_id: source.id,
       kind: 'DERIVED_SOURCE' as const,
-      alias: relationAliasFor(source.id, source.sourceName),
+      alias: derivedSqlAlias(source),
       derived_source_id: source.id,
       physical_view_name: source.physicalViewName ?? null,
-      sql_text: source.sqlText ?? null,
+      sql_text: derivedDefinitionSql(source) || null,
       definition_sql: source.definitionSql ?? null,
       query_scope: source.queryScope ?? null,
       original_cte_name: String(source.queryScope?.name_sql ?? source.queryScope?.name ?? source.sourceName),
@@ -626,7 +640,7 @@ function splitBaseQuerySql(baseSql: string): { withBlock: string; fromTail: stri
 function resolveLegacyDerivedReferences(sql: string, derivedSources: DerivedSource[]): string {
   let resolved = sql;
   for (const source of derivedSources.filter((item) => item.isSelected !== false)) {
-    const sourceSql = source.sqlText?.trim().replace(/;+\s*$/, '');
+    const sourceSql = derivedDefinitionSql(source).replace(/;+\s*$/, '');
     const relation = sourceSql
       ? `(\n${sourceSql}\n)`
       : source.physicalViewName?.trim();
@@ -657,13 +671,14 @@ function buildSourceAliasLookup(params: {
   }
 
   for (const source of derivedSources.filter((item) => item.isSelected !== false)) {
-    const alias = relationAliasFor(source.id, source.sourceName);
+    const alias = derivedSqlAlias(source);
     const syntheticName = source.sourceName.replace(/\s+/g, '_');
     for (const seed of [
       source.alias,
       source.sourceName,
       source.id,
       source.physicalViewName,
+      relationAliasFor(source.id, source.sourceName),
       `DERIVED.DERIVED.${syntheticName}`,
       `CTE.CTE.${syntheticName}`,
     ]) {

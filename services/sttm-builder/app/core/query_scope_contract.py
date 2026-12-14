@@ -6,6 +6,7 @@ not substitute a subset of equality keys for an ON predicate.
 from __future__ import annotations
 
 import hashlib
+import re
 from typing import Any
 
 from sqlglot import exp
@@ -91,6 +92,51 @@ def _output_contract(item: exp.Expression, ordinal: int) -> dict[str, Any]:
         or (isinstance(inner, exp.Column) and inner.is_star and not any(inner.this.args.values())),
         "source_columns": [_column_reference(column) for column in inner.find_all(exp.Column) if not column.is_star],
     }
+
+
+def unwrap_cte_envelope(sql: str) -> str:
+    """Remove a WITH wrapper that only renames one SELECT.
+
+    A saved CTE is the SELECT itself. Embedding that SELECT under the saved
+    name must not keep an older WITH name inside it.
+    """
+    current = str(sql or "").strip().rstrip(";").strip()
+    for _ in range(6):
+        match = re.match(
+            r"(?is)^WITH\s+(?:/\*.*?\*/\s*)*(?:[A-Za-z_][A-Za-z0-9_$]*|\"(?:\"\"|[^\"])+\")\s+AS\s*\(",
+            current,
+        )
+        if not match:
+            return current
+        open_index = match.end() - 1
+        depth = 0
+        quote = False
+        close_index = None
+        index = open_index
+        while index < len(current):
+            char = current[index]
+            if char == "'":
+                if quote and index + 1 < len(current) and current[index + 1] == "'":
+                    index += 2
+                    continue
+                quote = not quote
+            elif not quote and char == "(":
+                depth += 1
+            elif not quote and char == ")":
+                depth -= 1
+                if depth == 0:
+                    close_index = index
+                    break
+            index += 1
+        if close_index is None:
+            return current
+        inner = current[open_index + 1:close_index].strip()
+        rest = current[close_index + 1:].strip()
+        if not rest or re.match(r"(?is)^SELECT\s+\*\s+FROM\s+", rest):
+            current = inner
+            continue
+        return current
+    return current
 
 
 def replace_scope_definition(sql: str, scope_id: str, definition_sql: str, expected_definition_hash: str | None = None) -> str:

@@ -38,7 +38,7 @@ import {
 import { resolveSelectedSourceTables } from "@/features/sttm/shared/sttm-selection-utils";
 import type { Column, DerivedSource, JoinConfig, RuleCondition, RuleGroup, TableMeta } from "@/features/sttm/types/sttm.types";
 import { TOUR_TARGETS } from "@/features/tour/constants/tour-targets";
-import { relationAliasFor } from "@/features/sttm/mapping/relation-alias";
+import { ctePublicAlias, relationAliasFor, unwrapCteDefinitionSql } from "@/features/sttm/mapping/relation-alias";
 import api from "@/api/axiosInstance";
 import { buildSqlUploadWorkspace } from "@/features/sttm/mapping/sql-upload-workspace";
 import { renderSqlIdentifier, sqlIdentifierSuffixMatches } from "@/features/sttm/shared/sql-identifiers";
@@ -994,7 +994,9 @@ export default function SttmTableRelationshipFlow({
     if (!selectedDerived.length) return null;
     const aliases = new Map<string, string>();
     for (const source of selectedDerived) {
-      aliases.set(source.id, relationAliasFor(source.id, source.sourceName));
+      aliases.set(source.id, source.id.startsWith("sql-cte:")
+        ? relationAliasFor(source.id, source.sourceName)
+        : ctePublicAlias(source.sourceName));
     }
     const query = buildRelationshipQuery(
       activeTables,
@@ -1010,7 +1012,9 @@ export default function SttmTableRelationshipFlow({
       Boolean(sourceQueryModifiers?.distinct),
     );
     const ctes = selectedDerived.map((source) => {
-      const sql = (source.sqlText ?? "").trim().replace(/;\s*$/, "");
+      const sql = source.id.startsWith("sql-cte:")
+        ? (source.sqlText ?? "").trim().replace(/;\s*$/, "")
+        : unwrapCteDefinitionSql(source.sqlText ?? "");
       return `${aliases.get(source.id)} AS (\n${sql.split("\n").map((line) => `  ${line}`).join("\n")}\n)`;
     });
     const replacements = Object.fromEntries(
