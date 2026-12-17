@@ -4,7 +4,7 @@ import { getMappingsPage, type MappingsPage } from "@/services/projectService";
 import { mappingItemFromSttm } from "./mapping-rows";
 import type { AllMappingListItem, MappingSortOption, MappingStatusFilter } from "./all-mappings-data";
 
-export const MAPPINGS_DEFAULT_ROWS_PER_PAGE = 10;
+export const MAPPINGS_DEFAULT_ROWS_PER_PAGE = 50;
 const SEARCH_DELAY_MS = 300;
 const NO_TOTALS = { total: 0, complete: 0, partial: 0, draft: 0 };
 
@@ -23,6 +23,11 @@ type UseMappingsPageArgs = {
   reloadToken?: number;
   /** Project name to show when the server does not send one. */
   fallbackProjectName?: string;
+  /**
+   * The first page (no search, filter or sort), already loaded; it is shown without
+   * asking the server until the list is reloaded.
+   */
+  preloaded?: MappingsPage;
 };
 
 /**
@@ -40,6 +45,7 @@ export function useMappingsPage({
   setPage,
   reloadToken = 0,
   fallbackProjectName = "",
+  preloaded,
 }: UseMappingsPageArgs) {
   const [debouncedSearch, setDebouncedSearch] = useState(search.trim());
   useEffect(() => {
@@ -57,10 +63,22 @@ export function useMappingsPage({
     project: projectFilter,
     reloadToken,
   });
+  const preloadedKey = JSON.stringify({
+    projectId,
+    q: "",
+    status: "all",
+    sort: "latest-first",
+    offset: 0,
+    limit: MAPPINGS_DEFAULT_ROWS_PER_PAGE,
+    project: "all",
+    reloadToken: 0,
+  });
+  const usePreloaded = Boolean(preloaded) && requestKey === preloadedKey;
   const [result, setResult] = useState<{ key: string; data: MappingsPage } | null>(null);
   const [failedKey, setFailedKey] = useState<string | null>(null);
 
   useEffect(() => {
+    if (usePreloaded) return;
     const controller = new AbortController();
     // getMappingsPage reads only the query fields it knows.
     const request = JSON.parse(requestKey);
@@ -70,11 +88,12 @@ export function useMappingsPage({
         if (!controller.signal.aborted) setFailedKey(requestKey);
       });
     return () => controller.abort();
-  }, [requestKey]);
+  }, [requestKey, usePreloaded]);
 
   const failed = failedKey === requestKey;
-  const isFetching = result?.key !== requestKey && !failed;
-  const data = failed ? null : result?.data ?? null;
+  const current = result?.key === requestKey ? result.data : usePreloaded ? preloaded : undefined;
+  const isFetching = !current && !failed;
+  const data = failed ? null : current ?? result?.data ?? null;
 
   // A page past the end (rows were removed, or fewer matches): go to the last page.
   useEffect(() => {
@@ -104,7 +123,7 @@ export function useMappingsPage({
     /** True while the page on screen is not yet the one asked for. */
     isLoading: isFetching,
     /** True until the first page has arrived. */
-    isFirstLoad: !result && !failed,
+    isFirstLoad: !result && !failed && !usePreloaded,
     failed,
     /** The search text the shown rows were matched against. */
     appliedSearch: debouncedSearch,

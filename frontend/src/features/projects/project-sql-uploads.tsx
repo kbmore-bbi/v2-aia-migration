@@ -1,6 +1,6 @@
 "use client";
 /* eslint-disable react-hooks/set-state-in-effect -- Upload list state follows the remote request lifecycle. */
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import CircularProgress from '@mui/material/CircularProgress';
 import {
   AiaBox,
@@ -13,8 +13,6 @@ import {
   AiaTableRowPrimitive,
 } from '@/components/ui';
 import { AiaText } from '@/components/ui/aia-text';
-import { resolveApiBaseUrl } from '@/api/axiosInstance';
-import { API_ROUTES } from '@/api/routes';
 import { TerminalRoundedIcon } from '@/utils/icons';
 import { TYPOGRAPHY_TOKENS } from '@/config/typography-tokens';
 import NewMappingDialog from '@/features/dashboard/NewMappingDialog';
@@ -23,8 +21,7 @@ import {
   mappingsBodyEmphasisSx,
   mappingsMutedTextSx,
 } from '@/features/mappings/mappings-ui-styles';
-
-type SavedSqlUpload = { request_id: string; filename: string; created_at: string };
+import { loadProjectSqlUploads, type SavedSqlUpload } from './project-open-data';
 
 function formatUploadedAt(value: string) {
   const date = new Date(value);
@@ -55,38 +52,44 @@ const tableSx = {
 type ProjectSqlUploadsProps = {
   projectId: string;
   projectName: string;
+  /** Uploads already loaded on this visit; shown without asking the server again. */
+  preloaded?: SavedSqlUpload[];
+  /** Called with the uploads each time they load, so they can be kept for this visit. */
+  onLoaded?: (uploads: SavedSqlUpload[]) => void;
 };
 
 /**
  * SQL files uploaded to this project. The list comes from the same saved-uploads
  * endpoint as the "Existing Files" picker, so it shows the signed-in user's uploads.
  */
-export default function ProjectSqlUploads({ projectId, projectName }: ProjectSqlUploadsProps) {
-  const [uploads, setUploads] = useState<SavedSqlUpload[]>([]);
-  const [status, setStatus] = useState<'loading' | 'ready' | 'unavailable'>('loading');
+export default function ProjectSqlUploads({ projectId, projectName, preloaded, onLoaded }: ProjectSqlUploadsProps) {
+  const [uploads, setUploads] = useState<SavedSqlUpload[]>(() => preloaded ?? []);
+  const [status, setStatus] = useState<'loading' | 'ready' | 'unavailable'>(() => (preloaded ? 'ready' : 'loading'));
+  // Only Retry or a new upload loads again once the list is here.
+  const [hasPreloaded] = useState(() => Boolean(preloaded));
+  const onLoadedRef = useRef(onLoaded);
+  useEffect(() => {
+    onLoadedRef.current = onLoaded;
+  }, [onLoaded]);
   const [reloadToken, setReloadToken] = useState(0);
   const [isUploadOpen, setIsUploadOpen] = useState(false);
 
   useEffect(() => {
+    if (hasPreloaded && reloadToken === 0) return;
     const controller = new AbortController();
     setStatus('loading');
-    const query = new URLSearchParams({ project_id: projectId, sttm_id: '' });
-    fetch(`${resolveApiBaseUrl()}${API_ROUTES.upload.sql}/saved?${query}`, {
-      signal: AbortSignal.any([controller.signal, AbortSignal.timeout(15000)]),
-      cache: 'no-store',
-    })
-      .then(async (response) => {
-        if (!response.ok) throw new Error('Saved uploads unavailable');
-        const result = await response.json();
+    loadProjectSqlUploads(projectId, controller.signal)
+      .then((latest) => {
         if (controller.signal.aborted) return;
-        setUploads(Array.isArray(result.uploads) ? result.uploads : []);
+        setUploads(latest);
         setStatus('ready');
+        onLoadedRef.current?.(latest);
       })
       .catch(() => {
         if (!controller.signal.aborted) setStatus('unavailable');
       });
     return () => controller.abort();
-  }, [projectId, reloadToken]);
+  }, [hasPreloaded, projectId, reloadToken]);
 
   return (
     <AiaBox sx={{ py: 2 }}>

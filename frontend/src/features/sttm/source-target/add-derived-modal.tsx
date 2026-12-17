@@ -17,7 +17,9 @@ import {
 import { dbService } from "@/services/dbService";
 import { AppError } from "@/api/errors/app-error";
 import api, { getApiErrorMessage } from "@/api/axiosInstance";
-import { DerivedSourceConflictDialog, type DerivedSourceNameConflict } from "./derived-source-conflict-dialog";
+import { DerivedSourceColumnUseDialog, DerivedSourceConflictDialog, DerivedSourceNewNameDialog, DerivedSourceSaveNoticeDialog, type DerivedSourceNameConflict, type DerivedSourceSaveNotice } from "./derived-source-conflict-dialog";
+import { unwrapCteDefinitionSql, ctePublicAlias } from "@/features/sttm/mapping/relation-alias";
+import { cteColumnQualifiers, cteColumnRenames, cteOwnQualifiers, rewriteCteNameReferences, rewriteCteSqlReferences, textUsesCteColumn } from "@/features/sttm/mapping/cte-column-follow";
 import { bindScopeRelations, localScopeSourceTables, scopeHasIncompleteColumnCatalog, scopeProjection, scopeSelectedColumns, type QueryScope } from "./scoped-sql-editor";
 import { useSttmBuilderContext } from "@/features/sttm/context/sttm-builder-context";
 import { resolveSelectedSourceTables } from "@/features/sttm/shared/sttm-selection-utils";
@@ -370,6 +372,12 @@ function orientJoinAroundDrivingTable(
   };
 }
 
+function sameCteSql(left: string, right: string) {
+  const normalize = (sql: string) =>
+    unwrapCteDefinitionSql(sql).replace(/\s+/g, " ").trim().replace(/;$/, "").toLowerCase();
+  return normalize(left) === normalize(right);
+}
+
 function joinSignature(join: JoinConfig) {
   const rendered = (join.conditions ?? []).map((condition, index) => {
     const text = `${condition.leftColumn ?? ""}:${condition.operator ?? "="}:${condition.rightColumn ?? ""}`;
@@ -387,7 +395,7 @@ export function AddDerivedModal({
   draftSource,
   onConfirm,
 }: AddDerivedModalProps) {
-  const { fullData, sources, drivingTableId, relationships, sourceAttributeGroups, derivedSources, refreshAssistantSignals, relationshipCandidates, acceptRelationshipCandidate, activeProjectId, activeSttmId } = useSttmBuilderContext();
+  const { fullData, sources, drivingTableId, relationships, sourceAttributeGroups, derivedSources, mappings, refreshAssistantSignals, relationshipCandidates, acceptRelationshipCandidate, activeProjectId, activeSttmId } = useSttmBuilderContext();
   const {
     isOpen: isAssistantOpen,
     effectiveSidebarWidth,
@@ -536,10 +544,13 @@ export function AddDerivedModal({
   const [sqlSynchronized, setSqlSynchronized] = useState(false);
   const [isApplying, setIsApplying] = useState(false);
   const validatedSql = useRef<string | null>(null);
+  const openedSqlRef = useRef("");
   const hydrationSequence = useRef(0);
   const editorGeneration = useRef(0);
   const validationSequence = useRef(0);
   const saveSequence = useRef(0);
+  const columnFollowReady = useRef(false);
+  const sqlTouchedRef = useRef(false);
   const editorInitialization = useRef<string | null>(null);
   const executableScope = useRef<{ sql: string; scopeId: string; definitionHash: string } | null>(null);
   const [isJoinDefinitionsOpen, setIsJoinDefinitionsOpen] = useState(false);
@@ -551,6 +562,11 @@ export function AddDerivedModal({
   const [isValidating, setIsValidating] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
   const [nameConflict, setNameConflict] = useState<DerivedSourceNameConflict | null>(null);
+  const [newCteName, setNewCteName] = useState<string | null>(null);
+  const [newCteNameError, setNewCteNameError] = useState<string | null>(null);
+  const [columnUseTargets, setColumnUseTargets] = useState<string[] | null>(null);
+  const [saveProgress, setSaveProgress] = useState<null | "overwrite" | "new">(null);
+  const [saveNotice, setSaveNotice] = useState<DerivedSourceSaveNotice | null>(null);
   const [previewColumnsState, setPreviewColumnsState] = useState<
     Array<{ name: string; dataType: string; isPrimaryKey?: boolean }>
   >([]);
@@ -639,6 +655,7 @@ export function AddDerivedModal({
       setColumnBaseline(null);
       setSqlSynchronized(false);
       setCustomSql(sqlText);
+      if (!sqlTouchedRef.current) openedSqlRef.current = sqlText;
       setSqlExplicitlyCleared(false);
       executableScope.current = null;
       setValidationState({ type: "success", message: "This query uses local CTEs. The full SQL and its physical sources are preserved in SQL mode. Validate SQL to inspect its outputs; visual controls remain locked." });
@@ -691,7 +708,9 @@ export function AddDerivedModal({
     setSqlSynchronized(true);
     // Retain authored comments and formatting when the full query is the
     // editable scope. Scope metadata is still parsed for the visual controls.
-    setCustomSql(scope === root ? sqlText : definition);
+    const hydratedSql = scope === root ? sqlText : definition;
+    setCustomSql(hydratedSql);
+    if (!sqlTouchedRef.current) openedSqlRef.current = hydratedSql;
     setSqlExplicitlyCleared(false);
     executableScope.current = scope === root ? null : { sql: sqlText, scopeId: scope.scope_id, definitionHash: scope.definition_hash };
 
@@ -724,6 +743,11 @@ export function AddDerivedModal({
   useEffect(() => {
     if (!isOpen) {
       editorInitialization.current = null;
+      openedSqlRef.current = "";
+      sqlTouchedRef.current = false;
+      setNewCteName(null);
+      setNewCteNameError(null);
+      setSaveProgress(null);
       hydrationSequence.current += 1;
       editorGeneration.current += 1;
       validationSequence.current += 1;
@@ -775,7 +799,7 @@ export function AddDerivedModal({
           : Object.fromEntries(initialTableIds.map((tableId) => [tableId, []]));
 
     setSourceName(
-      (duplicateMode && editingSource ? `${editingSource.sourceName}_copy` : editingSource?.sourceName) ??
+      editingSource?.sourceName ??
         draftSource?.sourceNameSuggestion ??
         suggestBusinessName(draftSource?.requestSummary, availableTables.filter((table) => initialTableIds.includes(table.id as string)))
     );
@@ -785,7 +809,12 @@ export function AddDerivedModal({
     setDrivingTable(editingSource?.drivingTableId ?? draftSource?.drivingTableId ?? fallbackDriving);
     setFilterGroups(editingSource?.filters ?? []);
     setFilterSql("");
-    setCustomSql(editingSource?.sqlText ?? draftSource?.sqlText ?? "");
+    const openedSql = (editingSource?.id ?? draftSource?.id ?? "").startsWith("sql-cte:")
+      ? (editingSource?.sqlText ?? draftSource?.sqlText ?? "")
+      : unwrapCteDefinitionSql(editingSource?.sqlText ?? draftSource?.sqlText ?? "");
+    sqlTouchedRef.current = false;
+    openedSqlRef.current = openedSql;
+    setCustomSql(openedSql);
     setSqlExplicitlyCleared(false);
     setDetectedFunctions([]);
     setComputedColumns([]);
@@ -1505,8 +1534,7 @@ export function AddDerivedModal({
   );
 
   const buildDerivedPayload = () => ({
-    derived_source_id: !duplicateMode && editingSource?.sourceName.trim() === sourceName.trim()
-      ? editingSource.id : null,
+    derived_source_id: !duplicateMode && editingSource ? editingSource.id : null,
     derived_source_name: sourceName.trim(),
     sql_text: effectiveSqlExpression,
     definition_sql: effectiveSqlExpression,
@@ -1574,9 +1602,14 @@ export function AddDerivedModal({
       const result = await dbService.validateDerivedSource({ ...buildDerivedPayload(), sql_text: sql });
       if (!isCurrentValidation()) return;
       validatedSql.current = effectiveSqlExpression;
-      if (!executableScope.current && result.sql_text?.trim() && result.sql_text.trim() !== effectiveSqlExpression.trim()) {
+      const validatedText = result.sql_text?.trim() ?? "";
+      const openedUnchanged = !sqlTouchedRef.current || sameCteSql(validationRequest.sql, openedSqlRef.current);
+      if (!executableScope.current && validatedText && validatedText !== effectiveSqlExpression.trim()) {
+        if (openedUnchanged) openedSqlRef.current = result.sql_text;
         setCustomSql(result.sql_text);
         setSqlExplicitlyCleared(false);
+      } else if (openedUnchanged && validatedText) {
+        openedSqlRef.current = result.sql_text;
       }
       setPreviewColumnsState(
         (result.preview_columns ?? []).map((column: { name: string; data_type: string; is_primary_key?: boolean }) => ({
@@ -1664,17 +1697,74 @@ export function AddDerivedModal({
       }))
       .filter((join) => join.conditions.length > 0 || join.sqlPredicate);
 
+    const userEditedSql = sqlTouchedRef.current || (sqlSynchronized && builderChanged);
+    const unchangedSql = Boolean(editingSource && !duplicateMode)
+      && (!userEditedSql || sameCteSql(savedEditor.sql, openedSqlRef.current));
+    const mode = onConflict === "ask" && unchangedSql ? "overwrite" : onConflict;
+    if (mode === "overwrite" && editingSource && !columnFollowReady.current) {
+      const qualifiers = cteColumnQualifiers(editingSource.id, editingSource.sourceName, editingSource.sqlText ?? "");
+      const renames = cteColumnRenames(editingSource.sqlText ?? "", savedEditor.sql);
+      const targets = mappings
+        .filter((row) => renames.some((rename) =>
+          textUsesCteColumn(row.sourceColumn, qualifiers, rename.from)
+          || (row.sourceColumns ?? []).some((column) => textUsesCteColumn(column, qualifiers, rename.from))
+          || textUsesCteColumn(row.expression, qualifiers, rename.from)
+          || textUsesCteColumn(row.nlRule, qualifiers, rename.from)))
+        .map((row) => row.targetColumn)
+        .filter((target, index, all) => target && all.indexOf(target) === index);
+      if (targets.length) {
+        setColumnUseTargets(targets);
+        return;
+      }
+    }
+    columnFollowReady.current = false;
+    const chosenName = mode === "new_version" && newCteName?.trim() ? newCteName.trim() : sourceName.trim();
+    if (mode !== "new_version" && editingSource && !duplicateMode
+      && chosenName.toLowerCase() !== editingSource.sourceName.trim().toLowerCase()
+      && derivedSources.some((source) => source.id !== editingSource.id && source.sourceName.trim().toLowerCase() === chosenName.toLowerCase())) {
+      setValidationState({ type: "error", message: "A CTE with this name is already present. Choose a different name." });
+      return;
+    }
+    if (mode === "new_version" && chosenName.toLowerCase() === sourceName.trim().toLowerCase()) {
+      setSaveProgress(null);
+      setNewCteNameError("A CTE with this name is already present. Choose a different name for the new CTE.");
+      return;
+    }
+    const tracksInPopup = mode === "new_version" || onConflict === "overwrite";
+    if (tracksInPopup) {
+      setNameConflict(null);
+      setNewCteName(null);
+      const progressMessage = mode === "new_version" ? `Saving the CTE as ${chosenName}` : "Overwriting the CTE";
+      setSaveNotice({
+        title: progressMessage,
+        message: progressMessage,
+        emphasis: mode === "new_version" ? chosenName : undefined,
+        tone: "progress",
+      });
+    }
     try {
       setIsSaving(true);
       const sql = await executableSql();
       if (!isCurrentSave()) return;
+      const renamedColumns = editingSource && !duplicateMode
+        ? rewriteCteSqlReferences(editingSource.sqlText ?? "", sql, editingSource.id, editingSource.sourceName)
+        : sql;
+      const reservedNames = editingSource
+        ? derivedSources.filter((source) => source.id !== editingSource.id).flatMap((source) => cteOwnQualifiers(source.id, source.sourceName))
+        : [];
+      const sqlToSave = editingSource && !duplicateMode
+        ? rewriteCteNameReferences(renamedColumns, editingSource.id, editingSource.sourceName, chosenName, !editingSource.id.startsWith("sql-cte:"), reservedNames)
+        : renamedColumns;
       const result = await dbService.saveDerivedSource({
         ...buildDerivedPayload(),
-        derived_source_id: onConflict === "new_version" ? null : buildDerivedPayload().derived_source_id,
-        sql_text: sql, on_conflict: onConflict,
+        derived_source_name: chosenName,
+        derived_source_id: mode === "new_version" ? null : buildDerivedPayload().derived_source_id,
+        sql_text: sqlToSave, on_conflict: mode,
       });
       if (!isCurrentSave()) return;
       setNameConflict(null);
+      setNewCteName(null);
+      setNewCteNameError(null);
       const finalSource: DerivedSource = {
         id: result.derived_source_id,
         projectId: result.project_id ?? activeProjectId ?? null,
@@ -1723,7 +1813,22 @@ export function AddDerivedModal({
       };
       onConfirm(finalSource);
       window.setTimeout(() => refreshAssistantSignals("derived_source_saved"), 0);
-      onClose();
+      const materialization = (result.semantic_projection?.materialization ?? {}) as { status?: string; message?: string };
+      const materializationFailed = materialization.status === "failed";
+      const savedName = result.derived_source_name;
+      const status = materializationFailed
+        ? (materialization.message || "The CTE was saved, but its secure view could not be created.")
+        : mode === "new_version"
+          ? `Saved as ${savedName}`
+          : mode === "overwrite" && onConflict === "overwrite"
+            ? "CTE overwritten"
+            : "CTE saved";
+      setSaveNotice({
+        title: status,
+        message: status,
+        emphasis: !materializationFailed && mode === "new_version" ? savedName : undefined,
+        tone: materializationFailed ? "error" : "success",
+      });
     } catch (error) {
       if (!isCurrentSave()) return;
       if (
@@ -1734,6 +1839,14 @@ export function AddDerivedModal({
         const details = Object.fromEntries(
           (error.payload.details ?? []).map((item) => [item.field ?? "", item.message]),
         );
+        if (mode === "new_version") {
+          setSaveNotice(null);
+          setSaveProgress(null);
+          setNewCteName(chosenName);
+          setNewCteNameError("A CTE with this name is already present. Choose a different name for the new CTE.");
+          return;
+        }
+        setSaveNotice(null);
         setNameConflict({
           existingId: details.existing_derived_source_id ?? "",
           existingName: details.existing_derived_source_name ?? sourceName.trim(),
@@ -1742,13 +1855,22 @@ export function AddDerivedModal({
         });
         return;
       }
-      setNameConflict(null);
-      setValidationState({
-        type: "error",
-        message: getApiErrorMessage(error, "Unable to save the derived source right now."),
-      });
+      const message = getApiErrorMessage(error, "Unable to save the derived source right now.");
+      if (tracksInPopup) {
+        setSaveNotice({
+          title: message,
+          message,
+          tone: "error",
+        });
+      } else {
+        setSaveNotice(null);
+        setValidationState({ type: "error", message });
+      }
     } finally {
-      if (generation === editorGeneration.current && attempt === saveSequence.current) setIsSaving(false);
+      if (generation === editorGeneration.current && attempt === saveSequence.current) {
+        setIsSaving(false);
+        setSaveProgress(null);
+      }
     }
   };
 
@@ -1787,6 +1909,7 @@ export function AddDerivedModal({
     isAssistantOpen && !isMobile && !isTablet ? effectiveSidebarWidth : 0;
 
   return (
+    <>
     <AiaDialog
       open={isOpen}
       onClose={onClose}
@@ -1794,7 +1917,7 @@ export function AddDerivedModal({
       fullWidth
       // The dialog's focus trap pulls focus back from the docked chat panel, so the
       // chat could not be typed in. Let focus leave the dialog while the chat is open.
-      disableEnforceFocus={isAssistantOpen}
+      disableEnforceFocus={isAssistantOpen || newCteName !== null || saveNotice !== null}
       sx={{
         right: `${assistantDockWidth}px`,
         transition: "right 220ms ease",
@@ -1920,7 +2043,7 @@ export function AddDerivedModal({
             sx={{ p: 2, borderBottom: "1px solid #e2e8f0", flexShrink: 0 }}
             data-tour={TOUR_TARGETS.derivedSourceName}
           >
-            <AiaText sx={{ ...DERIVED_SIDEBAR_SECTION_LABEL_SX, mb: 0.75 }}>CTE Source Name</AiaText>
+            <AiaText sx={{ ...DERIVED_SIDEBAR_SECTION_LABEL_SX, mb: 0.75 }}>CTE Name</AiaText>
             <AiaInput
               fullWidth
               value={sourceName}
@@ -2034,6 +2157,7 @@ export function AddDerivedModal({
                       value={effectiveSqlExpression}
                       readOnly={isSaving}
                       onChange={(text) => {
+                        sqlTouchedRef.current = true;
                         hydrationSequence.current += 1;
                         setIsApplying(false);
                         setSqlSynchronized(false);
@@ -2055,6 +2179,7 @@ export function AddDerivedModal({
                       maxHeight={SQL_EDITOR_DERIVED_HEIGHT}
                       sx={{ width: '100%' }}
                       onUpload={async (content, fileName) => {
+                        sqlTouchedRef.current = true;
                         setCustomSql(content);
                         setSqlExplicitlyCleared(false);
                         setSqlSynchronized(false);
@@ -2527,12 +2652,59 @@ export function AddDerivedModal({
       />
 
       <DerivedSourceConflictDialog
-        conflict={nameConflict}
-        busy={isSaving}
-        onClose={() => setNameConflict(null)}
-        onSaveAsNewVersion={() => void handleConfirm("new_version")}
-        onOverwrite={() => void handleConfirm("overwrite")}
+        conflict={saveNotice ? null : nameConflict}
+        onClose={() => {
+          setSaveProgress(null);
+          setNameConflict(null);
+        }}
+        onSaveAsNewVersion={() => {
+          setSaveProgress(null);
+          setNewCteName(nameConflict?.suggestedName?.trim() || `${sourceName.trim()}_v2`);
+          setNewCteNameError(null);
+          setNameConflict(null);
+        }}
+        onOverwrite={() => {
+          setSaveProgress("overwrite");
+          void handleConfirm("overwrite");
+        }}
       />
+      <DerivedSourceColumnUseDialog
+        targets={columnUseTargets}
+        onClose={() => setColumnUseTargets(null)}
+        onOverwrite={() => {
+          columnFollowReady.current = true;
+          setColumnUseTargets(null);
+          void handleConfirm("overwrite");
+        }}
+        onSaveAsNew={() => {
+          setColumnUseTargets(null);
+          setNewCteName(`${ctePublicAlias(sourceName) || sourceName.trim()}_v2`);
+          setNewCteNameError(null);
+        }}
+      />
+      <DerivedSourceNewNameDialog
+      open={newCteName !== null && !saveNotice}
+      name={newCteName ?? ""}
+      error={newCteNameError}
+      onNameChange={(value) => {
+        setNewCteName(value);
+        setNewCteNameError(null);
+      }}
+      onClose={() => {
+        if (saveProgress === "new") return;
+        setNewCteName(null);
+        setNewCteNameError(null);
+      }}
+      onSave={() => {
+        setSaveProgress("new");
+        void handleConfirm("new_version");
+      }}
+    />
     </AiaDialog>
+    <DerivedSourceSaveNoticeDialog
+      notice={saveNotice}
+      onClose={() => setSaveNotice(null)}
+    />
+    </>
   );
 }

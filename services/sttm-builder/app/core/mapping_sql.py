@@ -569,6 +569,16 @@ class MappingSqlService:
                 raise ValueError(f"Duplicate relation alias: {alias}")
             aliases[node.relation_id] = alias
             alias_to_id[alias_key] = node.relation_id
+            if node.kind in {RelationNodeKind.DERIVED_SOURCE, RelationNodeKind.CTE}:
+                from app.core.workspace_snapshot import relation_alias_for
+                extras = [
+                    node.original_cte_name,
+                    relation_alias_for(node.derived_source_id or node.relation_id, node.original_cte_name),
+                ]
+                for extra in extras:
+                    extra_key = self._sql_alias_key(extra)
+                    if extra_key and extra_key not in alias_to_id:
+                        alias_to_id[extra_key] = node.relation_id
 
         bindings = {item.binding_id: item for item in graph.value_bindings}
         # Agents naturally refer to a placeholder by its contract value
@@ -802,6 +812,9 @@ class MappingSqlService:
                     continue
                 raise ValueError(f"Derived relation {node.relation_id} has no saved SQL or physical view.")
             inner_sql = self._normalize_sql(node.sql_text).rstrip(";")
+            if not str(node.relation_id).startswith("sql-cte:"):
+                from app.core.query_scope_contract import unwrap_cte_envelope
+                inner_sql = unwrap_cte_envelope(inner_sql)
             if not inner_sql:
                 raise ValueError(f"Derived relation {node.relation_id} has empty saved SQL.")
             cte_lines.append(f"{aliases[node.relation_id]} AS (\n{inner_sql}\n)")
@@ -2127,10 +2140,14 @@ class MappingSqlService:
             if not qualifier or column.db or column.catalog or identifier.args.get("quoted"):
                 continue
             if qualifier.upper() in known:
-                continue
-            relation_id = MappingSqlService._resolve_legacy_alias_relation(
-                qualifier, nodes, alias_to_id
-            )
+                relation_id = alias_to_id.get(MappingSqlService._sql_alias_key(qualifier))
+                current = aliases.get(relation_id or "")
+                if not relation_id or not current or current.upper() == qualifier.upper():
+                    continue
+            else:
+                relation_id = MappingSqlService._resolve_legacy_alias_relation(
+                    qualifier, nodes, alias_to_id
+                )
             if relation_id is None:
                 continue
             alias = aliases[relation_id]

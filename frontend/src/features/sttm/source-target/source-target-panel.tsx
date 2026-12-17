@@ -463,7 +463,6 @@ export default function SourceTargetPanel({ type }: { type: "source" | "target" 
         <AiaStack spacing={0.5} sx={{ width: "100%", minWidth: 0, alignItems: "stretch" }}>
           {type === "derived" ? (
             <DerivedWorkspaceList
-              orderedIds={derivedSources.filter((source) => source.isSelected).map((source) => source.id)}
               isSelected={workspaceSelection.isSelected}
               onSelect={workspaceSelection.handleSelect}
             />

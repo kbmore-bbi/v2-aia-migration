@@ -1,7 +1,7 @@
 import { storedRuleExpression, hasMappingDefinition } from '../shared/row-validation-state';
 import type { AutoMapCandidate, AutoMapSuggestion } from '@/types/api-contract';
 import type { DerivedSource, MappingState, TableNode } from '../types/sttm.types';
-import { relationAliasFor, formatDiagnosticDisplayText } from './relation-alias';
+import { ctePublicAlias, relationAliasFor, formatDiagnosticDisplayText } from './relation-alias';
 import { renderSqlIdentifier, sqlIdentifierParts } from '../shared/sql-identifiers';
 
 type DisplayNode = { canvasId?: string; id: string; alias: string; name: string; qualified: string; label: string };
@@ -19,7 +19,7 @@ export function reviewCatalog(sources: TableNode[] = [], derived: DerivedSource[
     qualified: source.qualifiedName, label: '',
   }));
   nodes.push(...derived.filter(source => source.isSelected).map(source => ({id: source.id,
-    alias: relationAliasFor(source.id, source.sourceName), name: String(source.queryScope?.name || source.sourceName), qualified: source.sourceName, label: ''})));
+    alias: source.id.startsWith('sql-cte:') ? relationAliasFor(source.id, source.sourceName) : ctePublicAlias(source.sourceName), name: String(source.queryScope?.name || source.sourceName), qualified: source.sourceName, label: ''})));
   for (const node of nodes) {
     const sameName = nodes.filter(other => other.name === node.name);
     const samePhysical = nodes.filter(other => key(other.qualified) === key(node.qualified));

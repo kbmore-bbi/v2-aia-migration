@@ -130,6 +130,35 @@ def test_cte_sql_comment_survives_save_and_reopen(monkeypatch):
     assert "Household review note" in restored.sql_text
 
 
+def test_visible_name_number_wins_over_stored_version(monkeypatch) -> None:
+    service, _, _ = _service([
+        _row("existing", name="FtPitt_HH_v5", version=3),
+    ], monkeypatch)
+
+    with pytest.raises(DerivedSourceNameConflictError) as caught:
+        service.save_source(_body(
+            derived_source_id="existing",
+            derived_source_name="FtPitt_HH_v5",
+            sql_text="SELECT ID FROM DB.SRC.CLIENT WHERE ACTIVE",
+        ))
+
+    details = {item["field"]: item["message"] for item in caught.value.details}
+    assert details["suggested_name"] == "FtPitt_HH_v6"
+
+
+def test_secure_view_failure_still_returns_the_saved_cte(monkeypatch) -> None:
+    service, _, _ = _service([], monkeypatch)
+
+    def fail(_source_id):
+        raise RuntimeError("Object 'Snowflake database is not installed for this account' does not exist")
+
+    monkeypatch.setattr(service, "_materialize_secure_view", fail)
+    record = service.save_source(_body())
+    assert record.derived_source_name == "Clients"
+    assert record.semantic_projection["materialization"]["status"] == "failed"
+    assert "not installed" in record.semantic_projection["materialization"]["message"]
+
+
 def test_same_name_different_sql_asks_with_existing_details(monkeypatch) -> None:
     service, _, _ = _service([_row("existing", version=2)], monkeypatch)
 
@@ -147,7 +176,7 @@ def test_new_version_gets_suffix_and_supersedes_previous(monkeypatch) -> None:
     service, session, _ = _service([_row("existing", version=1)], monkeypatch)
 
     record = service.save_source(
-        _body(sql_text="SELECT ID FROM DB.SRC.CLIENT WHERE ACTIVE", on_conflict="new_version")
+        _body(derived_source_name="Clients_v2", sql_text="SELECT ID FROM DB.SRC.CLIENT WHERE ACTIVE", on_conflict="new_version")
     )
 
     assert record.derived_source_name == "Clients_v2"
@@ -155,6 +184,26 @@ def test_new_version_gets_suffix_and_supersedes_previous(monkeypatch) -> None:
     assert record.derived_source_id != "existing"
     update = next(item for item in session.statements if item.lstrip().startswith("UPDATE") and "'is_latest'" in item)
     assert "'existing'" in update
+
+
+def test_new_version_keeps_the_name_the_user_chose(monkeypatch) -> None:
+    service, _, _ = _service([_row("existing", name="Clients", version=1)], monkeypatch)
+
+    record = service.save_source(
+        _body(derived_source_name="HouseholdFinal", sql_text="SELECT ID FROM DB.SRC.CLIENT WHERE ACTIVE", on_conflict="new_version")
+    )
+
+    assert record.derived_source_name == "HouseholdFinal"
+    assert record.derived_source_id != "existing"
+
+
+def test_new_version_rejects_a_name_already_used(monkeypatch) -> None:
+    service, _, _ = _service([_row("existing", name="Clients", version=1)], monkeypatch)
+
+    with pytest.raises(DerivedSourceNameConflictError):
+        service.save_source(
+            _body(derived_source_name="Clients", sql_text="SELECT ID FROM DB.SRC.CLIENT WHERE ACTIVE", on_conflict="new_version")
+        )
 
 
 def test_overwrite_keeps_id_and_bumps_version(monkeypatch) -> None:
@@ -207,8 +256,9 @@ def test_failed_materialization_is_recorded_and_same_sql_retry_rebuilds(monkeypa
     def fail(source_id):
         raise RuntimeError("materialization unavailable")
     monkeypatch.setattr(service, "_materialize_secure_view", fail)
-    with pytest.raises(RuntimeError, match="materialization unavailable"):
-        service.save_source(_body())
+    saved = service.save_source(_body())
+    assert saved.semantic_projection["materialization"]["status"] == "failed"
+    assert "materialization unavailable" in saved.semantic_projection["materialization"]["message"]
     assert statuses == ["failed"]
     existing = _row("existing")
     existing["SEMANTIC_PROJECTION"]["materialization"] = {"status": "failed"}

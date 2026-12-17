@@ -2,10 +2,17 @@ import type { DerivedSource } from "@/features/sttm/types/sttm.types";
 
 export function getDerivedSourceCounts(source: DerivedSource) {
   const sourceTableCount = source.tableIds?.length ?? source.baseSourceTables?.length ?? 0;
+  const namedInSql = source.sqlText
+    ? new Set(
+        [...source.sqlText.matchAll(/\bAS\s+("(?:[^"]|"")*"|[A-Za-z_][A-Za-z0-9_$]*)/gi)]
+          .map((match) => match[1].replace(/^"|"$/g, "").toUpperCase()),
+      ).size
+    : 0;
   const outputColumnCount =
     source.outputColumns?.length
     || source.previewColumns?.length
     || source.columns?.length
+    || namedInSql
     || 0;
   const selectedColumnCount = source.selectedColumnsByTable
     ? Object.values(source.selectedColumnsByTable).reduce(

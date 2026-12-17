@@ -144,7 +144,15 @@ export default function ProjectsTable({
                   onClick={() => onOpen(project)}
                   sx={{ cursor: 'pointer' }}
                 >
-                  <AiaTableCellPrimitive sx={{ minWidth: 160, maxWidth: 300 }}>
+                  <AiaTableCellPrimitive
+                    sx={{
+                      minWidth: 160,
+                      maxWidth: 300,
+                      // The project's colour along the left and bottom edges of this cell.
+                      // Inset shadows take no space, so the text stays aligned with the header.
+                      boxShadow: `inset 4px 0 0 ${project.themeBorder}, inset 0 -2px 0 ${project.themeBorder}`,
+                    }}
+                  >
                     <AiaBox sx={{ display: 'flex', alignItems: 'flex-start', gap: 1.25, minWidth: 0 }}>
                       <AiaBox sx={{ minWidth: 0 }}>
                         <AiaText
